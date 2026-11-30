@@ -685,7 +685,8 @@ $('#kd').addEventListener('click',e=>{if(e.target===e.currentTarget)e.currentTar
 const REPO_URL='https://github.com/JoaoVitorMirandaBandeira/mycli-gui';
 const CONTRIBUTORS=[
   {nome:'João Vitor Miranda Bandeira',gh:'JoaoVitorMirandaBandeira'},
-  {nome:'Pedro Lucas Lopes de Oliveira',gh:'PedroLLOliveira'}
+  {nome:'Pedro Lucas Lopes de Oliveira',gh:'PedroLLOliveira'},
+  {nome:'Renan Filgueiras',gh:'renan-f'}
 ];
 function openAbout(){
   $('#av').textContent=versionLabel(UPD);
@@ -699,7 +700,8 @@ $('#ad').addEventListener('click',e=>{if(e.target===e.currentTarget)e.currentTar
 
 /* ---------- conexão / bancos / tabelas ---------- */
 async function setAlias(a,keepDb){
-  S.alias=a;stampTabConn();save();$('#alias').value=a;S.tables=[];drawTabs();
+  const tab=cur();if(tab){tab.alias=a;tab.db=keepDb||''}   // a aba guarda o banco pedido até a conexão responder
+  S.alias=a;save();$('#alias').value=a;S.tables=[];drawTabs();
   const pre=keepDb&&S.cache[a+'|'+keepDb];
   if(pre&&pre.tables){setDbValue(keepDb);S.tables=pre.tables}  // mostra o cache na hora
   drawTables();
@@ -708,7 +710,9 @@ async function setAlias(a,keepDb){
   setStatus('conectando…','warn');
   const r=await apiPw('/api/databases',{alias:a});
   if(S.alias!==a)return;
-  if(r.error){setStatus(r.error,'err');$('#dbs').innerHTML='';setDbValue('');return}
+  // sem conexão (VPN fora etc.): limpa só o cabeçalho; a aba mantém o banco para a próxima tentativa
+  if(r.error){setStatus(r.error,'err');$('#dbs').innerHTML='';S.db='';$('#db').value='';return}
+  if(cur()!==tab)keepDb=cur().db;   // trocou para outra aba da mesma conexão enquanto conectava
   S.dbsCache[a]=r.databases;
   $('#dbs').innerHTML=r.databases.map(d=>`<option value="${esc(d)}">`).join('');
   S.dbs=r.databases;setStatus('conectado','ok');
@@ -2894,9 +2898,8 @@ async function explain(){
   const active=cur();
   const a=await loadAliases(want||active.alias||fallback);
   if(!a){openConn(false);return}
-  if(want){active.alias=a;active.db=S.lastDb[a]||''}
-  else if(!active.alias){active.alias=a;active.db=active.db||S.lastDb[a]||''}
-  await setAlias(active.alias||a,active.db||S.lastDb[active.alias||a]);
+  if(active.alias!==a){active.alias=a;active.db=S.lastDb[a]||''}   // ?a=, aba sem conexão ou conexão excluída
+  await setAlias(a,active.db||S.lastDb[a]);
   editor.focus();
 })();
 
