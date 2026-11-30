@@ -347,10 +347,10 @@ def _gone(e):
     return (bool(e.args) and e.args[0] in (2006, 2013, 2055)) or isinstance(e, pymysql.InterfaceError)
 
 
-def run_query(alias, db, sql, limit, qid=None, browse=None):
+def run_query(alias, db, sql, limit, qid=None, browse=None, isolated=False):
     limit = max(1, min(int(limit or 1000), 20000))
     results, err = [], None
-    kind = 'browse' if browse else 'main'
+    kind = 'browse' if browse or isolated else 'main'
     with pool.lock(alias):
         cur_db = db or None
         try:
@@ -359,6 +359,8 @@ def run_query(alias, db, sql, limit, qid=None, browse=None):
                     err = 'Consulta cancelada.'
                     break
                 t0 = time.time()
+                selection = None if browse else select_target(st)
+                eligibility = {}
                 for attempt in (0, 1):
                     try:
                         c = pool.get(alias, kind)
@@ -367,6 +369,11 @@ def run_query(alias, db, sql, limit, qid=None, browse=None):
                         elif c.db != cur_db:
                             c.select_db(cur_db)
                         running[alias] = (qid, c.thread_id())
+                        # Verifica a tabela na sessão do SELECT, antes de abrir o cursor
+                        # streaming, pois resultados cortados descartam a conexão.
+                        eligible = bool(selection and check_editor_table(c, selection[0], eligibility))
+                        if qid and qid in cancelled:
+                            return dict(results=results, error='Consulta cancelada.', db=cur_db)
                         cur = c.cursor()
                         cur.execute(st)
                         break
@@ -382,8 +389,7 @@ def run_query(alias, db, sql, limit, qid=None, browse=None):
                     trunc = len(rows) > limit
                     res = dict(sql=st, columns=cols, truncated=trunc,
                                rows=[[jv(v) for v in r] for r in rows[:limit]])
-                    manual = None if browse else select_source(st, cur._result.fields)
-                    source = (db, browse) if browse else manual and manual[:2]
+                    manual = select_source(cur._result.fields) if selection else None
                     if trunc:
                         # Descarta o resto sem tentar drenar o socket no destrutor.
                         cur._result.unbuffered_active = False
@@ -391,13 +397,23 @@ def run_query(alias, db, sql, limit, qid=None, browse=None):
                         cur.connection = None
                     else:
                         cur.close()
+                    if eligible and c.server_status & SERVER_STATUS.SERVER_STATUS_IN_TRANS:
+                        eligible = False
+                        eligibility['edit_reason'] = 'Finalize a transação do editor antes de editar pela tabela.'
+                    if manual and eligible:
+                        res['insert_target'] = dict(alias=alias, db=manual[0], table=manual[1])
+                    source = (db, browse) if browse else None
+                    if manual and selection[1]:
+                        source = manual
                     if source:
                         if not rows:
                             res['edit_reason'] = 'A consulta não retornou linhas para editar.'
                         elif trunc and not browse:
                             res['edit_reason'] = 'Use LIMIT para carregar o resultado completo antes de editar.'
-                        elif browse or check_editor_table(c, manual[2], res):
+                        elif browse or eligible:
                             add_table_edit(alias, *source, res, rows[:limit])
+                        else:
+                            res.update(eligibility)
                     elif re.match(r'\s*SELECT\b', st, re.I):
                         res['edit_reason'] = 'A edição direta está disponível em SELECT * de uma única tabela.'
                 else:
@@ -630,27 +646,34 @@ def row_version(scope, columns, row):
 
 SQL_NAME = r'(?:`(?:``|[^`])+`|[^\W\d][\w$]*)'
 SELECT_TABLE = re.compile(
-    rf'\s*SELECT\s+\*\s+FROM\s+({SQL_NAME})(?:\s*\.\s*({SQL_NAME}))?(?=\s|$)', re.I)
+    rf'\s*SELECT\s+(\*|{SQL_NAME}(?:\s*,\s*{SQL_NAME})*)\s+FROM\s+'
+    rf'({SQL_NAME})(?:\s*\.\s*({SQL_NAME}))?(?=\s|$)', re.I)
 SQL_QUOTED = re.compile(r"""'(?:''|[^'\\])*'|"(?:""|[^"\\])*"|`(?:``|[^`])*`""")
 UNSAFE_SELECT = re.compile(r"""['"`\\#]|--|/\*|;|\b(union|intersect|except|into|procedure|for|lock)\b""", re.I)
 
 
-def select_source(sql, fields):
-    """Identifica SELECT * de uma tabela, inclusive com WHERE, ORDER BY e LIMIT."""
+def select_target(sql):
+    """Identifica um SELECT direto, inclusive com WHERE, ORDER BY e LIMIT."""
     match = SELECT_TABLE.match(sql)
-    if not match or not fields:
+    if not match:
         return None
     tail = sql[match.end():].strip()
     if tail and (not re.match(r'(where|order\s+by|limit)\b', tail, re.I)
                  or UNSAFE_SELECT.search(SQL_QUOTED.sub('?', tail))):
+        return None
+    columns, table, member = match.groups()
+    return '.'.join(part for part in (table, member) if part), columns == '*'
+
+
+def select_source(fields):
+    if not fields:
         return None
     first = fields[0]
     if not first.db or not first.org_table or any(
             f.db != first.db or f.org_table != first.org_table or f.name != f.org_name
             for f in fields):
         return None
-    target = '.'.join(part for part in match.groups() if part)
-    return jv(first.db), first.org_table, target
+    return jv(first.db), first.org_table
 
 
 def check_editor_table(connection, target, result):
@@ -788,6 +811,93 @@ def table_updates(alias, db, table, changes, preview=False, expected_columns=Non
     return dict(saved=saved)
 
 
+def insert_columns(read, db, table):
+    rows = read(
+        'SELECT c.column_name, c.column_type, c.is_nullable, c.column_default, c.extra '
+        'FROM information_schema.columns c JOIN information_schema.tables t '
+        'ON BINARY c.table_schema=BINARY t.table_schema AND BINARY c.table_name=BINARY t.table_name '
+        'JOIN information_schema.engines e ON t.engine=e.engine '
+        'WHERE BINARY c.table_schema=%s AND BINARY c.table_name=%s '
+        "AND t.table_type IN ('BASE TABLE', 'SYSTEM VERSIONED') AND e.transactions='YES' "
+        'ORDER BY c.ordinal_position', (db, table))
+    if not rows:
+        raise ApiError('A inclusão exige uma tabela permanente com suporte a transações.')
+    return [dict(name=name, type=ty, nullable=nullable == 'YES',
+                 required=nullable == 'NO' and default is None and 'auto_increment' not in extra.lower())
+            for name, ty, nullable, default, extra in rows
+            if not re.search(r'\b(?:VIRTUAL|STORED|PERSISTENT) GENERATED\b', extra, re.I)]
+
+
+def table_insert(alias, db, table, values):
+    if not isinstance(values, dict) or any(v is not None and not isinstance(v, str) for v in values.values()):
+        raise ApiError('Valores inválidos')
+    target = f'{bq(db)}.{bq(table)}'
+    with pool.connect(alias) as c:
+        c.begin()
+        try:
+            with c.cursor(pymysql.cursors.Cursor) as cur:
+                def read(sql, params=None):
+                    cur.execute(sql, params)
+                    return cur.fetchall()
+
+                # Segura o lock de metadados até gravar ou desfazer a inclusão.
+                read(f'SELECT * FROM {target} LIMIT 0')
+                fields = {field['name']: field for field in insert_columns(read, db, table)}
+                if values.keys() - fields.keys():
+                    raise ApiError('Há colunas indisponíveis para inclusão. Recarregue o resultado e adicione a linha novamente.')
+                for name, field in fields.items():
+                    if name not in values and field['required']:
+                        raise ApiError(f'Informe um valor para {name}.')
+                    if name in values and values[name] is None and not field['nullable']:
+                        raise ApiError(f'A coluna {name} não aceita NULL.')
+                if values:
+                    columns = ', '.join(bq(name).replace('%', '%%') for name in values)
+                    placeholders = ', '.join(['%s'] * len(values))
+                    target_params = target.replace('%', '%%')
+                    cur.execute(f'INSERT INTO {target_params} ({columns}) VALUES ({placeholders})',
+                                tuple(values.values()))
+                else:
+                    cur.execute(f'INSERT INTO {target} () VALUES ()')
+                warnings = read('SHOW WARNINGS')
+                if warnings:
+                    raise ApiError(f'{warnings[0][1]}: {warnings[0][2]}')
+            try:
+                c.commit()
+            except pymysql.MySQLError as e:
+                if _gone(e):
+                    raise ApiError('Conexão perdida ao confirmar. Confira a tabela antes de tentar novamente.') from e
+                raise
+        except Exception:
+            if c.open:
+                c.rollback()
+            raise
+    return {}
+
+
+def create_index(alias, db, table, name, columns, unique):
+    if not all(isinstance(v, str) and v and '\0' not in v for v in (alias, db, table)):
+        raise ApiError('Tabela inválida')
+    if not isinstance(name, str) or not name.strip() or len(name) > 64 or '\0' in name:
+        raise ApiError('Informe um nome de índice com até 64 caracteres.')
+    if (not isinstance(unique, bool) or not isinstance(columns, list) or not columns
+            or not all(isinstance(col, str) and col and '\0' not in col for col in columns)
+            or len(columns) != len(set(columns))):
+        raise ApiError('Selecione uma ou mais colunas diferentes.')
+    target = f'{bq(db)}.{bq(table)}'
+    key_columns = ', '.join(bq(col) for col in columns)
+    sql = f'CREATE {"UNIQUE " if unique else ""}INDEX {bq(name)} ON {target} ({key_columns})'
+    # DDL faz commit implícito. A conexão separada preserva a transação do editor.
+    with pool.connect(alias) as c, c.cursor(pymysql.cursors.Cursor) as cur:
+        cur.execute('SET SESSION lock_wait_timeout = 10')
+        try:
+            cur.execute(sql)
+        except pymysql.MySQLError as e:
+            if _gone(e):
+                raise ApiError('Conexão perdida durante a criação. Confira os índices antes de tentar novamente.') from e
+            raise
+    return {}
+
+
 def foreign_keys(alias, db, tables):
     """FKs (saindo) das tabelas pedidas, numa só consulta. O filtro é por constantes
     (sem BINARY nas colunas) para o MySQL poder usar os índices do information_schema."""
@@ -902,6 +1012,10 @@ def api(path, d):
     if path == '/api/query':
         db, sql, limit, qid = d.get('db'), d.get('sql', ''), d.get('limit'), d.get('qid')
         table = d.get('table')
+        index_table = d.get('indexTable')
+        if isinstance(db, str) and db and isinstance(index_table, str) and index_table:
+            if sql == f'SHOW INDEX FROM {bq(index_table)} FROM {bq(db)};':
+                return run_query(alias, db, sql, limit, qid, isolated=True)
         if db and isinstance(table, str) and sql == f'SELECT * FROM {bq(table)} LIMIT 200;':
             # A leitura usa outra sessão para ignorar tabelas temporárias do editor.
             return run_query(alias, db, sql, limit, qid, browse=table)
@@ -910,6 +1024,15 @@ def api(path, d):
         return explain_query(alias, d.get('db'), d.get('sql', ''), d.get('qid'))
     if path == '/api/measure':
         return measure_query(alias, d.get('db'), d.get('sql', ''), d.get('qid'))
+    if path == '/api/table/index/create':
+        return create_index(alias, d.get('db'), d.get('table'), d.get('name'), d.get('columns'), d.get('unique'))
+    if path in ('/api/table/insert/columns', '/api/table/insert'):
+        db, table = d.get('db'), d.get('table')
+        if not all(isinstance(s, str) and s for s in (alias, db, table)):
+            raise ApiError('Tabela inválida')
+        if path == '/api/table/insert/columns':
+            return dict(fields=insert_columns(lambda q, p: simple(alias, None, q, p), db, table))
+        return table_insert(alias, db, table, d.get('values'))
     if path in ('/api/table/save', '/api/table/preview'):
         return table_updates(alias, d.get('db'), d.get('table'), d.get('changes'),
                              preview=path == '/api/table/preview', expected_columns=d.get('columns'))
