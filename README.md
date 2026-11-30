@@ -63,6 +63,8 @@ Se você tiver alterações pendentes de edição, o salto pede confirmação an
 
 ### Plano de execução (Visual Explain)
 
+Documentação completa, com todas as regras e os limites: [docs/plano-de-execucao.md](docs/plano-de-execucao.md).
+
 Pressione **Ctrl+E** para ver como o MySQL pretende executar a seleção ou a consulta sob o cursor. O app usa `EXPLAIN FORMAT=JSON`, que **não executa** a consulta, então funciona também com `UPDATE`, `DELETE` e `INSERT … SELECT`.
 
 - **Diagrama**: lê-se de baixo para cima, como no MySQL Workbench. Cada tabela é uma caixa colorida pelo tipo de acesso: azul (linha única), verde (busca por chave), laranja (faixa de índice) e vermelho (varredura completa). Os JOINs aparecem como losangos, e a espessura das setas acompanha o número de linhas. Tabelas derivadas e subqueries ficam em molduras tracejadas.
