@@ -39,9 +39,15 @@ Ao criar procedures, funções, triggers ou eventos, declare um delimitador como
 
 Para alterar registros, abra uma tabela pela lista à esquerda ou execute um `SELECT *` de uma única tabela, inclusive com `WHERE`, `ORDER BY` e `LIMIT`. Dê um duplo clique na célula ou clique em **Editar dados** e escolha a célula. Digite o novo valor e pressione **Enter**. Use o botão **NULL** da célula para gravar um valor nulo. Quando terminar, clique em **Salvar** para aplicar todas as alterações ou em **Descartar** para desfazê-las antes de gravar.
 
-A edição direta fica disponível para tabelas InnoDB com chave primária visível e colunas compatíveis. Chaves primárias e colunas geradas são somente leitura. Em resultados com **Somente leitura**, clique nesse botão para ver o motivo. Se um registro tiver mudado desde a consulta, o MySQL desfaz o lote e a interface pede para recarregar a tabela.
+A edição direta fica disponível para tabelas InnoDB com chave primária visível e colunas compatíveis. Chaves primárias e colunas geradas são somente leitura. Clique em **Somente leitura** ou **Edição indisponível** para ver o motivo. Se um registro tiver mudado desde a consulta, o MySQL desfaz o lote e a interface pede para recarregar a tabela.
 
 Para levar o SQL das alterações pendentes para outro editor, clique em **Copiar UPDATE**. Cada comando inclui o banco, a tabela e a chave primária original da linha.
+
+Para inserir um registro, abra uma tabela pela lista à esquerda ou execute um `SELECT` direto de uma tabela. Clique em **＋ Linha**, pressione **Alt+Insert** ou dê um duplo clique no número da linha para inserir logo abaixo. Um duplo clique no espaço vazio abaixo da grade insere no fim. Preencha a nova linha diretamente na grade. Use **Tab** para seguir para a próxima célula e **NULL** ou **DEFAULT** quando a coluna aceitar. Clique em **Salvar** ou pressione **Ctrl+S** na grade para gravar. Use **Descartar** para remover o rascunho. Em um `SELECT` do editor, execute a consulta novamente para atualizar o resultado. A inclusão está disponível para tabelas com suporte a transações.
+
+Para consultar os índices de uma tabela, clique em **≡** ao lado de **Estrutura** na lista à esquerda. Isso abre uma aba com o resultado de `SHOW INDEX`, incluindo os nomes, a ordem das colunas e a unicidade dos índices.
+
+Nessa aba, clique em **Novo índice**, informe o nome e escolha uma ou mais colunas. Use as setas para mudar a ordem e marque **Índice único** se precisar exigir valores distintos. **Criar índice** aplica a alteração e atualiza a lista.
 
 ### Banco de demonstração
 

@@ -38,8 +38,8 @@ aside{background:var(--bg2);display:flex;flex-direction:column;min-height:0}
 #tables li:hover{background:var(--bg3)}
 #tables .n{flex:1;overflow:hidden;text-overflow:ellipsis;font-family:ui-monospace,monospace;font-size:12.5px}
 #tables li.view .n{font-style:italic;color:var(--mut)}
-#tables i{font-style:normal;color:var(--mut);padding:0 4px;border-radius:4px;visibility:hidden}
-#tables li:hover i{visibility:visible}#tables i:hover{background:var(--line);color:var(--fg)}
+#tables button{color:var(--mut);padding:0 4px;border:0;border-radius:4px;background:transparent}
+#tables button:hover{background:var(--line);color:var(--fg)}
 #cnt{padding:4px 10px;color:var(--mut);font-size:12px;border-top:1px solid var(--line)}
 #work{flex:1;display:flex;flex-direction:column;min-width:0}
 #tabs{display:flex;gap:2px;padding:6px 8px 0;background:var(--bg2);overflow-x:auto;flex:none}
@@ -91,6 +91,7 @@ body.resizing{cursor:row-resize;user-select:none}
 .bh .meta b{color:var(--warn)}
 .bh .f{width:170px;padding:3px 8px}
 .bh button{padding:3px 10px;white-space:nowrap}
+.edit-actions{display:flex;align-items:center;gap:4px}
 .blk.ok .meta{color:var(--ok)}
 table.g{border-collapse:separate;border-spacing:0;min-width:100%}
 table.g th{position:sticky;top:36px;z-index:2;background:var(--bg3);text-align:left;padding:5px 12px;border-bottom:1px solid var(--line);border-right:1px solid var(--line);white-space:nowrap;cursor:pointer;user-select:none;font-weight:600}
@@ -99,6 +100,10 @@ table.g td{padding:3px 12px;border-bottom:1px solid var(--line);border-right:1px
 table.g tr:nth-child(even) td{background:var(--zebra)}
 table.g tr:hover td{background:var(--bg3)}
 table.g tr.sel td{background:var(--sel)}
+table.g tr.new-row td{background:color-mix(in srgb,var(--ok) 13%,var(--bg))}
+table.g tr.new-row td.rn{color:var(--ok);background:color-mix(in srgb,var(--ok) 13%,var(--bg))!important}
+table.g td.rn[data-add-after]{cursor:cell}
+.insert-notice{padding:5px 12px;color:var(--ok)}
 td.rn,th.rn{color:var(--mut);text-align:right;width:1%;background:var(--bg2)!important;cursor:default;position:sticky;left:0}
 th.rn{z-index:4}
 td.num{text-align:right}
@@ -159,6 +164,21 @@ dialog input{width:calc(100% - 24px);margin:12px}
 #cf .row{display:flex;gap:10px}#cf .sm{flex:0 0 100px}
 #cf .cb{display:flex;gap:8px;margin-top:6px}
 #cm{min-height:1.3em;font-size:13px;white-space:pre-wrap}#cm.ok{color:var(--ok)}#cm.bad{color:var(--err)}
+#index-dialog{width:min(500px,92vw)}
+#index-form{padding:18px 22px}
+#index-form h3{margin:0 0 4px}
+#index-target{margin:0 0 16px;color:var(--mut);overflow-wrap:anywhere}
+#index-form fieldset{display:grid;gap:10px;margin:0;padding:0;border:0;min-width:0}
+#index-name,#index-pick{display:block;width:100%;margin:3px 0 0}
+#index-unique{width:auto;margin:0 6px 0 0}
+#index-columns{margin:0;padding-left:26px}
+#index-columns li{padding:4px 0;border-bottom:1px solid var(--line)}
+#index-columns li>div{display:flex;align-items:center;gap:4px}
+#index-columns code{flex:1;overflow-wrap:anywhere;min-width:0}
+#index-columns button{padding:1px 6px}
+#index-msg{margin:8px 0;color:var(--mut);overflow-wrap:anywhere}
+#index-msg.bad{color:var(--err)}
+#index-form footer{display:flex;justify-content:flex-end;gap:8px;margin-top:12px}
 button.danger{color:var(--err)}
 button.pri.stop{background:var(--err);border-color:var(--err);color:#fff}
 tr.more td{text-align:center;color:var(--mut);background:var(--bg2)!important;cursor:default}
@@ -358,6 +378,18 @@ tr.more td{text-align:center;color:var(--mut);background:var(--bg2)!important;cu
   <label class="chk"><input id="cs" type="checkbox"> Usar SSL <small>(desmarcado = <code>--ssl-mode off</code>; use se o servidor exigir SSL)</small></label>
   <div id="cm"></div>
   <div class="cb"><button type="button" id="cx" class="danger">Excluir</button><span class="sp"></span><button type="button" id="ctest">Testar</button><button type="button" id="cc">Cancelar</button><button type="submit" class="pri">Salvar</button></div>
+</form></dialog>
+<dialog id="index-dialog" aria-labelledby="index-title"><form id="index-form" autocomplete="off">
+  <h3 id="index-title">Novo índice</h3>
+  <p id="index-target" class="mono"></p>
+  <fieldset>
+    <label>Nome<input id="index-name" required maxlength="64"></label>
+    <label><input id="index-unique" type="checkbox"> Índice único</label>
+    <label>Colunas<select id="index-pick"><option value="">Adicionar coluna…</option></select></label>
+    <ol id="index-columns" aria-label="Ordem das colunas no índice"></ol>
+  </fieldset>
+  <p id="index-msg" role="status"></p>
+  <footer><button type="button" id="index-cancel">Cancelar</button><button type="submit" class="pri" id="index-save">Criar índice</button></footer>
 </form></dialog>
 <div id="ac"></div>
 <div id="toast"></div>
@@ -612,7 +644,15 @@ $('#tabs').addEventListener('click',e=>{
 try{navigator.keyboard?.lock?.(['KeyW','KeyT','KeyE','Tab','Digit1','Digit2','Digit3','Digit4','Digit5','Digit6','Digit7','Digit8','Digit9']).catch(()=>{})}catch(_){}
 $('#tabs').addEventListener('auxclick',e=>{const t=e.target.closest('.tab[data-i]');if(t&&e.button===1)closeTab(+t.dataset.i)});
 document.addEventListener('keydown',e=>{
-  if(e.defaultPrevented)return;
+  if(e.defaultPrevented||$('#index-dialog').open)return;
+  if(e.altKey&&e.key==='Insert'&&!$('dialog[open]')){
+    const block=e.target.closest?.('#res .blk')||$('#res [data-a="insert"]')?.closest('.blk');
+    if(block){
+      e.preventDefault();
+      addRow(cur().results[+block.dataset.i]);
+    }
+    return;
+  }
   if(e.key==='F5'){e.preventDefault();run()}
   if(e.altKey&&e.key.toLowerCase()==='n'){e.preventDefault();newTab();editor.focus()}
   if((e.altKey||((e.ctrlKey||e.metaKey)&&!e.shiftKey))&&e.key.toLowerCase()==='w'){e.preventDefault();closeTab(S.act)}
@@ -630,6 +670,7 @@ const KEYS=[
   ['Executar',[['Executar seleção ou consulta sob o cursor','Ctrl+Enter / F5'],['Executar o script inteiro','Ctrl+Shift+Enter'],['Cancelar execução','Esc'],['Plano de execução visual (não executa)','Ctrl+E'],['Sugestões de tabela/coluna','Ctrl+Espaço']]],
   ['Abas',[['Nova aba','Ctrl+T / Alt+N'],['Fechar aba','Ctrl+W / Alt+W'],['Reabrir aba fechada','Ctrl+Shift+T'],['Próxima / anterior','Ctrl+Tab / Ctrl+Shift+Tab'],['Ir para a aba 1…8 (9 = última)','Ctrl+1…9'],['Voltar na navegação de FK','Alt+←']]],
   ['Editor',[['Formatar SQL','Ctrl+Shift+F'],['Comentar/descomentar linha','Ctrl+/'],['Desfazer / refazer','Ctrl+Z / Ctrl+Shift+Z']]],
+  ['Resultados',[['Adicionar linha','Alt+Insert'],['Salvar linha nova na grade','Ctrl+S']]],
   ['Geral',[['Histórico de consultas','Alt+H'],['Esta ajuda','F1'],['Copiar valor de uma célula','Ctrl+clique'],['Abrir FK em nova aba','Ctrl+clique no ↗']]]
 ];
 function openKeys(){
@@ -647,7 +688,7 @@ const CONTRIBUTORS=[
   {nome:'Pedro Lucas Lopes de Oliveira',gh:'PedroLLOliveira'}
 ];
 function openAbout(){
-  $('#av').textContent=UPD.current?'v'+UPD.current:'';
+  $('#av').textContent=versionLabel(UPD);
   $('#ar').href=REPO_URL;
   $('#al').innerHTML=CONTRIBUTORS.map(c=>`<li><span>${esc(c.nome)}</span><a href="https://github.com/${encodeURIComponent(c.gh)}" target="_blank" rel="noopener noreferrer">@${esc(c.gh)}</a></li>`).join('');
   $('#ad').showModal();
@@ -700,21 +741,31 @@ function drawTables(){
   }
   const f=$('#tf').value.trim().toLowerCase();
   const list=S.tables.filter(t=>t[0].toLowerCase().includes(f));
-  $('#tables').innerHTML=list.slice(0,3000).map(t=>`<li data-t="${esc(t[0])}" class="${t[1]==='VIEW'?'view':''}" title="${esc(t[0])}"><span class="n">${esc(t[0])}</span><i data-d="${esc(t[0])}" title="Estrutura (DESCRIBE)">ⓘ</i></li>`).join('');
+  $('#tables').innerHTML=list.slice(0,3000).map(([name,type])=>{
+    const n=esc(name),view=type==='VIEW';
+    const indexes=view?'':`<button type="button" data-index title="Índices (SHOW INDEX)" aria-label="Índices de ${n}">≡</button>`;
+    return `<li data-t="${n}" class="${view?'view':''}" title="${n}"><span class="n">${n}</span><button type="button" data-d title="Estrutura (DESCRIBE)" aria-label="Estrutura de ${n}">ⓘ</button>${indexes}</li>`;
+  }).join('');
   $('#cnt').textContent=S.tables.length?`${list.length}/${S.tables.length} tabelas`:(S.db?'sem tabelas':'escolha um banco');
 }
 $('#tf').addEventListener('input',drawTables);
 $('#tables').addEventListener('click',e=>{
-  const d=e.target.closest('[data-d]');
-  if(d){const n=d.dataset.d;newTab(`DESCRIBE ${bq(n)};`,'∷ '+n,true);run();return}
   const li=e.target.closest('li');
-  if(li){
-    const name=li.dataset.t,sql=`SELECT * FROM ${bq(name)} LIMIT 200;`;
+  if(!li)return;
+  const name=li.dataset.t;
+  if(e.target.closest('[data-d]'))newTab(`DESCRIBE ${bq(name)};`,'∷ '+name,true);
+  else if(e.target.closest('[data-index]')){
+    const {alias,db}=tabConn(cur());
+    if(!db)return;
+    const sql=`SHOW INDEX FROM ${bq(name)} FROM ${bq(db)};`;
+    newTab(sql,'Índices · '+name,true).indexes={alias,db,table:name,sql};
+  }else{
+    const sql=`SELECT * FROM ${bq(name)} LIMIT 200;`;
     const t=newTab(sql,name,true);
     const {alias,db}=tabConn(t);
-    t.table={name,sql,alias,db};
-    run();
+    t.table={name,sql,alias,db,insertable:!li.classList.contains('view')};
   }
+  run();
 });
 $('#tg').addEventListener('click',()=>$('#side').classList.toggle('hide'));
 
@@ -754,18 +805,27 @@ async function run(script=false){
   if(!replaceResults(t))return;
   const source=t.table;
   const table=source?.sql===sql&&source.alias===alias&&source.db===db?source.name:undefined;
+  const indexTarget=t.indexes?.sql===sql&&t.indexes.alias===alias?t.indexes:null;
   const nx=t.fkNext;t.fkNext=null;
   const fkSrc=table?{alias,db,table}:nx&&nx.sql===sql&&nx.alias===alias?nx:simpleSelect(sql,alias,db);
   t.running=true;t.error=null;t.qid=Math.random().toString(36).slice(2);t.t0=Date.now();t.qalias=alias;
   if(t===cur())renderRes();
   if(!t.pinned)t.title=sql.replace(/\s+/g,' ').trim().slice(0,28)||t.title;
   drawTabs();updateRun();startTick();
-  const r=await apiPw('/api/query',{alias:t.qalias,db,sql,table,limit:+$('#limit').value,qid:t.qid});
+  const request={alias:t.qalias,db:indexTarget?.db||db,sql,table,indexTable:indexTarget?.table,limit:+$('#limit').value};
+  const r=await apiPw('/api/query',{...request,qid:t.qid});
   t.running=false;
   t.results=r.results||[];t.error=r.error||null;
+  if(indexTarget&&t.results[0]?.columns.length){
+    t.results[0].indexTarget=indexTarget;
+  }
+  if(table&&source.insertable&&t.results[0]?.columns.length){
+    t.results[0].insert_target={alias:request.alias,db:request.db,table};
+    t.results[0].insertRequest=request;
+  }
   if(fkSrc&&t.results.length===1&&t.results[0].columns.length)attachFks(t,t.results[0],fkSrc);
   if(t===cur()){renderRes();hideRec();updateRun()}
-  if(r.db!==undefined&&r.db!==null){
+  if(!indexTarget&&r.db!==undefined&&r.db!==null){
     t.db=r.db;if(t.qalias)S.lastDb[t.qalias]=r.db;
     if(t===cur()&&r.db!==S.db){setDbValue(r.db);setDb(r.db)}
     else if(t!==cur())drawTabs();
@@ -791,13 +851,16 @@ function renderRes(){
   box.innerHTML=cr+t.results.map(blk).join('')+(t.error?`<div class="err">${esc(t.error)}</div>`:'');
   observeMore(box);
   box.querySelectorAll('.pblk').forEach(el=>PlanView.mount(el,t.results[+el.dataset.i]));
+  const insertable=t.results.find(r=>r.insert_target);
+  if(insertable&&!insertable.insertFields&&!insertable.editError)prefetchInsert(insertable);
 }
 function blk(r,i){
   if(r.plan)return PlanView.html(r,i);
   const q=esc(r.sql.replace(/\s+/g,' ').slice(0,140));
   if(!r.columns.length)return `<div class="blk ok"><div class="bh"><span class="q">${q}</span><span class="sp"></span><span class="meta">OK · ${r.affected} linha(s) afetada(s) · ${fmtMs(r.ms)}</span></div></div>`;
   const n=r.rows.length;
-  return `<div class="blk" data-i="${i}"><div class="bh">${cur().back.length&&cur().results.findIndex(x=>x.columns.length)===i?backBtn(cur()):''}<span class="q" title="${esc(r.sql)}">${q}</span><span class="meta">${n}${r.truncated?'+':''} linha(s) · ${fmtMs(r.ms)}${r.truncated?' · <b>cortado no máximo de linhas</b>':''}</span><span class="sp"></span><input class="f" placeholder="filtrar resultado…" value="${esc(r.filter||'')}"><span class="edit-actions">${editActions(r)}</span><button data-a="vert" class="${r.vert?'on':''}" title="Equivale ao \\G do mycli">Vertical</button><button data-a="csv">CSV</button></div>${r.editError?`<div class="err" role="alert">${esc(r.editError)}</div>`:''}<div class="gw">${grid(r)}</div></div>`;
+  const notice=r.insertNotice?`<div class="insert-notice" role="status">Linha inserida. Execute o SELECT novamente para atualizar o resultado.</div>`:'';
+  return `<div class="blk" data-i="${i}"><div class="bh">${cur().back.length&&cur().results.findIndex(x=>x.columns.length)===i?backBtn(cur()):''}<span class="q" title="${esc(r.sql)}">${q}</span><span class="meta">${n}${r.truncated?'+':''} linha(s) · ${fmtMs(r.ms)}${r.truncated?' · <b>cortado no máximo de linhas</b>':''}</span><span class="sp"></span><input class="f" placeholder="filtrar resultado…" value="${esc(r.filter||'')}"><span class="edit-actions">${editActions(r)}</span><button data-a="vert" class="${r.vert?'on':''}"${r.newRow?' disabled':''} title="Equivale ao \\G do mycli">Vertical</button><button data-a="csv">CSV</button></div>${r.editError?`<div class="err" role="alert">${esc(r.editError)}</div>`:''}${notice}<div class="gw">${grid(r)}</div></div>`;
 }
 function cmp(x,y){
   if(x===null||y===null)return (x===null)-(y===null);
@@ -814,20 +877,26 @@ function view(r){
 }
 const CHUNK=300,MORE=600;
 function rowHtml(r,i,k){
-  let h=`<tr data-r="${i}"${r.sel===i?' class="sel"':''}><td class="rn">${k+1}</td>`;
+  const addAfter=r.insert_target&&!r.newRow&&!r.drafts&&!r.saving?' data-add-after title="Duplo clique para adicionar abaixo"':'';
+  let h=`<tr data-r="${i}"${r.sel===i?' class="sel"':''}><td class="rn"${addAfter}>${k+1}</td>`;
   r.rows[i].forEach((_,j)=>{h+=cellHtml(r,i,j)});
-  return h+'</tr>';
+  for(let j=r.columns.length;j<(r.newRow?.columns.length||0);j++)h+='<td class="nul">—</td>';
+  return h+'</tr>'+(r.newRow?.after===i?newRowHtml(r):'');
 }
-const moreRow=(r,idx,shown)=>shown<idx.length?`<tr class="more"><td colspan="${r.columns.length+1}">Mostrando ${shown} de ${idx.length} — role para carregar mais…</td></tr>`:'';
+const moreRow=(r,idx,shown)=>shown<idx.length?`<tr class="more"><td colspan="${(r.newRow?.columns||r.columns).length+1}">Mostrando ${shown} de ${idx.length} — role para carregar mais…</td></tr>`:'';
 function grid(r){
   const idx=r._idx=view(r);
   if(r.vert)return vert(r,idx);
-  r.shown=Math.min(CHUNK,idx.length);
+  const anchor=r.newRow?idx.indexOf(r.newRow.after):-1;
+  r.shown=Math.min(Math.max(CHUNK,anchor+1),idx.length);
   let h='<table class="g"><thead><tr><th class="rn">#</th>';
   r.columns.forEach((c,j)=>{const f=r.fkmap?.get(j);h+=`<th data-j="${j}"${f?` title="${esc(fkTitle(f))}"`:''}>${esc(c)}${f?'<span class="fkb">FK</span>':''}${r.sort&&r.sort.j===j?(r.sort.d>0?' ▲':' ▼'):''}</th>`});
+  for(const name of r.newRow?.columns.slice(r.columns.length)||[])h+=`<th>${esc(name)}</th>`;
   h+='</tr></thead><tbody>';
   for(let k=0;k<r.shown;k++)h+=rowHtml(r,idx[k],k);
-  return h+moreRow(r,idx,r.shown)+'</tbody></table>'+(idx.length?'':'<div class="msg">Nenhuma linha.</div>');
+  if(r.newRow&&!idx.includes(r.newRow.after))h+=newRowHtml(r);
+  const empty=`<div class="msg"${r.insert_target&&!r.drafts&&!r.saving?' data-add-after title="Duplo clique para adicionar uma linha"':''}>Nenhuma linha.</div>`;
+  return h+moreRow(r,idx,r.shown)+'</tbody></table>'+(idx.length||r.newRow?'':empty);
 }
 const moreObs=new IntersectionObserver(es=>{
   for(const en of es){
@@ -863,14 +932,23 @@ const resOf=el=>{const b=el.closest('.blk');return b?[b,cur().results[+b.dataset
 
 function replaceResults(t){
   if(t.results.some(r=>r.saving)){toast('Aguarde o término da gravação');return false}
-  return !t.results.some(r=>r.drafts?.size)||confirm('Descartar as alterações pendentes nesta aba?');
+  return !t.results.some(pendingChanges)||confirm('Descartar as alterações pendentes nesta aba?');
 }
+const pendingChanges=r=>r.newRow||r.drafts?.size;
 addEventListener('beforeunload',e=>{
-  if(S.tabs.some(t=>t.results.some(r=>r.drafts?.size))){e.preventDefault();e.returnValue=''}
+  if(S.tabs.some(t=>t.results.some(pendingChanges))){e.preventDefault();e.returnValue=''}
 });
 function editActions(r){
-  if(!r.edit)return r.edit_reason?`<button data-a="edit-info" title="${esc(r.edit_reason)}">Somente leitura</button>`:'';
-  if(!r.drafts)return '<button data-a="edit"'+(r.vert?' disabled':'')+'>Editar dados</button>';
+  if(r.indexTarget)return '<button data-a="new-index">＋ Novo índice</button>';
+  if(r.newRow){
+    const target=esc(r.insert_target.alias+' · '+r.insert_target.db+'.'+r.insert_target.table);
+    const loading=!r.newRow.fields;
+    return `<button class="pri" data-a="save" title="Gravar em ${target}" ${loading||r.saving?'disabled':''}>${loading?'Carregando…':r.saving?'Salvando…':'Salvar'}</button>
+      <button data-a="discard" ${r.saving?'disabled':''}>Descartar</button>`;
+  }
+  const insert=r.insert_target&&!r.drafts?`<button data-a="insert" title="Adicionar linha (Alt+Insert)"${r.saving?' disabled':''}>＋ Linha</button> `:'';
+  if(!r.edit)return insert+(r.edit_reason?`<button data-a="edit-info" title="${esc(r.edit_reason)}">${insert?'Edição indisponível':'Somente leitura'}</button>`:'');
+  if(!r.drafts)return insert+'<button data-a="edit"'+(r.vert||r.saving?' disabled':'')+'>Editar dados</button>';
   const target=esc(r.edit.alias+' · '+r.edit.db+'.'+r.edit.table);
   const disabled=!r.drafts.size||r.saving?'disabled':'';
   return `<button class="pri" data-a="save" title="Gravar em ${target}" ${disabled}>${r.saving?'Salvando…':'Salvar'}</button>
@@ -909,7 +987,7 @@ function attachFks(t,r,src){   // só a tabela deste resultado; 1 consulta, em c
     if(e.fks===cache)cache[src.table]=list;
     if(!list.length)return;
     r.fkmap=fkMap(r,list);
-    if(t===cur()&&t.results.includes(r)&&!t.results.some(y=>y.drafts||y.saving)){renderRes();hideRec()}
+    if(t===cur()&&t.results.includes(r)&&!t.results.some(y=>y.drafts||y.newRow||y.saving)){renderRes();hideRec()}
   });
 }
 const lit=v=>typeof v==='number'?String(v):"'"+String(v).replace(/\\/g,'\\\\').replace(/'/g,"''")+"'";
@@ -922,7 +1000,7 @@ function fkGo(r,i,j,inNew){
   const next={sql,alias:src.alias,db:f.rdb,table:f.rtable};
   if(inNew){const nt=newTab(sql,f.rtable,true,{alias:src.alias,db:f.rdb});nt.fkNext=next;run();return}
   if(!replaceResults(t))return;
-  t.results.forEach(x=>{x.drafts=null});
+  t.results.forEach(x=>{x.drafts=null;x.newRow=null});
   const {alias:ta,db:td}=tabConn(t);
   t.back.push({sql:t.sql,title:t.title,pinned:t.pinned,results:t.results,error:t.error,table:t.table,alias:ta,db:td,scroll:$('#res').scrollTop});
   if(t.back.length>20)t.back.shift();
@@ -945,7 +1023,7 @@ function goBack(){
 const shownValue=(r,i,j)=>r.drafts?.get(i)?.has(j)?r.drafts.get(i).get(j):r.rows[i][j];
 function cellHtml(r,i,j){
   const v=shownValue(r,i,j),changed=r.drafts?.get(i)?.has(j);
-  const canEdit=r.edit?.columns.includes(j)&&!r.saving;
+  const canEdit=r.edit?.columns.includes(j)&&!r.newRow&&!r.saving;
   const style=[v===null?'nul':typeof v==='number'?'num':'',changed?'changed':'',canEdit?'can-edit':''].filter(Boolean).join(' ');
   const label=v===null?'NULL':esc(v);
   const editable=r.drafts&&canEdit;
@@ -963,12 +1041,21 @@ function beginEdits(b,r){
   }
 }
 function startCell(td,b,r){
-  const i=+td.closest('tr').dataset.r,j=+td.dataset.col;
-  const previous=shownValue(r,i,j);
-  td.innerHTML=`<div class="cell-editor"><textarea rows="2" aria-label="${esc(r.columns[j])}" spellcheck="false"></textarea><button type="button" data-null title="Definir como NULL">NULL</button></div>`;
+  const tr=td.closest('tr'),i=+tr.dataset.r,j=+td.dataset.col;
+  const added=tr.hasAttribute('data-new-row')?r.newRow:null;
+  const name=(added?.columns||r.columns)[j],field=added?.fields.get(name);
+  const previous=added?added.values.get(name):shownValue(r,i,j);
+  const nullButton=!added||field.nullable?'<button type="button" data-null title="Definir como NULL">NULL</button>':'';
+  const defaultButton=added&&!field.required?'<button type="button" data-default>DEFAULT</button>':'';
+  if(added)td.classList.remove('nul');
+  td.innerHTML=`<div class="cell-editor"><textarea rows="${added?1:2}" aria-label="${esc(name)}" spellcheck="false"></textarea>${nullButton}${defaultButton}</div>`;
   const form=td.firstElementChild,input=form.querySelector('textarea');
   let editing=true;
   const draft=value=>{
+    if(added){
+      if(value===undefined)added.values.delete(name);else added.values.set(name,value);
+      return;
+    }
     const original=r.rows[i][j];
     const row=r.drafts.get(i)||new Map();
     if(value===original||(original!==null&&value===String(original)))row.delete(j);
@@ -980,14 +1067,28 @@ function startCell(td,b,r){
   const finish=focus=>{
     if(!editing||!td.isConnected)return;
     editing=false;
-    td.outerHTML=cellHtml(r,i,j);
-    if(focus)b.querySelector(`tr[data-r="${i}"] td[data-col="${j}"] button`)?.focus();
+    td.outerHTML=added?newCellHtml(r,j):cellHtml(r,i,j);
+    if(focus)tr.querySelector(`td[data-col="${j}"] button`)?.focus();
   };
   input.value=previous??'';
   input.addEventListener('input',()=>draft(input.value));
-  form.querySelector('[data-null]').addEventListener('click',()=>{draft(null);finish(true)});
+  form.querySelector('[data-null]')?.addEventListener('click',()=>{draft(null);finish(true)});
+  form.querySelector('[data-default]')?.addEventListener('click',()=>{draft(undefined);finish(true)});
   form.addEventListener('focusout',e=>{if(!form.contains(e.relatedTarget))queueMicrotask(()=>finish(false))});
   form.addEventListener('keydown',e=>{
+    if(added&&e.key==='Tab'&&e.target===input){
+      const cells=[...tr.querySelectorAll('td.can-edit')],next=cells[cells.indexOf(td)+(e.shiftKey?-1:1)];
+      if(next){
+        e.preventDefault();
+        finish(false);
+        startCell(next,b,r);
+      }else if(!e.shiftKey){
+        e.preventDefault();
+        finish(false);
+        b.querySelector('[data-a="save"]')?.focus();
+      }
+      return;
+    }
     if(e.key==='Escape'||(e.key==='Enter'&&!e.shiftKey&&e.target===input&&!e.isComposing)){
       e.preventDefault();
       e.stopPropagation();
@@ -1031,6 +1132,177 @@ async function saveEdits(r){
   }
   if(t===cur()){renderRes();hideRec()}
 }
+function newCellHtml(r,j){
+  const {columns,fields,values}=r.newRow,name=columns[j],field=fields?.get(name);
+  const editable=field&&columns.indexOf(name)===j;
+  const v=values.get(name);
+  const label=!fields?'':!editable?'—':v===null?'NULL':v===undefined?(field.required?'':'DEFAULT'):esc(v);
+  const muted=!editable||v===null||v===undefined;
+  const button=editable&&!r.saving;
+  return `<td data-col="${j}" class="${muted?'nul ':''}${button?'can-edit':''}">${button
+    ? `<button type="button" class="cell-value" aria-label="${esc(name)}${field.required?', obrigatório':''}">${label||'&nbsp;'}</button>`
+    : label}</td>`;
+}
+function newRowHtml(r){
+  const cells=r.newRow.columns.map((_,j)=>newCellHtml(r,j)).join('');
+  return `<tr class="new-row" data-new-row><td class="rn" title="Linha nova">＋</td>${cells}</tr>`;
+}
+function prefetchInsert(r){
+  return r.insertMetadata??=api('/api/table/insert/columns',r.insert_target).then(response=>{
+    if(response.fields)r.insertFields=response.fields;
+    return response;
+  });
+}
+async function addRow(r,after=r?.sel){
+  if(!r?.insert_target||r.newRow||r.drafts||r.saving)return;
+  const t=cur();
+  const draft=r.newRow={fields:null,columns:r.columns,values:new Map(),after};
+  r.editError=null;r.vert=false;
+  if(!r.insertFields){
+    hideRec();renderRes();
+    const block=$(`#res .blk[data-i="${t.results.indexOf(r)}"]`);
+    block?.querySelector('[data-new-row]')?.scrollIntoView({block:'nearest'});
+    let response=await prefetchInsert(r);
+    if(!t.results.includes(r)||r.newRow!==draft)return;
+    if(response.need_password&&t===cur()){
+      response=await apiPw('/api/table/insert/columns',r.insert_target);
+      if(!t.results.includes(r)||r.newRow!==draft)return;
+    }
+    if(response.error){
+      r.insertMetadata=null;r.newRow=null;r.editError=response.error;
+      if(t===cur())renderRes();
+      return;
+    }
+    r.insertFields=response.fields;
+  }
+  draft.fields=new Map(r.insertFields.map(field=>[field.name,field]));
+  draft.columns=[...r.columns,...[...draft.fields.keys()].filter(name=>!r.columns.includes(name))];
+  if(t!==cur())return;
+  hideRec();renderRes();
+  const block=$(`#res .blk[data-i="${t.results.indexOf(r)}"]`);
+  const row=block.querySelector('[data-new-row]');
+  const firstRequired=draft.columns.findIndex(name=>draft.fields.get(name)?.required);
+  const cell=row?.querySelector(`td.can-edit[data-col="${firstRequired}"]`)||row?.querySelector('td.can-edit');
+  if(cell)startCell(cell,block,r);
+  else block.querySelector('[data-a="save"]')?.focus();
+}
+async function saveNewRow(r){
+  if(!r.newRow?.fields||r.saving)return;
+  const t=cur(),target=r.insert_target,values=Object.fromEntries(r.newRow.values);
+  r.saving=true;r.editError=null;renderRes();
+  const response=await apiPw('/api/table/insert',{...target,values});
+  if(response.error){
+    r.saving=false;r.editError=response.error;
+    if(t===cur())renderRes();
+    return;
+  }
+  r.newRow=null;
+  if(r.insertRequest){
+    const refreshed=await apiPw('/api/query',r.insertRequest);
+    const next=refreshed.results?.[0];
+    if(refreshed.error||!next?.columns.length){
+      r.editError='Linha inserida. Recarregue a tabela para atualizar o resultado.';
+    }else{
+      Object.assign(next,{insert_target:target,insertRequest:r.insertRequest,filter:r.filter});
+      if(r.sort){
+        const j=next.columns.indexOf(r.columns[r.sort.j]);
+        if(j!==-1)next.sort={j,d:r.sort.d};
+      }
+      t.results[t.results.indexOf(r)]=next;
+      attachFks(t,next,target);
+    }
+  }else r.insertNotice=true;
+  r.saving=false;
+  if(t===cur()){renderRes();hideRec()}
+  toast('Linha inserida');
+}
+const indexDialog=$('#index-dialog'),indexForm=$('#index-form'),indexPicker=$('#index-pick');
+const indexSave=$('#index-save'),indexCancel=$('#index-cancel');
+let indexFormState;
+function indexMessage(message,error=false){
+  const el=$('#index-msg');
+  el.textContent=message;
+  el.classList.toggle('bad',error);
+}
+function drawIndexColumns(){
+  const {columns,selected,saving}=indexFormState;
+  const available=columns.filter(name=>!selected.includes(name));
+  indexPicker.innerHTML='<option value="">Adicionar coluna…</option>'+available.map(name=>`<option value="${esc(name)}">${esc(name)}</option>`).join('');
+  indexPicker.disabled=!available.length;
+  $('#index-columns').innerHTML=selected.map((name,i)=>`<li><div><code>${esc(name)}</code>
+    <button type="button" data-index-pos="${i}" data-index-step="-1" aria-label="Subir ${esc(name)}" ${i===0?'disabled':''}>↑</button>
+    <button type="button" data-index-pos="${i}" data-index-step="1" aria-label="Descer ${esc(name)}" ${i===selected.length-1?'disabled':''}>↓</button>
+    <button type="button" data-index-pos="${i}" aria-label="Remover ${esc(name)}">×</button>
+  </div></li>`).join('');
+  indexSave.disabled=saving||!selected.length;
+}
+async function openIndex(r){
+  if(indexDialog.open||!r.indexTarget)return;
+  const target=r.indexTarget;
+  const state=indexFormState={r,t:cur(),target,columns:[],selected:[],saving:false};
+  indexForm.reset();
+  $('#index-target').textContent=`${target.alias} · ${target.db}.${target.table}`;
+  drawIndexColumns();
+  indexMessage('Carregando colunas…');
+  indexDialog.showModal();
+  const response=await apiPw('/api/columns',{alias:target.alias,db:target.db,tables:[target.table]});
+  if(!indexDialog.open||indexFormState!==state)return;
+  state.columns=(response.columns?.[target.table]||[]).map(([name])=>name);
+  indexMessage(response.error||(state.columns.length?'':'Nenhuma coluna disponível.'),!!response.error);
+  drawIndexColumns();
+}
+indexPicker.addEventListener('change',()=>{
+  if(!indexPicker.value)return;
+  indexFormState.selected.push(indexPicker.value);
+  drawIndexColumns();
+});
+$('#index-columns').addEventListener('click',e=>{
+  const button=e.target.closest('[data-index-pos]');
+  if(!button)return;
+  const {selected}=indexFormState;
+  const i=+button.dataset.indexPos,step=+button.dataset.indexStep;
+  if(step)[selected[i],selected[i+step]]=[selected[i+step],selected[i]];
+  else selected.splice(i,1);
+  drawIndexColumns();
+  if(step){
+    const moved=$(`#index-columns [data-index-pos="${i+step}"][data-index-step="${step}"]:enabled`);
+    (moved||$(`#index-columns [data-index-pos="${i+step}"]:enabled`))?.focus();
+  }else if(!indexPicker.disabled)indexPicker.focus();
+});
+indexCancel.addEventListener('click',()=>indexDialog.close());
+indexDialog.addEventListener('cancel',e=>{if(indexFormState?.saving)e.preventDefault()});
+indexDialog.addEventListener('close',()=>{if(!indexDialog.open)indexFormState=null});
+indexForm.addEventListener('submit',async e=>{
+  e.preventDefault();
+  const state=indexFormState;
+  if(!state||state.saving||!state.selected.length)return;
+  const {r,t,target,selected}=state,{alias,db,table,sql}=target;
+  const name=$('#index-name').value.trim(),unique=$('#index-unique').checked;
+  if(!name){indexMessage('Informe o nome do índice.',true);$('#index-name').focus();return}
+  const fields=indexForm.querySelector('fieldset');
+  state.saving=fields.disabled=indexSave.disabled=indexCancel.disabled=true;
+  indexMessage('Criando índice…');
+  const response=await apiPw('/api/table/index/create',{alias,db,table,name,unique,columns:selected});
+  if(response.error){
+    state.saving=fields.disabled=indexSave.disabled=indexCancel.disabled=false;
+    indexMessage(response.error,true);
+    return;
+  }
+  if(alias===S.alias)invalidate(db);
+  indexMessage('Índice criado. Atualizando a lista…');
+  const refreshed=await apiPw('/api/query',{alias,db,sql,indexTable:table,limit:+$('#limit').value});
+  const next=refreshed.results?.[0];
+  if(refreshed.error||!next?.columns.length){
+    r.editError='Índice criado. Execute a consulta novamente para atualizar a lista.';
+  }else{
+    Object.assign(next,{indexTarget:target,filter:r.filter,sort:r.sort,vert:r.vert});
+    t.results[t.results.indexOf(r)]=next;
+  }
+  state.saving=fields.disabled=indexCancel.disabled=false;
+  indexDialog.close();
+  if(t===cur()){renderRes();$('#res [data-a="new-index"]')?.focus()}
+  toast('Índice criado');
+});
 $('#res').addEventListener('click',e=>{
   if(e.target.closest('[data-a="back"]'))return goBack();
   const[b,r]=resOf(e.target);if(!r)return;
@@ -1051,16 +1323,19 @@ $('#res').addEventListener('click',e=>{
   const a=e.target.closest('[data-a]');
   if(a){
     switch(a.dataset.a){
+      case 'insert':addRow(r);break;
+      case 'new-index':openIndex(r);break;
       case 'edit-info':alert(r.edit_reason);break;
       case 'edit':beginEdits(b,r);break;
-      case 'save':saveEdits(r);break;
+      case 'save':r.newRow?saveNewRow(r):saveEdits(r);break;
       case 'copy-update':copyUpdate(r);break;
       case 'discard':
-        if(!r.drafts.size||confirm('Descartar as alterações pendentes?')){
-          r.drafts=null;r.editError=null;renderRes();
+        if(r.newRow||!r.drafts.size||confirm('Descartar as alterações pendentes?')){
+          r.newRow=null;r.drafts=null;r.editError=null;renderRes();
         }
         break;
       case 'vert':
+        if(r.newRow)return;
         r.vert=!r.vert;a.classList.toggle('on',r.vert);
         b.querySelector('.edit-actions').innerHTML=editActions(r);regrid(b,r);break;
       case 'csv':csv(r);break;
@@ -1079,10 +1354,26 @@ $('#res').addEventListener('click',e=>{
 });
 $('#res').addEventListener('dblclick',e=>{
   if(e.ctrlKey||e.metaKey)return;
+  if(e.target===e.currentTarget){
+    const b=e.currentTarget.lastElementChild;
+    if(!b?.matches('.blk[data-i]')||e.clientY<b.getBoundingClientRect().bottom)return;
+    const r=cur().results[+b.dataset.i];
+    if(!r?.insert_target||r.vert)return;
+    e.preventDefault();
+    addRow(r,r._idx.at(-1)??null);
+    return;
+  }
+  const after=e.target.closest('[data-add-after]');
+  if(after){
+    e.preventDefault();
+    const [,r]=resOf(after),row=after.closest('tr[data-r]');
+    addRow(r,row?+row.dataset.r:undefined);
+    return;
+  }
   const td=e.target.closest('table.g tbody tr[data-r] td:not(.rn)');
   if(!td||e.target.closest('.cell-editor')||td.querySelector('.cell-value'))return;
   const [b,r]=resOf(td),j=+td.dataset.col;
-  if(r?.edit?.columns.includes(j)&&!r.saving&&!r.drafts){
+  if(r?.edit?.columns.includes(j)&&!r.newRow&&!r.saving&&!r.drafts){
     e.preventDefault();
     const i=td.closest('tr').dataset.r;
     beginEdits(b,r);
@@ -1090,6 +1381,11 @@ $('#res').addEventListener('dblclick',e=>{
     return;
   }
   copy(td.classList.contains('nul')?'':cellText(td));
+});
+$('#res').addEventListener('keydown',e=>{
+  if(e.defaultPrevented||!(e.ctrlKey||e.metaKey)||e.key.toLowerCase()!=='s')return;
+  const [,r]=resOf(e.target);
+  if(r?.newRow){e.preventDefault();saveNewRow(r)}
 });
 $('#res').addEventListener('input',e=>{
   if(!e.target.matches('.f'))return;
@@ -1612,9 +1908,10 @@ $('#cx').addEventListener('click',async()=>{
 
 /* ---------- atualização ---------- */
 let UPD={};
+const versionLabel=r=>r.current?'v'+r.current+(r.can_update===false?' · workspace':''):'';
 function drawUpd(r){
   if(!r||r.error&&!r.current&&!r.latest)return;
-  UPD=r;$('#ver').textContent='v'+r.current;
+  UPD=r;$('#ver').textContent=versionLabel(r);
   const b=$('#upd');b.hidden=!(r.available&&r.can_update);
   if(!b.hidden){b.textContent='⬆ Atualizar para v'+r.latest;b.title='Nova versão disponível'+(r.notes?'\n\n'+r.notes.slice(0,400):'')}
 }
@@ -1625,7 +1922,7 @@ $('#ver').addEventListener('click',async()=>{
   toast(r.available?'Nova versão: v'+r.latest:r.error?'Não foi possível verificar agora':'Você está na versão mais recente');
 });
 $('#upd').addEventListener('click',async()=>{
-  if(S.tabs.some(t=>t.results.some(r=>r.saving||r.drafts?.size)))return alert('Salve ou descarte as alterações pendentes antes de atualizar.');
+  if(S.tabs.some(t=>t.results.some(r=>r.saving||pendingChanges(r))))return alert('Salve ou descarte as alterações pendentes antes de atualizar.');
   if(!confirm('Atualizar de v'+UPD.current+' para v'+UPD.latest+'?\n\nA janela será recarregada; abas, SQL e histórico são mantidos.'+(UPD.notes?'\n\n'+UPD.notes.slice(0,600):'')))return;
   const b=$('#upd');b.disabled=true;b.textContent='Atualizando…';
   flush();
