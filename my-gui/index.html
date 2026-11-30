@@ -43,8 +43,10 @@ aside{background:var(--bg2);display:flex;flex-direction:column;min-height:0}
 #cnt{padding:4px 10px;color:var(--mut);font-size:12px;border-top:1px solid var(--line)}
 #work{flex:1;display:flex;flex-direction:column;min-width:0}
 #tabs{display:flex;gap:2px;padding:6px 8px 0;background:var(--bg2);overflow-x:auto;flex:none}
-.tab{display:flex;align-items:center;gap:8px;padding:5px 10px;border-radius:6px 6px 0 0;cursor:pointer;color:var(--mut);white-space:nowrap;max-width:220px}
-.tab span{overflow:hidden;text-overflow:ellipsis}
+.tab{display:flex;align-items:center;gap:8px;padding:5px 10px;border-radius:6px 6px 0 0;cursor:pointer;color:var(--mut);white-space:nowrap;max-width:240px}
+.tab .tt{display:flex;flex-direction:column;min-width:0;overflow:hidden;line-height:1.2;gap:1px}
+.tab .tn{overflow:hidden;text-overflow:ellipsis}
+.tab .ta{font-size:10px;color:var(--mut);overflow:hidden;text-overflow:ellipsis;opacity:.9}
 .tab:hover{background:var(--bg3)}
 .tab.on{background:var(--bg);color:var(--fg);box-shadow:inset 0 2px 0 var(--acc)}
 .tab b{font-weight:400;opacity:.5}.tab b:hover{opacity:1;color:var(--err)}
@@ -556,7 +558,7 @@ function copy(t){(navigator.clipboard?navigator.clipboard.writeText(t):Promise.r
 /* ---------- estado ---------- */
 /* estado guardado no servidor (~/.config/my-gui/state.json): sobrevive a fechar a janela */
 let histDirty=false;
-const stateDoc=()=>{const d={ui:{alias:S.alias,dbs:S.lastDb,act:S.act,tabs:S.tabs.map(t=>({title:t.title,sql:t.sql,pinned:!!t.pinned}))}};if(histDirty){d.hist=HIST;histDirty=false}return d};
+const stateDoc=()=>{const d={ui:{alias:S.alias,dbs:S.lastDb,act:S.act,tabs:S.tabs.map(t=>({title:t.title,sql:t.sql,pinned:!!t.pinned,alias:t.alias||'',db:t.db||''}))}};if(histDirty){d.hist=HIST;histDirty=false}return d};
 function save(){if(!stateReady)return;clearTimeout(saveT);saveT=setTimeout(flush,250)}
 function flush(){
   if(!stateReady)return;clearTimeout(saveT);
@@ -564,19 +566,41 @@ function flush(){
   fetch('/api/state/set',{method:'POST',keepalive:body.length<60000,headers:{'Content-Type':'application/json','X-Token':TOKEN},body}).catch(()=>{histDirty=true});
 }
 const cur=()=>S.tabs[S.act];
-function newTab(sql='',title='consulta',pinned=false){S.tabs.push({id:nextId++,title,sql,pinned,results:[],error:null,running:false,back:[]});S.act=S.tabs.length-1;drawTabs();loadEditor();save();return cur()}
-function switchTab(i){S.act=i;drawTabs();loadEditor();save()}
+function stampTabConn(tab=cur()){if(!tab)return;tab.alias=S.alias;tab.db=S.db}
+function tabConn(t){return{alias:t?.alias||S.alias||'',db:t?.db??S.db??''}}
+function newTab(sql='',title='consulta',pinned=false,conn){
+  const src=cur(),inh=tabConn(src);
+  const alias=conn&&('alias' in conn)?(conn.alias||''):inh.alias;
+  const db=conn&&('db' in conn)?(conn.db||''):inh.db;
+  S.tabs.push({id:nextId++,title,sql,pinned,alias,db,results:[],error:null,running:false,back:[]});
+  S.act=S.tabs.length-1;drawTabs();loadEditor();save();
+  if(alias!==S.alias||db!==S.db)syncTabConn();
+  return cur();
+}
+function switchTab(i){if(i===S.act)return;S.act=i;drawTabs();loadEditor();save();syncTabConn()}
+async function syncTabConn(){
+  const t=cur();if(!t)return;
+  const a=t.alias||'',d=t.db||'';
+  if(!a)return;
+  if(a!==S.alias)await setAlias(a,d);
+  else if(d!==S.db)await setDb(d);
+  else{$('#alias').value=a;$('#db').value=d}
+}
 const CLOSED=[];
 function closeTab(i){
   if(!replaceResults(S.tabs[i]))return;
-  const ct=S.tabs[i];if(ct.sql.trim()){CLOSED.push({sql:ct.sql,title:ct.title,pinned:ct.pinned});if(CLOSED.length>20)CLOSED.shift()}
+  const ct=S.tabs[i];if(ct.sql.trim()){CLOSED.push({sql:ct.sql,title:ct.title,pinned:ct.pinned,alias:ct.alias||'',db:ct.db||''});if(CLOSED.length>20)CLOSED.shift()}
   if(S.tabs.length===1){Object.assign(S.tabs[0],{sql:'',title:'consulta',results:[],error:null,table:null,back:[]});drawTabs();loadEditor();save();return}
-  S.tabs.splice(i,1);S.act=Math.min(S.act,S.tabs.length-1);if(i<S.act)S.act--;drawTabs();loadEditor();save();
+  S.tabs.splice(i,1);S.act=Math.min(S.act,S.tabs.length-1);if(i<S.act)S.act--;drawTabs();loadEditor();save();syncTabConn();
 }
-function reopenTab(){const t=CLOSED.pop();if(!t)return toast('Nenhuma aba fechada para reabrir');newTab(t.sql,t.title,t.pinned);editor.focus()}
+function reopenTab(){const t=CLOSED.pop();if(!t)return toast('Nenhuma aba fechada para reabrir');newTab(t.sql,t.title,t.pinned,{alias:t.alias,db:t.db});editor.focus()}
 function stepTab(d){if(S.tabs.length>1)switchTab((S.act+d+S.tabs.length)%S.tabs.length)}
 function drawTabs(){
-  $('#tabs').innerHTML=S.tabs.map((t,i)=>`<div class="tab ${i===S.act?'on':''}" data-i="${i}"><span>${esc(t.title)}</span><b data-x="${i}">×</b></div>`).join('')+'<div class="tab" id="plus" title="Nova aba (Alt+N)">＋</div>';
+  $('#tabs').innerHTML=S.tabs.map((t,i)=>{
+    const tip=[t.alias,t.db].filter(Boolean).join(' · ');
+    const conn=t.alias?`<small class="ta">${esc(t.alias)}</small>`:'';
+    return `<div class="tab ${i===S.act?'on':''}" data-i="${i}" title="${esc(tip||t.title)}"><span class="tt"><span class="tn">${esc(t.title)}</span>${conn}</span><b data-x="${i}">×</b></div>`;
+  }).join('')+'<div class="tab" id="plus" title="Nova aba (Alt+N)">＋</div>';
 }
 function loadEditor(){setSql(cur().sql);renderRes();hideRec();acClose();updateRun()}
 $('#tabs').addEventListener('click',e=>{
@@ -634,7 +658,7 @@ $('#ad').addEventListener('click',e=>{if(e.target===e.currentTarget)e.currentTar
 
 /* ---------- conexão / bancos / tabelas ---------- */
 async function setAlias(a,keepDb){
-  S.alias=a;save();$('#alias').value=a;S.tables=[];
+  S.alias=a;stampTabConn();save();$('#alias').value=a;S.tables=[];drawTabs();
   const pre=keepDb&&S.cache[a+'|'+keepDb];
   if(pre&&pre.tables){setDbValue(keepDb);S.tables=pre.tables}  // mostra o cache na hora
   drawTables();
@@ -650,9 +674,9 @@ async function setAlias(a,keepDb){
   const want=keepDb&&r.databases.includes(keepDb)?keepDb:(r.db||'');
   await setDb(want);
 }
-function setDbValue(d){S.db=d;$('#db').value=d}
+function setDbValue(d){S.db=d;$('#db').value=d;stampTabConn()}
 async function setDb(d){
-  setDbValue(d);S.lastDb[S.alias]=d;save();
+  setDbValue(d);if(S.alias)S.lastDb[S.alias]=d;save();drawTabs();
   const e=d?ent(d):null;
   S.tables=(e&&e.tables)||[];drawTables();   // cache na hora; abaixo revalida em segundo plano
   if(!d)return;
@@ -687,7 +711,8 @@ $('#tables').addEventListener('click',e=>{
   if(li){
     const name=li.dataset.t,sql=`SELECT * FROM ${bq(name)} LIMIT 200;`;
     const t=newTab(sql,name,true);
-    t.table={name,sql,alias:S.alias,db:S.db};
+    const {alias,db}=tabConn(t);
+    t.table={name,sql,alias,db};
     run();
   }
 });
@@ -723,25 +748,30 @@ async function run(script=false){
     if(!(error instanceof SqlParseError))throw error;
     return toast(error.message);
   }
-  if(!S.alias)return toast('Escolha uma conexão');
-  if(dg&&!confirm(`Comando destrutivo ou sem WHERE\nConexão: ${S.alias}${S.db?' · banco: '+S.db:''}\n\n${dg.trim().slice(0,240)}\n\nExecutar mesmo assim?`))return;
+  const {alias,db}=tabConn(t);
+  if(!alias)return toast('Escolha uma conexão');
+  if(dg&&!confirm(`Comando destrutivo ou sem WHERE\nConexão: ${alias}${db?' · banco: '+db:''}\n\n${dg.trim().slice(0,240)}\n\nExecutar mesmo assim?`))return;
   if(!replaceResults(t))return;
   const source=t.table;
-  const table=source?.sql===sql&&source.alias===S.alias&&source.db===S.db?source.name:undefined;
+  const table=source?.sql===sql&&source.alias===alias&&source.db===db?source.name:undefined;
   const nx=t.fkNext;t.fkNext=null;
-  const fkSrc=table?{alias:S.alias,db:S.db,table}:nx&&nx.sql===sql&&nx.alias===S.alias?nx:simpleSelect(sql);
-  t.running=true;t.error=null;t.qid=Math.random().toString(36).slice(2);t.t0=Date.now();t.qalias=S.alias;
+  const fkSrc=table?{alias,db,table}:nx&&nx.sql===sql&&nx.alias===alias?nx:simpleSelect(sql,alias,db);
+  t.running=true;t.error=null;t.qid=Math.random().toString(36).slice(2);t.t0=Date.now();t.qalias=alias;
   if(t===cur())renderRes();
   if(!t.pinned)t.title=sql.replace(/\s+/g,' ').trim().slice(0,28)||t.title;
   drawTabs();updateRun();startTick();
-  const r=await apiPw('/api/query',{alias:t.qalias,db:S.db,sql,table,limit:+$('#limit').value,qid:t.qid});
+  const r=await apiPw('/api/query',{alias:t.qalias,db,sql,table,limit:+$('#limit').value,qid:t.qid});
   t.running=false;
   t.results=r.results||[];t.error=r.error||null;
   if(fkSrc&&t.results.length===1&&t.results[0].columns.length)attachFks(t,t.results[0],fkSrc);
   if(t===cur()){renderRes();hideRec();updateRun()}
-  if(S.alias===t.qalias&&r.db!==undefined&&r.db!==null&&r.db!==S.db){setDbValue(r.db);setDb(r.db)}
-  if(!r.error&&/\b(create|drop|alter|rename)\s+(or\s+replace\s+)?(table|view)\b/i.test(sql)&&S.db){invalidate(S.db);setDb(S.db)}
-  pushHist(sql);save();
+  if(r.db!==undefined&&r.db!==null){
+    t.db=r.db;if(t.qalias)S.lastDb[t.qalias]=r.db;
+    if(t===cur()&&r.db!==S.db){setDbValue(r.db);setDb(r.db)}
+    else if(t!==cur())drawTabs();
+  }
+  if(!r.error&&/\b(create|drop|alter|rename)\s+(or\s+replace\s+)?(table|view)\b/i.test(sql)&&(t.db||db)){invalidate(t.db||db);if(t===cur())setDb(t.db||db)}
+  pushHist(sql,t);save();
 }
 function cancelRun(){const t=cur();if(!t.running)return;api('/api/cancel',{alias:t.qalias,qid:t.qid});toast('Cancelando…')}
 function updateRun(){const t=cur(),b=$('#run');b.classList.toggle('stop',!!t.running);b.innerHTML=t.running?'■ Cancelar <kbd>Esc</kbd>':'▶ Executar <kbd>Ctrl+↵</kbd>'}
@@ -862,12 +892,12 @@ function fkMap(r,list){
 }
 /* SELECT simples de uma única tabela (sem JOIN, vírgula, função, alias de coluna ou GROUP BY):
    as colunas do resultado são colunas reais da tabela, então dá para ligar as FKs pelo nome. */
-function simpleSelect(sql){
+function simpleSelect(sql,alias=S.alias,db=S.db){
   const id='(?:`[^`]+`|[\\w$]+)',un=x=>x.replace(/`/g,''),clean=sql.replace(NOISE,' ').trim();
   const m=new RegExp(`^select\\s+(?:distinct\\s+)?([^()]+?)\\s+from\\s+(${id})(?:\\s*\\.\\s*(${id}))?\\s*(?:(where|order\\s+by|limit)\\b[\\s\\S]*)?;?$`,'i')
     .exec(clean);
   if(!m||/\bas\b/i.test(m[1])||clean.replace(/;\s*$/,'').includes(';')||/\b(join|union|group)\b/i.test(clean))return null;
-  return{alias:S.alias,db:m[3]?un(m[2]):S.db,table:un(m[3]||m[2])};
+  return{alias,db:m[3]?un(m[2]):db,table:un(m[3]||m[2])};
 }
 function attachFks(t,r,src){   // só a tabela deste resultado; 1 consulta, em cache até invalidate()
   r.fkSrc=src;
@@ -886,18 +916,20 @@ const lit=v=>typeof v==='number'?String(v):"'"+String(v).replace(/\\/g,'\\\\').r
 function fkGo(r,i,j,inNew){
   const f=r.fkmap?.get(j),src=r.fkSrc,t=cur();
   if(!f||!src||t.running)return;
-  if(S.alias!==src.alias)return toast('Selecione a conexão '+src.alias);
   const vals=f.idx.map(k=>r.rows[i][k]);
   if(vals.some(v=>v===null))return toast('Valor NULL: não há registro para abrir');
   const sql=`SELECT * FROM ${bq(f.rdb)}.${bq(f.rtable)} WHERE ${f.rcols.map((c,k)=>bq(c)+' = '+lit(vals[k])).join(' AND ')} LIMIT 200;`;
   const next={sql,alias:src.alias,db:f.rdb,table:f.rtable};
-  if(inNew){newTab(sql,f.rtable,true).fkNext=next;run();return}
+  if(inNew){const nt=newTab(sql,f.rtable,true,{alias:src.alias,db:f.rdb});nt.fkNext=next;run();return}
   if(!replaceResults(t))return;
   t.results.forEach(x=>{x.drafts=null});
-  t.back.push({sql:t.sql,title:t.title,pinned:t.pinned,results:t.results,error:t.error,table:t.table,alias:S.alias,db:S.db,scroll:$('#res').scrollTop});
+  const {alias:ta,db:td}=tabConn(t);
+  t.back.push({sql:t.sql,title:t.title,pinned:t.pinned,results:t.results,error:t.error,table:t.table,alias:ta,db:td,scroll:$('#res').scrollTop});
   if(t.back.length>20)t.back.shift();
-  Object.assign(t,{sql,title:f.rtable,pinned:true,table:null,fkNext:next});
-  setSql(sql);drawTabs();run();
+  Object.assign(t,{sql,title:f.rtable,pinned:true,table:null,fkNext:next,alias:src.alias,db:f.rdb});
+  setSql(sql);drawTabs();
+  if(src.alias!==S.alias)setAlias(src.alias,f.rdb);else if(f.rdb!==S.db)setDb(f.rdb);
+  run();
 }
 const backBtn=t=>`<button data-a="back" title="${esc('Voltar para: '+t.back[t.back.length-1].title+' (Alt+←)')}">← Voltar</button>`;
 function goBack(){
@@ -906,8 +938,9 @@ function goBack(){
   if(!t.back.length||!replaceResults(t))return;
   const s=t.back.pop();
   Object.assign(t,{sql:s.sql,title:s.title,pinned:s.pinned,results:s.results,error:s.error,table:s.table,fkNext:null});
+  if(s.alias!=null){t.alias=s.alias;t.db=s.db||''}
   setSql(s.sql);drawTabs();renderRes();hideRec();updateRun();$('#res').scrollTop=s.scroll||0;save();
-  if(s.alias!==S.alias)setAlias(s.alias,s.db);else if(s.db!==S.db)setDb(s.db);
+  if(t.alias&&t.alias!==S.alias)setAlias(t.alias,t.db);else if(t.db!==S.db)setDb(t.db);
 }
 const shownValue=(r,i,j)=>r.drafts?.get(i)?.has(j)?r.drafts.get(i).get(j):r.rows[i][j];
 function cellHtml(r,i,j){
@@ -1077,9 +1110,10 @@ $('#rec').addEventListener('click',e=>{
 });
 
 /* ---------- histórico ---------- */
-function pushHist(sql){
+function pushHist(sql,tab=cur()){
   if(HIST[0]&&HIST[0].sql===sql)return;
-  HIST.unshift({sql:sql.slice(0,12000),alias:S.alias,db:S.db,t:Date.now()});HIST=HIST.slice(0,300);histDirty=true;save();
+  const {alias,db}=tabConn(tab);
+  HIST.unshift({sql:sql.slice(0,12000),alias,db,t:Date.now()});HIST=HIST.slice(0,300);histDirty=true;save();
 }
 function drawHist(){
   const q=$('#hq').value.toLowerCase();
@@ -1284,7 +1318,7 @@ const editorExtensions=[
       tab.sql=update.state.doc.toString();
       if(!tab.pinned){
         tab.title=tab.sql.replace(/\s+/g,' ').trim().slice(0,28)||'consulta';
-        $('#tabs .tab.on span').textContent=tab.title;
+        const tn=$('#tabs .tab.on .tn');if(tn)tn.textContent=tab.title;
       }
       save();
       if(AC.open||update.transactions.some(tr=>tr.isUserEvent('input.type'))){
@@ -1573,7 +1607,7 @@ $('#cx').addEventListener('click',async()=>{
   if(r.error)return cmsg(r.error,'bad');
   $('#cd').close();
   const a=await loadAliases('');toast('Conexão excluída');
-  if(a)await setAlias(a,'');else{S.alias='';S.tables=[];drawTables();setDbValue('')}
+  if(a)await setAlias(a,'');else{S.alias='';S.tables=[];drawTables();setDbValue('');drawTabs()}
 });
 
 /* ---------- atualização ---------- */
@@ -2526,14 +2560,15 @@ async function explain(){
       const st=doc.sliceString(a.from,a.to);sql=a.delimiter===';'?st:'DELIMITER '+a.delimiter+'\n'+st;
     }
   }catch(error){if(!(error instanceof SqlParseError))throw error;return toast(error.message)}
-  if(!S.alias)return toast('Escolha uma conexão');
+  const {alias,db}=tabConn(t);
+  if(!alias)return toast('Escolha uma conexão');
   if(!replaceResults(t))return;
-  t.running=true;t.error=null;t.qid=Math.random().toString(36).slice(2);t.t0=Date.now();t.qalias=S.alias;
+  t.running=true;t.error=null;t.qid=Math.random().toString(36).slice(2);t.t0=Date.now();t.qalias=alias;
   if(t===cur())renderRes();
   updateRun();startTick();
-  const r=await apiPw('/api/explain',{alias:t.qalias,db:S.db,sql,qid:t.qid});
+  const r=await apiPw('/api/explain',{alias:t.qalias,db,sql,qid:t.qid});
   t.running=false;t.back=[];
-  t.results=r.error?[]:[planResult(r,t.qalias,S.db)];
+  t.results=r.error?[]:[planResult(r,t.qalias,db)];
   t.error=r.error||null;
   if(t===cur()){renderRes();hideRec();updateRun()}
 }
@@ -2546,15 +2581,25 @@ async function explain(){
   const r=await api('/api/state/get'),stt=r.state||{},st=stt.ui||{};
   HIST=Array.isArray(stt.hist)?stt.hist:[];
   S.lastDb=st.dbs||{};
+  const fallback=st.alias||'';
   const saved=(st.tabs||[]).filter(t=>t&&typeof t.sql==='string');
-  if(saved.length){saved.forEach(t=>S.tabs.push({id:nextId++,title:t.title||'consulta',sql:t.sql,pinned:!!t.pinned,results:[],error:null,running:false,back:[]}));S.act=Math.min(Math.max(st.act||0,0),S.tabs.length-1)}
-  else S.tabs.push({id:nextId++,title:'consulta',sql:'',results:[],error:null,running:false,back:[]});
+  if(saved.length){
+    saved.forEach(t=>{
+      const alias=typeof t.alias==='string'&&t.alias?t.alias:fallback;
+      const db=typeof t.db==='string'?t.db:(S.lastDb[alias]||'');
+      S.tabs.push({id:nextId++,title:t.title||'consulta',sql:t.sql,pinned:!!t.pinned,alias,db,results:[],error:null,running:false,back:[]});
+    });
+    S.act=Math.min(Math.max(st.act||0,0),S.tabs.length-1);
+  }else S.tabs.push({id:nextId++,title:'consulta',sql:'',pinned:false,alias:fallback,db:S.lastDb[fallback]||'',results:[],error:null,running:false,back:[]});
   stateReady=true;
   drawTabs();loadEditor();
   const want=new URLSearchParams(location.search).get('a');
-  const a=await loadAliases(want||st.alias);
+  const active=cur();
+  const a=await loadAliases(want||active.alias||fallback);
   if(!a){openConn(false);return}
-  await setAlias(a,S.lastDb[a]);
+  if(want){active.alias=a;active.db=S.lastDb[a]||''}
+  else if(!active.alias){active.alias=a;active.db=active.db||S.lastDb[a]||''}
+  await setAlias(active.alias||a,active.db||S.lastDb[active.alias||a]);
   editor.focus();
 })();
 

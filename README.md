@@ -81,7 +81,7 @@ Testado com MySQL 8.4; o formato JSON usado é o mesmo desde o 5.7. No 8.3 ou ma
 
 ## O que fica salvo
 
-Ao fechar e abrir de novo (ou reiniciar a máquina) a janela volta como estava: **conexão e banco de cada conexão, abas, SQL escrito e histórico**. Fica em `~/.config/my-gui/state.json` (permissão 600, gravação atômica com `fsync` e cópia `.bak`).
+Ao fechar e abrir de novo (ou reiniciar a máquina) a janela volta como estava: **conexão e banco de cada aba**, o último banco usado por conexão, SQL escrito e histórico. Fica em `~/.config/my-gui/state.json` (permissão 600, gravação atômica com `fsync` e cópia `.bak`).
 
 ## Atualizações
 
