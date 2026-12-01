@@ -5,7 +5,7 @@ Usa os aliases de ~/.myclirc ([alias_dsn]). Só escuta em 127.0.0.1, com token.
 Senhas nunca vão para a página. Encerra sozinho quando a janela é fechada.
 """
 import datetime, decimal, hashlib, hmac, io, json, os, re, secrets, shutil, subprocess, sys
-import signal, ssl, tarfile, threading, time, urllib.error, urllib.parse, urllib.request, webbrowser
+import signal, socket, ssl, tarfile, threading, time, urllib.error, urllib.parse, urllib.request, webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pymysql
@@ -201,14 +201,34 @@ class Pool:
             raise ApiError('Senha necessária', need_password=True)
         return al, pw
 
+    @staticmethod
+    def harden(c):
+        """Detecta conexão morta (VPN caiu, rede trocou) em segundos, não em 15 min:
+        keepalive agressivo e TCP_USER_TIMEOUT para dados enviados sem confirmação.
+        Consulta longa num servidor vivo não é afetada: o servidor confirma o TCP."""
+        sock = getattr(c, '_sock', None)
+        if sock is None or sock.family not in (socket.AF_INET, socket.AF_INET6):
+            return c
+        for level, opt, val in ((socket.SOL_SOCKET, 'SO_KEEPALIVE', 1),
+                                (socket.IPPROTO_TCP, 'TCP_KEEPIDLE', 30),
+                                (socket.IPPROTO_TCP, 'TCP_KEEPINTVL', 10),
+                                (socket.IPPROTO_TCP, 'TCP_KEEPCNT', 3),
+                                (socket.IPPROTO_TCP, 'TCP_USER_TIMEOUT', 20000)):
+            if hasattr(socket, opt):
+                try:
+                    sock.setsockopt(level, getattr(socket, opt), val)
+                except OSError:
+                    pass
+        return c
+
     def connect(self, alias, read_timeout=900):
         al, pw = self.creds(alias)
         try:
-            return pymysql.connect(
+            return self.harden(pymysql.connect(
                 host=al['host'], port=al['port'], user=al['user'], password=pw,
                 database=al['db'], connect_timeout=8, read_timeout=read_timeout,
                 autocommit=True, charset='utf8mb4',
-                cursorclass=pymysql.cursors.SSCursor, **ssl_kwargs(al['ssl']))
+                cursorclass=pymysql.cursors.SSCursor, **ssl_kwargs(al['ssl'])))
         except pymysql.MySQLError as e:
             if e.args and e.args[0] == 1045 and alias in self.pw:
                 del self.pw[alias]
@@ -219,11 +239,17 @@ class Pool:
         key = (alias, kind)
         c = self.conns.get(key)
         if c is not None and time.time() - self.used.get(key, 0) > self.IDLE_PING:
+            # Ping curto: numa conexão morta ele esperaria o read_timeout inteiro
+            # segurando o lock do alias, e as outras consultas ficariam na fila.
+            saved = c._read_timeout, c._write_timeout
+            c._read_timeout = c._write_timeout = 5
             try:
-                c.ping(reconnect=True)
+                c.ping(reconnect=False)
             except Exception:
                 self.drop(alias, kind)
                 c = None
+            else:
+                c._read_timeout, c._write_timeout = saved
         if c is None:
             c = self.conns[key] = self.connect(alias)
         self.used[key] = time.time()
