@@ -1,0 +1,75 @@
+name: Testes
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: testes-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  unidade:
+    name: Unidade e bundle
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: tools/sql-editor/package-lock.json
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: pip install pymysql
+      - name: Bundle do editor em sincronia com as dependências
+        run: |
+          npm ci --prefix tools/sql-editor --no-audit --no-fund
+          npm run check --prefix tools/sql-editor
+      - name: Testes JS (parser, plano, formatador, reescritas)
+        run: node --test tests/*.test.cjs
+      - name: Testes Python
+        run: python -m unittest discover -s tests -v
+      - name: server.py compila
+        run: python -m py_compile my-gui/server.py tools/import_dbeaver.py
+      - name: shellcheck
+        run: shellcheck -S warning bin/my install.sh tools/release.sh tools/demo-db/demo-db.sh
+
+  integracao:
+    name: Integração (${{ matrix.db }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        db: ['mysql:8.0', 'mysql:8.4', 'mariadb:10.11', 'mariadb:11.4']
+    services:
+      db:
+        image: ${{ matrix.db }}
+        env:
+          MYSQL_ROOT_PASSWORD: it
+          MARIADB_ROOT_PASSWORD: it
+        ports: ['3306:3306']
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: pip install pymysql
+      - name: Esperar o banco
+        run: |
+          for i in $(seq 90); do
+            python -c "import pymysql; pymysql.connect(host='127.0.0.1', port=3306, user='root', password='it').close()" 2>/dev/null && exit 0
+            sleep 2
+          done
+          echo "o banco não subiu"; exit 1
+      - name: Testes de integração
+        env:
+          MYGUI_TEST_DSN: mysql://root:it@127.0.0.1:3306/
+        run: python -m unittest tests.test_integration -v
