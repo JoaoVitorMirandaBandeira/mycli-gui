@@ -65,3 +65,14 @@ class MeasureTest(unittest.TestCase):
         line = '-> Limit: 50 row(s)  (cost=10 rows=50) (actual time=0.5..412.3 rows=50 loops=1)\n    -> Sort ...'
         m = server.ANALYZE_ROOT.search(line)
         self.assertEqual((float(m[1]), float(m[2]), int(m[3])), (412.3, 50.0, 1))
+
+
+class ServerFlavorTest(unittest.TestCase):
+    def test_versions(self):
+        for raw, want in (('8.4.3', ('MySQL', (8, 4, 3))),
+                          ('8.0.36-0ubuntu0.22.04.1', ('MySQL', (8, 0, 36))),
+                          ('11.4.4-MariaDB-ubu2404', ('MariaDB', (11, 4, 4))),
+                          ('5.5.5-10.11.6-MariaDB-0+deb12u1', ('MariaDB', (10, 11, 6))),
+                          ('5.5.5-10.6.18-MariaDB-log', ('MariaDB', (10, 6, 18)))):
+            with self.subTest(raw):
+                self.assertEqual(server.server_flavor(raw), want)
