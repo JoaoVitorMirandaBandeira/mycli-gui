@@ -57,7 +57,7 @@ pub struct Session {
 
 impl Session {
     pub fn connect(info: &ConnInfo) -> DbResult<Self> {
-        Ok(Session { info: info.clone(), conn: Conn::new(info.opts())? })
+        Ok(Session { info: info.clone(), conn: info.connect()? })
     }
 
     pub(crate) fn conn(&mut self) -> &mut Conn {
@@ -159,6 +159,6 @@ impl Session {
 
 /// Cancela a consulta em andamento de uma sessão, por outra conexão (`KILL QUERY`).
 pub fn kill_query(info: &ConnInfo, connection_id: u32) -> DbResult<()> {
-    Conn::new(info.opts())?.query_drop(format!("KILL QUERY {connection_id}"))?;
+    info.connect()?.query_drop(format!("KILL QUERY {connection_id}"))?;
     Ok(())
 }
