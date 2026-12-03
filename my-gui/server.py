@@ -963,6 +963,8 @@ def foreign_keys(alias, db, tables):
 def api(path, d):
     if path == '/api/ping':
         return {}
+    if path == '/api/code':  # outro `my` pedindo para abrir uma janela nesta instância
+        return dict(code=new_code())
     if path == '/api/update/status':
         return update_status()
     if path == '/api/update/check':
@@ -1381,6 +1383,34 @@ def update_apply():
 
 # ------------------------------------------------------------------- http ---
 TOKEN = secrets.token_urlsafe(24)
+# A URL que abre a janela vai na linha de comando do Chrome, que qualquer usuário da máquina lê
+# (ps, /proc/<pid>/cmdline). Por isso ela leva só um código de uso único e vida curta, nunca o TOKEN.
+CODE_TTL = 120
+_codes, _codes_lock = {}, threading.Lock()
+
+
+def new_code():
+    code = secrets.token_urlsafe(24)
+    now = time.monotonic()
+    with _codes_lock:
+        for c, exp in list(_codes.items()):
+            if exp < now:
+                del _codes[c]
+        _codes[code] = now + CODE_TTL
+    return code
+
+
+def take_code(code):
+    """Consome o código: vale uma vez só e dentro do prazo."""
+    if not code:
+        return False
+    with _codes_lock:
+        exp = _codes.pop(code, None)
+    return exp is not None and exp >= time.monotonic()
+
+
+def window_url(port, extra=''):
+    return f'http://127.0.0.1:{port}/?c={new_code()}{extra}'
 # monotonic: não conta o tempo de suspensão do notebook (com time.time() o relógio pula ao
 # acordar e o watchdog derrubava o servidor antes de a página conseguir pingar)
 last_ping = time.monotonic()
@@ -1419,7 +1449,10 @@ class H(BaseHTTPRequestHandler):
             return self._send(403, 'forbidden', 'text/plain')
         u = urllib.parse.urlparse(self.path)
         qs = urllib.parse.parse_qs(u.query)
-        if u.path == '/' and hmac.compare_digest(qs.get('t', [''])[0], TOKEN):
+        # ?c= vem da linha de comando (uso único); ?t= só circula dentro da janela
+        # (troca para o servidor novo na atualização, recarregar a página)
+        if u.path == '/' and (hmac.compare_digest(qs.get('t', [''])[0], TOKEN)
+                              or take_code(qs.get('c', [''])[0])):
             html = open(HTML_PATH, encoding='utf-8').read().replace('__TOKEN__', TOKEN)
             return self._send(200, html, 'text/html; charset=utf-8')
         if u.path == '/icon.svg':
@@ -1565,8 +1598,15 @@ def main():
     extra = '&a=' + urllib.parse.quote(alias) if alias else ''
     st = existing_instance()
     if st:
-        open_window(f"http://127.0.0.1:{st['port']}/?t={st['token']}{extra}")
-        return
+        try:
+            req = urllib.request.Request(f"http://127.0.0.1:{st['port']}/api/code", data=b'{}', headers={
+                'X-Token': st['token'], 'Content-Type': 'application/json'})
+            code = json.loads(urllib.request.urlopen(req, timeout=3).read())['code']
+        except Exception:
+            code = None
+        if code:
+            open_window(f"http://127.0.0.1:{st['port']}/?c={code}{extra}")
+            return
     srv = ThreadingHTTPServer(('127.0.0.1', 0), H)
     srv.daemon_threads = True
     port = PORT = srv.server_address[1]
@@ -1582,7 +1622,7 @@ def main():
     if can_update():
         _upd_load()
         threading.Thread(target=update_loop, daemon=True).start()
-    open_window(f'http://127.0.0.1:{port}/?t={TOKEN}{extra}')
+    open_window(window_url(port, extra))
     srv.serve_forever()
 
 
