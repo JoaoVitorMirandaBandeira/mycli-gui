@@ -507,9 +507,13 @@ def explain_target(sql):
 
 
 def server_flavor(version):
-    """'8.4.3' -> ('MySQL', (8, 4, 3)); '10.11.6-MariaDB-1' -> ('MariaDB', (10, 11, 6))."""
+    """'8.4.3' -> ('MySQL', (8, 4, 3)); '10.11.6-MariaDB-1' -> ('MariaDB', (10, 11, 6)).
+    O MariaDB 10.x anuncia '5.5.5-10.11.6-MariaDB' (prefixo de compatibilidade com a replicação)."""
+    maria = 'mariadb' in version.lower()
+    if maria:
+        version = re.sub(r'^5\.5\.5-', '', version)
     nums = tuple(int(x) for x in re.findall(r'\d+', version.split('-')[0])[:3])
-    return ('MariaDB' if 'mariadb' in version.lower() else 'MySQL'), nums
+    return ('MariaDB' if maria else 'MySQL'), nums
 
 
 def explain_query(alias, db, sql, qid=None):
