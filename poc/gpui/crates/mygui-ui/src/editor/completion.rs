@@ -104,7 +104,7 @@ pub fn candidates(schema: &Schema, before: &str, force: bool) -> (usize, Vec<Com
         schema.tables.iter().enumerate().map(|(i, t)| (t.name.to_lowercase(), i)).collect();
     let word_start = before
         .rfind(|c: char| !(c.is_alphanumeric() || c == '_'))
-        .map_or(0, |i| i + before[i..].chars().next().unwrap().len_utf8());
+        .map_or(0, |i| i + before[i..].chars().next().map_or(0, char::len_utf8));
     let prefix = &before[word_start..];
     let lower = prefix.to_lowercase();
     // Só a instrução atual importa para achar as tabelas citadas.
@@ -146,7 +146,9 @@ pub fn candidates(schema: &Schema, before: &str, force: bool) -> (usize, Vec<Com
     // depois de "alias." só as colunas daquela tabela
     if before[..word_start].ends_with('.') {
         let q = &before[..word_start - 1];
-        let qs = q.rfind(|c: char| !(c.is_alphanumeric() || c == '_' || c == '`')).map_or(0, |i| i + 1);
+        let qs = q
+            .rfind(|c: char| !(c.is_alphanumeric() || c == '_' || c == '`'))
+            .map_or(0, |i| i + q[i..].chars().next().map_or(0, char::len_utf8));
         if let Some(&t) = aliases.get(&q[qs..].trim_matches('`').to_lowercase()) {
             for c in &schema.tables[t].columns {
                 if c.name.to_lowercase().starts_with(&lower) {
@@ -265,6 +267,14 @@ mod tests {
         assert_eq!(labels("SELECT * FROM cl"), vec!["clientes"]);
         assert!(labels("sel").contains(&"SELECT".to_string()));
         assert_eq!(labels("SELECT * FROM pedidos WHERE to"), vec!["total"]);
+    }
+
+    #[test]
+    fn alias_after_multibyte_utf8() {
+        assert_eq!(labels("SELECT * FROM clientes c WHERE \u{a0}c."), vec!["id", "nome"]);
+        assert_eq!(labels("SELECT * FROM clientes c WHERE —c."), vec!["id", "nome"]);
+        assert_eq!(labels("SELECT * FROM clientes c WHERE “c.n"), vec!["nome"]);
+        assert_eq!(labels("SELECT \u{a0}c."), Vec::<String>::new());
     }
 
     #[test]

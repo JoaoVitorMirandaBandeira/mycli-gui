@@ -4,7 +4,7 @@ use mysql::Conn;
 use mysql::consts::ColumnType;
 use mysql::prelude::Queryable;
 
-use crate::value::cell;
+use crate::value::row_cells;
 use crate::{ConnInfo, DbError, DbResult, ForeignKey, Schema};
 
 /// Uma linha: células formatadas como texto (`None` = NULL).
@@ -57,7 +57,7 @@ pub struct Session {
 
 impl Session {
     pub fn connect(info: &ConnInfo) -> DbResult<Self> {
-        Ok(Session { info: info.clone(), conn: Conn::new(info.opts())? })
+        Ok(Session { info: info.clone(), conn: info.connect()? })
     }
 
     pub(crate) fn conn(&mut self) -> &mut Conn {
@@ -114,7 +114,7 @@ impl Session {
                     truncated = true;
                     continue; // o resto é descartado ao ler o fim do resultado
                 }
-                rows.push(row.unwrap().into_iter().map(cell).collect());
+                rows.push(row_cells(row));
             }
             out.push(ResultSet { columns, origins, numeric, rows, truncated, affected, elapsed: start.elapsed() });
         }
@@ -159,6 +159,6 @@ impl Session {
 
 /// Cancela a consulta em andamento de uma sessão, por outra conexão (`KILL QUERY`).
 pub fn kill_query(info: &ConnInfo, connection_id: u32) -> DbResult<()> {
-    Conn::new(info.opts())?.query_drop(format!("KILL QUERY {connection_id}"))?;
+    info.connect()?.query_drop(format!("KILL QUERY {connection_id}"))?;
     Ok(())
 }

@@ -106,7 +106,12 @@ impl Tab {
         let Some(ins) = &self.inspector else { return false };
         if ins.editing {
             let target = ins.target;
-            self.inspect_cell(target, false, window, cx);
+            if self.grid().and_then(|t| t.read(cx).delegate().cell_info(target)).is_some() {
+                self.inspect_cell(target, false, window, cx);
+            } else {
+                self.inspector = None;
+                cx.notify();
+            }
         } else {
             self.inspector = None;
             if let Some(table) = self.grid() {
@@ -117,19 +122,54 @@ impl Tab {
         true
     }
 
+    /// Atualiza ou fecha o painel quando linhas são excluídas da grade ao salvar.
+    pub(super) fn adjust_inspector_after_delete(
+        &mut self,
+        gone: &std::collections::BTreeSet<usize>,
+        table: &Entity<gpui_kit::component::table::TableState<crate::grid::ResultGrid>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(ins) = &mut self.inspector else { return };
+        let delegate = table.read(cx).delegate();
+        let Some(next) = crate::grid::remap_target(ins.target, gone, delegate.total_rows()) else {
+            self.inspector = None;
+            return;
+        };
+        if next != ins.target {
+            if ins.editing {
+                ins.target = next;
+                if let Target::Row(row, _) = next {
+                    ins.row_label = format!("Linha {}", row + 1).into();
+                }
+            } else if let Some(info) = delegate.cell_info(next) {
+                self.inspector = Some(inspector_from_info(next, info, false, false, window, cx));
+            } else {
+                self.inspector = None;
+            }
+        }
+    }
+
     /// Mantém o painel sincronizado ao navegar por outras células da grade (quando não está editando).
     pub(super) fn sync_inspector(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(ins) = &self.inspector else { return };
-        if ins.editing {
-            return;
-        }
         let Some(table) = self.grid() else {
             self.inspector = None;
             return;
         };
         let delegate = table.read(cx).delegate();
+        if delegate.cell_info(ins.target).is_none() {
+            self.inspector = None;
+            return;
+        }
+        if ins.editing {
+            return;
+        }
         let Some(current) = delegate.current_target() else { return };
-        let Some(info) = delegate.cell_info(current) else { return };
+        let Some(info) = delegate.cell_info(current) else {
+            self.inspector = None;
+            return;
+        };
         if current != ins.target || info.value != ins.raw || info.editable != ins.editable {
             self.inspector = Some(inspector_from_info(current, info, false, false, window, cx));
         }

@@ -41,10 +41,49 @@ jobs:
       - name: shellcheck
         run: shellcheck -S warning bin/my install.sh tools/release.sh tools/demo-db/demo-db.sh
 
+  rust:
+    name: Rust v2 (fmt, clippy e testes)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - name: Formatação (cargo fmt)
+        working-directory: poc/gpui
+        run: cargo fmt --all --check
+      - name: Instalar dependências de compilação
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            build-essential \
+            pkg-config \
+            libxkbcommon-dev \
+            libxkbcommon-x11-dev \
+            libxcb1-dev \
+            libxcb-xkb-dev \
+            libxcb-shape0-dev \
+            libxcb-xfixes0-dev \
+            libxcb-render0-dev \
+            libx11-dev \
+            libfontconfig1-dev \
+            libfreetype-dev \
+            libwayland-dev
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: poc/gpui
+      - name: Lint (cargo clippy)
+        working-directory: poc/gpui
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Testes Rust (unitários e fixtures de tests/spec)
+        working-directory: poc/gpui
+        run: cargo test --workspace
+
   integracao:
     name: Integração (${{ matrix.db }})
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
@@ -62,6 +101,10 @@ jobs:
         with:
           python-version: '3.12'
       - run: pip install pymysql
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: poc/gpui
       - name: Esperar o banco
         run: |
           for i in $(seq 90); do
@@ -69,7 +112,25 @@ jobs:
             sleep 2
           done
           echo "o banco não subiu"; exit 1
-      - name: Testes de integração
+      - name: Testes de integração (v1 Python)
         env:
           MYGUI_TEST_DSN: mysql://root:it@127.0.0.1:3306/
         run: python -m unittest tests.test_integration -v
+      - name: Preparar banco para integração Rust (v2)
+        run: |
+          python - <<'EOF'
+          import pymysql
+          conn = pymysql.connect(host='127.0.0.1', port=3306, user='root', password='it', autocommit=True)
+          with conn.cursor() as cur:
+              cur.execute('DROP DATABASE IF EXISTS mygui_it_v2')
+              cur.execute('CREATE DATABASE mygui_it_v2')
+              cur.execute('USE mygui_it_v2')
+              cur.execute('CREATE TABLE itens (id INT PRIMARY KEY, nome VARCHAR(50) NOT NULL) ENGINE=InnoDB')
+              cur.execute("INSERT INTO itens VALUES (1, 'a'), (2, 'b')")
+          conn.close()
+          EOF
+      - name: Testes de integração (v2 Rust - mygui-db)
+        working-directory: poc/gpui
+        env:
+          MYGUI_TEST_DSN: mysql://root:it@127.0.0.1:3306/mygui_it_v2
+        run: cargo test -p mygui-db --test db
