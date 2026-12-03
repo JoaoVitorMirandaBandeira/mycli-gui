@@ -41,44 +41,46 @@ jobs:
       - name: shellcheck
         run: shellcheck -S warning bin/my install.sh tools/release.sh tools/demo-db/demo-db.sh
 
-  rust:
-    name: Rust v2 (fmt, clippy e testes)
+  # Rust v2 em dois jobs paralelos (clippy usa artefatos de `check`, os testes os de `build`).
+  # Perfil dev leve (sem otimização/debuginfo), `--locked`; cache salvo só na main.
+  rust-lint:
+    name: Rust v2 (fmt e clippy)
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
+      - uses: ./.github/actions/deps-gpui
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
-      - name: Formatação (cargo fmt)
-        working-directory: poc/gpui
-        run: cargo fmt --all --check
-      - name: Instalar dependências de compilação
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y \
-            build-essential \
-            pkg-config \
-            libxkbcommon-dev \
-            libxkbcommon-x11-dev \
-            libxcb1-dev \
-            libxcb-xkb-dev \
-            libxcb-shape0-dev \
-            libxcb-xfixes0-dev \
-            libxcb-render0-dev \
-            libx11-dev \
-            libfontconfig1-dev \
-            libfreetype-dev \
-            libwayland-dev
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: poc/gpui
+          shared-key: gpui-lint
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Formatação (cargo fmt)
+        working-directory: poc/gpui
+        run: cargo fmt --all --check
       - name: Lint (cargo clippy)
         working-directory: poc/gpui
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
+
+  rust-testes:
+    name: Rust v2 (testes)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/deps-gpui
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: poc/gpui
+          shared-key: gpui-test
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Testes Rust (unitários e fixtures de tests/spec)
         working-directory: poc/gpui
-        run: cargo test --workspace
+        run: cargo test --locked --workspace
 
   integracao:
     name: Integração (${{ matrix.db }})
@@ -105,6 +107,8 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: poc/gpui
+          shared-key: gpui-db
+          save-if: ${{ github.ref == 'refs/heads/main' && matrix.db == 'mysql:8.0' }}
       - name: Esperar o banco
         run: |
           for i in $(seq 90); do
@@ -133,4 +137,4 @@ jobs:
         working-directory: poc/gpui
         env:
           MYGUI_TEST_DSN: mysql://root:it@127.0.0.1:3306/mygui_it_v2
-        run: cargo test -p mygui-db --test db
+        run: cargo test --locked -p mygui-db --test db
