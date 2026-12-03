@@ -539,6 +539,8 @@ var SqlEditor=(()=>{var ts=Object.defineProperty;var bc=Object.getOwnPropertyDes
 <!-- END SQL EDITOR BUNDLE -->
 <script>
 const TOKEN='__TOKEN__';
+// O código de uso único (?c=) já foi consumido: deixa na URL o token, para recarregar a página funcionar.
+{const q=new URLSearchParams(location.search);if(q.has('c')){q.delete('c');q.set('t',TOKEN);history.replaceState(null,'','/?'+q)}}
 const $=s=>document.querySelector(s);
 const esc=s=>String(s).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
 const bq=n=>'`'+n.replace(/`/g,'``')+'`';
