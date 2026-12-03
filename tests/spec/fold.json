@@ -1,0 +1,112 @@
+{
+  "limit": 300000,
+  "cases": [
+    {
+      "name": "instruções de uma linha não recolhem",
+      "doc": "SELECT 1;\nSELECT 2;\n",
+      "folds": []
+    },
+    {
+      "name": "instrução de várias linhas recolhe do fim da primeira linha até o delimitador",
+      "doc": "SELECT a,\n  b\nFROM t;\nSELECT 2;",
+      "folds": [
+        {
+          "line": 1,
+          "hidden": "\n  b\nFROM t;"
+        }
+      ]
+    },
+    {
+      "name": "comentário depois do ; não entra",
+      "doc": "SELECT a\nFROM t;\n-- fim\n",
+      "folds": [
+        {
+          "line": 1,
+          "hidden": "\nFROM t;"
+        }
+      ]
+    },
+    {
+      "name": "instrução sem ; recolhe até o último token",
+      "doc": "SELECT a\nFROM t\n\n-- fim",
+      "folds": [
+        {
+          "line": 1,
+          "hidden": "\nFROM t"
+        }
+      ]
+    },
+    {
+      "name": "segunda instrução que começa na mesma linha",
+      "doc": "SELECT 1; SELECT a\nFROM t;",
+      "folds": [
+        {
+          "line": 1,
+          "hidden": "\nFROM t;"
+        }
+      ]
+    },
+    {
+      "name": "a seta da linha é da instrução que começa nela",
+      "doc": "SELECT a\n; SELECT b\nFROM t;",
+      "folds": [
+        {
+          "line": 1,
+          "hidden": "\n;"
+        },
+        {
+          "line": 2,
+          "hidden": "\nFROM t;"
+        }
+      ]
+    },
+    {
+      "name": "procedure com DELIMITER",
+      "doc": "DELIMITER //\nCREATE PROCEDURE p()\nBEGIN\n  SELECT 1;\nEND//\nDELIMITER ;\nSELECT 3;",
+      "folds": [
+        {
+          "line": 2,
+          "hidden": "\nBEGIN\n  SELECT 1;\nEND//"
+        }
+      ]
+    },
+    {
+      "name": "documento com erro de leitura não recolhe nada",
+      "doc": "SELECT a\nFROM t;\nCREATE PROCEDURE p()\nBEGIN\nSELECT 1;\nEND;",
+      "folds": []
+    },
+    {
+      "name": "exatamente no limite recolhe",
+      "doc": [
+        [
+          "SELECT\n1;\n#",
+          1
+        ],
+        [
+          "x",
+          299989
+        ]
+      ],
+      "folds": [
+        {
+          "line": 1,
+          "hidden": "\n1;"
+        }
+      ]
+    },
+    {
+      "name": "um caractere acima do limite não recolhe",
+      "doc": [
+        [
+          "SELECT\n1;\n#",
+          1
+        ],
+        [
+          "x",
+          299990
+        ]
+      ],
+      "folds": []
+    }
+  ]
+}

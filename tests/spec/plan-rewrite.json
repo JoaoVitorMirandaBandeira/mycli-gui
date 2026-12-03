@@ -1,0 +1,466 @@
+{
+  "rewrites": [
+    {
+      "name": "subquery correlacionada com agregação vira LEFT JOIN agrupado",
+      "sql": "SELECT t.curso, t.total FROM (SELECT curso_id AS curso, COUNT(*) AS total FROM inscricoes GROUP BY curso_id) t WHERE t.total > (SELECT AVG(vagas) FROM cursos c WHERE c.id = t.curso)",
+      "plan": "mysql84-derived",
+      "server": {
+        "flavor": "MySQL",
+        "version": "8.4.11"
+      },
+      "expect": [
+        {
+          "id": "corr",
+          "title": "Subquery correlacionada vira JOIN",
+          "sql": "SELECT t.curso, t.total FROM (SELECT curso_id AS curso, COUNT(*) AS total FROM inscricoes GROUP BY curso_id) t LEFT JOIN (SELECT c.id AS k, AVG(vagas) AS v FROM cursos c GROUP BY c.id) sq1 ON sq1.k = t.curso WHERE t.total > sq1.v",
+          "why": "A subquery rodava uma vez para cada linha da consulta de fora. Na versão nova, a agregação é calculada uma vez por chave (GROUP BY) e ligada com LEFT JOIN, que devolve o mesmo resultado."
+        }
+      ]
+    },
+    {
+      "name": "COUNT correlacionado usa COALESCE e condições extras vão para o WHERE da derivada",
+      "plan": "mysql84-derived",
+      "server": {
+        "flavor": "MySQL",
+        "version": "8.4.11"
+      },
+      "sql": "SELECT u.nome, (SELECT COUNT(*) FROM pedidos p WHERE p.user_id = u.id AND p.status = 'pago') AS n FROM users u ORDER BY n DESC",
+      "expect": [
+        {
+          "id": "corr",
+          "title": "Subquery correlacionada vira JOIN",
+          "sql": "SELECT u.nome, COALESCE(sq1.v, 0) AS n FROM users u LEFT JOIN (SELECT p.user_id AS k, COUNT(*) AS v FROM pedidos p WHERE p.status = 'pago' GROUP BY p.user_id) sq1 ON sq1.k = u.id ORDER BY n DESC",
+          "why": "A subquery rodava uma vez para cada linha da consulta de fora. Na versão nova, a agregação é calculada uma vez por chave (GROUP BY) e ligada com LEFT JOIN, que devolve o mesmo resultado."
+        }
+      ]
+    },
+    {
+      "name": "duas subqueries correlacionadas viram sq1 e sq2, pulando nomes em uso",
+      "plan": "mysql84-derived",
+      "server": {
+        "flavor": "MySQL",
+        "version": "8.4.11"
+      },
+      "sql": "SELECT sq1.a, (SELECT MAX(x.v) FROM x WHERE x.k = sq1.k) AS m, (SELECT SUM(y.v) FROM y WHERE y.k = sq1.k) AS s FROM t sq1",
+      "expect": [
+        {
+          "id": "corr",
+          "title": "Subquery correlacionada vira JOIN",
+          "sql": "SELECT sq1.a, sq2.v AS m, sq3.v AS s FROM t sq1 LEFT JOIN (SELECT x.k AS k, MAX(x.v) AS v FROM x GROUP BY x.k) sq2 ON sq2.k = sq1.k LEFT JOIN (SELECT y.k AS k, SUM(y.v) AS v FROM y GROUP BY y.k) sq3 ON sq3.k = sq1.k",
+          "why": "A subquery rodava uma vez para cada linha da consulta de fora. Na versão nova, a agregação é calculada uma vez por chave (GROUP BY) e ligada com LEFT JOIN, que devolve o mesmo resultado."
+        }
+      ]
+    },
+    {
+      "name": "subquery correlacionada no WHERE e sem cláusulas depois do FROM",
+      "plan": "mysql84-derived",
+      "server": {
+        "flavor": "MySQL",
+        "version": "8.4.11"
+      },
+      "sql": "SELECT * FROM t WHERE t.a > (SELECT AVG(x.v) FROM x WHERE x.k = t.k)",
+      "expect": [
+        {
+          "id": "corr",
+          "title": "Subquery correlacionada vira JOIN",
+          "sql": "SELECT * FROM t LEFT JOIN (SELECT x.k AS k, AVG(x.v) AS v FROM x GROUP BY x.k) sq1 ON sq1.k = t.k WHERE t.a > sq1.v",
+          "why": "A subquery rodava uma vez para cada linha da consulta de fora. Na versão nova, a agregação é calculada uma vez por chave (GROUP BY) e ligada com LEFT JOIN, que devolve o mesmo resultado."
+        }
+      ]
+    },
+    {
+      "name": "subquery correlacionada ambígua não é reescrita: com OR",
+      "sql": "SELECT * FROM t WHERE t.a > (SELECT AVG(x.v) FROM x WHERE x.k = t.k OR x.j = 1)",
+      "plan": "mysql84-derived",
+      "server": {
+        "flavor": "MySQL",
+        "version": "8.4.11"
+      },
+      "expect": []
+    },
+    {
+      "name": "subquery correlacionada ambígua não é reescrita: com duas correlações",
+      "sql": "SELECT * FROM t WHERE t.a > (SELECT AVG(x.v) FROM x WHERE x.k = t.k AND x.m = t.m)",
+      "plan": "mysql84-derived",
+      "server": {
+        "flavor": "MySQL",
+        "version": "8.4.11"
+      },
+      "expect": []
+    },
+    {
+      "name": "subquery correlacionada ambígua não é reescrita: com LIMIT",
+      "sql": "SELECT * FROM t WHERE t.a > (SELECT AVG(x.v) FROM x WHERE x.k = t.k LIMIT 1)",
+      "plan": "mysql84-derived",
+      "server": {
+        "flavor": "MySQL",
+        "version": "8.4.11"
+      },
+      "expect": []
+    },
+    {
+      "name": "subquery correlacionada ambígua não é reescrita: sem agregação",
+      "sql": "SELECT * FROM t WHERE t.a > (SELECT x.v FROM x WHERE x.k = t.k)",
+      "plan": "mysql84-derived",
+      "server": {
+        "flavor": "MySQL",
+        "version": "8.4.11"
+      },
+      "expect": []
+    },
+    {
+      "name": "subquery correlacionada ambígua não é reescrita: com JOIN dentro",
+      "sql": "SELECT * FROM t WHERE t.a > (SELECT AVG(x.v) FROM x JOIN y ON y.id = x.y WHERE x.k = t.k)",
+      "plan": "mysql84-derived",
+      "server": {
+        "flavor": "MySQL",
+        "version": "8.4.11"
+      },
+      "expect": []
+    },
+    {
+      "name": "subquery correlacionada ambígua não é reescrita: com UNION fora",
+      "sql": "SELECT a FROM t WHERE t.a > (SELECT AVG(x.v) FROM x WHERE x.k = t.k) UNION SELECT 1",
+      "plan": "mysql84-derived",
+      "server": {
+        "flavor": "MySQL",
+        "version": "8.4.11"
+      },
+      "expect": []
+    },
+    {
+      "name": "sem subquery dependente no plano a regra nem roda",
+      "plan": "mysql84-window",
+      "server": {
+        "flavor": "MySQL",
+        "version": "8.4.11"
+      },
+      "sql": "SELECT * FROM t WHERE t.a > (SELECT AVG(x.v) FROM x WHERE x.k = t.k)",
+      "expect": []
+    },
+    {
+      "name": "DATE() e YEAR() sobre a coluna viram faixa, entre parênteses",
+      "plan": "mysql84-window",
+      "server": {
+        "flavor": "MySQL",
+        "version": "8.4.11"
+      },
+      "sql": "SELECT * FROM i WHERE NOT DATE(i.criado_em) = '2024-02-29' AND YEAR(d) = 2023 OR DATE(`e`) BETWEEN '2024-01-01' AND '2024-12-31'",
+      "expect": [
+        {
+          "id": "sarg",
+          "title": "Filtrar a coluna, não a função",
+          "sql": "SELECT * FROM i WHERE NOT (i.criado_em >= '2024-02-29' AND i.criado_em < '2024-03-01') AND (d >= '2023-01-01' AND d < '2024-01-01') OR (`e` >= '2024-01-01' AND `e` < '2025-01-01')",
+          "why": "i.criado_em, d, `e` estava dentro de DATE()/YEAR(). Assim o MySQL calcula a função em cada linha e não usa índice. A faixa equivalente deixa o índice da coluna ser usado.",
+          "caveat": "Equivalente para colunas DATE, DATETIME e TIMESTAMP. O ganho só aparece se a coluna tiver índice."
+        }
+      ]
+    },
+    {
+      "name": "data inválida, operador diferente de = e função qualificada ficam como estão",
+      "plan": "mysql84-window",
+      "server": {
+        "flavor": "MySQL",
+        "version": "8.4.11"
+      },
+      "sql": "SELECT * FROM i WHERE DATE(c) = '2023-02-30' OR DATE(c) > '2024-01-01' OR t.date(c) = '2024-01-01'",
+      "expect": []
+    },
+    {
+      "name": "virada de ano e de mês no DATE()",
+      "plan": "mysql84-window",
+      "server": {
+        "flavor": "MySQL",
+        "version": "8.4.11"
+      },
+      "sql": "SELECT * FROM i WHERE DATE(c) = '2024-12-31' AND DATE(d) = '2023-02-28'",
+      "expect": [
+        {
+          "id": "sarg",
+          "title": "Filtrar a coluna, não a função",
+          "sql": "SELECT * FROM i WHERE (c >= '2024-12-31' AND c < '2025-01-01') AND (d >= '2023-02-28' AND d < '2023-03-01')",
+          "why": "c, d estava dentro de DATE()/YEAR(). Assim o MySQL calcula a função em cada linha e não usa índice. A faixa equivalente deixa o índice da coluna ser usado.",
+          "caveat": "Equivalente para colunas DATE, DATETIME e TIMESTAMP. O ganho só aparece se a coluna tiver índice."
+        }
+      ]
+    },
+    {
+      "name": "número comparado com texto sem o aviso 1739 fica como está",
+      "plan": "mysql84-window",
+      "server": {
+        "flavor": "MySQL",
+        "version": "8.4.11"
+      },
+      "sql": "SELECT * FROM t WHERE codigo = 123 AND tel IN (1, 2) AND outro = 5",
+      "expect": []
+    },
+    {
+      "name": "número comparado com coluna de texto vira texto com o aviso 1739",
+      "plan": "mysql84-window",
+      "server": {
+        "flavor": "MySQL",
+        "version": "8.4.11"
+      },
+      "notes": [
+        [
+          "Warning",
+          1739,
+          "Cannot use ref access on index 'ix' due to type or collation conversion on field 'codigo'"
+        ],
+        [
+          "Warning",
+          1739,
+          "Cannot use range access on index 'ix2' due to type or collation conversion on field 'tel'"
+        ]
+      ],
+      "sql": "SELECT * FROM t WHERE codigo = 123 AND tel IN (1, 2) AND outro = 5",
+      "expect": [
+        {
+          "id": "conv",
+          "title": "Comparar texto com texto",
+          "sql": "SELECT * FROM t WHERE codigo = '123' AND tel IN ('1', '2') AND outro = 5",
+          "why": "codigo, tel é texto e estava sendo comparado com número: o MySQL converte o valor de cada linha e não usa o índice (aviso 1739 do servidor).",
+          "caveat": "Como número, \"0123\" e \"123\" são iguais; como texto, não. Confira se os valores não têm zeros à esquerda nem espaços."
+        }
+      ]
+    },
+    {
+      "name": "IN com algo que não é número não é reescrito",
+      "plan": "mysql84-window",
+      "server": {
+        "flavor": "MySQL",
+        "version": "8.4.11"
+      },
+      "notes": [
+        [
+          "Warning",
+          1739,
+          "Cannot use ref access on index 'ix' due to type or collation conversion on field 'codigo'"
+        ],
+        [
+          "Warning",
+          1739,
+          "Cannot use range access on index 'ix2' due to type or collation conversion on field 'tel'"
+        ]
+      ],
+      "sql": "SELECT * FROM t WHERE tel IN (1, '2', x)",
+      "expect": []
+    },
+    {
+      "name": "ordens de JOIN alternativas no MySQL 8.4",
+      "sql": "SELECT c.nome, cu.nome AS curso, COUNT(*) AS total FROM inscricoes i JOIN candidatos c ON c.id = i.candidato_id JOIN cursos cu ON cu.id = i.curso_id WHERE i.status = 'ativa' AND c.cidade LIKE 'São%' GROUP BY c.id, cu.id ORDER BY total DESC LIMIT 50",
+      "plan": "mysql84-join",
+      "server": {
+        "flavor": "MySQL",
+        "version": "8.4.11"
+      },
+      "expect": [
+        {
+          "id": "order:i,c,cu",
+          "kind": "hint",
+          "expect": [
+            "i",
+            "c",
+            "cu"
+          ],
+          "title": "Começar o JOIN por i",
+          "sql": "SELECT /*+ JOIN_ORDER(i, c, cu) */ c.nome, cu.nome AS curso, COUNT(*) AS total FROM inscricoes i JOIN candidatos c ON c.id = i.candidato_id JOIN cursos cu ON cu.id = i.curso_id WHERE i.status = 'ativa' AND c.cidade LIKE 'São%' GROUP BY c.id, cu.id ORDER BY total DESC LIMIT 50",
+          "why": "Hoje o MySQL começa por c (59,9 mil linhas lidas, varredura completa) e busca as outras tabelas para cada linha. i tem filtro próprio (status): começando por ela, o JOIN pode partir de menos linhas. O filtered dela (10%) é um chute do MySQL, então a estimativa pode estar errada.",
+          "caveat": "Só muda a ordem de leitura, o resultado é o mesmo. O hint JOIN_ORDER é ignorado em versões antigas."
+        }
+      ]
+    },
+    {
+      "name": "ordens de JOIN alternativas: sem informação do servidor também gera",
+      "sql": "SELECT c.nome, cu.nome AS curso, COUNT(*) AS total FROM inscricoes i JOIN candidatos c ON c.id = i.candidato_id JOIN cursos cu ON cu.id = i.curso_id WHERE i.status = 'ativa' AND c.cidade LIKE 'São%' GROUP BY c.id, cu.id ORDER BY total DESC LIMIT 50",
+      "plan": "mysql84-join",
+      "expect": [
+        {
+          "id": "order:i,c,cu",
+          "kind": "hint",
+          "expect": [
+            "i",
+            "c",
+            "cu"
+          ],
+          "title": "Começar o JOIN por i",
+          "sql": "SELECT /*+ JOIN_ORDER(i, c, cu) */ c.nome, cu.nome AS curso, COUNT(*) AS total FROM inscricoes i JOIN candidatos c ON c.id = i.candidato_id JOIN cursos cu ON cu.id = i.curso_id WHERE i.status = 'ativa' AND c.cidade LIKE 'São%' GROUP BY c.id, cu.id ORDER BY total DESC LIMIT 50",
+          "why": "Hoje o MySQL começa por c (59,9 mil linhas lidas, varredura completa) e busca as outras tabelas para cada linha. i tem filtro próprio (status): começando por ela, o JOIN pode partir de menos linhas. O filtered dela (10%) é um chute do MySQL, então a estimativa pode estar errada.",
+          "caveat": "Só muda a ordem de leitura, o resultado é o mesmo. O hint JOIN_ORDER é ignorado em versões antigas."
+        }
+      ]
+    },
+    {
+      "name": "ordens de JOIN alternativas: MariaDB não tem JOIN_ORDER",
+      "sql": "SELECT c.nome, cu.nome AS curso, COUNT(*) AS total FROM inscricoes i JOIN candidatos c ON c.id = i.candidato_id JOIN cursos cu ON cu.id = i.curso_id WHERE i.status = 'ativa' AND c.cidade LIKE 'São%' GROUP BY c.id, cu.id ORDER BY total DESC LIMIT 50",
+      "plan": "mysql84-join",
+      "server": {
+        "flavor": "MariaDB",
+        "version": "11.4.2"
+      },
+      "expect": []
+    },
+    {
+      "name": "ordens de JOIN alternativas: MySQL 5.7 não tem JOIN_ORDER",
+      "sql": "SELECT c.nome, cu.nome AS curso, COUNT(*) AS total FROM inscricoes i JOIN candidatos c ON c.id = i.candidato_id JOIN cursos cu ON cu.id = i.curso_id WHERE i.status = 'ativa' AND c.cidade LIKE 'São%' GROUP BY c.id, cu.id ORDER BY total DESC LIMIT 50",
+      "plan": "mysql84-join",
+      "server": {
+        "flavor": "MySQL",
+        "version": "5.7.44"
+      },
+      "expect": []
+    },
+    {
+      "name": "consulta que já tem hint não ganha outro",
+      "sql": "SELECT /*+ NO_ICP(i) */ c.nome, cu.nome AS curso, COUNT(*) AS total FROM inscricoes i JOIN candidatos c ON c.id = i.candidato_id JOIN cursos cu ON cu.id = i.curso_id WHERE i.status = 'ativa' AND c.cidade LIKE 'São%' GROUP BY c.id, cu.id ORDER BY total DESC LIMIT 50",
+      "plan": "mysql84-join",
+      "server": {
+        "flavor": "MySQL",
+        "version": "8.4.11"
+      },
+      "expect": []
+    },
+    {
+      "name": "consulta vazia",
+      "sql": "",
+      "plan": "mysql84-join",
+      "server": {
+        "flavor": "MySQL",
+        "version": "8.4.11"
+      },
+      "expect": []
+    }
+  ],
+  "advice": [
+    {
+      "name": "OFFSET grande com LIMIT a, b",
+      "plan": "mysql84-join",
+      "sql": "SELECT * FROM t ORDER BY criado_em DESC LIMIT 100000, 50",
+      "expect": [
+        {
+          "sev": "md",
+          "node": 0,
+          "t": "OFFSET de 100 mil linhas",
+          "p": "O MySQL lê e descarta 100 mil linhas antes de devolver as 50 pedidas, e cada página seguinte fica mais lenta.",
+          "fix": {
+            "sql": "-- guarde o último valor de criado_em da página anterior\nWHERE criado_em < :ultimo_valor\nORDER BY criado_em DESC\nLIMIT 50",
+            "why": "Paginação por chave: cada página continua de onde a anterior parou e lê só as linhas que devolve. Precisa de um ORDER BY por coluna única e indexada."
+          }
+        }
+      ]
+    },
+    {
+      "name": "OFFSET grande com LIMIT b OFFSET a e ORDER BY crescente",
+      "plan": "mysql84-join",
+      "sql": "SELECT * FROM t ORDER BY id LIMIT 50 OFFSET 20000",
+      "expect": [
+        {
+          "sev": "md",
+          "node": 0,
+          "t": "OFFSET de 20 mil linhas",
+          "p": "O MySQL lê e descarta 20 mil linhas antes de devolver as 50 pedidas, e cada página seguinte fica mais lenta.",
+          "fix": {
+            "sql": "-- guarde o último valor de id da página anterior\nWHERE id > :ultimo_valor\nORDER BY id\nLIMIT 50",
+            "why": "Paginação por chave: cada página continua de onde a anterior parou e lê só as linhas que devolve. Precisa de um ORDER BY por coluna única e indexada."
+          }
+        }
+      ]
+    },
+    {
+      "name": "OFFSET grande sem ORDER BY por coluna única",
+      "plan": "mysql84-join",
+      "sql": "SELECT * FROM t ORDER BY a, b LIMIT 10000, 10",
+      "expect": [
+        {
+          "sev": "md",
+          "node": 0,
+          "t": "OFFSET de 10 mil linhas",
+          "p": "O MySQL lê e descarta 10 mil linhas antes de devolver as 10 pedidas, e cada página seguinte fica mais lenta.",
+          "fix": {
+            "sql": "-- guarde o último valor de <coluna única do ORDER BY> da página anterior\nWHERE <coluna única do ORDER BY> > :ultimo_valor\nORDER BY <coluna única do ORDER BY>\nLIMIT 10",
+            "why": "Paginação por chave: cada página continua de onde a anterior parou e lê só as linhas que devolve. Precisa de um ORDER BY por coluna única e indexada."
+          }
+        }
+      ]
+    },
+    {
+      "name": "OFFSET pequeno não gera conselho",
+      "plan": "mysql84-join",
+      "sql": "SELECT * FROM t LIMIT 50 OFFSET 20",
+      "expect": []
+    },
+    {
+      "name": "índice para ORDER BY … LIMIT numa tabela só",
+      "alias": {
+        "i": {
+          "table": "inscricoes"
+        }
+      },
+      "sql": "SELECT * FROM inscricoes i WHERE i.status = 'ativa' ORDER BY i.criado_em DESC, i.id DESC LIMIT 20",
+      "plan": {
+        "query_block": {
+          "select_id": 1,
+          "ordering_operation": {
+            "using_filesort": true,
+            "table": {
+              "table_name": "i",
+              "access_type": "ref",
+              "key": "ix_status",
+              "rows_examined_per_scan": 50000,
+              "rows_produced_per_join": 50000,
+              "filtered": "100",
+              "cost_info": {
+                "read_cost": "10",
+                "eval_cost": "10"
+              },
+              "attached_condition": "(`app`.`i`.`status` = 'ativa')"
+            }
+          }
+        }
+      },
+      "expect": [
+        {
+          "sev": "md",
+          "node": 1,
+          "t": "Índice para ORDER BY … LIMIT em inscricoes",
+          "p": "Com um índice na ordem pedida, o MySQL lê só as primeiras linhas e para no LIMIT, sem ordenar 50 mil linhas.",
+          "fix": {
+            "sql": "CREATE INDEX ix_inscricoes_status_criado_em_id\n  ON inscricoes (status, criado_em, id);",
+            "why": "Colunas de igualdade do WHERE primeiro, depois as do ORDER BY na mesma ordem. Confira os índices que já existem antes de criar."
+          }
+        }
+      ]
+    },
+    {
+      "name": "ORDER BY com direções misturadas não gera índice",
+      "alias": {
+        "i": {
+          "table": "inscricoes"
+        }
+      },
+      "sql": "SELECT * FROM inscricoes i WHERE i.status = 'ativa' ORDER BY i.criado_em DESC, i.id ASC LIMIT 20",
+      "plan": {
+        "query_block": {
+          "select_id": 1,
+          "ordering_operation": {
+            "using_filesort": true,
+            "table": {
+              "table_name": "i",
+              "access_type": "ref",
+              "key": "ix_status",
+              "rows_examined_per_scan": 50000,
+              "rows_produced_per_join": 50000,
+              "filtered": "100",
+              "cost_info": {
+                "read_cost": "10",
+                "eval_cost": "10"
+              },
+              "attached_condition": "(`app`.`i`.`status` = 'ativa')"
+            }
+          }
+        }
+      },
+      "expect": []
+    }
+  ]
+}

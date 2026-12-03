@@ -1,0 +1,1571 @@
+{
+  "access": {
+    "system": {
+      "color": "blue",
+      "en": "Single Row (system constant)",
+      "pt": "Linha única (system)",
+      "hint": "Custo muito baixo: tabela com uma linha só."
+    },
+    "const": {
+      "color": "blue",
+      "en": "Single Row (constant)",
+      "pt": "Linha única (constante)",
+      "hint": "Custo muito baixo: lida uma vez, no início."
+    },
+    "eq_ref": {
+      "color": "green",
+      "en": "Unique Key Lookup",
+      "pt": "Busca por chave única",
+      "hint": "Custo baixo: no máximo uma linha para cada linha da tabela anterior."
+    },
+    "ref": {
+      "color": "green",
+      "en": "Non-Unique Key Lookup",
+      "pt": "Busca por chave não única",
+      "hint": "Baixo a médio: depende de quantas linhas casam com a chave."
+    },
+    "ref_or_null": {
+      "color": "green",
+      "en": "Key Lookup + Fetch NULL Values",
+      "pt": "Busca por chave + NULL",
+      "hint": "Baixo a médio: como a busca por chave, mais uma busca pelos NULL."
+    },
+    "fulltext": {
+      "color": "yellow",
+      "en": "Fulltext Index Search",
+      "pt": "Busca full-text",
+      "hint": "Especializado: usa o índice FULLTEXT."
+    },
+    "index_merge": {
+      "color": "green",
+      "en": "Index Merge",
+      "pt": "Combinação de índices",
+      "hint": "Médio: une o resultado de vários índices; um índice composto pode ser melhor."
+    },
+    "unique_subquery": {
+      "color": "orange",
+      "en": "Unique Key Lookup into table of subquery",
+      "pt": "Chave única na subquery",
+      "hint": "Baixo: o IN (subquery) vira busca por chave primária."
+    },
+    "index_subquery": {
+      "color": "orange",
+      "en": "Non-Unique Key Lookup into table of subquery",
+      "pt": "Chave não única na subquery",
+      "hint": "Baixo a médio: o IN (subquery) vira busca por índice."
+    },
+    "range": {
+      "color": "orange",
+      "en": "Index Range Scan",
+      "pt": "Faixa de índice",
+      "hint": "Médio: lê só um intervalo do índice."
+    },
+    "index": {
+      "color": "red",
+      "en": "Full Index Scan",
+      "pt": "Varredura completa de índice",
+      "hint": "Alto: percorre o índice inteiro (melhor que ALL quando é de cobertura)."
+    },
+    "ALL": {
+      "color": "red",
+      "en": "Full Table Scan",
+      "pt": "Varredura completa da tabela",
+      "hint": "Muito alto em tabelas grandes: lê todas as linhas."
+    }
+  },
+  "heat": [
+    [
+      0,
+      "green"
+    ],
+    [
+      0.069,
+      "green"
+    ],
+    [
+      0.07,
+      "yellow"
+    ],
+    [
+      0.19,
+      "yellow"
+    ],
+    [
+      0.2,
+      "orange"
+    ],
+    [
+      0.39,
+      "orange"
+    ],
+    [
+      0.4,
+      "red"
+    ],
+    [
+      1,
+      "red"
+    ]
+  ],
+  "num": [
+    [
+      null,
+      null
+    ],
+    [
+      "",
+      null
+    ],
+    [
+      12,
+      12
+    ],
+    [
+      "1.50",
+      1.5
+    ],
+    [
+      "3K",
+      3000
+    ],
+    [
+      "2M",
+      2000000
+    ],
+    [
+      "1.5G",
+      1500000000
+    ],
+    [
+      "1e3",
+      1000
+    ],
+    [
+      "abc",
+      null
+    ],
+    [
+      " 7 ",
+      7
+    ]
+  ],
+  "fmtN": [
+    [
+      null,
+      "—"
+    ],
+    [
+      0,
+      "0"
+    ],
+    [
+      1.234,
+      "1,23"
+    ],
+    [
+      9.999,
+      "10"
+    ],
+    [
+      12.6,
+      "13"
+    ],
+    [
+      1692,
+      "1.692"
+    ],
+    [
+      9999,
+      "9.999"
+    ],
+    [
+      10000,
+      "10 mil"
+    ],
+    [
+      152340,
+      "152,3 mil"
+    ],
+    [
+      999949,
+      "999,9 mil"
+    ],
+    [
+      1000000,
+      "1 mi"
+    ],
+    [
+      2500000000,
+      "2,5 bi"
+    ],
+    [
+      -15000,
+      "-15 mil"
+    ]
+  ],
+  "pctS": [
+    [
+      null,
+      "—"
+    ],
+    [
+      0,
+      "0%"
+    ],
+    [
+      0.0004,
+      "<0,1%"
+    ],
+    [
+      0.001,
+      "0,1%"
+    ],
+    [
+      0.469,
+      "46,9%"
+    ],
+    [
+      1,
+      "100%"
+    ]
+  ],
+  "cleanCond": [
+    [
+      "(`app`.`i`.`status` = 'ativa')",
+      "(i.status = 'ativa')"
+    ],
+    [
+      "(`db`.`p`.`user_id` = `db`.`u`.`id`)",
+      "(p.user_id = u.id)"
+    ],
+    [
+      "`x`",
+      "x"
+    ],
+    [
+      null,
+      null
+    ]
+  ],
+  "cases": [
+    {
+      "name": "mysql84-join",
+      "plan": "mysql84-join",
+      "alias": {
+        "i": {
+          "table": "inscricoes"
+        },
+        "c": {
+          "table": "candidatos"
+        },
+        "cu": {
+          "table": "cursos"
+        }
+      },
+      "total": 10949.8,
+      "nodes": [
+        {
+          "depth": 0,
+          "kind": "block",
+          "title": "query_block #1",
+          "flags": [],
+          "est": {
+            "cost": 12441
+          },
+          "pct": 0,
+          "mult": 1
+        },
+        {
+          "depth": 1,
+          "kind": "op",
+          "title": "ORDER BY",
+          "flags": [
+            "filesort"
+          ],
+          "est": {},
+          "pct": 0,
+          "mult": 1
+        },
+        {
+          "depth": 2,
+          "kind": "op",
+          "title": "GROUP BY",
+          "flags": [
+            "tabela temporária"
+          ],
+          "est": {},
+          "pct": 0,
+          "mult": 1
+        },
+        {
+          "depth": 3,
+          "kind": "nl",
+          "title": null,
+          "flags": [],
+          "est": {},
+          "pct": 0,
+          "mult": 1,
+          "joins": [
+            "nested loop",
+            "nested loop"
+          ]
+        },
+        {
+          "depth": 4,
+          "kind": "table",
+          "title": "c",
+          "access": "ALL",
+          "key": null,
+          "color": "red",
+          "flags": [],
+          "est": {
+            "rows": 6654,
+            "scan": 59897,
+            "filtered": 11.11,
+            "cost": 6061.95,
+            "read": 5396.49,
+            "eval": 665.46,
+            "prefix": 6061.95,
+            "data": "6M"
+          },
+          "pct": 0.553612,
+          "mult": 1,
+          "cond": "(`app`.`c`.`cidade` like 'São%')"
+        },
+        {
+          "depth": 4,
+          "kind": "table",
+          "title": "i",
+          "access": "ref",
+          "key": "fk_insc_candidato",
+          "color": "green",
+          "flags": [],
+          "est": {
+            "rows": 1656,
+            "scan": 2,
+            "filtered": 10,
+            "cost": 4307.95,
+            "read": 4142.26,
+            "eval": 165.69,
+            "prefix": 11861.1,
+            "data": "168K"
+          },
+          "pct": 0.393427,
+          "mult": 1,
+          "cond": "(`app`.`i`.`status` = 'ativa')"
+        },
+        {
+          "depth": 4,
+          "kind": "table",
+          "title": "cu",
+          "access": "eq_ref",
+          "key": "PRIMARY",
+          "color": "green",
+          "flags": [],
+          "est": {
+            "rows": 1656,
+            "scan": 1,
+            "filtered": 100,
+            "cost": 579.92,
+            "read": 414.23,
+            "eval": 165.69,
+            "prefix": 12441,
+            "data": "543K"
+          },
+          "pct": 0.0529616,
+          "mult": 1
+        }
+      ],
+      "insights": [
+        {
+          "sev": "hi",
+          "node": 4,
+          "t": "Varredura completa em candidatos",
+          "p": "Lê 59,9 mil linhas (55,4% do custo) para aproveitar 11,11%. Índices possíveis não usados: PRIMARY.",
+          "fix": {
+            "sql": "CREATE INDEX ix_candidatos_cidade\n  ON candidatos (cidade, nome);",
+            "why": "Colunas do WHERE primeiro; as demais colunas usadas no fim tornam o índice de cobertura (não precisa ler a tabela). Confira os índices que já existem antes de criar."
+          }
+        },
+        {
+          "sev": "md",
+          "node": 4,
+          "t": "Estimativa chutada em candidatos",
+          "p": "filtered = 11,11% é um valor padrão do MySQL (BETWEEN/LIKE): sem índice nem histograma em cidade, ele não sabe quantas linhas passam no filtro. Com estimativas erradas, a ordem do JOIN e o plano podem ser ruins.",
+          "fix": {
+            "sql": "ANALYZE TABLE candidatos UPDATE HISTOGRAM ON cidade;",
+            "why": "O histograma ensina ao otimizador a distribuição real dos valores (MySQL 8.0+). Não muda dados nem índices; rode de novo quando os dados mudarem muito."
+          }
+        },
+        {
+          "sev": "lo",
+          "node": 1,
+          "t": "ORDER BY com ordenação (filesort)",
+          "p": "Ordena cerca de 1.656 linhas sem usar índice."
+        },
+        {
+          "sev": "lo",
+          "node": 2,
+          "t": "Tabela temporária para GROUP BY",
+          "p": "Agrupar ou ordenar por colunas de tabelas diferentes, ou por expressões, obriga o MySQL a materializar o resultado."
+        }
+      ]
+    },
+    {
+      "name": "mysql84-derived",
+      "plan": "mysql84-derived",
+      "alias": {
+        "i": {
+          "table": "inscricoes"
+        },
+        "c": {
+          "table": "candidatos"
+        },
+        "cu": {
+          "table": "cursos"
+        }
+      },
+      "total": 84520.3,
+      "nodes": [
+        {
+          "depth": 0,
+          "kind": "block",
+          "title": "query_block #1",
+          "flags": [],
+          "est": {
+            "cost": 16882
+          },
+          "pct": 0,
+          "mult": 1
+        },
+        {
+          "depth": 1,
+          "kind": "table",
+          "title": "t",
+          "access": "ALL",
+          "key": null,
+          "color": "red",
+          "flags": [],
+          "est": {
+            "rows": 150040,
+            "scan": 150040,
+            "filtered": 100,
+            "cost": 16882,
+            "read": 1878,
+            "eval": 15004,
+            "prefix": 16882,
+            "data": "3M"
+          },
+          "pct": 0.199739,
+          "mult": 1,
+          "cond": "(`t`.`total` > (/* select#3 */ select avg(`app`.`c`.`vagas`) from `app`.`cursos` `c` where (`app`.`c`.`id` = `t`.`curso`)))",
+          "derived": true
+        },
+        {
+          "depth": 2,
+          "kind": "block",
+          "title": "query_block #2",
+          "flags": [],
+          "est": {
+            "cost": 15124.3
+          },
+          "pct": 0,
+          "mult": 1,
+          "frame": "tabela derivada t (materializada)"
+        },
+        {
+          "depth": 3,
+          "kind": "op",
+          "title": "GROUP BY",
+          "flags": [],
+          "est": {},
+          "pct": 0,
+          "mult": 1
+        },
+        {
+          "depth": 4,
+          "kind": "table",
+          "title": "inscricoes",
+          "access": "index",
+          "key": "fk_insc_curso",
+          "color": "red",
+          "flags": [
+            "índice de cobertura"
+          ],
+          "est": {
+            "rows": 150040,
+            "scan": 150040,
+            "filtered": 100,
+            "cost": 15124.3,
+            "read": 120.25,
+            "eval": 15004,
+            "prefix": 15124.3,
+            "data": "14M"
+          },
+          "pct": 0.178942,
+          "mult": 1
+        },
+        {
+          "depth": 2,
+          "kind": "block",
+          "title": "query_block #3",
+          "flags": [],
+          "est": {
+            "cost": 0.35
+          },
+          "pct": 0,
+          "mult": 150040,
+          "frame": "subquery DEPENDENTE #3",
+          "sub": true,
+          "dependent": true
+        },
+        {
+          "depth": 3,
+          "kind": "table",
+          "title": "c",
+          "access": "eq_ref",
+          "key": "PRIMARY",
+          "color": "green",
+          "flags": [],
+          "est": {
+            "rows": 1,
+            "scan": 1,
+            "filtered": 100,
+            "cost": 0.35,
+            "read": 0.25,
+            "eval": 0.1,
+            "prefix": 0.35,
+            "data": "336"
+          },
+          "pct": 0.621319,
+          "mult": 150040
+        }
+      ],
+      "insights": [
+        {
+          "sev": "hi",
+          "node": 5,
+          "t": "Subquery dependente (correlacionada)",
+          "p": "Roda de novo para cada linha de t: cerca de 150 mil execuções. Reescrever como JOIN costuma resolver."
+        },
+        {
+          "sev": "md",
+          "node": 1,
+          "t": "Varredura completa em t",
+          "p": "Lê 150 mil linhas (20% do custo).",
+          "fix": {
+            "sql": "CREATE INDEX ix_t_total\n  ON t (total, curso);",
+            "why": "Colunas do WHERE primeiro; as demais colunas usadas no fim tornam o índice de cobertura (não precisa ler a tabela). Confira os índices que já existem antes de criar."
+          }
+        },
+        {
+          "sev": "lo",
+          "node": 4,
+          "t": "Índice inteiro percorrido em inscricoes",
+          "p": "150 mil entradas do índice fk_insc_curso. É de cobertura (não lê a tabela): aceitável quando a consulta precisa da tabela toda."
+        }
+      ]
+    },
+    {
+      "name": "mysql84-union",
+      "plan": "mysql84-union",
+      "alias": {
+        "i": {
+          "table": "inscricoes"
+        },
+        "c": {
+          "table": "candidatos"
+        },
+        "cu": {
+          "table": "cursos"
+        }
+      },
+      "total": 15154.5,
+      "nodes": [
+        {
+          "depth": 0,
+          "kind": "block",
+          "title": "query_block #1",
+          "flags": [],
+          "est": {},
+          "pct": 0,
+          "mult": 1
+        },
+        {
+          "depth": 1,
+          "kind": "op",
+          "title": "UNION",
+          "flags": [
+            "filesort",
+            "tabela temporária"
+          ],
+          "est": {},
+          "pct": 0,
+          "mult": 1
+        },
+        {
+          "depth": 2,
+          "kind": "block",
+          "title": "query_block #1",
+          "flags": [],
+          "est": {
+            "cost": 30.25
+          },
+          "pct": 0,
+          "mult": 1
+        },
+        {
+          "depth": 3,
+          "kind": "table",
+          "title": "cursos",
+          "access": "ALL",
+          "key": null,
+          "color": "red",
+          "flags": [],
+          "est": {
+            "rows": 99,
+            "scan": 300,
+            "filtered": 33.33,
+            "cost": 30.25,
+            "read": 20.25,
+            "eval": 10,
+            "prefix": 30.25,
+            "data": "32K"
+          },
+          "pct": 0.00199611,
+          "mult": 1,
+          "cond": "(`app`.`cursos`.`vagas` > 90)"
+        },
+        {
+          "depth": 2,
+          "kind": "block",
+          "title": "query_block #2",
+          "flags": [],
+          "est": {
+            "cost": 15124.3
+          },
+          "pct": 0,
+          "mult": 1
+        },
+        {
+          "depth": 3,
+          "kind": "table",
+          "title": "inscricoes",
+          "access": "ALL",
+          "key": null,
+          "color": "red",
+          "flags": [],
+          "est": {
+            "rows": 15004,
+            "scan": 150040,
+            "filtered": 10,
+            "cost": 15124.3,
+            "read": 13623.9,
+            "eval": 1500.4,
+            "prefix": 15124.3,
+            "data": "1M"
+          },
+          "pct": 0.998004,
+          "mult": 1,
+          "cond": "(`app`.`inscricoes`.`status` = 'pendente')"
+        }
+      ],
+      "insights": [
+        {
+          "sev": "hi",
+          "node": 5,
+          "t": "Varredura completa em inscricoes",
+          "p": "Lê 150 mil linhas (99,8% do custo) para aproveitar 10%.",
+          "fix": {
+            "sql": "CREATE INDEX ix_inscricoes_status\n  ON inscricoes (status, curso_id);",
+            "why": "Colunas do WHERE primeiro; as demais colunas usadas no fim tornam o índice de cobertura (não precisa ler a tabela). Confira os índices que já existem antes de criar."
+          }
+        },
+        {
+          "sev": "md",
+          "node": 5,
+          "t": "Estimativa chutada em inscricoes",
+          "p": "filtered = 10% é um valor padrão do MySQL (igualdade): sem índice nem histograma em status, ele não sabe quantas linhas passam no filtro. Com estimativas erradas, a ordem do JOIN e o plano podem ser ruins.",
+          "fix": {
+            "sql": "ANALYZE TABLE inscricoes UPDATE HISTOGRAM ON status;",
+            "why": "O histograma ensina ao otimizador a distribuição real dos valores (MySQL 8.0+). Não muda dados nem índices; rode de novo quando os dados mudarem muito."
+          }
+        },
+        {
+          "sev": "lo",
+          "node": 1,
+          "t": "Tabela temporária para UNION",
+          "p": "Agrupar ou ordenar por colunas de tabelas diferentes, ou por expressões, obriga o MySQL a materializar o resultado."
+        }
+      ]
+    },
+    {
+      "name": "mysql84-window",
+      "plan": "mysql84-window",
+      "alias": {
+        "i": {
+          "table": "inscricoes"
+        },
+        "c": {
+          "table": "candidatos"
+        },
+        "cu": {
+          "table": "cursos"
+        }
+      },
+      "total": 111.41,
+      "nodes": [
+        {
+          "depth": 0,
+          "kind": "block",
+          "title": "query_block #1",
+          "flags": [],
+          "est": {
+            "cost": 358.41
+          },
+          "pct": 0,
+          "mult": 1
+        },
+        {
+          "depth": 1,
+          "kind": "op",
+          "title": "WINDOW",
+          "flags": [],
+          "est": {
+            "cost": 247
+          },
+          "pct": 0,
+          "mult": 1
+        },
+        {
+          "depth": 2,
+          "kind": "table",
+          "title": "inscricoes",
+          "access": "range",
+          "key": "fk_insc_candidato",
+          "color": "orange",
+          "flags": [
+            "index condition pushdown"
+          ],
+          "est": {
+            "rows": 247,
+            "scan": 247,
+            "filtered": 100,
+            "cost": 111.41,
+            "read": 86.71,
+            "eval": 24.7,
+            "prefix": 111.41,
+            "data": "25K"
+          },
+          "pct": 1,
+          "mult": 1
+        }
+      ],
+      "insights": []
+    },
+    {
+      "name": "mariadb-bnl",
+      "plan": "mariadb-bnl",
+      "alias": {
+        "i": {
+          "table": "inscricoes"
+        },
+        "c": {
+          "table": "candidatos"
+        },
+        "cu": {
+          "table": "cursos"
+        }
+      },
+      "total": 41.25,
+      "nodes": [
+        {
+          "depth": 0,
+          "kind": "block",
+          "title": "query_block #1",
+          "flags": [],
+          "est": {
+            "cost": 41.25
+          },
+          "pct": 0,
+          "mult": 1
+        },
+        {
+          "depth": 1,
+          "kind": "op",
+          "title": "ORDER BY",
+          "flags": [
+            "filesort",
+            "tabela temporária"
+          ],
+          "est": {},
+          "pct": 0,
+          "mult": 1,
+          "detail": "i.criado_em desc"
+        },
+        {
+          "depth": 2,
+          "kind": "nl",
+          "title": null,
+          "flags": [],
+          "est": {},
+          "pct": 0,
+          "mult": 1,
+          "joins": [
+            "block nested loop"
+          ]
+        },
+        {
+          "depth": 3,
+          "kind": "table",
+          "title": "i",
+          "access": "ALL",
+          "key": null,
+          "color": "red",
+          "flags": [],
+          "est": {
+            "rows": 60000,
+            "scan": 150000,
+            "filtered": 40,
+            "cost": 24.5
+          },
+          "pct": 0.593939,
+          "mult": 1,
+          "cond": "i.`status` = 'ativa'"
+        },
+        {
+          "depth": 3,
+          "kind": "table",
+          "title": "cu",
+          "access": "ALL",
+          "key": null,
+          "color": "red",
+          "flags": [
+            "join buffer (BNL)"
+          ],
+          "est": {
+            "rows": 300,
+            "scan": 300,
+            "filtered": 100,
+            "cost": 16.75
+          },
+          "pct": 0.406061,
+          "mult": 1,
+          "cond": "cu.`id` = i.curso_id"
+        }
+      ],
+      "insights": [
+        {
+          "sev": "hi",
+          "node": 3,
+          "t": "Varredura completa em inscricoes",
+          "p": "Lê 150 mil linhas (59,4% do custo) para aproveitar 40%. Índices possíveis não usados: fk_insc_curso.",
+          "fix": {
+            "sql": "CREATE INDEX ix_inscricoes_status\n  ON inscricoes (status);",
+            "why": "Colunas do WHERE, igualdades primeiro. Confira os índices que já existem antes de criar."
+          }
+        },
+        {
+          "sev": "md",
+          "node": 4,
+          "t": "JOIN sem índice em cursos",
+          "p": "O MySQL guarda linhas num buffer (BNL) porque não há índice na coluna de junção de cursos.",
+          "fix": {
+            "sql": "CREATE INDEX ix_cursos_id\n  ON cursos (id);",
+            "why": "id liga esta tabela à anterior: com índice, cada linha de fora vira uma busca direta em vez de uma varredura. Colunas do WHERE, igualdades primeiro. Confira os índices que já existem antes de criar."
+          }
+        },
+        {
+          "sev": "lo",
+          "node": 1,
+          "t": "Tabela temporária para ORDER BY",
+          "p": "Agrupar ou ordenar por colunas de tabelas diferentes, ou por expressões, obriga o MySQL a materializar o resultado."
+        }
+      ]
+    },
+    {
+      "name": "chave desconhecida vira operação genérica",
+      "plan": {
+        "query_block": {
+          "select_id": 1,
+          "nova_operacao": {
+            "table": {
+              "table_name": "t",
+              "access_type": "ref",
+              "key": "k"
+            }
+          }
+        }
+      },
+      "total": 0,
+      "nodes": [
+        {
+          "depth": 0,
+          "kind": "block",
+          "title": "query_block #1",
+          "flags": [],
+          "est": {},
+          "pct": 0,
+          "mult": 1
+        },
+        {
+          "depth": 1,
+          "kind": "op",
+          "title": "NOVA OPERACAO",
+          "flags": [],
+          "est": {},
+          "pct": 0,
+          "mult": 1
+        },
+        {
+          "depth": 2,
+          "kind": "table",
+          "title": "t",
+          "access": "ref",
+          "key": "k",
+          "color": "green",
+          "flags": [],
+          "est": {},
+          "pct": 0,
+          "mult": 1
+        }
+      ],
+      "insights": []
+    },
+    {
+      "name": "JSON que não é plano dá erro",
+      "plan": {
+        "query": "x"
+      },
+      "error": "Formato de plano não reconhecido (esperado EXPLAIN FORMAT=JSON com query_block)."
+    },
+    {
+      "name": "WHERE impossível",
+      "plan": {
+        "query_block": {
+          "select_id": 1,
+          "message": "Impossible WHERE"
+        }
+      },
+      "total": 0,
+      "nodes": [
+        {
+          "depth": 0,
+          "kind": "block",
+          "title": "query_block #1",
+          "flags": [],
+          "est": {},
+          "pct": 0,
+          "mult": 1
+        },
+        {
+          "depth": 1,
+          "kind": "msg",
+          "title": "Impossible WHERE",
+          "flags": [],
+          "est": {},
+          "pct": 0,
+          "mult": 1
+        }
+      ],
+      "insights": [
+        {
+          "sev": "inf",
+          "node": 1,
+          "t": "Nenhuma linha possível",
+          "p": "O otimizador concluiu sem ler tabelas: \"Impossible WHERE\"."
+        }
+      ]
+    },
+    {
+      "name": "índice na coluna de junção e estimativa chutada",
+      "alias": {
+        "u": {
+          "table": "users"
+        },
+        "p": {
+          "table": "pedidos"
+        }
+      },
+      "plan": {
+        "query_block": {
+          "select_id": 1,
+          "nested_loop": [
+            {
+              "table": {
+                "table_name": "u",
+                "access_type": "ALL",
+                "rows_examined_per_scan": 5000,
+                "rows_produced_per_join": 500,
+                "filtered": "10.00",
+                "cost_info": {
+                  "read_cost": "50",
+                  "eval_cost": "50"
+                },
+                "attached_condition": "(`db`.`u`.`ativo` = 1)",
+                "used_columns": [
+                  "id",
+                  "ativo"
+                ]
+              }
+            },
+            {
+              "table": {
+                "table_name": "p",
+                "access_type": "ALL",
+                "rows_examined_per_scan": 90000,
+                "rows_produced_per_join": 9000,
+                "filtered": "10.00",
+                "using_join_buffer": "hash join",
+                "cost_info": {
+                  "read_cost": "900",
+                  "eval_cost": "900"
+                },
+                "attached_condition": "(`db`.`p`.`user_id` = `db`.`u`.`id`)",
+                "used_columns": [
+                  "id",
+                  "user_id"
+                ]
+              }
+            }
+          ]
+        }
+      },
+      "total": 1900,
+      "nodes": [
+        {
+          "depth": 0,
+          "kind": "block",
+          "title": "query_block #1",
+          "flags": [],
+          "est": {},
+          "pct": 0,
+          "mult": 1
+        },
+        {
+          "depth": 1,
+          "kind": "nl",
+          "title": null,
+          "flags": [],
+          "est": {},
+          "pct": 0,
+          "mult": 1,
+          "joins": [
+            "hash join"
+          ]
+        },
+        {
+          "depth": 2,
+          "kind": "table",
+          "title": "u",
+          "access": "ALL",
+          "key": null,
+          "color": "red",
+          "flags": [],
+          "est": {
+            "rows": 500,
+            "scan": 5000,
+            "filtered": 10,
+            "cost": 100,
+            "read": 50,
+            "eval": 50
+          },
+          "pct": 0.0526316,
+          "mult": 1,
+          "cond": "(`db`.`u`.`ativo` = 1)"
+        },
+        {
+          "depth": 2,
+          "kind": "table",
+          "title": "p",
+          "access": "ALL",
+          "key": null,
+          "color": "red",
+          "flags": [
+            "join buffer (hash join)"
+          ],
+          "est": {
+            "rows": 9000,
+            "scan": 90000,
+            "filtered": 10,
+            "cost": 1800,
+            "read": 900,
+            "eval": 900
+          },
+          "pct": 0.947368,
+          "mult": 1,
+          "cond": "(`db`.`p`.`user_id` = `db`.`u`.`id`)"
+        }
+      ],
+      "insights": [
+        {
+          "sev": "hi",
+          "node": 3,
+          "t": "Varredura completa em pedidos",
+          "p": "Lê 90 mil linhas (94,7% do custo) para aproveitar 10%.",
+          "fix": {
+            "sql": "CREATE INDEX ix_pedidos_user_id\n  ON pedidos (user_id);",
+            "why": "user_id liga esta tabela à anterior: com índice, cada linha de fora vira uma busca direta em vez de uma varredura. Colunas do WHERE, igualdades primeiro. Confira os índices que já existem antes de criar."
+          }
+        },
+        {
+          "sev": "md",
+          "node": 3,
+          "t": "JOIN sem índice em pedidos",
+          "p": "O MySQL guarda linhas num buffer (hash join) porque não há índice na coluna de junção de pedidos.",
+          "fix": {
+            "sql": "CREATE INDEX ix_pedidos_user_id\n  ON pedidos (user_id);",
+            "why": "user_id liga esta tabela à anterior: com índice, cada linha de fora vira uma busca direta em vez de uma varredura. Colunas do WHERE, igualdades primeiro. Confira os índices que já existem antes de criar."
+          }
+        },
+        {
+          "sev": "md",
+          "node": 2,
+          "t": "Varredura completa em users",
+          "p": "Lê 5.000 linhas (5,3% do custo) para aproveitar 10%.",
+          "fix": {
+            "sql": "CREATE INDEX ix_users_ativo\n  ON users (ativo);",
+            "why": "Colunas do WHERE, igualdades primeiro. Confira os índices que já existem antes de criar."
+          }
+        },
+        {
+          "sev": "md",
+          "node": 2,
+          "t": "Estimativa chutada em users",
+          "p": "filtered = 10% é um valor padrão do MySQL (igualdade): sem índice nem histograma em ativo, ele não sabe quantas linhas passam no filtro. Com estimativas erradas, a ordem do JOIN e o plano podem ser ruins.",
+          "fix": {
+            "sql": "ANALYZE TABLE users UPDATE HISTOGRAM ON ativo;",
+            "why": "O histograma ensina ao otimizador a distribuição real dos valores (MySQL 8.0+). Não muda dados nem índices; rode de novo quando os dados mudarem muito."
+          }
+        }
+      ]
+    },
+    {
+      "name": "ORDER BY com filesort numa tabela só",
+      "alias": {
+        "i": {
+          "table": "inscricoes"
+        }
+      },
+      "plan": {
+        "query_block": {
+          "select_id": 1,
+          "ordering_operation": {
+            "using_filesort": true,
+            "table": {
+              "table_name": "i",
+              "access_type": "ref",
+              "key": "ix_status",
+              "rows_examined_per_scan": 50000,
+              "rows_produced_per_join": 50000,
+              "filtered": "100",
+              "cost_info": {
+                "read_cost": "10",
+                "eval_cost": "10"
+              },
+              "attached_condition": "(`app`.`i`.`status` = 'ativa')"
+            }
+          }
+        }
+      },
+      "total": 20,
+      "nodes": [
+        {
+          "depth": 0,
+          "kind": "block",
+          "title": "query_block #1",
+          "flags": [],
+          "est": {},
+          "pct": 0,
+          "mult": 1
+        },
+        {
+          "depth": 1,
+          "kind": "op",
+          "title": "ORDER BY",
+          "flags": [
+            "filesort"
+          ],
+          "est": {},
+          "pct": 0,
+          "mult": 1
+        },
+        {
+          "depth": 2,
+          "kind": "table",
+          "title": "i",
+          "access": "ref",
+          "key": "ix_status",
+          "color": "green",
+          "flags": [],
+          "est": {
+            "rows": 50000,
+            "scan": 50000,
+            "filtered": 100,
+            "cost": 20,
+            "read": 10,
+            "eval": 10
+          },
+          "pct": 1,
+          "mult": 1,
+          "cond": "(`app`.`i`.`status` = 'ativa')"
+        }
+      ],
+      "insights": [
+        {
+          "sev": "lo",
+          "node": 1,
+          "t": "ORDER BY com ordenação (filesort)",
+          "p": "Ordena cerca de 50 mil linhas sem usar índice."
+        }
+      ]
+    },
+    {
+      "name": "índice inteiro percorrido, com e sem cobertura",
+      "plan": {
+        "query_block": {
+          "select_id": 1,
+          "nested_loop": [
+            {
+              "table": {
+                "table_name": "a",
+                "access_type": "index",
+                "key": "ix_a",
+                "rows_examined_per_scan": 20000,
+                "rows_produced_per_join": 20000,
+                "filtered": "100",
+                "using_index": true,
+                "cost_info": {
+                  "read_cost": "100",
+                  "eval_cost": "20"
+                }
+              }
+            },
+            {
+              "table": {
+                "table_name": "b",
+                "access_type": "index",
+                "key": "ix_b",
+                "rows_examined_per_scan": 30000,
+                "rows_produced_per_join": 30000,
+                "filtered": "100",
+                "cost_info": {
+                  "read_cost": "300",
+                  "eval_cost": "30"
+                }
+              }
+            }
+          ]
+        }
+      },
+      "total": 450,
+      "nodes": [
+        {
+          "depth": 0,
+          "kind": "block",
+          "title": "query_block #1",
+          "flags": [],
+          "est": {},
+          "pct": 0,
+          "mult": 1
+        },
+        {
+          "depth": 1,
+          "kind": "nl",
+          "title": null,
+          "flags": [],
+          "est": {},
+          "pct": 0,
+          "mult": 1,
+          "joins": [
+            "nested loop"
+          ]
+        },
+        {
+          "depth": 2,
+          "kind": "table",
+          "title": "a",
+          "access": "index",
+          "key": "ix_a",
+          "color": "red",
+          "flags": [
+            "índice de cobertura"
+          ],
+          "est": {
+            "rows": 20000,
+            "scan": 20000,
+            "filtered": 100,
+            "cost": 120,
+            "read": 100,
+            "eval": 20
+          },
+          "pct": 0.266667,
+          "mult": 1
+        },
+        {
+          "depth": 2,
+          "kind": "table",
+          "title": "b",
+          "access": "index",
+          "key": "ix_b",
+          "color": "red",
+          "flags": [],
+          "est": {
+            "rows": 30000,
+            "scan": 30000,
+            "filtered": 100,
+            "cost": 330,
+            "read": 300,
+            "eval": 30
+          },
+          "pct": 0.733333,
+          "mult": 1
+        }
+      ],
+      "insights": [
+        {
+          "sev": "md",
+          "node": 3,
+          "t": "Índice inteiro percorrido em b",
+          "p": "30 mil entradas do índice ix_b. Além do índice, lê a tabela para cada entrada."
+        },
+        {
+          "sev": "lo",
+          "node": 2,
+          "t": "Índice inteiro percorrido em a",
+          "p": "20 mil entradas do índice ix_a. É de cobertura (não lê a tabela): aceitável quando a consulta precisa da tabela toda."
+        }
+      ]
+    },
+    {
+      "name": "lê muito e aproveita pouco; LIKE começando com %",
+      "plan": {
+        "query_block": {
+          "select_id": 1,
+          "table": {
+            "table_name": "t",
+            "access_type": "range",
+            "key": "ix_d",
+            "rows_examined_per_scan": 40000,
+            "rows_produced_per_join": 2000,
+            "filtered": "5.00",
+            "cost_info": {
+              "read_cost": "400",
+              "eval_cost": "40"
+            },
+            "attached_condition": "((`app`.`t`.`d` > '2024-01-01') and (`app`.`t`.`nome` like '%silva%'))",
+            "used_columns": [
+              "id",
+              "d",
+              "nome"
+            ]
+          }
+        }
+      },
+      "total": 440,
+      "nodes": [
+        {
+          "depth": 0,
+          "kind": "block",
+          "title": "query_block #1",
+          "flags": [],
+          "est": {},
+          "pct": 0,
+          "mult": 1
+        },
+        {
+          "depth": 1,
+          "kind": "table",
+          "title": "t",
+          "access": "range",
+          "key": "ix_d",
+          "color": "orange",
+          "flags": [],
+          "est": {
+            "rows": 2000,
+            "scan": 40000,
+            "filtered": 5,
+            "cost": 440,
+            "read": 400,
+            "eval": 40
+          },
+          "pct": 1,
+          "mult": 1,
+          "cond": "((`app`.`t`.`d` > '2024-01-01') and (`app`.`t`.`nome` like '%silva%'))"
+        }
+      ],
+      "insights": [
+        {
+          "sev": "lo",
+          "node": 1,
+          "t": "Lê muito e aproveita pouco em t",
+          "p": "Só 5% das 40 mil linhas lidas pelo índice ix_d passam no WHERE.",
+          "fix": {
+            "sql": "CREATE INDEX ix_t_d\n  ON t (d, nome);",
+            "why": "Colunas do WHERE primeiro; as demais colunas usadas no fim tornam o índice de cobertura (não precisa ler a tabela). Confira os índices que já existem antes de criar."
+          }
+        },
+        {
+          "sev": "lo",
+          "node": 1,
+          "t": "LIKE começando com % em t",
+          "p": "Um padrão que começa com % não aproveita índice comum: o MySQL compara linha por linha. Para buscar palavras, um índice FULLTEXT com MATCH … AGAINST resolve.",
+          "fix": {
+            "sql": "ALTER TABLE t ADD FULLTEXT INDEX ft_t_nome (nome);\n-- e na consulta, no lugar do LIKE:\n-- WHERE MATCH(nome) AGAINST ('palavra' IN BOOLEAN MODE)",
+            "why": "O FULLTEXT busca palavras inteiras (ou prefixos com *), não qualquer trecho do texto: confira se atende ao caso."
+          }
+        }
+      ]
+    },
+    {
+      "name": "formato do MariaDB sem cost_info, rows com sufixo e acesso desconhecido",
+      "plan": {
+        "query_block": {
+          "select_id": 1,
+          "cost": 12.5,
+          "table": {
+            "table_name": "m",
+            "access_type": "hash_ALL",
+            "rows": "2K",
+            "filtered": 50,
+            "cost": 3
+          }
+        }
+      },
+      "total": 3,
+      "nodes": [
+        {
+          "depth": 0,
+          "kind": "block",
+          "title": "query_block #1",
+          "flags": [],
+          "est": {
+            "cost": 12.5
+          },
+          "pct": 0,
+          "mult": 1
+        },
+        {
+          "depth": 1,
+          "kind": "table",
+          "title": "m",
+          "access": "hash_ALL",
+          "key": null,
+          "color": "gray",
+          "flags": [],
+          "est": {
+            "rows": 1000,
+            "scan": 2000,
+            "filtered": 50,
+            "cost": 3
+          },
+          "pct": 1,
+          "mult": 1
+        }
+      ],
+      "insights": []
+    },
+    {
+      "name": "subquery no SELECT, não dependente",
+      "plan": {
+        "query_block": {
+          "select_id": 1,
+          "table": {
+            "table_name": "t",
+            "access_type": "ALL",
+            "rows_examined_per_scan": 10,
+            "rows_produced_per_join": 10,
+            "filtered": "100",
+            "cost_info": {
+              "read_cost": "1",
+              "eval_cost": "1"
+            }
+          },
+          "select_list_subqueries": [
+            {
+              "dependent": false,
+              "cacheable": true,
+              "query_block": {
+                "select_id": 2,
+                "table": {
+                  "table_name": "u",
+                  "access_type": "const",
+                  "key": "PRIMARY",
+                  "rows_examined_per_scan": 1,
+                  "rows_produced_per_join": 1,
+                  "filtered": "100",
+                  "cost_info": {
+                    "read_cost": "0",
+                    "eval_cost": "0.1"
+                  }
+                }
+              }
+            }
+          ]
+        }
+      },
+      "total": 2.1,
+      "nodes": [
+        {
+          "depth": 0,
+          "kind": "block",
+          "title": "query_block #1",
+          "flags": [],
+          "est": {},
+          "pct": 0,
+          "mult": 1
+        },
+        {
+          "depth": 1,
+          "kind": "table",
+          "title": "t",
+          "access": "ALL",
+          "key": null,
+          "color": "red",
+          "flags": [],
+          "est": {
+            "rows": 10,
+            "scan": 10,
+            "filtered": 100,
+            "cost": 2,
+            "read": 1,
+            "eval": 1
+          },
+          "pct": 0.952381,
+          "mult": 1
+        },
+        {
+          "depth": 1,
+          "kind": "block",
+          "title": "query_block #2",
+          "flags": [],
+          "est": {},
+          "pct": 0,
+          "mult": 1,
+          "frame": "subquery no SELECT #2",
+          "sub": true
+        },
+        {
+          "depth": 2,
+          "kind": "table",
+          "title": "u",
+          "access": "const",
+          "key": "PRIMARY",
+          "color": "blue",
+          "flags": [],
+          "est": {
+            "rows": 1,
+            "scan": 1,
+            "filtered": 100,
+            "cost": 0.1,
+            "read": 0,
+            "eval": 0.1
+          },
+          "pct": 0.047619,
+          "mult": 1
+        }
+      ],
+      "insights": []
+    }
+  ]
+}

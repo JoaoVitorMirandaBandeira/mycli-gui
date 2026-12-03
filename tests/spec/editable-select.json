@@ -1,0 +1,268 @@
+{
+  "target": [
+    {
+      "name": "SELECT * de uma tabela",
+      "sql": "SELECT * FROM t",
+      "target": [
+        "t",
+        true
+      ]
+    },
+    {
+      "name": "com banco, WHERE, ORDER BY e LIMIT",
+      "sql": "select * from app.t where id = 1 order by nome limit 10",
+      "target": [
+        "app.t",
+        true
+      ]
+    },
+    {
+      "name": "banco e tabela com espaço em volta do ponto",
+      "sql": "SELECT * FROM app . t",
+      "target": [
+        "app.t",
+        true
+      ]
+    },
+    {
+      "name": "colunas nomeadas",
+      "sql": "SELECT id, nome FROM t",
+      "target": [
+        "t",
+        false
+      ]
+    },
+    {
+      "name": "quebras de linha",
+      "sql": "select\n*\nfrom\nt\nwhere a = 1",
+      "target": [
+        "t",
+        true
+      ]
+    },
+    {
+      "name": "nome entre crases",
+      "sql": "SELECT * FROM `minha tabela` WHERE `for` = 1",
+      "target": [
+        "`minha tabela`",
+        true
+      ]
+    },
+    {
+      "name": "texto no WHERE com palavra proibida",
+      "sql": "SELECT * FROM t WHERE nome = 'union; -- for'",
+      "target": [
+        "t",
+        true
+      ]
+    },
+    {
+      "name": "JOIN não é editável",
+      "sql": "SELECT * FROM t JOIN u ON u.id = t.u",
+      "target": null
+    },
+    {
+      "name": "alias não é editável",
+      "sql": "SELECT * FROM t x",
+      "target": null
+    },
+    {
+      "name": "AS alias não é editável",
+      "sql": "SELECT * FROM t AS x",
+      "target": null
+    },
+    {
+      "name": "GROUP BY não é editável",
+      "sql": "SELECT * FROM t GROUP BY a",
+      "target": null
+    },
+    {
+      "name": "UNION não é editável",
+      "sql": "SELECT * FROM t WHERE a = 1 UNION SELECT * FROM u",
+      "target": null
+    },
+    {
+      "name": "FOR UPDATE não é editável",
+      "sql": "SELECT * FROM t WHERE id = 1 FOR UPDATE",
+      "target": null
+    },
+    {
+      "name": "LOCK IN SHARE MODE não é editável",
+      "sql": "SELECT * FROM t WHERE id = 1 LOCK IN SHARE MODE",
+      "target": null
+    },
+    {
+      "name": "INTO não é editável",
+      "sql": "SELECT * FROM t LIMIT 1 INTO @x",
+      "target": null
+    },
+    {
+      "name": "comentário no fim não é editável",
+      "sql": "SELECT * FROM t -- c",
+      "target": null
+    },
+    {
+      "name": "comentário de bloco não é editável",
+      "sql": "SELECT * FROM t /* c */ WHERE a = 1",
+      "target": null
+    },
+    {
+      "name": "DISTINCT não é editável",
+      "sql": "SELECT DISTINCT * FROM t",
+      "target": null
+    },
+    {
+      "name": "t.* não é editável",
+      "sql": "SELECT t.* FROM t",
+      "target": null
+    },
+    {
+      "name": "expressão não é editável",
+      "sql": "SELECT id + 1 FROM t",
+      "target": null
+    },
+    {
+      "name": "subquery no WHERE é aceita",
+      "sql": "SELECT * FROM t WHERE id IN (SELECT id FROM u)",
+      "target": [
+        "t",
+        true
+      ]
+    },
+    {
+      "name": "tabela começando com dígito não é editável",
+      "sql": "SELECT * FROM 1t",
+      "target": null
+    },
+    {
+      "name": "sem espaço antes do FROM não é editável",
+      "sql": "SELECT *FROM t",
+      "target": null
+    },
+    {
+      "name": "outro comando",
+      "sql": "UPDATE t SET a = 1",
+      "target": null
+    },
+    {
+      "name": "WITH não é editável",
+      "sql": "WITH x AS (SELECT 1) SELECT * FROM x",
+      "target": null
+    }
+  ],
+  "source": [
+    {
+      "name": "todas as colunas da mesma tabela",
+      "fields": [
+        {
+          "db": "app",
+          "org_table": "t",
+          "name": "id",
+          "org_name": "id"
+        },
+        {
+          "db": "app",
+          "org_table": "t",
+          "name": "nome",
+          "org_name": "nome"
+        }
+      ],
+      "source": [
+        "app",
+        "t"
+      ]
+    },
+    {
+      "name": "coluna renomeada com AS",
+      "fields": [
+        {
+          "db": "app",
+          "org_table": "t",
+          "name": "id",
+          "org_name": "id"
+        },
+        {
+          "db": "app",
+          "org_table": "t",
+          "name": "n",
+          "org_name": "nome"
+        }
+      ],
+      "source": null
+    },
+    {
+      "name": "colunas de duas tabelas",
+      "fields": [
+        {
+          "db": "app",
+          "org_table": "t",
+          "name": "id",
+          "org_name": "id"
+        },
+        {
+          "db": "app",
+          "org_table": "u",
+          "name": "nome",
+          "org_name": "nome"
+        }
+      ],
+      "source": null
+    },
+    {
+      "name": "mesma tabela em bancos diferentes",
+      "fields": [
+        {
+          "db": "app",
+          "org_table": "t",
+          "name": "id",
+          "org_name": "id"
+        },
+        {
+          "db": "log",
+          "org_table": "t",
+          "name": "nome",
+          "org_name": "nome"
+        }
+      ],
+      "source": null
+    },
+    {
+      "name": "expressão sem tabela de origem",
+      "fields": [
+        {
+          "db": "app",
+          "org_table": "t",
+          "name": "id",
+          "org_name": "id"
+        },
+        {
+          "db": "",
+          "org_table": "",
+          "name": "x",
+          "org_name": "x"
+        }
+      ],
+      "source": null
+    },
+    {
+      "name": "sem colunas",
+      "fields": [],
+      "source": null
+    },
+    {
+      "name": "view devolve a tabela base",
+      "fields": [
+        {
+          "db": "app",
+          "org_table": "pedidos",
+          "name": "id",
+          "org_name": "id"
+        }
+      ],
+      "source": [
+        "app",
+        "pedidos"
+      ]
+    }
+  ]
+}

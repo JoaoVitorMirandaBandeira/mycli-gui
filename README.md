@@ -109,7 +109,7 @@ O script cria a tag `v1.1.0` e a release com `my-gui-1.1.0.tar.gz` e o `.sha256`
 
 O bundle do editor fica em `my-gui/index.html` para que o aplicativo funcione offline e seja compatível com o atualizador. Depois de alterar suas dependências ou exports, rode `npm ci --prefix tools/sql-editor` e `npm run build --prefix tools/sql-editor`. Confira o bundle com `npm run check --prefix tools/sql-editor`.
 
-Os testes do parser e do plano de execução rodam com `node --test tests/*.test.cjs` e `python3 -m unittest discover -s tests`.
+Os testes do parser e do plano de execução rodam com `node --test tests/*.test.cjs` e `python3 -m unittest discover -s tests`. As regras do editor, do formatador, do plano e do autocomplete estão descritas em fixtures JSON em `tests/spec/` (ver `tests/spec/README.md`).
 
 Os testes de integração precisam de um MySQL ou MariaDB descartável (eles criam e apagam o banco `mygui_it`):
 

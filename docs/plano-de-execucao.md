@@ -150,13 +150,16 @@ Nos dois primeiros casos, o resultado da consulta nova foi comparado com o da or
 ## Testes
 
 ```bash
-node --test tests/sql-editor.test.cjs tests/plan.test.cjs tests/format.test.cjs tests/rewrite.test.cjs
+node --test tests/*.test.cjs
 python3 -m unittest discover -s tests
 ```
 
-- `tests/plan.test.cjs`: leitura do plano, diagnósticos e layout sem sobreposição. Usa planos reais do MySQL 8.4 guardados em `tests/plans/`.
-- `tests/rewrite.test.cjs`: cada regra de reescrita, inclusive os casos ambíguos que não devem gerar nada.
-- `tests/format.test.cjs`: o formatador. Textos, nomes e comentários não mudam, e formatar duas vezes dá o mesmo resultado.
+As regras do plano são especificadas por fixtures JSON em `tests/spec/` (formato em `tests/spec/README.md`), as mesmas que a v2 vai rodar:
+
+- `tests/spec/plan-core.json`: leitura do plano, cores, números e diagnósticos. Usa planos reais do MySQL 8.4 guardados em `tests/spec/plans/`.
+- `tests/spec/plan-rewrite.json`: cada regra de reescrita e os conselhos, inclusive os casos ambíguos que não devem gerar nada.
+- `tests/spec/format.json`: o formatador. Textos, nomes e comentários não mudam, e formatar duas vezes dá o mesmo resultado.
+- `tests/plan-layout.test.cjs`: o layout do diagrama da v1, sem nós sobrepostos.
 
 ## Próximos passos
 

@@ -1,0 +1,118 @@
+{
+  "cursor": "‸",
+  "cases": [
+    {
+      "name": "cursor no meio da instrução",
+      "doc": "SELECT 1;\nSELECT ‸2;\nSELECT 3;",
+      "statement": "SELECT 2;",
+      "delimiter": ";"
+    },
+    {
+      "name": "comentário antes de tudo usa a primeira",
+      "doc": "-- antes‸\nSELECT 1;\n\nSELECT 2;",
+      "statement": "SELECT 1;",
+      "delimiter": ";"
+    },
+    {
+      "name": "linha vazia entre duas usa a anterior",
+      "doc": "SELECT 1;\n‸\nSELECT 2;",
+      "statement": "SELECT 1;",
+      "delimiter": ";"
+    },
+    {
+      "name": "comentário entre duas usa a anterior",
+      "doc": "SELECT 1;\n\n-- entre‸\nSELECT 2;",
+      "statement": "SELECT 1;",
+      "delimiter": ";"
+    },
+    {
+      "name": "fim do documento usa a última",
+      "doc": "SELECT 1;\nSELECT 2;\n‸",
+      "statement": "SELECT 2;",
+      "delimiter": ";"
+    },
+    {
+      "name": "logo depois do ; na mesma linha",
+      "doc": "SELECT 1;‸ SELECT 2;",
+      "statement": "SELECT 1;",
+      "delimiter": ";"
+    },
+    {
+      "name": "no começo da segunda instrução da linha",
+      "doc": "SELECT 1; ‸SELECT 2;",
+      "statement": "SELECT 2;",
+      "delimiter": ";"
+    },
+    {
+      "name": "espaço antes da instrução na mesma linha usa a da linha",
+      "doc": "SELECT 1;\n\n  ‸  SELECT 2;",
+      "statement": "SELECT 2;",
+      "delimiter": ";"
+    },
+    {
+      "name": "instrução de várias linhas, cursor na última linha",
+      "doc": "SELECT a,\n  b\nFROM t‸\nWHERE x = 1;\nSELECT 2;",
+      "statement": "SELECT a,\n  b\nFROM t\nWHERE x = 1;",
+      "delimiter": ";"
+    },
+    {
+      "name": "instrução sem ; no fim",
+      "doc": "SELECT 1;\nSELECT 2‸",
+      "statement": "SELECT 2",
+      "delimiter": ";"
+    },
+    {
+      "name": "documento vazio",
+      "doc": "‸",
+      "statement": null
+    },
+    {
+      "name": "só comentários",
+      "doc": "-- nada‸\n/* nada */",
+      "statement": null
+    },
+    {
+      "name": "procedure com DELIMITER usa a definição inteira",
+      "doc": "DELIMITER //\nCREATE PROCEDURE p()\nBEGIN\n  SELECT 1;\n  ‸UPDATE t SET v = 2;\nEND//\nDELIMITER ;\nSELECT 3;",
+      "statement": "CREATE PROCEDURE p()\nBEGIN\n  SELECT 1;\n  UPDATE t SET v = 2;\nEND//",
+      "delimiter": "//"
+    },
+    {
+      "name": "depois do DELIMITER ; volta ao ;",
+      "doc": "DELIMITER //\nCREATE PROCEDURE p() BEGIN SELECT 1; END//\nDELIMITER ;\nSELECT ‸3;",
+      "statement": "SELECT 3;",
+      "delimiter": ";"
+    },
+    {
+      "name": "rotina sem DELIMITER dá erro",
+      "doc": "CREATE PROCEDURE p()\nBEGIN\n  SELECT ‸1;\nEND;",
+      "error": "Use DELIMITER para executar a definição inteira da rotina"
+    },
+    {
+      "name": "delimitador próprio sem fechar dá erro",
+      "doc": "DELIMITER //\nSELECT ‸1",
+      "error": "Falta o delimitador // no fim da instrução"
+    },
+    {
+      "name": "texto com ; não divide",
+      "doc": "SELECT ';' AS a‸;\nSELECT 2;",
+      "statement": "SELECT ';' AS a;",
+      "delimiter": ";"
+    },
+    {
+      "name": "documento acima do limite continua achando a instrução",
+      "doc": [
+        [
+          "SELECT 1;\n",
+          40000
+        ],
+        [
+          "SELECT ‸2;",
+          1
+        ]
+      ],
+      "statement": "SELECT 2;",
+      "delimiter": ";"
+    }
+  ]
+}
