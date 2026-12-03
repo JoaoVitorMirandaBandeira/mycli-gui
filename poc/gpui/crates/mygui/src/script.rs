@@ -3,12 +3,12 @@
 //! entrada real (keymap, foco, cliques), imprime `pronto` e fica aberto para a captura.
 //!
 //! Passos: `{"wait": ms}`, `{"focus": "editor"}`, `{"text": "…"}`, `{"key": "ctrl-enter"}`,
-//! `{"click": [x, y]}`.
+//! `{"click": [x, y]}`, `{"move": [x, y]}` (passa o mouse por cima).
 use std::time::Duration;
 
 use gpui_kit::{
-    Entity, Focusable as _, Keystroke, Modifiers, MouseButton, MouseDownEvent, MouseUpEvent, PlatformInput, Window,
-    point, px,
+    Entity, Focusable as _, Keystroke, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
+    PlatformInput, Window, point, px,
 };
 use mygui_ui::window::MainWindow;
 use serde_json::Value;
@@ -69,6 +69,16 @@ fn apply(step: &Value, main: &Entity<MainWindow>, window: &mut Window, cx: &mut 
             cx,
         );
         window.dispatch_event(PlatformInput::MouseUp(MouseUpEvent { button, position, modifiers, click_count: 1 }), cx);
+    } else if let Some([x, y]) = step.get("move").and_then(Value::as_array).map(|a| [&a[0], &a[1]]) {
+        let position = point(px(x.as_f64().unwrap_or(0.0) as f32), px(y.as_f64().unwrap_or(0.0) as f32));
+        window.dispatch_event(
+            PlatformInput::MouseMove(MouseMoveEvent {
+                position,
+                pressed_button: None,
+                modifiers: Modifiers::default(),
+            }),
+            cx,
+        );
     } else {
         eprintln!("passo desconhecido: {step}");
     }

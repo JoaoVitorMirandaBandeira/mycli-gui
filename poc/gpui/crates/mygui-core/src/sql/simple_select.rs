@@ -1,0 +1,75 @@
+//! `SELECT` simples de uma tabela só (sem JOIN, vírgula, função, alias de coluna nem GROUP BY):
+//! as colunas do resultado são colunas reais da tabela, então dá para ligar as FKs pelo nome.
+//! Mesma regra do `simpleSelect` da v1.
+use std::sync::LazyLock;
+
+use regex::Regex;
+
+/// A tabela de onde o resultado vem; `db` só quando a consulta escreve `banco.tabela`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SimpleSelect {
+    pub db: Option<String>,
+    pub table: String,
+}
+
+static NOISE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"--[^\n]*|#[^\n]*|/\*[\s\S]*?\*/|'(?:[^'\\]|\\.)*'|"(?:[^"\\]|\\.)*""#).expect("regex")
+});
+static SHAPE: LazyLock<Regex> = LazyLock::new(|| {
+    let id = r"(?:`[^`]+`|[\w$]+)";
+    Regex::new(&format!(
+        r"(?i)^select\s+(?:distinct\s+)?([^()]+?)\s+from\s+({id})(?:\s*\.\s*({id}))?\s*(?:(?:where|order\s+by|limit)\b[\s\S]*)?;?$"
+    ))
+    .expect("regex")
+});
+static ALIAS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\bas\b").expect("regex"));
+static MULTI: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\b(join|union|group)\b").expect("regex"));
+
+pub fn simple_select(sql: &str) -> Option<SimpleSelect> {
+    let clean = NOISE.replace_all(sql, " ");
+    let clean = clean.trim();
+    let m = SHAPE.captures(clean)?;
+    if ALIAS.is_match(&m[1]) || clean.trim_end_matches([';', ' ', '\n', '\t']).contains(';') || MULTI.is_match(clean) {
+        return None;
+    }
+    let unquote = |s: &str| s.replace('`', "");
+    Some(match m.get(3) {
+        Some(table) => SimpleSelect { db: Some(unquote(&m[2])), table: unquote(table.as_str()) },
+        None => SimpleSelect { db: None, table: unquote(&m[2]) },
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn t(sql: &str) -> Option<(Option<String>, String)> {
+        simple_select(sql).map(|s| (s.db, s.table))
+    }
+
+    #[test]
+    fn reconhece_como_a_v1() {
+        assert_eq!(t("SELECT * FROM entregas;"), Some((None, "entregas".into())));
+        assert_eq!(
+            t("select id, nome from `app`.`clientes` where uf = 'SP' limit 10"),
+            Some((Some("app".into()), "clientes".into()))
+        );
+        assert_eq!(t("SELECT * FROM pedidos -- comentário\n ORDER BY id"), Some((None, "pedidos".into())));
+        assert_eq!(t("SELECT DISTINCT uf FROM clientes WHERE nome = 'a; b'"), Some((None, "clientes".into())));
+    }
+
+    #[test]
+    fn recusa_o_que_nao_e_coluna_real() {
+        for sql in [
+            "SELECT count(*) FROM pedidos",
+            "SELECT id AS x FROM pedidos",
+            "SELECT * FROM a JOIN b ON a.id = b.id",
+            "SELECT * FROM a, b",
+            "SELECT uf FROM clientes GROUP BY uf",
+            "SELECT 1; SELECT 2",
+            "UPDATE pedidos SET status = 'x'",
+        ] {
+            assert_eq!(t(sql), None, "{sql}");
+        }
+    }
+}

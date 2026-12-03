@@ -5,7 +5,7 @@ use mysql::consts::ColumnType;
 use mysql::prelude::Queryable;
 
 use crate::value::cell;
-use crate::{ConnInfo, DbError, DbResult, Schema};
+use crate::{ConnInfo, DbError, DbResult, ForeignKey, Schema};
 
 /// Um resultado: colunas e linhas já formatadas como texto (`None` = NULL).
 #[derive(Debug, Default)]
@@ -106,6 +106,26 @@ impl Session {
              WHERE c.table_schema = DATABASE() ORDER BY c.table_name, c.ordinal_position",
         )?;
         Ok(Schema::from_rows(rows))
+    }
+}
+
+impl Session {
+    /// Bancos que o usuário enxerga, para o seletor do cabeçalho.
+    pub fn databases(&mut self) -> DbResult<Vec<String>> {
+        Ok(self.conn.query("SHOW DATABASES")?)
+    }
+
+    /// FKs que saem de `db.table`, numa consulta só. O filtro é por constantes para o MySQL
+    /// usar os índices do `information_schema` (como a v1).
+    pub fn foreign_keys(&mut self, db: &str, table: &str) -> DbResult<Vec<ForeignKey>> {
+        let rows = self.conn.exec(
+            "SELECT k.constraint_name, k.column_name, k.referenced_table_schema, k.referenced_table_name, \
+             k.referenced_column_name FROM information_schema.key_column_usage k \
+             WHERE k.table_schema = ? AND k.table_name = ? AND k.referenced_table_name IS NOT NULL \
+             ORDER BY k.constraint_name, k.ordinal_position",
+            (db, table),
+        )?;
+        Ok(ForeignKey::group(rows))
     }
 }
 

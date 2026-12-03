@@ -44,7 +44,8 @@ pub fn result_bar(sql: &SharedString, p: &Palette, cx: &App) -> Div {
 }
 
 impl Output {
-    pub fn render(&self, p: &Palette, cx: &App) -> AnyElement {
+    /// `back`: o botão "← Voltar" depois de seguir uma FK, na barra do resultado.
+    pub fn render(&self, back: Option<AnyElement>, p: &Palette, cx: &App) -> AnyElement {
         let message = |text: SharedString| div().p(px(28.)).flex().justify_center().text_color(p.mut_).child(text);
         match self {
             Output::Empty => message(
@@ -88,7 +89,8 @@ impl Output {
                                         .child(div().font_weight(FontWeight::BOLD).text_color(p.warn).child(w))
                                 }),
                         )
-                        .child(div().w(px(170.)).child(Input::new(&g.filter).small())),
+                        .child(div().w(px(170.)).child(Input::new(&g.filter).small()))
+                        .children(back),
                 )
                 .child(
                     div().flex_1().min_h_0().font_family(Palette::mono(cx)).text_size(px(13.)).child(

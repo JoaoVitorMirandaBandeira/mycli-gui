@@ -85,9 +85,10 @@ def main():
     os.makedirs(out, exist_ok=True)
     env = {k: v for k, v in os.environ.items() if k != "WAYLAND_DISPLAY"}
     env["MYGUI_THEME"] = theme
-    for scene in json.load(open(os.path.join(os.path.dirname(__file__), "scenes.json"))):
+    scenes = os.environ.get("MYGUI_SCENES") or os.path.join(os.path.dirname(__file__), "scenes.json")
+    for scene in json.load(open(scenes)):
         env["MYGUI_SCRIPT"] = json.dumps(scene["steps"])
-        app = subprocess.Popen([binary], env=env, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+        app = subprocess.Popen([binary], env=env, stdout=subprocess.PIPE, stderr=open(os.environ.get("MYGUI_STDERR", os.devnull), "a"), text=True)
         try:
             w = find_window(app.pid)
             for line in app.stdout:

@@ -1,11 +1,16 @@
 //! Grade de resultado virtualizada (só as linhas visíveis são desenhadas), no visual da v1:
 //! mono 13, cabeçalho bg3 em negrito, números à direita, coluna # com fundo, zebra e filtro.
+use std::collections::HashMap;
+use std::rc::Rc;
 use std::sync::Arc;
 
 use gpui_kit::component::table::{Column, TableDelegate, TableState};
 use gpui_kit::prelude::FluentBuilder as _;
-use gpui_kit::{App, Context, FontWeight, IntoElement, ParentElement, SharedString, Styled, Window, div, px};
-use mygui_db::ResultSet;
+use gpui_kit::{
+    App, ClickEvent, Context, FontWeight, InteractiveElement, IntoElement, MouseButton, ParentElement, SharedString,
+    StatefulInteractiveElement, Styled, Window, div, px,
+};
+use mygui_db::{ForeignKey, ResultSet};
 
 use crate::theme::Palette;
 
@@ -23,12 +28,24 @@ pub enum Source {
     },
 }
 
+/// Abrir o registro apontado por uma FK: (SQL, título da aba, numa aba nova?).
+pub type FollowFk = Rc<dyn Fn(String, String, bool, &mut Window, &mut App)>;
+
+/// Uma FK ligada às colunas do resultado: `columns[i]` é a posição da coluna `fk.columns[i]`.
+struct FkLink {
+    fk: ForeignKey,
+    columns: Vec<usize>,
+}
+
 pub struct ResultGrid {
     source: Source,
     columns: Vec<Column>,
     numeric: Vec<bool>,
     /// Linhas que passam no filtro (`None` = todas).
     visible: Option<Vec<usize>>,
+    /// Coluna do resultado → FK que passa por ela (como o `fkMap` da v1).
+    fks: HashMap<usize, Rc<FkLink>>,
+    follow: Option<FollowFk>,
 }
 
 impl ResultGrid {
@@ -41,7 +58,8 @@ impl ResultGrid {
                 ((0..*cols).map(|c| format!("coluna_{c}")).collect(), (0..*cols).map(|c| c % 5 == 0).collect())
             }
         };
-        let mut grid = ResultGrid { source, columns: vec![], numeric, visible: None };
+        let mut grid =
+            ResultGrid { source, columns: vec![], numeric, visible: None, fks: HashMap::new(), follow: None };
         let digits = grid.rows().max(1).to_string().len() as f32;
         let index_w = digits * CHAR_W + 26.;
         let mut columns = vec![Column::new("#", "#").width(px(index_w)).fixed_left().resizable(false).p_0()];
@@ -65,6 +83,32 @@ impl ResultGrid {
         }
         grid.columns = columns;
         grid
+    }
+
+    /// Liga as FKs da tabela às colunas do resultado pelo nome; FK com coluna fora do
+    /// resultado fica de fora (como na v1).
+    pub fn set_foreign_keys(&mut self, fks: Vec<ForeignKey>, follow: FollowFk) {
+        let Source::Result(r) = &self.source else { return };
+        for fk in fks {
+            let columns: Option<Vec<usize>> =
+                fk.columns.iter().map(|c| r.columns.iter().position(|x| x == c)).collect();
+            let Some(columns) = columns else { continue };
+            let link = Rc::new(FkLink { fk, columns });
+            for &j in &link.columns {
+                self.fks.entry(j).or_insert_with(|| link.clone());
+            }
+        }
+        self.follow = Some(follow);
+    }
+
+    /// SQL do registro apontado pela FK da coluna `col` na linha `row` (da fonte).
+    fn fk_target(&self, row: usize, col: usize) -> Option<(String, String)> {
+        let link = self.fks.get(&col)?;
+        let values: Option<Vec<(String, bool)>> =
+            link.columns.iter().map(|&j| self.cell(row, j).map(|v| (v.to_string(), self.numeric[j]))).collect();
+        let values = values?;
+        let refs: Vec<(&str, bool)> = values.iter().map(|(v, n)| (v.as_str(), *n)).collect();
+        Some((link.fk.lookup_sql(&refs), link.fk.ref_table.clone()))
     }
 
     fn total(&self) -> usize {
@@ -134,6 +178,21 @@ impl TableDelegate for ResultGrid {
             .border_color(p.line)
             .when(col_ix == 0, |d| d.bg(p.bg2).justify_end().text_color(p.mut_))
             .child(self.columns[col_ix].name.clone())
+            .when(col_ix > 0 && self.fks.contains_key(&(col_ix - 1)), |d| {
+                // `.fkb` da v1
+                d.child(
+                    div()
+                        .ml(px(6.))
+                        .px(px(3.))
+                        .rounded(px(3.))
+                        .border_1()
+                        .border_color(p.acc)
+                        .text_color(p.acc)
+                        .text_size(px(10.))
+                        .font_weight(FontWeight::BOLD)
+                        .child("FK"),
+                )
+            })
     }
 
     fn render_td(
@@ -148,9 +207,39 @@ impl TableDelegate for ResultGrid {
         if col_ix == 0 {
             return cell.bg(p.bg2).justify_end().text_color(p.mut_).child(SharedString::from((row_ix + 1).to_string()));
         }
-        let numeric = self.numeric[col_ix - 1];
-        match self.cell(self.source_row(row_ix), col_ix - 1) {
-            Some(text) => cell.when(numeric, |d| d.justify_end()).child(div().truncate().child(text)),
+        let (col, row) = (col_ix - 1, self.source_row(row_ix));
+        let numeric = self.numeric[col];
+        match self.cell(row, col) {
+            Some(text) => {
+                let cell = cell.when(numeric, |d| d.justify_end()).child(div().min_w_0().truncate().child(text));
+                match (self.fk_target(row, col), self.follow.clone()) {
+                    // ↗ aparece com o mouse sobre a célula (`.fkgo` da v1); Ctrl+clique abre noutra aba
+                    (Some((sql, title)), Some(follow)) => cell.group("fk-cell").child(
+                        div()
+                            .id(("fk", row_ix * 4096 + col))
+                            .flex_none()
+                            .ml(px(8.))
+                            .px(px(6.))
+                            .rounded(px(4.))
+                            .border_1()
+                            .border_color(p.acc)
+                            .bg(p.bg)
+                            .text_color(p.acc)
+                            .text_size(px(12.))
+                            .cursor_pointer()
+                            .opacity(0.)
+                            .group_hover("fk-cell", |s| s.opacity(1.))
+                            .hover(|s| s.bg(p.acc).text_color(p.accfg))
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_click(move |e: &ClickEvent, window, cx| {
+                                cx.stop_propagation();
+                                follow(sql.clone(), title.clone(), e.modifiers().control, window, cx);
+                            })
+                            .child("↗"),
+                    ),
+                    _ => cell,
+                }
+            }
             None => cell.when(numeric, |d| d.justify_end()).text_color(p.nul).italic().child("NULL"),
         }
     }

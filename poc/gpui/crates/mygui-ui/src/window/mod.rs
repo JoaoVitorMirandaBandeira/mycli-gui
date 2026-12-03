@@ -12,7 +12,7 @@ use gpui_kit::{
 };
 
 use crate::connection::Connection;
-use crate::tab::Tab;
+use crate::tab::{Tab, TabEvent};
 use crate::theme::Palette;
 
 actions!(window, [NewTab, CloseTab, NextTab, PrevTab]);
@@ -77,6 +77,13 @@ impl MainWindow {
 
     pub fn new_tab(&mut self, sql: &str, window: &mut Window, cx: &mut Context<Self>) -> Entity<Tab> {
         let tab = cx.new(|cx| Tab::new(sql, &self.connection, window, cx));
+        // Ctrl+clique no ↗ de uma FK: o registro abre numa aba nova, já executado
+        self._subs.push(cx.subscribe_in(&tab, window, |this, _, e: &TabEvent, window, cx| match e {
+            TabEvent::Open { sql } => {
+                let tab = this.new_tab(sql, window, cx);
+                tab.update(cx, |t, cx| t.run(false, window, cx));
+            }
+        }));
         self.tabs.push(tab.clone());
         self.activate(self.tabs.len() - 1, window, cx);
         tab
