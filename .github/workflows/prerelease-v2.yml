@@ -65,8 +65,8 @@ jobs:
         working-directory: poc/gpui
         run: |
           cargo fmt --all --check
-          cargo clippy --release --workspace --all-targets
-          cargo test --release --workspace
+          cargo clippy --workspace --all-targets
+          cargo test --workspace
 
       - name: Compilar binário dist
         working-directory: poc/gpui
