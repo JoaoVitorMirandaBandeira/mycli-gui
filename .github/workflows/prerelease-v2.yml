@@ -1,0 +1,159 @@
+name: Pré-release v2 (Linux)
+
+on:
+  workflow_dispatch:
+    inputs:
+      draft:
+        description: Criar como rascunho (revisar antes de publicar)
+        type: boolean
+        default: true
+      notes:
+        description: Notas adicionais da pré-release
+        type: string
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Build e empacotamento (ubuntu-22.04)
+    runs-on: ubuntu-22.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Ler e validar versão pré-release
+        id: meta
+        run: |
+          ver="$(grep -m1 '^version = ' poc/gpui/Cargo.toml | cut -d'"' -f2)"
+          if [[ ! "$ver" =~ ^[0-9]+\.[0-9]+\.[0-9]+-[a-zA-Z0-9.]+$ ]]; then
+            echo "Versão em poc/gpui/Cargo.toml precisa ser pré-release (ex.: 2.0.0-alpha.1), veio: '$ver'"
+            exit 1
+          fi
+          echo "ver=$ver" >> "$GITHUB_OUTPUT"
+          echo "tag=v$ver" >> "$GITHUB_OUTPUT"
+
+      - name: Instalar dependências de compilação
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            build-essential \
+            pkg-config \
+            libxkbcommon-dev \
+            libxkbcommon-x11-dev \
+            libxcb1-dev \
+            libxcb-xkb-dev \
+            libxcb-shape0-dev \
+            libxcb-xfixes0-dev \
+            libxcb-render0-dev \
+            libx11-dev \
+            libfontconfig1-dev \
+            libfreetype-dev \
+            libwayland-dev
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: poc/gpui
+
+      - name: Verificações (fmt, clippy e testes)
+        working-directory: poc/gpui
+        run: |
+          cargo fmt --all --check
+          cargo clippy --release --workspace --all-targets
+          cargo test --release --workspace
+
+      - name: Compilar binário dist
+        working-directory: poc/gpui
+        run: cargo build --profile dist
+
+      - name: Auditar bibliotecas dinâmicas e GLIBC
+        working-directory: poc/gpui
+        run: |
+          ldd target/dist/my-gui
+          objdump -T target/dist/my-gui | grep -oE 'GLIBC_[0-9.]+' | sort -Vu | tail -5
+
+      - name: Empacotar (.tar.xz + .sha256)
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          pkg="my-gui-${TAG}-linux-x86_64.tar.xz"
+          stage="$(mktemp -d)"
+          trap 'rm -rf "$stage"' EXIT
+          dir="$stage/my-gui-${TAG}"
+          mkdir -p "$dir" dist
+          install -m 755 poc/gpui/target/dist/my-gui "$dir/my-gui"
+          install -m 644 LICENSE "$dir/LICENSE"
+          install -m 644 THIRD-PARTY-NOTICES.md "$dir/THIRD-PARTY-NOTICES.md"
+          printf '%s\n' \
+            "my-gui ${TAG} (prévia v2 para testes)" \
+            "" \
+            "Como executar (Linux x86_64, glibc >= 2.35):" \
+            "  ./my-gui" \
+            "" \
+            "- Se você já usa a v1, suas conexões salvas em ~/.myclirc são lidas" \
+            "  automaticamente, sem alterar a instalação da v1." \
+            "- Para testar sem ~/.myclirc, informe a conexão por variável de ambiente:" \
+            "  MYGUI_DSN='mysql://usuario:senha@host:3306/banco' ./my-gui" \
+            > "$dir/LEIA-ME.txt"
+          tar -cJf "dist/$pkg" -C "$stage" "my-gui-${TAG}"
+          (cd dist && sha256sum "$pkg" > "$pkg.sha256")
+          cat "dist/$pkg.sha256"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: my-gui-${{ steps.meta.outputs.tag }}-linux-x86_64
+          path: dist/*
+
+      - name: Criar pré-release no GitHub
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.meta.outputs.tag }}
+          DRAFT: ${{ inputs.draft }}
+          EXTRA_NOTES: ${{ inputs.notes }}
+        run: |
+          pkg="my-gui-${TAG}-linux-x86_64.tar.xz"
+          if gh release view "$TAG" >/dev/null 2>&1 || [ -n "$(git ls-remote --tags origin "refs/tags/$TAG")" ]; then
+            echo "A release ou tag $TAG já existe; atualize a versão em poc/gpui/Cargo.toml antes de gerar nova pré-release."
+            exit 1
+          fi
+          notes_file="$(mktemp)"
+          trap 'rm -f "$notes_file"' EXIT
+          printf '%s\n' \
+            "Prévia nativa da v2 (Rust + GPUI) para testes — **não substitui nem altera a v1**." \
+            "" \
+            "### Requisitos" \
+            "- Linux x86_64 com \`glibc >= 2.35\` (Ubuntu 22.04+, Debian 12+, Fedora, Arch, etc.)." \
+            "" \
+            "### Como testar" \
+            '```sh' \
+            "sha256sum -c ${pkg}.sha256" \
+            "tar -xf ${pkg}" \
+            "cd my-gui-${TAG}" \
+            "./my-gui" \
+            '```' \
+            "" \
+            "- Conexões salvas da v1 em \`~/.myclirc\` são lidas automaticamente." \
+            "- Sem \`~/.myclirc\`, use \`MYGUI_DSN='mysql://usuario:senha@host:3306/banco' ./my-gui\`." \
+            > "$notes_file"
+          if [ -n "$EXTRA_NOTES" ]; then
+            printf '\n### Notas desta prévia\n%s\n' "$EXTRA_NOTES" >> "$notes_file"
+          fi
+          args=(
+            "$TAG"
+            "dist/$pkg"
+            "dist/$pkg.sha256"
+            --target "${{ github.sha }}"
+            --prerelease
+            --title "my-gui $TAG (prévia v2)"
+            --notes-file "$notes_file"
+          )
+          if [ "$DRAFT" = "true" ]; then
+            args+=(--draft)
+          fi
+          gh release create "${args[@]}"
