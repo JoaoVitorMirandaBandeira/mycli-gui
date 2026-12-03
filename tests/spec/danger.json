@@ -1,0 +1,122 @@
+[
+  {
+    "name": "SELECT não é perigoso",
+    "sql": "SELECT * FROM t",
+    "danger": null
+  },
+  {
+    "name": "DROP TABLE",
+    "sql": "DROP TABLE t",
+    "danger": "DROP TABLE t"
+  },
+  {
+    "name": "drop em minúsculas",
+    "sql": "drop database app",
+    "danger": "drop database app"
+  },
+  {
+    "name": "TRUNCATE",
+    "sql": "TRUNCATE TABLE t",
+    "danger": "TRUNCATE TABLE t"
+  },
+  {
+    "name": "DELETE sem WHERE",
+    "sql": "DELETE FROM t",
+    "danger": "DELETE FROM t"
+  },
+  {
+    "name": "DELETE com WHERE",
+    "sql": "DELETE FROM t WHERE id = 1",
+    "danger": null
+  },
+  {
+    "name": "UPDATE sem WHERE",
+    "sql": "UPDATE t SET a = 'x'",
+    "danger": "UPDATE t SET a = 'x'"
+  },
+  {
+    "name": "UPDATE com WHERE",
+    "sql": "UPDATE t SET a = 1 WHERE id = 1",
+    "danger": null
+  },
+  {
+    "name": "UPDATE com LIMIT e sem WHERE",
+    "sql": "UPDATE t SET a = 1 LIMIT 1",
+    "danger": "UPDATE t SET a = 1 LIMIT 1"
+  },
+  {
+    "name": "WHERE dentro de texto não conta",
+    "sql": "UPDATE t SET col='WHERE' /* WHERE id=1 */;",
+    "danger": "UPDATE t SET col='WHERE'"
+  },
+  {
+    "name": "WHERE em comentário de linha não conta",
+    "sql": "DELETE FROM t -- WHERE id = 1\n",
+    "danger": "DELETE FROM t"
+  },
+  {
+    "name": "identificador `where` não conta",
+    "sql": "UPDATE t SET `where` = 1",
+    "danger": "UPDATE t SET `where` = 1"
+  },
+  {
+    "name": "comando entre aspas e em comentário é ignorado",
+    "sql": "SELECT 'literal; DROP TABLE t'; -- DELETE FROM t",
+    "danger": null
+  },
+  {
+    "name": "comentário executável é verificado",
+    "sql": "/*!50000 DROP TABLE t */;",
+    "danger": "/*!50000 DROP TABLE t */"
+  },
+  {
+    "name": "comentário executável do MariaDB",
+    "sql": "/*M!100100 TRUNCATE t */;",
+    "danger": "/*M!100100 TRUNCATE t */"
+  },
+  {
+    "name": "comentário antes do comando",
+    "sql": "/* limpeza */ DROP TABLE t;",
+    "danger": "DROP TABLE t"
+  },
+  {
+    "name": "devolve a primeira perigosa do script",
+    "sql": "SELECT 1; DELETE FROM a; DROP TABLE b;",
+    "danger": "DELETE FROM a"
+  },
+  {
+    "name": "DELETE com JOIN e sem WHERE",
+    "sql": "DELETE t FROM t JOIN u ON u.id = t.u",
+    "danger": "DELETE t FROM t JOIN u ON u.id = t.u"
+  },
+  {
+    "name": "WHERE só na subquery livra o UPDATE",
+    "sql": "UPDATE t SET a = (SELECT MAX(b) FROM u WHERE u.id = 1)",
+    "danger": null
+  },
+  {
+    "name": "WITH … DELETE sem WHERE não é detectado",
+    "sql": "WITH x AS (SELECT 1) DELETE FROM t",
+    "danger": null
+  },
+  {
+    "name": "ALTER TABLE … DROP COLUMN não é detectado",
+    "sql": "ALTER TABLE t DROP COLUMN a",
+    "danger": null
+  },
+  {
+    "name": "DROP dentro de procedure com DELIMITER não é detectado",
+    "sql": "DELIMITER //\nCREATE PROCEDURE p() BEGIN DROP TABLE t; END//\nDELIMITER ;",
+    "danger": null
+  },
+  {
+    "name": "REPLACE e INSERT não são perigosos",
+    "sql": "REPLACE INTO t VALUES (1); INSERT INTO t VALUES (2)",
+    "danger": null
+  },
+  {
+    "name": "rotina sem DELIMITER dá erro antes da checagem",
+    "sql": "CREATE PROCEDURE p() BEGIN DROP TABLE t; END;",
+    "error": "Use DELIMITER para executar a definição inteira da rotina"
+  }
+]

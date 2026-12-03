@@ -1,0 +1,252 @@
+[
+  {
+    "name": "cláusulas em linhas e JOIN no nível do FROM",
+    "input": "SELECT * FROM `log_request_crm` lr inner join users u on u.id = lr.user_id inner join clients c on c.id = lr.client_id LIMIT 200;",
+    "output": "SELECT *\nFROM `log_request_crm` lr\nINNER JOIN users u ON u.id = lr.user_id\nINNER JOIN clients c ON c.id = lr.client_id\nLIMIT 200;"
+  },
+  {
+    "name": "uma coluna por linha, AND do WHERE em linhas, BETWEEN intacto",
+    "input": "select c.nome, count(*) as total from t c where c.a=1 and c.d between '2024-01-01' and '2024-12-31' group by c.nome order by total desc",
+    "output": "SELECT\n  c.nome,\n  count(*) AS total\nFROM t c\nWHERE c.a = 1\n  AND c.d BETWEEN '2024-01-01' AND '2024-12-31'\nGROUP BY c.nome\nORDER BY total DESC"
+  },
+  {
+    "name": "subqueries indentadas",
+    "input": "SELECT t.a FROM (SELECT a FROM x GROUP BY a) t WHERE t.a > (SELECT AVG(b) FROM y WHERE y.id = t.a)",
+    "output": "SELECT t.a\nFROM (\n  SELECT a\n  FROM x\n  GROUP BY a\n) t\nWHERE t.a > (\n  SELECT AVG(b)\n  FROM y\n  WHERE y.id = t.a\n)"
+  },
+  {
+    "name": "UPDATE com várias atribuições e comentário no fim da linha",
+    "input": "update t set a='x', b=now() where id in (1,2); -- fim\ndelete from t where a=1",
+    "output": "UPDATE t\nSET\n  a = 'x',\n  b = now()\nWHERE id IN (1, 2); -- fim\n\nDELETE FROM t\nWHERE a = 1"
+  },
+  {
+    "name": "INSERT com VALUES e ON DUPLICATE KEY",
+    "input": "insert into t (a,b) values (1,'x'),(2,'y') on duplicate key update b=values(b)",
+    "output": "INSERT INTO t (a, b)\nVALUES\n  (1, 'x'),\n  (2, 'y')\nON DUPLICATE KEY UPDATE b = VALUES(b)"
+  },
+  {
+    "name": "CTE e funções com FROM interno não quebram linha",
+    "input": "with x as (select 1 a) select distinct a, extract(year from d) from x where (a=1 or b=2)",
+    "output": "WITH x AS (\n  SELECT 1 a\n)\nSELECT DISTINCT\n  a,\n  extract(year FROM d)\nFROM x\nWHERE (a = 1 OR b = 2)"
+  },
+  {
+    "name": "hint do otimizador continua na linha do SELECT",
+    "input": "SELECT /*+ JOIN_ORDER(p, c) */ c.nome, p.id FROM c JOIN p ON p.c = c.id",
+    "output": "SELECT /*+ JOIN_ORDER(p, c) */\n  c.nome,\n  p.id\nFROM c\nJOIN p ON p.c = c.id"
+  },
+  {
+    "name": "textos, identificadores e comentários não mudam",
+    "input": "select `from`, 'and  or\nselect', \"x;y\" /* a, b */ from `my table` where k = 'it''s' and j = 0x1F -- c\n order by 1",
+    "output": "SELECT\n  `from`,\n  'and  or\nselect',\n  \"x;y\" /* a, b */\nFROM `my table`\nWHERE k = 'it''s'\n  AND j = 0x1F -- c\nORDER BY 1"
+  },
+  {
+    "name": "uma coluna só fica na linha do SELECT",
+    "input": "select id from t where a = 1",
+    "output": "SELECT id\nFROM t\nWHERE a = 1"
+  },
+  {
+    "name": "identificadores mantêm a caixa, palavras-chave sobem",
+    "input": "Select Nome, Email From Users Where Ativo = 1",
+    "output": "SELECT\n  Nome,\n  Email\nFROM Users\nWHERE Ativo = 1"
+  },
+  {
+    "name": "coluna qualificada com nome de palavra-chave não muda",
+    "input": "select t.order, t.key, t.from from t",
+    "output": "SELECT\n  t.order,\n  t.key,\n  t.from\nFROM t"
+  },
+  {
+    "name": "várias instruções separadas por linha em branco",
+    "input": "select 1; select 2;select 3",
+    "output": "SELECT 1;\n\nSELECT 2;\n\nSELECT 3"
+  },
+  {
+    "name": "CASE WHEN fica na mesma linha",
+    "input": "select case when a > 1 then 'x' else 'y' end as k, b from t",
+    "output": "SELECT\n  CASE WHEN a > 1 THEN 'x' ELSE 'y' END AS k,\n  b\nFROM t"
+  },
+  {
+    "name": "LEFT OUTER JOIN com USING",
+    "input": "select * from a left outer join b using (id) right join c on c.id=a.id",
+    "output": "SELECT *\nFROM a\nLEFT OUTER JOIN b USING (id)\nRIGHT JOIN c ON c.id = a.id"
+  },
+  {
+    "name": "GROUP BY com WITH ROLLUP",
+    "input": "select a, sum(b) from t group by a with rollup",
+    "output": "SELECT\n  a,\n  sum(b)\nFROM t\nGROUP BY a WITH ROLLUP"
+  },
+  {
+    "name": "window function com PARTITION BY e ORDER BY",
+    "input": "select a, row_number() over (partition by b order by c desc) as rn from t",
+    "output": "SELECT\n  a,\n  row_number() OVER (PARTITION BY b ORDER BY c DESC) AS rn\nFROM t"
+  },
+  {
+    "name": "UNION ALL",
+    "input": "select a from t union all select a from u order by 1",
+    "output": "SELECT a\nFROM t\nUNION ALL\nSELECT a\nFROM u\nORDER BY 1"
+  },
+  {
+    "name": "comentário de bloco em linha própria",
+    "input": "select a,\n/* explicação */\nb from t",
+    "output": "SELECT\n  a,\n  /* explicação */ b\nFROM t"
+  },
+  {
+    "name": "comentário de linha no meio do WHERE",
+    "input": "select a from t -- filtro\nwhere b = 1 and c = 2",
+    "output": "SELECT a\nFROM t -- filtro\nWHERE b = 1\n  AND c = 2"
+  },
+  {
+    "name": "variáveis de usuário e de sistema",
+    "input": "select @a := 1, @@version, @@global.max_connections",
+    "output": "SELECT\n  @a := 1,\n  @@version,\n  @@global.max_connections"
+  },
+  {
+    "name": "operadores JSON",
+    "input": "select data->>'$.nome', data->'$.id' from t where data->>'$.ok' = 'sim'",
+    "output": "SELECT\n  data->>'$.nome',\n  data->'$.id'\nFROM t\nWHERE data->>'$.ok' = 'sim'"
+  },
+  {
+    "name": "INSERT … SELECT",
+    "input": "insert into t (a, b) select x, y from u where z > 0",
+    "output": "INSERT INTO t (a, b)\nSELECT\n  x,\n  y\nFROM u\nWHERE z > 0"
+  },
+  {
+    "name": "DELETE com IN (subquery)",
+    "input": "delete from t where id in (select id from u where x = 1)",
+    "output": "DELETE FROM t\nWHERE id IN (\n  SELECT id\n  FROM u\n  WHERE x = 1\n)"
+  },
+  {
+    "name": "LIMIT com OFFSET",
+    "input": "select * from t order by a limit 10 offset 20",
+    "output": "SELECT *\nFROM t\nORDER BY a\nLIMIT 10 OFFSET 20"
+  },
+  {
+    "name": "FOR UPDATE",
+    "input": "select * from t where id = 1 for update",
+    "output": "SELECT *\nFROM t\nWHERE id = 1\nFOR UPDATE"
+  },
+  {
+    "name": "LOCK IN SHARE MODE",
+    "input": "select * from t where id = 1 lock in share mode",
+    "output": "SELECT *\nFROM t\nWHERE id = 1\nLOCK IN SHARE MODE"
+  },
+  {
+    "name": "texto sem fechar",
+    "input": "select 'aberto from t",
+    "output": "SELECT 'aberto from t"
+  },
+  {
+    "name": "entrada vazia",
+    "input": "",
+    "output": ""
+  },
+  {
+    "name": "só espaços",
+    "input": "   \n  ",
+    "output": ""
+  },
+  {
+    "name": "entrada já formatada não muda",
+    "input": "SELECT\n  a,\n  b\nFROM t\nWHERE x = 1",
+    "output": "SELECT\n  a,\n  b\nFROM t\nWHERE x = 1"
+  },
+  {
+    "name": "comando que não é consulta",
+    "input": "create table t (id int primary key, nome varchar(80) not null)",
+    "output": "create table t (id int primary KEY, nome varchar(80) NOT NULL)"
+  },
+  {
+    "name": "IN com lista e NOT EXISTS",
+    "input": "select * from t where a in (1,2,3) and not exists (select 1 from u where u.id = t.id)",
+    "output": "SELECT *\nFROM t\nWHERE a IN (1, 2, 3)\n  AND NOT EXISTS (\n    SELECT 1\n    FROM u\n    WHERE u.id = t.id\n  )"
+  },
+  {
+    "name": "ORDER BY com várias colunas",
+    "input": "select * from t order by a desc, b asc",
+    "output": "SELECT *\nFROM t\nORDER BY a DESC, b ASC"
+  },
+  {
+    "name": "REPLACE INTO e INSERT IGNORE INTO",
+    "input": "replace into t values (1); insert ignore into t (a) values (2)",
+    "output": "REPLACE INTO t\nVALUES (1);\n\nINSERT IGNORE INTO t (a)\nVALUES (2)"
+  },
+  {
+    "name": "WITH RECURSIVE",
+    "input": "with recursive n as (select 1 as i union all select i + 1 from n where i < 5) select * from n",
+    "output": "WITH RECURSIVE n AS (\n  SELECT 1 AS i\n  UNION ALL\n  SELECT i + 1\n  FROM n\n  WHERE i < 5\n)\nSELECT *\nFROM n"
+  },
+  {
+    "name": "FROM com vírgulas",
+    "input": "select * from a, b where a.id = b.id",
+    "output": "SELECT *\nFROM a, b\nWHERE a.id = b.id"
+  },
+  {
+    "name": "números em vários formatos",
+    "input": "select 1e5, .5, 0xFF, 3.14, -2 from t",
+    "output": "SELECT\n  1e5,\n  .5,\n  0xFF,\n  3.14,\n  -2\nFROM t"
+  },
+  {
+    "name": "comparações e NULL",
+    "input": "select * from t where a<=>null and b!=c and d<>e and f is not null",
+    "output": "SELECT *\nFROM t\nWHERE a <=> NULL\n  AND b != c\n  AND d <> e\n  AND f IS NOT NULL"
+  },
+  {
+    "name": "CALL e SET de variável",
+    "input": "call proc(1, 2); set @x = 1",
+    "output": "call proc(1, 2);\n\nSET @x = 1"
+  },
+  {
+    "name": "SHOW e USE",
+    "input": "show tables; use app",
+    "output": "show tables;\n\nuse app"
+  },
+  {
+    "name": "UPDATE com JOIN",
+    "input": "update t join u on u.id = t.u set t.a = u.b where u.c = 1",
+    "output": "UPDATE t\nJOIN u ON u.id = t.u SET t.a = u.b\nWHERE u.c = 1"
+  },
+  {
+    "name": "OR no WHERE também quebra linha",
+    "input": "select * from t where a = 1 or b = 2 and c = 3",
+    "output": "SELECT *\nFROM t\nWHERE a = 1\n  OR b = 2\n  AND c = 3"
+  },
+  {
+    "name": "HAVING com AND",
+    "input": "select a, count(*) n from t group by a having n > 1 and a <> 0",
+    "output": "SELECT\n  a,\n  count(*) n\nFROM t\nGROUP BY a\nHAVING n > 1\n  AND a <> 0"
+  },
+  {
+    "name": "subquery no SELECT",
+    "input": "select a, (select max(b) from u where u.a = t.a) as m from t",
+    "output": "SELECT\n  a,\n  (\n    SELECT max(b)\n    FROM u\n    WHERE u.a = t.a\n  ) AS m\nFROM t"
+  },
+  {
+    "name": "palavras-chave de MySQL só no fim",
+    "input": "select sql_calc_found_rows high_priority a from t",
+    "output": "SELECT SQL_CALC_FOUND_ROWS HIGH_PRIORITY a\nFROM t"
+  },
+  {
+    "name": "INTERVAL e funções de data",
+    "input": "select date_add(now(), interval 1 day) from dual",
+    "output": "SELECT date_add(now(), INTERVAL 1 day)\nFROM dual"
+  },
+  {
+    "name": "parênteses que não são subquery",
+    "input": "select (a + b) * c from t where (x = 1)",
+    "output": "SELECT (a + b) * c\nFROM t\nWHERE (x = 1)"
+  },
+  {
+    "name": "backslash dentro de texto",
+    "input": "select 'a\\'b', \"c\\\"d\" from t",
+    "output": "SELECT\n  'a\\'b',\n  \"c\\\"d\"\nFROM t"
+  },
+  {
+    "name": "comentário com # e -- sem espaço",
+    "input": "select 1 # c\n, 2--3\nfrom t",
+    "output": "SELECT\n  1 # c\n  ,\n  2--3\nFROM t"
+  },
+  {
+    "name": "ponto e vírgula seguido de comentário em outra linha",
+    "input": "select 1;\n-- depois\nselect 2",
+    "output": "SELECT 1;\n\n-- depois\nSELECT 2"
+  }
+]

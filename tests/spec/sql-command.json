@@ -1,0 +1,62 @@
+[
+  {
+    "name": "sem nada para tirar",
+    "sql": "SELECT 1",
+    "command": "SELECT 1"
+  },
+  {
+    "name": "comentários viram espaço",
+    "sql": "SELECT /* x */ 1 -- fim\n# outro\nFROM t",
+    "command": "SELECT   1     FROM t"
+  },
+  {
+    "name": "textos e identificadores entre crases viram ?",
+    "sql": "UPDATE `t` SET a = 'x;y', b = \"z\" WHERE `where` = 1",
+    "command": "UPDATE ? SET a = ?, b = ? WHERE ? = 1"
+  },
+  {
+    "name": "comentário executável tem o conteúdo lido",
+    "sql": "/*!50000 DROP TABLE t */",
+    "command": "DROP TABLE t"
+  },
+  {
+    "name": "comentário executável do MariaDB",
+    "sql": "/*M!100100 TRUNCATE t */",
+    "command": "TRUNCATE t"
+  },
+  {
+    "name": "comentário executável aninhado com texto",
+    "sql": "/*!50000 SELECT 'a' /* c */ */",
+    "command": "SELECT ?  */"
+  },
+  {
+    "name": "-- sem espaço não é comentário",
+    "sql": "SELECT 4--1",
+    "command": "SELECT 4--1"
+  },
+  {
+    "name": "-- seguido de tab é comentário",
+    "sql": "SELECT 4--\t1",
+    "command": "SELECT 4"
+  },
+  {
+    "name": "texto sem fechar",
+    "sql": "SELECT 'aberto",
+    "command": "SELECT ?"
+  },
+  {
+    "name": "barra invertida no texto",
+    "sql": "SELECT 'it\\'s', 'a''b'",
+    "command": "SELECT ?, ?"
+  },
+  {
+    "name": "espaços nas pontas somem",
+    "sql": "   \n SELECT 1 \n ",
+    "command": "SELECT 1"
+  },
+  {
+    "name": "vazio",
+    "sql": "",
+    "command": ""
+  }
+]

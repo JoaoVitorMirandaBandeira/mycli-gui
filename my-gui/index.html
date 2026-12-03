@@ -1942,7 +1942,7 @@ $('#upd').addEventListener('click',async()=>{
 });
 
 /* ---------- início ---------- */
-/* ---------- formatar SQL (Ctrl+Shift+F; testado em tests/format.test.cjs) ---------- */
+/* ---------- formatar SQL (Ctrl+Shift+F; especificado em tests/spec/format.json) ---------- */
 // Formatador leve, sem dependências: quebra linha antes de cada cláusula, uma coluna por linha
 // no SELECT com várias colunas, AND/OR do WHERE em linhas próprias e subqueries indentadas.
 // Textos entre aspas, identificadores e comentários saem exatamente como entraram.
@@ -2052,7 +2052,7 @@ function format(src){
 }
 return {format,lex};
 })();
-/* ---------- plano de execução: núcleo (sem DOM; testado em tests/plan.test.cjs) ---------- */
+/* ---------- plano de execução: núcleo (sem DOM; especificado em tests/spec/plan-core.json) ---------- */
 // Lê o EXPLAIN FORMAT=JSON (v1 do MySQL; MariaDB com tolerância), calcula a parte de cada nó
 // no custo, gera diagnósticos e posiciona os nós. Cores e textos seguem o MySQL Workbench.
 const PlanCore=(()=>{
@@ -2284,7 +2284,7 @@ function layout(P){
 }
 return {ACC,accVar,heat,nf,num,fmtN,pctS,cleanCond,parse,analyze,layout,walk,outRows,realName,suggestIndex,condCols,sortIns,SZ,VG};
 })();
-/* ---------- plano de execução: reescritas (sem DOM; testado em tests/rewrite.test.cjs) ---------- */
+/* ---------- plano de execução: reescritas (sem DOM; especificado em tests/spec/plan-rewrite.json) ---------- */
 // Cada regra parte de algo que o plano ou o servidor mostram e só reescreve quando o padrão é
 // inequívoco e a consulta nova devolve o mesmo resultado. O app confirma o ganho rodando EXPLAIN
 // na versão nova (sem executar nada) e só destaca o que baixa o custo estimado.

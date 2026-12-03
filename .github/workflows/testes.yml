@@ -32,7 +32,7 @@ jobs:
         run: |
           npm ci --prefix tools/sql-editor --no-audit --no-fund
           npm run check --prefix tools/sql-editor
-      - name: Testes JS (parser, plano, formatador, reescritas)
+      - name: Testes JS (fixtures de tests/spec e layout do plano)
         run: node --test tests/*.test.cjs
       - name: Testes Python
         run: python -m unittest discover -s tests -v

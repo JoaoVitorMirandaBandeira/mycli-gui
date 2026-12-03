@@ -1,0 +1,1285 @@
+{
+  "cursor": "‸",
+  "schema": {
+    "db": "app",
+    "dbs": [
+      "app",
+      "log"
+    ],
+    "tables": {
+      "app": [
+        [
+          "users",
+          "BASE TABLE"
+        ],
+        [
+          "pedidos",
+          "BASE TABLE"
+        ],
+        [
+          "user_pedidos",
+          "BASE TABLE"
+        ],
+        [
+          "vw_ativos",
+          "VIEW"
+        ],
+        [
+          "my table",
+          "BASE TABLE"
+        ]
+      ],
+      "log": [
+        [
+          "eventos",
+          "BASE TABLE"
+        ]
+      ]
+    },
+    "columns": {
+      "app": {
+        "users": [
+          [
+            "id",
+            "int",
+            "PRI"
+          ],
+          [
+            "nome",
+            "varchar(80)",
+            ""
+          ],
+          [
+            "email",
+            "varchar(120)",
+            "UNI"
+          ],
+          [
+            "criado_em",
+            "datetime",
+            ""
+          ]
+        ],
+        "pedidos": [
+          [
+            "id",
+            "bigint",
+            "PRI"
+          ],
+          [
+            "user_id",
+            "int",
+            "MUL"
+          ],
+          [
+            "status",
+            "enum('novo','pago')",
+            ""
+          ],
+          [
+            "total",
+            "decimal(10,2)",
+            ""
+          ]
+        ],
+        "user_pedidos": [
+          [
+            "user_id",
+            "int",
+            "PRI"
+          ],
+          [
+            "pedido_id",
+            "bigint",
+            "PRI"
+          ]
+        ],
+        "vw_ativos": [
+          [
+            "id",
+            "int",
+            ""
+          ],
+          [
+            "nome",
+            "varchar(80)",
+            ""
+          ]
+        ],
+        "my table": [
+          [
+            "valor x",
+            "int",
+            ""
+          ]
+        ]
+      },
+      "log": {
+        "eventos": [
+          [
+            "id",
+            "bigint",
+            "PRI"
+          ],
+          [
+            "tipo",
+            "varchar(20)",
+            ""
+          ],
+          [
+            "user_id",
+            "int",
+            ""
+          ]
+        ]
+      }
+    }
+  },
+  "cases": [
+    {
+      "name": "sem prefixo e sem Ctrl+Espaço não abre",
+      "doc": "SELECT * FROM ‸",
+      "force": false,
+      "expect": null
+    },
+    {
+      "name": "tabelas e bancos depois do FROM (Ctrl+Espaço)",
+      "doc": "SELECT * FROM ‸",
+      "force": true,
+      "expect": {
+        "prefix": "",
+        "items": [
+          [
+            "table",
+            "my table",
+            ""
+          ],
+          [
+            "table",
+            "pedidos",
+            ""
+          ],
+          [
+            "table",
+            "user_pedidos",
+            ""
+          ],
+          [
+            "table",
+            "users",
+            ""
+          ],
+          [
+            "table",
+            "vw_ativos",
+            "view"
+          ],
+          [
+            "db",
+            "app",
+            ""
+          ],
+          [
+            "db",
+            "log",
+            ""
+          ]
+        ]
+      }
+    },
+    {
+      "name": "prefixo filtra tabelas; começo vence _meio e meio",
+      "doc": "SELECT * FROM pe‸",
+      "force": false,
+      "expect": {
+        "prefix": "pe",
+        "items": [
+          [
+            "table",
+            "pedidos",
+            ""
+          ],
+          [
+            "table",
+            "user_pedidos",
+            ""
+          ]
+        ]
+      }
+    },
+    {
+      "name": "colunas pelo alias antes do FROM",
+      "doc": "SELECT u.‸ FROM users u",
+      "force": false,
+      "expect": {
+        "prefix": "",
+        "items": [
+          [
+            "col",
+            "criado_em",
+            "datetime"
+          ],
+          [
+            "col",
+            "email",
+            "varchar(120)"
+          ],
+          [
+            "col",
+            "id",
+            "int · PK"
+          ],
+          [
+            "col",
+            "nome",
+            "varchar(80)"
+          ]
+        ]
+      }
+    },
+    {
+      "name": "colunas pelo alias com prefixo",
+      "doc": "SELECT u.n‸ FROM users u",
+      "force": false,
+      "expect": {
+        "prefix": "n",
+        "items": [
+          [
+            "col",
+            "nome",
+            "varchar(80)"
+          ]
+        ]
+      }
+    },
+    {
+      "name": "colunas pelo alias no WHERE",
+      "doc": "SELECT * FROM users AS u WHERE u.‸",
+      "force": false,
+      "expect": {
+        "prefix": "",
+        "items": [
+          [
+            "col",
+            "criado_em",
+            "datetime"
+          ],
+          [
+            "col",
+            "email",
+            "varchar(120)"
+          ],
+          [
+            "col",
+            "id",
+            "int · PK"
+          ],
+          [
+            "col",
+            "nome",
+            "varchar(80)"
+          ]
+        ]
+      }
+    },
+    {
+      "name": "colunas pelo nome da tabela sem alias",
+      "doc": "SELECT * FROM pedidos WHERE pedidos.st‸",
+      "force": false,
+      "expect": {
+        "prefix": "st",
+        "items": [
+          [
+            "col",
+            "status",
+            "enum('novo','pago')"
+          ]
+        ]
+      }
+    },
+    {
+      "name": "colunas de tabela do banco atual não citada",
+      "doc": "SELECT users.‸",
+      "force": false,
+      "expect": {
+        "prefix": "",
+        "items": [
+          [
+            "col",
+            "criado_em",
+            "datetime"
+          ],
+          [
+            "col",
+            "email",
+            "varchar(120)"
+          ],
+          [
+            "col",
+            "id",
+            "int · PK"
+          ],
+          [
+            "col",
+            "nome",
+            "varchar(80)"
+          ]
+        ]
+      }
+    },
+    {
+      "name": "banco seguido de ponto lista as tabelas dele",
+      "doc": "SELECT * FROM log.‸",
+      "force": false,
+      "expect": {
+        "prefix": "",
+        "items": [
+          [
+            "table",
+            "eventos",
+            "log"
+          ]
+        ]
+      }
+    },
+    {
+      "name": "tabela de outro banco com alias",
+      "doc": "SELECT e.‸ FROM log.eventos e",
+      "force": false,
+      "expect": {
+        "prefix": "",
+        "items": [
+          [
+            "col",
+            "id",
+            "bigint · PK"
+          ],
+          [
+            "col",
+            "tipo",
+            "varchar(20)"
+          ],
+          [
+            "col",
+            "user_id",
+            "int"
+          ]
+        ]
+      }
+    },
+    {
+      "name": "expressão: colunas das tabelas citadas, palavras-chave e funções",
+      "doc": "SELECT * FROM users u JOIN pedidos p ON p.user_id = u.id WHERE s‸",
+      "force": false,
+      "expect": {
+        "prefix": "s",
+        "items": [
+          [
+            "col",
+            "status",
+            "pedidos · enum('novo','pago')"
+          ],
+          [
+            "kw",
+            "schema",
+            ""
+          ],
+          [
+            "kw",
+            "select",
+            ""
+          ],
+          [
+            "kw",
+            "set",
+            ""
+          ],
+          [
+            "kw",
+            "share",
+            ""
+          ],
+          [
+            "kw",
+            "show",
+            ""
+          ],
+          [
+            "kw",
+            "signed",
+            ""
+          ],
+          [
+            "kw",
+            "start",
+            ""
+          ],
+          [
+            "kw",
+            "status",
+            ""
+          ],
+          [
+            "kw",
+            "straight_join",
+            ""
+          ],
+          [
+            "fn",
+            "second",
+            ""
+          ],
+          [
+            "fn",
+            "str_to_date",
+            ""
+          ],
+          [
+            "fn",
+            "substr",
+            ""
+          ],
+          [
+            "fn",
+            "substring",
+            ""
+          ]
+        ]
+      }
+    },
+    {
+      "name": "expressão sem tabelas citadas mostra as tabelas",
+      "doc": "SELECT us‸",
+      "force": false,
+      "expect": {
+        "prefix": "us",
+        "items": [
+          [
+            "table",
+            "user_pedidos",
+            ""
+          ],
+          [
+            "table",
+            "users",
+            ""
+          ],
+          [
+            "kw",
+            "use",
+            ""
+          ],
+          [
+            "kw",
+            "using",
+            ""
+          ],
+          [
+            "fn",
+            "user",
+            ""
+          ],
+          [
+            "kw",
+            "status",
+            ""
+          ]
+        ]
+      }
+    },
+    {
+      "name": "alias aparece como sugestão",
+      "doc": "SELECT * FROM pedidos ped WHERE pe‸",
+      "force": false,
+      "expect": {
+        "prefix": "pe",
+        "items": [
+          [
+            "table",
+            "ped",
+            "alias de pedidos"
+          ],
+          [
+            "fn",
+            "upper",
+            ""
+          ]
+        ]
+      }
+    },
+    {
+      "name": "USE lista bancos",
+      "doc": "USE ‸",
+      "force": true,
+      "expect": {
+        "prefix": "",
+        "items": [
+          [
+            "db",
+            "app",
+            ""
+          ],
+          [
+            "db",
+            "log",
+            ""
+          ]
+        ]
+      }
+    },
+    {
+      "name": "vírgula depois do FROM volta a listar tabelas",
+      "doc": "SELECT * FROM users, ‸",
+      "force": true,
+      "expect": {
+        "prefix": "",
+        "items": [
+          [
+            "table",
+            "my table",
+            ""
+          ],
+          [
+            "table",
+            "pedidos",
+            ""
+          ],
+          [
+            "table",
+            "user_pedidos",
+            ""
+          ],
+          [
+            "table",
+            "users",
+            ""
+          ],
+          [
+            "table",
+            "vw_ativos",
+            "view"
+          ],
+          [
+            "db",
+            "app",
+            ""
+          ],
+          [
+            "db",
+            "log",
+            ""
+          ]
+        ]
+      }
+    },
+    {
+      "name": "vírgula no SELECT é expressão",
+      "doc": "SELECT id, ‸ FROM users",
+      "force": true,
+      "expect": {
+        "prefix": "",
+        "items": [
+          [
+            "col",
+            "criado_em",
+            "users · datetime"
+          ],
+          [
+            "col",
+            "email",
+            "users · varchar(120)"
+          ],
+          [
+            "col",
+            "id",
+            "users · int"
+          ],
+          [
+            "col",
+            "nome",
+            "users · varchar(80)"
+          ],
+          [
+            "kw",
+            "add",
+            ""
+          ],
+          [
+            "kw",
+            "all",
+            ""
+          ],
+          [
+            "kw",
+            "alter",
+            ""
+          ],
+          [
+            "kw",
+            "and",
+            ""
+          ],
+          [
+            "kw",
+            "as",
+            ""
+          ],
+          [
+            "kw",
+            "asc",
+            ""
+          ],
+          [
+            "kw",
+            "auto_increment",
+            ""
+          ],
+          [
+            "kw",
+            "begin",
+            ""
+          ],
+          [
+            "kw",
+            "between",
+            ""
+          ],
+          [
+            "kw",
+            "binary",
+            ""
+          ]
+        ]
+      }
+    },
+    {
+      "name": "INSERT INTO, UPDATE e DESC listam tabelas",
+      "doc": "UPDATE us‸",
+      "force": false,
+      "expect": {
+        "prefix": "us",
+        "items": [
+          [
+            "table",
+            "user_pedidos",
+            ""
+          ],
+          [
+            "table",
+            "users",
+            ""
+          ]
+        ]
+      }
+    },
+    {
+      "name": "DESC sozinho lista tabelas",
+      "doc": "DESC ‸",
+      "force": true,
+      "expect": {
+        "prefix": "",
+        "items": [
+          [
+            "table",
+            "my table",
+            ""
+          ],
+          [
+            "table",
+            "pedidos",
+            ""
+          ],
+          [
+            "table",
+            "user_pedidos",
+            ""
+          ],
+          [
+            "table",
+            "users",
+            ""
+          ],
+          [
+            "table",
+            "vw_ativos",
+            "view"
+          ],
+          [
+            "db",
+            "app",
+            ""
+          ],
+          [
+            "db",
+            "log",
+            ""
+          ]
+        ]
+      }
+    },
+    {
+      "name": "crase abre o nome",
+      "doc": "SELECT * FROM `my‸",
+      "force": false,
+      "expect": {
+        "prefix": "`my",
+        "items": [
+          [
+            "table",
+            "my table",
+            ""
+          ]
+        ]
+      }
+    },
+    {
+      "name": "palavra-chave igual ao prefixo some",
+      "doc": "SELECT * FROM users WHERE id in‸",
+      "force": false,
+      "expect": {
+        "prefix": "in",
+        "items": [
+          [
+            "kw",
+            "index",
+            ""
+          ],
+          [
+            "kw",
+            "inner",
+            ""
+          ],
+          [
+            "kw",
+            "insert",
+            ""
+          ],
+          [
+            "kw",
+            "interval",
+            ""
+          ],
+          [
+            "kw",
+            "into",
+            ""
+          ],
+          [
+            "fn",
+            "instr",
+            ""
+          ],
+          [
+            "kw",
+            "auto_increment",
+            ""
+          ],
+          [
+            "fn",
+            "find_in_set",
+            ""
+          ],
+          [
+            "fn",
+            "last_insert_id",
+            ""
+          ],
+          [
+            "kw",
+            "begin",
+            ""
+          ],
+          [
+            "kw",
+            "binary",
+            ""
+          ],
+          [
+            "kw",
+            "constraint",
+            ""
+          ],
+          [
+            "kw",
+            "distinct",
+            ""
+          ],
+          [
+            "kw",
+            "engine",
+            ""
+          ]
+        ]
+      }
+    },
+    {
+      "name": "só a instrução do cursor conta",
+      "doc": "SELECT * FROM pedidos;\nSELECT * FROM users WHERE c‸",
+      "force": false,
+      "expect": {
+        "prefix": "c",
+        "items": [
+          [
+            "col",
+            "criado_em",
+            "users · datetime"
+          ],
+          [
+            "kw",
+            "call",
+            ""
+          ],
+          [
+            "kw",
+            "case",
+            ""
+          ],
+          [
+            "kw",
+            "change",
+            ""
+          ],
+          [
+            "kw",
+            "charset",
+            ""
+          ],
+          [
+            "kw",
+            "collate",
+            ""
+          ],
+          [
+            "kw",
+            "column",
+            ""
+          ],
+          [
+            "kw",
+            "columns",
+            ""
+          ],
+          [
+            "kw",
+            "commit",
+            ""
+          ],
+          [
+            "kw",
+            "constraint",
+            ""
+          ],
+          [
+            "kw",
+            "create",
+            ""
+          ],
+          [
+            "kw",
+            "cross",
+            ""
+          ],
+          [
+            "fn",
+            "cast",
+            ""
+          ],
+          [
+            "fn",
+            "ceil",
+            ""
+          ]
+        ]
+      }
+    },
+    {
+      "name": "texto e comentário não viram referência",
+      "doc": "SELECT * FROM users WHERE nome = 'FROM pedidos' -- JOIN log.eventos\n AND st‸",
+      "force": false,
+      "expect": {
+        "prefix": "st",
+        "items": [
+          [
+            "kw",
+            "start",
+            ""
+          ],
+          [
+            "kw",
+            "status",
+            ""
+          ],
+          [
+            "kw",
+            "straight_join",
+            ""
+          ],
+          [
+            "fn",
+            "str_to_date",
+            ""
+          ],
+          [
+            "kw",
+            "constraint",
+            ""
+          ],
+          [
+            "kw",
+            "distinct",
+            ""
+          ],
+          [
+            "kw",
+            "exists",
+            ""
+          ],
+          [
+            "kw",
+            "processlist",
+            ""
+          ],
+          [
+            "fn",
+            "cast",
+            ""
+          ],
+          [
+            "fn",
+            "current_timestamp",
+            ""
+          ],
+          [
+            "fn",
+            "greatest",
+            ""
+          ],
+          [
+            "fn",
+            "instr",
+            ""
+          ],
+          [
+            "fn",
+            "last_insert_id",
+            ""
+          ],
+          [
+            "fn",
+            "least",
+            ""
+          ]
+        ]
+      }
+    },
+    {
+      "name": "tabela inexistente não tem colunas",
+      "doc": "SELECT x.‸ FROM nao_existe x",
+      "force": false,
+      "expect": {
+        "prefix": "",
+        "items": []
+      }
+    },
+    {
+      "name": "caixa do nome da tabela não importa",
+      "doc": "SELECT * FROM USERS U WHERE U.‸",
+      "force": false,
+      "expect": {
+        "prefix": "",
+        "items": [
+          [
+            "col",
+            "criado_em",
+            "datetime"
+          ],
+          [
+            "col",
+            "email",
+            "varchar(120)"
+          ],
+          [
+            "col",
+            "id",
+            "int · PK"
+          ],
+          [
+            "col",
+            "nome",
+            "varchar(80)"
+          ]
+        ]
+      }
+    },
+    {
+      "name": "documento com erro de leitura não sugere",
+      "doc": "CREATE PROCEDURE p() BEGIN SELECT 1; END;\nSELECT u‸",
+      "force": false,
+      "expect": null
+    },
+    {
+      "name": "documento acima do limite não sugere",
+      "doc": [
+        [
+          "SELECT 1;\n",
+          30000
+        ],
+        [
+          "SELECT u‸",
+          1
+        ]
+      ],
+      "force": false,
+      "expect": null
+    },
+    {
+      "name": "palavra solta depois do ; é outra instrução, sem as tabelas da anterior",
+      "doc": "SELECT * FROM users;\n\nn‸",
+      "force": false,
+      "expect": {
+        "prefix": "n",
+        "items": [
+          [
+            "kw",
+            "natural",
+            ""
+          ],
+          [
+            "kw",
+            "not",
+            ""
+          ],
+          [
+            "kw",
+            "null",
+            ""
+          ],
+          [
+            "fn",
+            "now",
+            ""
+          ],
+          [
+            "fn",
+            "nullif",
+            ""
+          ],
+          [
+            "fn",
+            "row_number",
+            ""
+          ],
+          [
+            "kw",
+            "and",
+            ""
+          ],
+          [
+            "kw",
+            "auto_increment",
+            ""
+          ],
+          [
+            "kw",
+            "begin",
+            ""
+          ],
+          [
+            "kw",
+            "between",
+            ""
+          ],
+          [
+            "kw",
+            "binary",
+            ""
+          ],
+          [
+            "kw",
+            "change",
+            ""
+          ],
+          [
+            "kw",
+            "column",
+            ""
+          ],
+          [
+            "kw",
+            "columns",
+            ""
+          ]
+        ]
+      }
+    },
+    {
+      "name": "número não abre",
+      "doc": "SELECT 1‸",
+      "force": false,
+      "expect": {
+        "prefix": "1",
+        "items": []
+      }
+    },
+    {
+      "name": "palavra-chave depois da tabela não vira alias (JOIN … ON)",
+      "doc": "SELECT * FROM users JOIN pedidos ON users.id = pedidos.user_id WHERE o‸",
+      "force": false,
+      "expect": {
+        "prefix": "o",
+        "items": [
+          [
+            "kw",
+            "offset",
+            ""
+          ],
+          [
+            "kw",
+            "on",
+            ""
+          ],
+          [
+            "kw",
+            "or",
+            ""
+          ],
+          [
+            "kw",
+            "order",
+            ""
+          ],
+          [
+            "kw",
+            "outer",
+            ""
+          ],
+          [
+            "kw",
+            "over",
+            ""
+          ],
+          [
+            "fn",
+            "json_object",
+            ""
+          ],
+          [
+            "col",
+            "criado_em",
+            "users · datetime"
+          ],
+          [
+            "col",
+            "nome",
+            "users · varchar(80)"
+          ],
+          [
+            "col",
+            "total",
+            "pedidos · decimal(10,2)"
+          ],
+          [
+            "kw",
+            "auto_increment",
+            ""
+          ],
+          [
+            "kw",
+            "collate",
+            ""
+          ],
+          [
+            "kw",
+            "column",
+            ""
+          ],
+          [
+            "kw",
+            "columns",
+            ""
+          ]
+        ]
+      }
+    },
+    {
+      "name": "palavra-chave depois da tabela não vira alias (UPDATE … SET)",
+      "doc": "UPDATE users SET s‸",
+      "force": false,
+      "expect": {
+        "prefix": "s",
+        "items": [
+          [
+            "kw",
+            "schema",
+            ""
+          ],
+          [
+            "kw",
+            "select",
+            ""
+          ],
+          [
+            "kw",
+            "set",
+            ""
+          ],
+          [
+            "kw",
+            "share",
+            ""
+          ],
+          [
+            "kw",
+            "show",
+            ""
+          ],
+          [
+            "kw",
+            "signed",
+            ""
+          ],
+          [
+            "kw",
+            "start",
+            ""
+          ],
+          [
+            "kw",
+            "status",
+            ""
+          ],
+          [
+            "kw",
+            "straight_join",
+            ""
+          ],
+          [
+            "fn",
+            "second",
+            ""
+          ],
+          [
+            "fn",
+            "str_to_date",
+            ""
+          ],
+          [
+            "fn",
+            "substr",
+            ""
+          ],
+          [
+            "fn",
+            "substring",
+            ""
+          ],
+          [
+            "fn",
+            "sum",
+            ""
+          ]
+        ]
+      }
+    }
+  ]
+}
