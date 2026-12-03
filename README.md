@@ -109,7 +109,16 @@ O script cria a tag `v1.1.0` e a release com `my-gui-1.1.0.tar.gz` e o `.sha256`
 
 O bundle do editor fica em `my-gui/index.html` para que o aplicativo funcione offline e seja compatível com o atualizador. Depois de alterar suas dependências ou exports, rode `npm ci --prefix tools/sql-editor` e `npm run build --prefix tools/sql-editor`. Confira o bundle com `npm run check --prefix tools/sql-editor`.
 
-Os testes do parser e do plano de execução rodam com `node --test tests/sql-editor.test.cjs tests/plan.test.cjs tests/format.test.cjs tests/rewrite.test.cjs` e `python3 -m unittest discover -s tests`.
+Os testes do parser e do plano de execução rodam com `node --test tests/*.test.cjs` e `python3 -m unittest discover -s tests`.
+
+Os testes de integração precisam de um MySQL ou MariaDB descartável (eles criam e apagam o banco `mygui_it`):
+
+```bash
+docker run -d --name mygui-it -e MYSQL_ROOT_PASSWORD=it -p 127.0.0.1:3399:3306 mysql:8.4
+MYGUI_TEST_DSN=mysql://root:it@127.0.0.1:3399/ python3 -m unittest tests.test_integration -v
+```
+
+O GitHub Actions roda tudo isso a cada pull request, com integração em MySQL 8.0 e 8.4 e MariaDB 10.11 e 11.4.
 
 ## Dicas
 
