@@ -44,16 +44,20 @@ class PrereleaseTest(unittest.TestCase):
         self.v1_bin = self.bin_dir / 'my'
         self.v1_bin.write_text('#!/bin/sh\necho v1\n', encoding='utf-8')
         self.v2_bin = self.bin_dir / 'my-gui-v2'
+        self.v2_flag = self.bin_dir / 'use-v2'
         self.orig_bin = self.srv.BIN_PATH
         self.orig_v2 = self.srv.V2_BIN_PATH
+        self.orig_flag = self.srv.V2_FLAG_PATH
         self.orig_upd = dict(self.srv.UPD)
         self.srv.BIN_PATH = str(self.v1_bin)
         self.srv.V2_BIN_PATH = str(self.v2_bin)
+        self.srv.V2_FLAG_PATH = str(self.v2_flag)
         self.srv.UPD.update(latest=None, checked=0, error=None, etag=None, prerelease=None)
 
     def tearDown(self):
         self.srv.BIN_PATH = self.orig_bin
         self.srv.V2_BIN_PATH = self.orig_v2
+        self.srv.V2_FLAG_PATH = self.orig_flag
         self.srv.UPD.clear()
         self.srv.UPD.update(self.orig_upd)
         self.tmp.cleanup()
@@ -136,6 +140,9 @@ class PrereleaseTest(unittest.TestCase):
             res = self.srv.prerelease_install()
 
         self.assertTrue(res['ok'])
+        self.assertTrue(res['v2_default'])
+        self.assertTrue(self.v2_flag.exists())
+        self.assertTrue(self.srv.update_status()['v2_default'])
         self.assertEqual(self.v2_bin.read_bytes(), payload)
         self.assertEqual(stat.S_IMODE(os.stat(self.v2_bin).st_mode), 0o755)
         self.assertEqual(self.v1_bin.read_text(encoding='utf-8'), '#!/bin/sh\necho v1\n')
@@ -170,6 +177,22 @@ class PrereleaseTest(unittest.TestCase):
         other_tar = make_tar_xz([('my-gui-v2.0.0-alpha.1/README.txt', b'hi', 'file')])
         with self.assertRaises(self.srv.ApiError):
             self.srv._unpack_v2_binary(other_tar, 'v2.0.0-alpha.1')
+
+    def test_prerelease_set_default_alterna_flag(self):
+        with self.assertRaises(self.srv.ApiError):
+            self.srv.prerelease_set_default(True)
+
+        self.v2_bin.write_bytes(b'bin')
+        os.chmod(self.v2_bin, 0o755)
+        r_on = self.srv.prerelease_set_default(True)
+        self.assertTrue(r_on['v2_default'])
+        self.assertTrue(self.v2_flag.exists())
+        self.assertTrue(self.srv.update_status()['v2_default'])
+
+        r_off = self.srv.prerelease_set_default(False)
+        self.assertFalse(r_off['v2_default'])
+        self.assertFalse(self.v2_flag.exists())
+        self.assertFalse(self.srv.update_status()['v2_default'])
 
 
 if __name__ == '__main__':
