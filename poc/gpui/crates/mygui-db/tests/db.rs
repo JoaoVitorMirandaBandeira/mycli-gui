@@ -45,3 +45,25 @@ fn kill_query_cancels() {
     killer.join().unwrap();
     assert!(t.elapsed().as_secs() < 5, "{r:?}");
 }
+
+#[test]
+fn databases_and_foreign_keys() {
+    let Some(mut s) = session() else { return };
+    let Some(db) = s.current_db().unwrap() else { return };
+    assert!(s.databases().unwrap().contains(&db));
+    s.query("DROP TABLE IF EXISTS _mygui_fk_filho, _mygui_fk_pai", 0).unwrap();
+    s.query("CREATE TABLE _mygui_fk_pai (a INT, b INT, PRIMARY KEY (a, b))", 0).unwrap();
+    s.query(
+        "CREATE TABLE _mygui_fk_filho (id INT PRIMARY KEY, x INT, y INT, \
+         CONSTRAINT fk_pai FOREIGN KEY (x, y) REFERENCES _mygui_fk_pai (a, b))",
+        0,
+    )
+    .unwrap();
+    let fks = s.foreign_keys(&db, "_mygui_fk_filho");
+    s.query("DROP TABLE _mygui_fk_filho, _mygui_fk_pai", 0).unwrap();
+    let fks = fks.unwrap();
+    assert_eq!(fks.len(), 1);
+    assert_eq!(fks[0].columns, ["x", "y"]);
+    assert_eq!((fks[0].ref_db.as_str(), fks[0].ref_table.as_str()), (db.as_str(), "_mygui_fk_pai"));
+    assert_eq!(fks[0].ref_columns, ["a", "b"]);
+}

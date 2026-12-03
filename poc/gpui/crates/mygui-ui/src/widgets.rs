@@ -1,9 +1,11 @@
 //! Peças visuais da v1 reaproveitadas pelas telas: botão, botão principal, caixa de seleção,
 //! tecla (`kbd`) e grupo segmentado. Medidas e cores do CSS do `index.html`.
+use gpui_kit::component::Selectable;
+use gpui_kit::component::menu::DropdownMenu;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    App, Div, ElementId, FontWeight, InteractiveElement, ParentElement, SharedString, Stateful,
-    StatefulInteractiveElement, Styled, Window, div, px,
+    App, Div, ElementId, FontWeight, InteractiveElement, Interactivity, IntoElement, MouseButton, ParentElement,
+    RenderOnce, SharedString, Stateful, StatefulInteractiveElement, StyleRefinement, Styled, Window, div, px,
 };
 
 use crate::theme::Palette;
@@ -27,6 +29,56 @@ pub fn button(id: impl Into<ElementId>, p: &Palette) -> Stateful<Div> {
         .text_color(p.fg)
         .cursor_pointer()
         .hover(move |s| s.border_color(acc))
+        .on_mouse_down(MouseButton::Left, keep_press)
+}
+
+/// O cabeçalho é a barra de título: um clique num controle não pode virar "arrastar a janela".
+fn keep_press(_: &gpui_kit::MouseDownEvent, window: &mut Window, _: &mut App) {
+    window.prevent_default();
+}
+
+/// Qualquer peça clicável que abre um menu (`.dropdown_menu(...)`), como o `<select>` da v1.
+#[derive(IntoElement)]
+pub struct MenuTrigger {
+    base: Stateful<Div>,
+    open: bool,
+}
+
+impl MenuTrigger {
+    pub fn new(base: Stateful<Div>) -> Self {
+        MenuTrigger { base, open: false }
+    }
+}
+
+impl Styled for MenuTrigger {
+    fn style(&mut self) -> &mut StyleRefinement {
+        self.base.style()
+    }
+}
+
+impl InteractiveElement for MenuTrigger {
+    fn interactivity(&mut self) -> &mut Interactivity {
+        self.base.interactivity()
+    }
+}
+
+impl Selectable for MenuTrigger {
+    fn selected(mut self, selected: bool) -> Self {
+        self.open = selected;
+        self
+    }
+
+    fn is_selected(&self) -> bool {
+        self.open
+    }
+}
+
+impl DropdownMenu for MenuTrigger {}
+
+impl RenderOnce for MenuTrigger {
+    fn render(self, _: &mut Window, _: &mut App) -> impl IntoElement {
+        self.base
+    }
 }
 
 /// `button.pri`: fundo azul, texto `accfg`, negrito.
@@ -62,7 +114,13 @@ pub fn select_box(id: impl Into<ElementId>, text: impl Into<SharedString>, p: &P
         .border_color(p.line)
         .bg(p.bg)
         .text_color(p.fg)
-        .child(div().truncate().child(text.into()))
+        .cursor_pointer()
+        .hover({
+            let acc = p.acc;
+            move |s| s.border_color(acc)
+        })
+        .on_mouse_down(MouseButton::Left, keep_press)
+        .child(div().flex_1().min_w_0().truncate().child(text.into()))
         .child(div().text_size(px(10.)).text_color(p.mut_).child("▾"))
 }
 

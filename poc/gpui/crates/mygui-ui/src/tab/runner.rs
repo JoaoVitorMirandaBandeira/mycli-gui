@@ -2,16 +2,18 @@
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
-use mygui_db::{ConnInfo, DbResult, ResultSet, Session, kill_query};
+use mygui_db::{ConnInfo, DbResult, ForeignKey, ResultSet, Session, kill_query};
 
 pub enum Answer {
     Sets(Vec<ResultSet>),
     Plan(serde_json::Value),
+    ForeignKeys(Vec<ForeignKey>),
 }
 
 pub enum Request {
     Query { sql: String, limit: usize },
     Explain { sql: String },
+    ForeignKeys { db: String, table: String },
 }
 
 /// Aberta na primeira execução; uma por aba, para uma aba não esperar a outra.
@@ -25,6 +27,11 @@ pub struct Runner {
 impl Runner {
     pub fn new(info: Arc<ConnInfo>) -> Self {
         Runner { info, session: Arc::default(), connection_id: Arc::default() }
+    }
+
+    /// A sessão foi aberta com estes dados? (troca de conexão ou de banco cria um `Arc` novo)
+    pub fn uses(&self, info: &Arc<ConnInfo>) -> bool {
+        Arc::ptr_eq(&self.info, info)
     }
 
     /// Bloqueia: chamar fora da thread da interface.
@@ -41,6 +48,7 @@ impl Runner {
         let r = match request {
             Request::Query { sql, limit } => session.query(&sql, limit).map(Answer::Sets),
             Request::Explain { sql } => session.explain(&sql).map(Answer::Plan),
+            Request::ForeignKeys { db, table } => session.foreign_keys(&db, &table).map(Answer::ForeignKeys),
         };
         if r.is_err() && !session.ping() {
             *guard = None; // a conexão caiu: a próxima execução reconecta

@@ -6,11 +6,13 @@
 mod command;
 mod document;
 mod lexer;
+mod simple_select;
 mod statements;
 
 pub use command::sql_command;
 pub use document::Document;
 pub use lexer::{is_js_space, trim_js};
+pub use simple_select::{SimpleSelect, simple_select};
 pub use statements::{Statement, statements};
 
 /// Acima deste tamanho o editor desliga autocomplete e recolhimento, como na v1.

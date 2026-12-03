@@ -6,28 +6,37 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Instant;
 
+use gpui_kit::StatefulInteractiveElement as _;
 use gpui_kit::component::input::{Editor, EditorState, InputEvent, InputState};
 use gpui_kit::component::resizable::{resizable_panel, v_resizable};
 use gpui_kit::component::table::TableState;
 use gpui_kit::{
-    App, AppContext as _, Context, Entity, Focusable as _, InteractiveElement, IntoElement, KeyBinding, ParentElement,
-    Render, SharedString, Styled, Subscription, Task, Window, actions, div, px, relative, transparent_black,
+    App, AppContext as _, Context, Entity, EventEmitter, Focusable as _, InteractiveElement, IntoElement, KeyBinding,
+    ParentElement, Render, SharedString, Styled, Subscription, Task, Window, actions, div, px, relative,
+    transparent_black,
 };
-use mygui_core::{plan, sql::Document};
+use mygui_core::plan;
+use mygui_core::sql::{Document, simple_select};
 use mygui_db::DbResult;
 
 use crate::connection::{Connection, Status};
 use crate::editor::{SqlCompletion, fold_ranges};
-use crate::grid::{ResultGrid, Source};
+use crate::grid::{FollowFk, ResultGrid, Source};
 use crate::plan_view::PlanView;
 use crate::theme::Palette;
 use output::{GridOutput, Output};
 use runner::{Answer, Request, Runner};
 
-actions!(tab, [RunStatement, ExplainStatement, CancelRun]);
+actions!(tab, [RunStatement, ExplainStatement, CancelRun, GoBack]);
 
-/// Limite de linhas por resultado (o padrão da v1).
-pub const LIMIT: usize = 1000;
+/// Pedidos da aba à janela.
+pub enum TabEvent {
+    /// Ctrl+clique no ↗ de uma FK: abrir e executar numa aba nova.
+    Open { sql: String },
+}
+
+/// Quantas navegações por FK o "← Voltar" lembra (como a v1).
+const BACK_DEPTH: usize = 20;
 
 pub(crate) fn bind_keys(cx: &mut App) {
     // Ctrl+Enter chega pelo InputEvent::PressEnter. F5 e Ctrl+E também valem dentro do
@@ -38,6 +47,7 @@ pub(crate) fn bind_keys(cx: &mut App) {
         KeyBinding::new("f5", RunStatement, Some("Tab")),
         KeyBinding::new("ctrl-e", ExplainStatement, Some("Tab")),
         KeyBinding::new("escape", CancelRun, Some("Tab")),
+        KeyBinding::new("alt-left", GoBack, Some("Tab")),
     ]);
 }
 
@@ -47,8 +57,12 @@ pub struct Tab {
     runner: Runner,
     connection: Entity<Connection>,
     output: Output,
-    /// SQL da última execução, para a barra do resultado.
+    /// SQL da última execução: achatado para a barra do resultado, e como foi escrito.
     last_sql: SharedString,
+    last_raw: String,
+    /// Texto do editor antes de cada navegação por FK, para o "← Voltar".
+    back: Vec<String>,
+    _fk_task: Task<()>,
     task: Task<()>,
     _subs: Vec<Subscription>,
 }
@@ -85,6 +99,9 @@ impl Tab {
             connection: connection.clone(),
             output: Output::Empty,
             last_sql: SharedString::default(),
+            last_raw: String::new(),
+            back: Vec::new(),
+            _fk_task: Task::ready(()),
             task: Task::ready(()),
             _subs: subs,
         };
@@ -139,7 +156,15 @@ impl Tab {
             }
         };
         self.last_sql = sql.split_whitespace().collect::<Vec<_>>().join(" ").into();
-        let request = if explain { Request::Explain { sql } } else { Request::Query { sql, limit: LIMIT } };
+        self.last_raw = sql.clone();
+        let (info, limit) = {
+            let c = self.connection.read(cx);
+            (c.info.clone(), c.limit)
+        };
+        if !self.runner.uses(&info) {
+            self.runner = Runner::new(info); // trocou a conexão ou o banco
+        }
+        let request = if explain { Request::Explain { sql } } else { Request::Query { sql, limit } };
         let runner = self.runner.clone();
         let work = cx.background_spawn(async move { runner.execute(request) });
         let started = Instant::now();
@@ -168,6 +193,7 @@ impl Tab {
                 }
                 Err(e) => Output::Error(e.0.into()),
             },
+            Ok(Answer::ForeignKeys(_)) => return,
             Ok(Answer::Sets(sets)) => {
                 let affected: u64 = sets.iter().map(|s| s.affected).sum();
                 match sets.into_iter().rfind(|s| !s.columns.is_empty()) {
@@ -192,6 +218,7 @@ impl Tab {
         let warn = truncated.then(|| "cortado no máximo de linhas".into());
         let table = cx
             .new(|cx| TableState::new(ResultGrid::new(Source::Result(Arc::new(set)), grid_width(window)), window, cx));
+        self.load_foreign_keys(&table, cx);
         let filter = cx.new(|cx| InputState::new(window, cx).placeholder("filtrar resultado…"));
         let t = table.clone();
         self._subs.push(cx.subscribe(&filter, move |_, filter, e: &InputEvent, cx| {
@@ -204,6 +231,70 @@ impl Tab {
             }
         }));
         Output::Grid(GridOutput { table, filter, sql, count, warn })
+    }
+
+    /// Resultado de `SELECT` simples de uma tabela: busca as FKs dela e liga o ↗ nas células.
+    fn load_foreign_keys(&mut self, table: &Entity<TableState<ResultGrid>>, cx: &mut Context<Self>) {
+        let Some(source) = simple_select(&self.last_raw) else { return };
+        let Some(db) = source.db.or_else(|| self.runner_db(cx)) else { return };
+        let runner = self.runner.clone();
+        let work = cx.background_spawn(async move { runner.execute(Request::ForeignKeys { db, table: source.table }) });
+        let (table, tab) = (table.downgrade(), cx.entity().downgrade());
+        self._fk_task = cx.spawn(async move |_, cx| {
+            let Ok(Answer::ForeignKeys(fks)) = work.await else { return };
+            if fks.is_empty() {
+                return;
+            }
+            let follow: FollowFk = Rc::new(move |sql, _title, new_tab, window, cx| {
+                _ = tab.update(cx, |t, cx| t.follow(sql, new_tab, window, cx));
+            });
+            _ = table.update(cx, |t, cx| {
+                t.delegate_mut().set_foreign_keys(fks, follow);
+                t.refresh(cx);
+            });
+        });
+    }
+
+    fn runner_db(&self, cx: &App) -> Option<String> {
+        self.connection.read(cx).info.db.clone()
+    }
+
+    /// ↗ numa FK: troca o SQL da aba pelo do registro apontado e executa (o texto anterior vai
+    /// para o "← Voltar"); com Ctrl, pede à janela uma aba nova.
+    pub fn follow(&mut self, sql: String, new_tab: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if new_tab {
+            cx.emit(TabEvent::Open { sql });
+            return;
+        }
+        if self.is_running() {
+            return;
+        }
+        let before = self.editor.read(cx).value().to_string();
+        self.back.push(before);
+        if self.back.len() > BACK_DEPTH {
+            self.back.remove(0);
+        }
+        self.set_sql_and_run(&sql, window, cx);
+    }
+
+    pub fn go_back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_running() {
+            return;
+        }
+        if let Some(sql) = self.back.pop() {
+            self.set_sql_and_run(&sql, window, cx);
+        }
+    }
+
+    pub fn can_go_back(&self) -> bool {
+        !self.back.is_empty()
+    }
+
+    /// Põe o SQL no editor (cursor no fim, dentro da instrução) e executa.
+    pub fn set_sql_and_run(&mut self, sql: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.editor.update(cx, |e, cx| e.set_value(sql.to_string(), window, cx));
+        self.update_title(cx);
+        self.run(false, window, cx);
     }
 
     pub fn cancel(&mut self, cx: &mut Context<Self>) {
@@ -252,12 +343,21 @@ impl Render for Tab {
         }
         // `#ed:focus-within` da v1: contorno azul de 2 px por dentro
         let focused = self.editor.focus_handle(cx).contains_focused(window, cx);
+        let back = self.can_go_back().then(|| {
+            crate::widgets::button("go-back", &p)
+                .py(px(3.))
+                .px(px(10.))
+                .on_click(cx.listener(|this, _, window, cx| this.go_back(window, cx)))
+                .child("← Voltar")
+                .into_any_element()
+        });
         let ring = if focused { p.acc } else { transparent_black() };
         div()
             .key_context("Tab")
             .on_action(cx.listener(|this, _: &RunStatement, window, cx| this.run(false, window, cx)))
             .on_action(cx.listener(|this, _: &ExplainStatement, window, cx| this.run(true, window, cx)))
             .on_action(cx.listener(|this, _: &CancelRun, _, cx| this.cancel(cx)))
+            .on_action(cx.listener(|this, _: &GoBack, window, cx| this.go_back(window, cx)))
             .size_full()
             .child(
                 v_resizable("tab-split")
@@ -276,13 +376,17 @@ impl Render for Tab {
                     )
                     .child(
                         resizable_panel()
-                            .child(div().size_full().bg(p.bg).text_color(p.fg).child(self.output.render(&p, cx))),
+                            .child(div().size_full().bg(p.bg).text_color(p.fg).child(self.output.render(back, &p, cx))),
                     ),
             )
     }
 }
 
-/// Largura da área da grade: a janela menos a lateral (250 px) e a barra de rolagem.
+/// Largura da área da grade: a janela menos a sombra da borda (Linux), a lateral (250 px) e a
+/// barra de rolagem.
 fn grid_width(window: &Window) -> f32 {
-    f32::from(window.viewport_size().width) - 250.0 - 14.0
+    let shadow = window.client_inset().map_or(0.0, f32::from) * 2.0;
+    f32::from(window.viewport_size().width) - shadow - 250.0 - 14.0
 }
+
+impl EventEmitter<TabEvent> for Tab {}
