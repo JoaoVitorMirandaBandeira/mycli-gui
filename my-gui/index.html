@@ -144,6 +144,7 @@ dialog input{width:calc(100% - 24px);margin:12px}
 #ad h3{margin:0 0 4px;font-size:16px}
 #ad h3 small{color:var(--mut);font-weight:400;margin-left:6px}
 #ad p{margin:4px 0 0;color:var(--mut)}
+#ad p.lic{margin-top:12px;font-size:12px}
 #ad h4{margin:16px 0 6px;font-size:12px;color:var(--mut);text-transform:uppercase;letter-spacing:.04em}
 #ad ul{list-style:none;margin:0;padding:0}
 #ad li{padding:6px 0;border-top:1px solid var(--line);display:flex;justify-content:space-between;gap:12px;white-space:nowrap}
@@ -367,6 +368,7 @@ tr.more td{text-align:center;color:var(--mut);background:var(--bg2)!important;cu
   <p>Cliente MySQL leve em janela, em cima do <code>mycli</code>.</p>
   <h4>Contribuintes</h4>
   <ul id="al"></ul>
+  <p class="lic">Software livre sob a licença <a id="alic" target="_blank" rel="noopener noreferrer">GPL-3.0</a>, sem nenhuma garantia. O editor usa CodeMirror (MIT).</p>
   <div class="af"><a id="ar" target="_blank" rel="noopener noreferrer">Repositório no GitHub</a><span class="sp"></span><button type="button" id="ax">Fechar</button></div>
 </div></dialog>
 <dialog id="cd"><form id="cf" autocomplete="off">
@@ -693,6 +695,7 @@ const CONTRIBUTORS=[
 function openAbout(){
   $('#av').textContent=versionLabel(UPD);
   $('#ar').href=REPO_URL;
+  $('#alic').href=REPO_URL+'/blob/main/LICENSE';
   $('#al').innerHTML=CONTRIBUTORS.map(c=>`<li><span>${esc(c.nome)}</span><a href="https://github.com/${encodeURIComponent(c.gh)}" target="_blank" rel="noopener noreferrer">@${esc(c.gh)}</a></li>`).join('');
   $('#ad').showModal();
 }
