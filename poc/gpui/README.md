@@ -145,6 +145,7 @@ O binário é um arquivo só. Ele liga direto apenas a `libxkbcommon` e a `libxc
 
 Para liberar uma prévia da v2 para testadores sem interferir no atualizador automático da v1 (`/releases/latest` ignora pré-releases), use o workflow manual `.github/workflows/prerelease-v2.yml`:
 
+- Não repete fmt, clippy nem testes: o workflow `rust.yml` já roda isso em todo PR e push na `main` (rode a pré-release a partir da `main`).
 - Compila o perfil `dist` em `ubuntu-22.04` (garantindo compatibilidade com Linux `glibc >= 2.35`).
 - Empacota `my-gui`, `LICENSE`, `THIRD-PARTY-NOTICES.md` e `LEIA-ME.txt` em `.tar.xz` + `.sha256`.
 - Publica no GitHub como `--prerelease` usando a versão de `poc/gpui/Cargo.toml` (que precisa ter sufixo de pré-release, ex.: `2.0.0-alpha.1`).
