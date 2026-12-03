@@ -225,7 +225,7 @@ impl Session {
 
 /// Conexão só para gravar: transação, escape com barra e espera curta por locks.
 fn writer(info: &ConnInfo) -> DbResult<Conn> {
-    let mut conn = Conn::new(info.opts())?;
+    let mut conn = info.connect()?;
     conn.query_drop(
         "SET SESSION sql_mode = REPLACE(@@SESSION.sql_mode, 'NO_BACKSLASH_ESCAPES', ''), \
          SESSION innodb_lock_wait_timeout = 10",
