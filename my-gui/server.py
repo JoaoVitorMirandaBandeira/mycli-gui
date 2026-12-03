@@ -4,7 +4,7 @@
 Usa os aliases de ~/.myclirc ([alias_dsn]). Só escuta em 127.0.0.1, com token.
 Senhas nunca vão para a página. Encerra sozinho quando a janela é fechada.
 """
-import datetime, decimal, hashlib, hmac, io, json, os, re, secrets, shutil, subprocess, sys
+import datetime, decimal, hashlib, hmac, io, json, os, platform, re, secrets, shutil, subprocess, sys
 import signal, socket, ssl, tarfile, threading, time, urllib.error, urllib.parse, urllib.request, webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -969,9 +969,14 @@ def api(path, d):
         return update_status()
     if path == '/api/update/check':
         update_check_safe()
+        prerelease_check_safe()
         return update_status()
     if path == '/api/update/apply':
         return update_apply()
+    if path == '/api/update/prerelease/install':
+        return prerelease_install()
+    if path == '/api/update/prerelease/launch':
+        return prerelease_launch()
     if path == '/api/aliases':
         return dict(aliases=[
             dict(name=k, host=v['host'], port=v['port'], user=v['user'],
@@ -1077,18 +1082,23 @@ def api(path, d):
 # fixa abaixo — nada do pacote é executado, nem o install.sh.
 REPO = 'JoaoVitorMirandaBandeira/mycli-gui'
 API_LATEST = f'https://api.github.com/repos/{REPO}/releases/latest'
+API_RELEASES = f'https://api.github.com/repos/{REPO}/releases?per_page=10'
 CHECK_EVERY = 6 * 3600
 VER_RE = re.compile(r'\d{1,4}\.\d{1,4}\.\d{1,4}')
+PRERELEASE_RE = re.compile(r'v(2\.\d{1,4}\.\d{1,4}-[a-zA-Z0-9.]+)')
 UPDATE_FILES = ('bin/my', 'my-gui/server.py', 'my-gui/index.html', 'my-gui/my-gui.svg',
                 'my-gui/VERSION')
 MAX_PACKAGE = 8_000_000
+V2_MAX_PACKAGE = 60_000_000
+V2_MAX_BINARY = 120_000_000
 SHARE_DIR = os.path.dirname(HTML_PATH)
 BIN_PATH = os.path.normpath(os.path.join(SHARE_DIR, '..', '..', 'bin', 'my'))
+V2_BIN_PATH = os.path.join(os.path.dirname(BIN_PATH), 'my-gui-v2')
 ICON_PATH = os.path.normpath(os.path.join(SHARE_DIR, '..', 'icons', 'hicolor', 'scalable',
                                           'apps', 'my-gui.svg'))
 UPDATE_CACHE = os.path.join(CONF_DIR, 'update.json')
 PORT = 0
-UPD = dict(latest=None, checked=0, error=None, etag=None)
+UPD = dict(latest=None, checked=0, error=None, etag=None, prerelease=None)
 _upd_lock = threading.Lock()
 
 
@@ -1190,6 +1200,44 @@ def update_check_safe():
         UPD.update(checked=time.time(), error=f'{type(e).__name__}: {e}'[:200])
 
 
+def v2_supported():
+    return sys.platform == 'linux' and platform.machine().lower() in ('x86_64', 'amd64')
+
+
+def prerelease_check():
+    """Procura a pré-release mais recente da v2 em /releases (opcional, só no clique)."""
+    raw, _ = fetch(API_RELEASES, 1_000_000)
+    rels = json.loads(raw)
+    if not isinstance(rels, list):
+        UPD['prerelease'] = None
+        return
+    for rel in rels:
+        if not isinstance(rel, dict) or rel.get('draft') or not rel.get('prerelease'):
+            continue
+        tag = str(rel.get('tag_name', ''))
+        m = PRERELEASE_RE.fullmatch(tag)
+        if not m:
+            continue
+        names = {a.get('name') for a in rel.get('assets') or [] if isinstance(a, dict)}
+        pkg = f'my-gui-{tag}-linux-x86_64.tar.xz'
+        if pkg not in names or pkg + '.sha256' not in names:
+            continue
+        url = str(rel.get('html_url') or '')
+        if not url.startswith(f'https://github.com/{REPO}/releases/'):
+            url = f'https://github.com/{REPO}/releases/tag/{tag}'
+        UPD['prerelease'] = dict(tag=tag, version=m.group(1), url=url, asset=pkg,
+                                 notes=str(rel.get('body') or '')[:1500])
+        return
+    UPD['prerelease'] = None
+
+
+def prerelease_check_safe():
+    try:
+        prerelease_check()
+    except Exception:
+        pass
+
+
 def update_loop():
     time.sleep(5)
     while True:
@@ -1202,7 +1250,11 @@ def update_status():
     return dict(current=cur, latest=latest and latest['version'],
                 notes=latest['notes'] if latest else '', checked=UPD['checked'],
                 error=UPD['error'], can_update=can_update(),
-                available=bool(latest and vtuple(latest['version']) > vtuple(cur)))
+                available=bool(latest and vtuple(latest['version']) > vtuple(cur)),
+                prerelease=UPD['prerelease'],
+                v2_supported=v2_supported(),
+                v2_installed=os.path.isfile(V2_BIN_PATH) and os.access(V2_BIN_PATH, os.X_OK),
+                v2_path=V2_BIN_PATH)
 
 
 def _targets():
@@ -1379,6 +1431,73 @@ def update_apply():
         raise ApiError(f'A v{ver} não iniciou e a volta falhou; rode: python3 {os.path.join(SHARE_DIR, "server.py")} --rollback')
     finally:
         _upd_lock.release()
+
+
+def _unpack_v2_binary(blob, tag):
+    want = f'my-gui-{tag}/my-gui'
+    try:
+        with tarfile.open(fileobj=io.BytesIO(blob), mode='r:xz') as tf:
+            member = next((m for m in tf.getmembers() if m.name.lstrip('./') == want), None)
+            if not member or not member.isfile() or member.size <= 0 or member.size > V2_MAX_BINARY:
+                raise ApiError('binário da prévia ausente ou inválido no pacote')
+            f = tf.extractfile(member)
+            if f is None:
+                raise ApiError('não foi possível ler o binário da prévia')
+            data = f.read(V2_MAX_BINARY + 1)
+    except (tarfile.TarError, EOFError, OSError) as e:
+        raise ApiError(f'pacote da prévia inválido: {e}')
+    if not data or len(data) > V2_MAX_BINARY:
+        raise ApiError('binário da prévia com tamanho inválido')
+    return data
+
+
+def prerelease_install():
+    if not _upd_lock.acquire(blocking=False):
+        raise ApiError('Já existe uma atualização em andamento')
+    tmp = V2_BIN_PATH + '.tmp'
+    try:
+        if not v2_supported():
+            raise ApiError('A prévia da v2 está disponível apenas para Linux x86_64')
+        if not UPD['prerelease']:
+            prerelease_check()
+        pre = UPD['prerelease']
+        if not pre:
+            raise ApiError('Nenhuma pré-release da v2 encontrada')
+        tag, asset = pre['tag'], pre['asset']
+        base = f'https://github.com/{REPO}/releases/download/{tag}/{asset}'
+        try:
+            blob, _ = fetch(base, V2_MAX_PACKAGE)
+            want = fetch(base + '.sha256', 4096)[0].decode('ascii', 'replace').split()
+        except urllib.error.URLError as e:
+            raise ApiError(f'Falha ao baixar a prévia: {e.reason if hasattr(e, "reason") else e}')
+        if not want or not re.fullmatch(r'[0-9a-f]{64}', want[0]):
+            raise ApiError('arquivo .sha256 inválido')
+        if not hmac.compare_digest(hashlib.sha256(blob).hexdigest(), want[0]):
+            raise ApiError('SHA-256 do pacote não confere; nada foi instalado')
+        binary = _unpack_v2_binary(blob, tag)
+        os.makedirs(os.path.dirname(V2_BIN_PATH), exist_ok=True)
+        with open(tmp, 'wb') as f:
+            f.write(binary)
+        os.chmod(tmp, 0o755)
+        os.replace(tmp, V2_BIN_PATH)
+        return dict(ok=True, tag=tag, path=V2_BIN_PATH,
+                    message=f'Prévia {tag} instalada em {V2_BIN_PATH}')
+    finally:
+        if os.path.exists(tmp):
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+        _upd_lock.release()
+
+
+def prerelease_launch():
+    if not (os.path.isfile(V2_BIN_PATH) and os.access(V2_BIN_PATH, os.X_OK)):
+        raise ApiError('A prévia da v2 ainda não está instalada')
+    subprocess.Popen([V2_BIN_PATH], stdin=subprocess.DEVNULL,
+                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                     start_new_session=True)
+    return dict(ok=True, message='Abrindo a prévia da v2…')
 
 
 # ------------------------------------------------------------------- http ---
