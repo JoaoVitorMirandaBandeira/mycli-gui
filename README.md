@@ -140,3 +140,11 @@ As conexões ficam no `~/.myclirc` (permissão 600). As senhas nunca vão para a
 - **`my: command not found`** — abra um terminal novo (o instalador adicionou `~/.local/bin` ao PATH).
 - **Não conecta** — confira VPN/rede e o host/porta com `my -l`; o erro aparece no topo da janela.
 - **Log da janela:** `~/.cache/my-gui/log`.
+
+## Licença
+
+O my-gui é software livre: você pode usar, estudar, modificar e redistribuir sob os termos da [GNU General Public License v3.0](LICENSE) (GPL-3.0). Se distribuir uma versão modificada, ela também precisa ser GPL-3.0, com o código-fonte disponível. O programa é fornecido sem nenhuma garantia.
+
+Contribuições enviadas ao projeto (pull requests) são aceitas sob a mesma licença.
+
+O editor SQL embutido usa o CodeMirror e bibliotecas relacionadas, sob a licença MIT; veja [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md).

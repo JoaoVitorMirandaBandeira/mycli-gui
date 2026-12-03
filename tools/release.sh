@@ -16,8 +16,8 @@ git rev-parse -q --verify "refs/tags/$tag" >/dev/null && { echo "A tag $tag já 
 
 out="$(mktemp -d)"; trap 'rm -rf "$out"' EXIT
 pkg="my-gui-$ver.tar.gz"
-# só os arquivos que o app sabe instalar (a lista é a mesma de UPDATE_FILES no server.py)
-git archive --format=tar.gz -o "$out/$pkg" HEAD bin/my my-gui/server.py my-gui/index.html my-gui/my-gui.svg my-gui/VERSION
+# os arquivos que o app instala (UPDATE_FILES no server.py) + licença e avisos; o atualizador ignora o que não está na lista
+git archive --format=tar.gz -o "$out/$pkg" HEAD bin/my my-gui/server.py my-gui/index.html my-gui/my-gui.svg my-gui/VERSION LICENSE THIRD-PARTY-NOTICES.md
 (cd "$out" && sha256sum "$pkg" > "$pkg.sha256")
 cat "$out/$pkg.sha256"
 
