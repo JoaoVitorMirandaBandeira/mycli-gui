@@ -9,7 +9,8 @@ use anyhow::Result;
 use gpui_kit::component::input::{CompletionProvider, Rope, RopeExt};
 use gpui_kit::{App, Entity, Task, Window};
 use lsp_types::{
-    CompletionContext, CompletionItem, CompletionItemKind, CompletionResponse, CompletionTextEdit, TextEdit,
+    CompletionContext, CompletionItem, CompletionItemKind, CompletionResponse, CompletionTextEdit,
+    CompletionTriggerKind, TextEdit,
 };
 use regex::Regex;
 
@@ -96,7 +97,8 @@ pub(super) fn from_re() -> &'static Regex {
 }
 
 /// Candidatos para o texto antes do cursor: `(início do trecho a trocar, itens)`.
-pub fn candidates(schema: &Schema, before: &str) -> (usize, Vec<CompletionItem>) {
+/// Com `force` (Ctrl+Espaço / `CompletionTriggerKind::INVOKED`), aceita prefixo vazio.
+pub fn candidates(schema: &Schema, before: &str, force: bool) -> (usize, Vec<CompletionItem>) {
     // tabela → índice, em minúsculas para achar sem ligar para caixa
     let by_table: HashMap<String, usize> =
         schema.tables.iter().enumerate().map(|(i, t)| (t.name.to_lowercase(), i)).collect();
@@ -154,7 +156,7 @@ pub fn candidates(schema: &Schema, before: &str) -> (usize, Vec<CompletionItem>)
         }
         return (word_start, out);
     }
-    if prefix.is_empty() {
+    if prefix.is_empty() && !force {
         return (word_start, out);
     }
     for &t in &cited {
@@ -183,29 +185,34 @@ pub fn candidates(schema: &Schema, before: &str) -> (usize, Vec<CompletionItem>)
     (word_start, out)
 }
 
+fn completions_for(schema: &Schema, text: &Rope, offset: usize, context: CompletionContext) -> Vec<CompletionItem> {
+    // Acima de 300 mil caracteres o autocomplete desliga, como na v1.
+    if text.len() > MAX_AUTO_SQL {
+        return vec![];
+    }
+    // Basta o texto da instrução até o cursor; 64 KiB para trás cobre qualquer FROM razoável.
+    let from = text.floor_char_boundary(offset.saturating_sub(64 * 1024));
+    let before = text.slice(from..offset).to_string();
+    let force = context.trigger_kind == CompletionTriggerKind::INVOKED;
+    let (start, mut items) = candidates(schema, &before, force);
+    let range = lsp_types::Range::new(text.offset_to_position(from + start), text.offset_to_position(offset));
+    for it in &mut items {
+        it.text_edit = Some(CompletionTextEdit::Edit(TextEdit { range, new_text: it.label.clone() }));
+    }
+    items
+}
+
 impl CompletionProvider for SqlCompletion {
     fn completions(
         &self,
         text: &Rope,
         offset: usize,
-        _: CompletionContext,
+        context: CompletionContext,
         _: &mut Window,
         cx: &mut App,
     ) -> Task<Result<CompletionResponse>> {
-        // Acima de 300 mil caracteres o autocomplete desliga, como na v1.
-        if text.len() > MAX_AUTO_SQL {
-            return Task::ready(Ok(CompletionResponse::Array(vec![])));
-        }
-        // Basta o texto da instrução até o cursor; 64 KiB para trás cobre qualquer FROM razoável.
-        let from = text.floor_char_boundary(offset.saturating_sub(64 * 1024));
-        let before = text.slice(from..offset).to_string();
         let schema = self.connection.read(cx).schema.clone();
-        let (start, mut items) = candidates(&schema, &before);
-        let range = lsp_types::Range::new(text.offset_to_position(from + start), text.offset_to_position(offset));
-        for it in &mut items {
-            it.text_edit = Some(CompletionTextEdit::Edit(TextEdit { range, new_text: it.label.clone() }));
-        }
-        Task::ready(Ok(CompletionResponse::Array(items)))
+        Task::ready(Ok(CompletionResponse::Array(completions_for(&schema, text, offset, context))))
     }
 
     fn is_completion_trigger(&self, _: usize, new_text: &str, _: &mut App) -> bool {
@@ -229,7 +236,22 @@ mod tests {
     }
 
     fn labels(before: &str) -> Vec<String> {
-        candidates(&schema(), before).1.into_iter().map(|i| i.label).collect()
+        candidates(&schema(), before, false).1.into_iter().map(|i| i.label).collect()
+    }
+
+    fn invoked_labels(before: &str) -> Vec<String> {
+        let rope = Rope::from(before);
+        let ctx = CompletionContext { trigger_kind: CompletionTriggerKind::INVOKED, trigger_character: None };
+        completions_for(&schema(), &rope, rope.len(), ctx).into_iter().map(|i| i.label).collect()
+    }
+
+    fn auto_labels(before: &str) -> Vec<String> {
+        let rope = Rope::from(before);
+        let ctx = CompletionContext {
+            trigger_kind: CompletionTriggerKind::TRIGGER_CHARACTER,
+            trigger_character: before.chars().last().map(|c| c.to_string()),
+        };
+        completions_for(&schema(), &rope, rope.len(), ctx).into_iter().map(|i| i.label).collect()
     }
 
     #[test]
@@ -243,5 +265,60 @@ mod tests {
         assert_eq!(labels("SELECT * FROM cl"), vec!["clientes"]);
         assert!(labels("sel").contains(&"SELECT".to_string()));
         assert_eq!(labels("SELECT * FROM pedidos WHERE to"), vec!["total"]);
+    }
+
+    #[test]
+    fn invoked_with_empty_prefix_suggests_items() {
+        let after_from = invoked_labels("SELECT * FROM ");
+        assert!(after_from.contains(&"clientes".to_string()));
+        assert!(after_from.contains(&"pedidos".to_string()));
+
+        let after_select = invoked_labels("SELECT ");
+        assert!(after_select.contains(&"clientes".to_string()));
+        assert!(after_select.contains(&"DISTINCT".to_string()));
+
+        let after_where = invoked_labels("SELECT * FROM pedidos WHERE ");
+        assert!(after_where.contains(&"total".to_string()));
+        assert!(after_where.contains(&"cliente_id".to_string()));
+
+        // O range de inserção com prefixo vazio fica colado no cursor (sem apagar o espaço).
+        let sql = "SELECT * FROM ";
+        let rope = Rope::from(sql);
+        let ctx = CompletionContext { trigger_kind: CompletionTriggerKind::INVOKED, trigger_character: None };
+        let items = completions_for(&schema(), &rope, rope.len(), ctx);
+        let pos = rope.offset_to_position(rope.len());
+        let expected_range = lsp_types::Range::new(pos, pos);
+        assert!(matches!(
+            items.first().and_then(|i| i.text_edit.as_ref()),
+            Some(CompletionTextEdit::Edit(edit)) if edit.range == expected_range
+        ));
+    }
+
+    #[test]
+    fn auto_trigger_still_blocks_empty_prefix_outside_dot() {
+        assert!(auto_labels("SELECT * FROM ").is_empty());
+        assert!(auto_labels("SELECT ").is_empty());
+        assert!(auto_labels("").is_empty());
+
+        // Depois de "alias." continua disparando automaticamente com prefixo vazio.
+        assert_eq!(auto_labels("SELECT * FROM pedidos p WHERE p."), vec!["id", "cliente_id", "total"]);
+        // Com prefixo parcial continua disparando automaticamente.
+        assert_eq!(auto_labels("SELECT * FROM cl"), vec!["clientes"]);
+    }
+
+    #[test]
+    fn invoked_with_partial_prefix_filters_and_replaces_prefix() {
+        let sql = "SELECT * FROM cl";
+        let rope = Rope::from(sql);
+        let ctx = CompletionContext { trigger_kind: CompletionTriggerKind::INVOKED, trigger_character: None };
+        let items = completions_for(&schema(), &rope, rope.len(), ctx);
+        assert_eq!(items.iter().map(|i| i.label.as_str()).collect::<Vec<_>>(), vec!["clientes"]);
+
+        let expected_range =
+            lsp_types::Range::new(rope.offset_to_position(sql.len() - 2), rope.offset_to_position(sql.len()));
+        assert!(matches!(
+            items[0].text_edit.as_ref(),
+            Some(CompletionTextEdit::Edit(edit)) if edit.range == expected_range && edit.new_text == "clientes"
+        ));
     }
 }
