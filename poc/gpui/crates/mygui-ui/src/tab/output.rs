@@ -1,11 +1,14 @@
 //! O que aparece abaixo do editor: mensagem, erro, grade ou plano, com a barra `.bh` da v1.
+//! Os botões de edição vêm da aba (`Extras`).
 use std::time::Instant;
 
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::table::{DataTable, TableState};
 use gpui_kit::component::{Sizable as _, Size};
 use gpui_kit::prelude::FluentBuilder as _;
-use gpui_kit::{AnyElement, App, Div, Entity, FontWeight, IntoElement, ParentElement, SharedString, Styled, div, px};
+use gpui_kit::{
+    AnyElement, App, Div, Entity, FontWeight, IntoElement, ParentElement, SharedString, Styled, div, px, relative,
+};
 
 use crate::grid::{ROW_HEIGHT, ResultGrid};
 use crate::plan_view::PlanView;
@@ -18,6 +21,19 @@ pub struct GridOutput {
     pub count: SharedString,
     /// "cortado no máximo de linhas", em destaque.
     pub warn: Option<SharedString>,
+}
+
+/// O que a aba acrescenta ao resultado.
+#[derive(Default)]
+pub struct Extras {
+    /// "← Voltar", depois de seguir uma FK.
+    pub back: Option<AnyElement>,
+    /// Botões de edição, Vertical e CSV (à direita na barra).
+    pub actions: Option<AnyElement>,
+    /// Aviso abaixo da barra (erro ao gravar).
+    pub notice: Option<AnyElement>,
+    /// No lugar da grade (o modo Vertical).
+    pub body: Option<AnyElement>,
 }
 
 pub enum Output {
@@ -44,8 +60,7 @@ pub fn result_bar(sql: &SharedString, p: &Palette, cx: &App) -> Div {
 }
 
 impl Output {
-    /// `back`: o botão "← Voltar" depois de seguir uma FK, na barra do resultado.
-    pub fn render(&self, back: Option<AnyElement>, p: &Palette, cx: &App) -> AnyElement {
+    pub fn render(&self, extras: Extras, p: &Palette, cx: &App) -> AnyElement {
         let message = |text: SharedString| div().p(px(28.)).flex().justify_center().text_color(p.mut_).child(text);
         match self {
             Output::Empty => message(
@@ -76,7 +91,27 @@ impl Output {
                 .flex_col()
                 .size_full()
                 .child(
-                    result_bar(&g.sql, p, cx)
+                    div()
+                        .flex()
+                        .flex_none()
+                        .items_center()
+                        .gap_2()
+                        .px_3()
+                        .py(px(6.))
+                        .bg(p.bg2)
+                        .border_b_1()
+                        .border_color(p.line)
+                        .children(extras.back)
+                        .child(
+                            div()
+                                .max_w(relative(0.45))
+                                .min_w_0()
+                                .truncate()
+                                .font_family(Palette::mono(cx))
+                                .text_size(px(13.))
+                                .text_color(p.mut_)
+                                .child(g.sql.clone()),
+                        )
                         .child(
                             div()
                                 .flex()
@@ -89,18 +124,27 @@ impl Output {
                                         .child(div().font_weight(FontWeight::BOLD).text_color(p.warn).child(w))
                                 }),
                         )
-                        .child(div().w(px(170.)).child(Input::new(&g.filter).small()))
-                        .children(back),
+                        .child(div().flex_1())
+                        .child(div().w(px(170.)).flex_none().child(Input::new(&g.filter).small()))
+                        .children(extras.actions),
                 )
-                .child(
-                    div().flex_1().min_h_0().font_family(Palette::mono(cx)).text_size(px(13.)).child(
-                        DataTable::new(&g.table)
-                            .stripe(true)
-                            .bordered(false)
-                            .with_size(Size::Size(px(ROW_HEIGHT)))
-                            .header_row_height(px(30.)),
-                    ),
-                )
+                .children(extras.notice)
+                .child(match extras.body {
+                    Some(body) => body,
+                    None => div()
+                        .flex_1()
+                        .min_h_0()
+                        .font_family(Palette::mono(cx))
+                        .text_size(px(13.))
+                        .child(
+                            DataTable::new(&g.table)
+                                .stripe(true)
+                                .bordered(false)
+                                .with_size(Size::Size(px(ROW_HEIGHT)))
+                                .header_row_height(px(30.)),
+                        )
+                        .into_any_element(),
+                })
                 .into_any_element(),
             Output::Plan(view) => view.clone().into_any_element(),
         }

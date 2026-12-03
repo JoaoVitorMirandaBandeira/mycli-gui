@@ -9,6 +9,9 @@ pub enum DbError {
     Json(#[from] serde_json::Error),
     #[error("o servidor não devolveu o plano")]
     EmptyPlan,
+    /// Gravação pela grade recusada, com o motivo para o usuário.
+    #[error("{0}")]
+    Edit(String),
 }
 
 pub type DbResult<T> = Result<T, DbError>;

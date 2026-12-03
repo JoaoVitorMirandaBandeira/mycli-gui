@@ -1,9 +1,9 @@
 //! Uma aba: editor SQL, a sessão própria da aba e o resultado.
+mod edit;
 pub mod output;
 mod runner;
 
 use std::rc::Rc;
-use std::sync::Arc;
 use std::time::Instant;
 
 use gpui_kit::StatefulInteractiveElement as _;
@@ -21,13 +21,14 @@ use mygui_db::DbResult;
 
 use crate::connection::{Connection, Status};
 use crate::editor::{SqlCompletion, fold_ranges};
-use crate::grid::{FollowFk, ResultGrid, Source};
+use crate::grid::{FollowFk, ResultGrid, Source, Toast};
 use crate::plan_view::PlanView;
 use crate::theme::Palette;
-use output::{GridOutput, Output};
+use output::{Extras, GridOutput, Output};
+pub use runner::Editable;
 use runner::{Answer, Request, Runner};
 
-actions!(tab, [RunStatement, ExplainStatement, CancelRun, GoBack]);
+actions!(tab, [RunStatement, ExplainStatement, CancelRun, GoBack, AddRow, SaveEdits, CopyCell, DeleteRow]);
 
 /// Pedidos da aba à janela.
 pub enum TabEvent {
@@ -48,6 +49,11 @@ pub(crate) fn bind_keys(cx: &mut App) {
         KeyBinding::new("ctrl-e", ExplainStatement, Some("Tab")),
         KeyBinding::new("escape", CancelRun, Some("Tab")),
         KeyBinding::new("alt-left", GoBack, Some("Tab")),
+        // grade (o editor SQL, mais por dentro, fica com as próprias teclas)
+        KeyBinding::new("alt-insert", AddRow, Some("Tab")),
+        KeyBinding::new("ctrl-s", SaveEdits, Some("Tab")),
+        KeyBinding::new("ctrl-c", CopyCell, Some("Tab")),
+        KeyBinding::new("delete", DeleteRow, Some("Tab")),
     ]);
 }
 
@@ -62,6 +68,10 @@ pub struct Tab {
     last_raw: String,
     /// Texto do editor antes de cada navegação por FK, para o "← Voltar".
     back: Vec<String>,
+    /// Aviso rápido no rodapé ("Copiado", "Alterações salvas").
+    toast: Option<SharedString>,
+    _toast_task: Task<()>,
+    _edit_task: Task<()>,
     _fk_task: Task<()>,
     task: Task<()>,
     _subs: Vec<Subscription>,
@@ -101,6 +111,9 @@ impl Tab {
             last_sql: SharedString::default(),
             last_raw: String::new(),
             back: Vec::new(),
+            toast: None,
+            _toast_task: Task::ready(()),
+            _edit_task: Task::ready(()),
             _fk_task: Task::ready(()),
             task: Task::ready(()),
             _subs: subs,
@@ -155,6 +168,18 @@ impl Tab {
                 return;
             }
         };
+        self.execute(sql, explain, window, cx);
+    }
+
+    /// Executa `sql` na sessão da aba. Com alterações pendentes na grade, pergunta antes.
+    pub fn execute(&mut self, sql: String, explain: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_running() {
+            return;
+        }
+        if self.has_pending_edits(cx) {
+            self.confirm_discard(move |t, window, cx| t.execute(sql.clone(), explain, window, cx), window, cx);
+            return;
+        }
         self.last_sql = sql.split_whitespace().collect::<Vec<_>>().join(" ").into();
         self.last_raw = sql.clone();
         let (info, limit) = {
@@ -194,10 +219,10 @@ impl Tab {
                 Err(e) => Output::Error(e.0.into()),
             },
             Ok(Answer::ForeignKeys(_)) => return,
-            Ok(Answer::Sets(sets)) => {
+            Ok(Answer::Sets(sets, editable)) => {
                 let affected: u64 = sets.iter().map(|s| s.affected).sum();
                 match sets.into_iter().rfind(|s| !s.columns.is_empty()) {
-                    Some(set) => self.grid_output(set, sql, ms, window, cx),
+                    Some(set) => self.grid_output(set, editable, sql, ms, window, cx),
                     None => Output::Done { sql, meta: format!("{affected} linha(s) afetada(s) · {ms:.0} ms").into() },
                 }
             }
@@ -208,6 +233,7 @@ impl Tab {
     fn grid_output(
         &mut self,
         set: mygui_db::ResultSet,
+        editable: Editable,
         sql: SharedString,
         ms: f64,
         window: &mut Window,
@@ -216,8 +242,16 @@ impl Tab {
         let (n, truncated) = (set.rows.len(), set.truncated);
         let count = format!("{n}{} linha(s) · {ms:.0} ms", if truncated { "+" } else { "" }).into();
         let warn = truncated.then(|| "cortado no máximo de linhas".into());
-        let table = cx
-            .new(|cx| TableState::new(ResultGrid::new(Source::Result(Arc::new(set)), grid_width(window)), window, cx));
+        let tab = cx.entity().downgrade();
+        let toast: Toast = Rc::new(move |text, window, cx| {
+            _ = tab.update(cx, |t, cx| t.toast(text, window, cx));
+        });
+        let mut grid = ResultGrid::new(Source::Result(set), grid_width(window));
+        grid.set_editable(editable);
+        grid.set_toast(toast);
+        let table = cx.new(|cx| TableState::new(grid, window, cx));
+        // a barra (Salvar, contagem) acompanha o que muda na grade
+        self._subs.push(cx.observe(&table, |_, _, cx| cx.notify()));
         self.load_foreign_keys(&table, cx);
         let filter = cx.new(|cx| InputState::new(window, cx).placeholder("filtrar resultado…"));
         let t = table.clone();
@@ -343,7 +377,13 @@ impl Render for Tab {
         }
         // `#ed:focus-within` da v1: contorno azul de 2 px por dentro
         let focused = self.editor.focus_handle(cx).contains_focused(window, cx);
-        let back = self.can_go_back().then(|| {
+        let mut extras = Extras::default();
+        if let Output::Grid(g) = &self.output {
+            extras.actions = Some(self.edit_actions(g, &p, cx));
+            extras.notice = self.edit_notice(g, &p, cx);
+            extras.body = self.vertical_view(g, &p, cx);
+        }
+        extras.back = self.can_go_back().then(|| {
             crate::widgets::button("go-back", &p)
                 .py(px(3.))
                 .px(px(10.))
@@ -358,6 +398,11 @@ impl Render for Tab {
             .on_action(cx.listener(|this, _: &ExplainStatement, window, cx| this.run(true, window, cx)))
             .on_action(cx.listener(|this, _: &CancelRun, _, cx| this.cancel(cx)))
             .on_action(cx.listener(|this, _: &GoBack, window, cx| this.go_back(window, cx)))
+            .on_action(cx.listener(|this, _: &AddRow, window, cx| this.add_row(window, cx)))
+            .on_action(cx.listener(|this, _: &SaveEdits, window, cx| this.save_edits(window, cx)))
+            .on_action(cx.listener(|this, _: &CopyCell, window, cx| this.copy_cell(window, cx)))
+            .on_action(cx.listener(|this, _: &DeleteRow, _, cx| this.delete_row(cx)))
+            .relative()
             .size_full()
             .child(
                 v_resizable("tab-split")
@@ -375,10 +420,12 @@ impl Render for Tab {
                         ),
                     )
                     .child(
-                        resizable_panel()
-                            .child(div().size_full().bg(p.bg).text_color(p.fg).child(self.output.render(back, &p, cx))),
+                        resizable_panel().child(
+                            div().size_full().bg(p.bg).text_color(p.fg).child(self.output.render(extras, &p, cx)),
+                        ),
                     ),
             )
+            .children(self.render_toast(&p))
     }
 }
 

@@ -228,3 +228,26 @@ fn plan_layout_has_no_overlap() {
         assert_eq!(plan::frames(&p).len(), p.nodes().iter().filter(|(n, _)| n.frame.is_some()).count());
     }
 }
+
+#[test]
+fn editable_select() {
+    let spec = load("editable-select.json");
+    for c in spec["target"].as_array().unwrap() {
+        let got = sql::select_target(c["sql"].as_str().unwrap());
+        assert_eq!(serde_json::json!(got), c["target"], "{}", name(c));
+    }
+    for c in spec["source"].as_array().unwrap() {
+        let fields: Vec<sql::ColumnOrigin> = c["fields"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|f| sql::ColumnOrigin {
+                db: f["db"].as_str().unwrap(),
+                org_table: f["org_table"].as_str().unwrap(),
+                name: f["name"].as_str().unwrap(),
+                org_name: f["org_name"].as_str().unwrap(),
+            })
+            .collect();
+        assert_eq!(serde_json::json!(sql::select_source(&fields)), c["source"], "{}", name(c));
+    }
+}

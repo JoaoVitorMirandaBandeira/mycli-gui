@@ -1,3 +1,5 @@
+use crate::edit::ident;
+
 /// Chave estrangeira que sai de uma tabela (várias colunas quando composta).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ForeignKey {
@@ -6,11 +8,6 @@ pub struct ForeignKey {
     pub ref_db: String,
     pub ref_table: String,
     pub ref_columns: Vec<String>,
-}
-
-/// `` `nome` `` com crases dobradas por dentro.
-fn ident(name: &str) -> String {
-    format!("`{}`", name.replace('`', "``"))
 }
 
 /// Literal SQL de um valor da grade: número como está, texto entre aspas (como o `lit` da v1).
