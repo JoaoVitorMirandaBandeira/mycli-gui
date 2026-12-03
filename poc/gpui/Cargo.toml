@@ -40,11 +40,15 @@ lto = "thin"
 codegen-units = 16
 strip = true
 
+# `cargo build/test/clippy` sem flag = perfil de iteração (agentes e dia a dia):
+# sem otimização nem debuginfo, ~4 s incremental e ~0,5 GB. Para usar o app ou
+# medir desempenho, use --release.
 [profile.dev]
-opt-level = 1
+opt-level = 0
+debug = false
 
 [profile.dev.package."*"]
-opt-level = 3
+opt-level = 0
 
 # Pacote para os usuários: mais lento de compilar, binário menor.
 [profile.dist]
@@ -57,13 +61,3 @@ panic = "abort"
 [profile.dist-small]
 inherits = "dist"
 opt-level = "s"
-
-# Perfil de iteração (agentes/CI de teste): compila rápido, usa pouca memória.
-[profile.fast]
-inherits = "dev"
-opt-level = 0
-debug = false
-incremental = true
-
-[profile.fast.package."*"]
-opt-level = 0

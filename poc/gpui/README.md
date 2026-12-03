@@ -68,28 +68,28 @@ A conexão vem de `MYGUI_DSN`, nunca de um argumento, porque o `ps` mostraria a 
 
 ## Testar
 
-**Para iterar (agentes e dia a dia), use o perfil `fast`**: sem otimização nem debuginfo; ~4 s incremental e ~0,5 GB de RAM (o `--release` leva ~1m40 e usa 12 núcleos). Só 1ª vez compila tudo (~3,5 min).
+**Para iterar (agentes e dia a dia), use os comandos sem `--release`**: o perfil `dev` é sem otimização nem debuginfo, ~4 s incremental e ~0,5 GB de RAM (o `--release` leva ~1m40 e usa 12 núcleos). Só a 1ª vez compila tudo (~4,5 min).
 
 ```sh
-cargo test --profile fast --workspace
-cargo clippy --profile fast --workspace --all-targets
+cargo test --workspace
+cargo clippy --workspace --all-targets
 ```
 
-`--release` fica para medir desempenho (`MYGUI_MEASURE`) e para o CI/pacote.
+`--release` fica para usar o app, medir desempenho (`MYGUI_MEASURE`) e para o pacote. O app em `dev` roda, mas devagar.
 
 **Um só `target/` para todas as worktrees.** Cada worktree com `target/` próprio recompila as ~550 dependências do GPUI (~5 min, ~9 GB). Crie `~/Documentos/mycli-gui/.cargo/config.toml` (e o mesmo em outras pastas de worktrees) com:
 
 ```toml
 [build]
-target-dir = "/home/<você>/.cache/mycli-gui-target"
+target-dir = "/home/<você>/.cache/cargo-target/mycli-gui"
 ```
 
 As dependências compilam uma vez e todas as worktrees reaproveitam; só os 4 crates do projeto recompilam (segundos). Compilações simultâneas esperam o lock do cargo em vez de disputar CPU e memória. Essa pasta é local (fora do git).
 
 ```sh
-cargo test --release --workspace                                                    # fixtures + unitários
-MYGUI_TEST_DSN='mysql://root:demo@127.0.0.1:3398/demo' cargo test --release -p mygui-db   # com banco
-cargo clippy --release --workspace --all-targets && cargo fmt --all --check
+cargo test --workspace                                                    # fixtures + unitários
+MYGUI_TEST_DSN='mysql://root:demo@127.0.0.1:3398/demo' cargo test -p mygui-db   # com banco
+cargo clippy --workspace --all-targets && cargo fmt --all --check
 ```
 
 ## Medir
