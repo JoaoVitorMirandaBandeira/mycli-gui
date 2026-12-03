@@ -1,0 +1,20 @@
+[package]
+name = "mygui-ui"
+description = "Interface nativa do my-gui (GPUI + gpui-component)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+gpui-kit.workspace = true
+lsp-types.workspace = true
+mygui-core.workspace = true
+mygui-db.workspace = true
+regex.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true

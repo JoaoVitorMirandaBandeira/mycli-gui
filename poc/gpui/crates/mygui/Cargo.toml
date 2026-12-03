@@ -1,0 +1,21 @@
+[package]
+name = "mygui"
+description = "my-gui: cliente MySQL nativo, leve e rápido"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "my-gui"
+path = "src/main.rs"
+
+[dependencies]
+gpui-kit.workspace = true
+mygui-db.workspace = true
+mygui-ui.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true
