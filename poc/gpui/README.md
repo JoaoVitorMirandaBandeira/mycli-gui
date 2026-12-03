@@ -123,6 +123,14 @@ python3 tools/ui-compare/side_by_side.py /tmp/v1 /tmp/v2 /tmp/lado-a-lado
 
 O binário é um arquivo só. Ele liga direto apenas a `libxkbcommon` e a `libxcb`. Vulkan, EGL e Wayland são carregados na hora, e já vêm em qualquer desktop Linux. **O usuário não precisa de Rust**: ele baixa o executável pronto, como hoje baixa o pacote da v1.
 
+## Pré-release (testes)
+
+Para liberar uma prévia da v2 para testadores sem interferir no atualizador automático da v1 (`/releases/latest` ignora pré-releases), use o workflow manual `.github/workflows/prerelease-v2.yml`:
+
+- Compila o perfil `dist` em `ubuntu-22.04` (garantindo compatibilidade com Linux `glibc >= 2.35`).
+- Empacota `my-gui`, `LICENSE`, `THIRD-PARTY-NOTICES.md` e `LEIA-ME.txt` em `.tar.xz` + `.sha256`.
+- Publica no GitHub como `--prerelease` usando a versão de `poc/gpui/Cargo.toml` (que precisa ter sufixo de pré-release, ex.: `2.0.0-alpha.1`).
+
 ## Roteiro da matriz de máquinas (#43)
 
 Faça o teste em cada máquina da matriz, com o mesmo binário. Leva uns 10 minutos.
