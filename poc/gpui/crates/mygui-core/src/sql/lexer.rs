@@ -81,8 +81,8 @@ pub(super) fn quoted(s: &str, i: usize) -> Option<usize> {
     }
 }
 
-/// Comentário executável (`/*!…*/`, `/*M!…*/`): devolve (fim, conteúdo).
-pub(super) fn directive(s: &str, i: usize) -> Option<(usize, &str)> {
+/// Início do corpo de um comentário executável (`/*!…*/`, `/*M!…*/`), depois da versão e dos espaços.
+pub(super) fn directive_body_start(s: &str, i: usize) -> Option<usize> {
     if !is_directive_open(s, i) {
         return None;
     }
@@ -93,6 +93,12 @@ pub(super) fn directive(s: &str, i: usize) -> Option<(usize, &str)> {
     while let Some(c) = char_at(s, j).filter(|&c| is_js_space(c)) {
         j += c.len_utf8();
     }
+    Some(j)
+}
+
+/// Comentário executável (`/*!…*/`, `/*M!…*/`): devolve (fim, conteúdo).
+pub(super) fn directive(s: &str, i: usize) -> Option<(usize, &str)> {
+    let j = directive_body_start(s, i)?;
     match s[j..].find("*/") {
         Some(k) => Some((j + k + 2, &s[j..j + k])),
         None => Some((s.len(), &s[j..])),

@@ -17,6 +17,22 @@ pub enum Target {
     New(usize),
 }
 
+/// Atualiza um `Target` após a exclusão de linhas da fonte (`gone`): devolve `None` se a linha
+/// apontada foi excluída ou ficou fora dos limites.
+pub(crate) fn remap_target(target: Target, gone: &BTreeSet<usize>, len: usize) -> Option<Target> {
+    match target {
+        Target::Row(row, col) => {
+            if gone.contains(&row) {
+                None
+            } else {
+                let next = row - gone.range(..row).count();
+                (next < len).then_some(Target::Row(next, col))
+            }
+        }
+        Target::New(col) => Some(Target::New(col)),
+    }
+}
+
 /// Valor de uma célula da linha nova: ausente é `DEFAULT`; `Some(None)` é NULL.
 pub type NewValue = Option<Option<String>>;
 
@@ -110,7 +126,7 @@ impl ResultGrid {
 
     fn raw(&self, row: usize, col: usize) -> Option<&str> {
         match &self.source {
-            Source::Result(r) => r.rows[row].get(col).and_then(|v| v.as_deref()),
+            Source::Result(r) => r.rows.get(row)?.get(col).and_then(|v| v.as_deref()),
             Source::Synthetic { .. } => None,
         }
     }
@@ -135,7 +151,8 @@ impl ResultGrid {
 
     /// Marca ou desmarca a linha para excluir (entra no modo de edição).
     pub fn toggle_delete(&mut self, row: usize) {
-        if self.edit.editable.table.is_none() || self.edit.new_row.is_some() || self.edit.saving {
+        if self.edit.editable.table.is_none() || self.edit.new_row.is_some() || self.edit.saving || row >= self.total()
+        {
             return;
         }
         self.begin_edits();
@@ -152,30 +169,37 @@ impl ResultGrid {
     /// Alterações pendentes, em ordem de linha: excluir vence alterar.
     pub fn changes(&self) -> Vec<(usize, Change)> {
         let Source::Result(r) = &self.source else { return vec![] };
-        let row = |i: usize| -> Row { r.rows[i].clone() };
+        let row = |i: usize| -> Option<Row> { r.rows.get(i).cloned() };
         let mut out: Vec<(usize, Change)> = self
             .edit
             .drafts
             .iter()
             .flatten()
             .filter(|(i, values)| !values.is_empty() && !self.edit.deleted.contains(i))
-            .map(|(&i, values)| {
+            .filter_map(|(&i, values)| {
                 let values = values.iter().map(|(&j, v)| (j, v.clone())).collect();
-                (i, Change { row: row(i), kind: ChangeKind::Update(values) })
+                Some((i, Change { row: row(i)?, kind: ChangeKind::Update(values) }))
             })
-            .chain(self.edit.deleted.iter().map(|&i| (i, Change { row: row(i), kind: ChangeKind::Delete })))
+            .chain(
+                self.edit.deleted.iter().filter_map(|&i| Some((i, Change { row: row(i)?, kind: ChangeKind::Delete }))),
+            )
             .collect();
         out.sort_by_key(|(i, _)| *i);
         out
     }
 
     /// Depois de gravar: as linhas ficam como o banco devolveu; as excluídas saem da grade.
-    pub fn apply_saved(&mut self, rows: &[usize], saved: Vec<Option<Row>>) {
-        let Source::Result(r) = &mut self.source else { return };
+    /// Devolve os índices originais das linhas excluídas.
+    pub fn apply_saved(&mut self, rows: &[usize], saved: Vec<Option<Row>>) -> BTreeSet<usize> {
+        let Source::Result(r) = &mut self.source else { return BTreeSet::new() };
         let mut gone = BTreeSet::new();
         for (&i, row) in rows.iter().zip(saved) {
             match row {
-                Some(row) => r.rows[i] = row,
+                Some(row) => {
+                    if let Some(slot) = r.rows.get_mut(i) {
+                        *slot = row;
+                    }
+                }
                 None => _ = gone.insert(i),
             }
         }
@@ -184,11 +208,15 @@ impl ResultGrid {
             i += 1;
             !gone.contains(&(i - 1))
         });
+        let remaining = r.rows.len();
         self.edit.drafts = None;
         self.edit.deleted.clear();
+        self.edit.editor = None;
         self.edit.error = None;
+        self.current = self.current.and_then(|t| remap_target(t, &gone, remaining));
         let filter = self.filter.clone();
         self.set_filter(&filter);
+        gone
     }
 
     /// "＋ Linha": abre a linha nova no fim da grade; as colunas chegam depois.
@@ -241,6 +269,9 @@ impl ResultGrid {
     fn set_value(&mut self, target: Target, value: NewValue) {
         match target {
             Target::Row(row, col) => {
+                if row >= self.total() {
+                    return;
+                }
                 let Some(value) = value else { return };
                 let original = self.raw(row, col).map(str::to_string);
                 let Some(drafts) = self.edit.drafts.as_mut() else { return };
@@ -281,7 +312,11 @@ impl ResultGrid {
         }
         let previous: NewValue = match target {
             Target::Row(row, col) => {
-                if !self.can_edit_column(col) || self.edit.new_row.is_some() || self.edit.deleted.contains(&row) {
+                if row >= self.total()
+                    || !self.can_edit_column(col)
+                    || self.edit.new_row.is_some()
+                    || self.edit.deleted.contains(&row)
+                {
                     return false;
                 }
                 self.begin_edits();
@@ -346,7 +381,11 @@ impl ResultGrid {
     /// Aplica valor vindo do painel lateral no rascunho da grade (ou na linha nova).
     pub fn apply_panel_value(&mut self, target: Target, value: Option<String>) {
         if let Target::Row(row, col) = target {
-            if !self.can_edit_column(col) || self.edit.new_row.is_some() || self.edit.deleted.contains(&row) {
+            if row >= self.total()
+                || !self.can_edit_column(col)
+                || self.edit.new_row.is_some()
+                || self.edit.deleted.contains(&row)
+            {
                 return;
             }
             self.begin_edits();

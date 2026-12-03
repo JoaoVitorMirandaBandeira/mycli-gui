@@ -171,10 +171,14 @@ impl Tab {
                 match r {
                     Ok(saved) => {
                         let count = (rows.len(), saved.iter().filter(|r| r.is_none()).count());
-                        table.update(cx, |t, cx| {
-                            t.delegate_mut().apply_saved(&rows, saved);
+                        let gone = table.update(cx, |t, cx| {
+                            let gone = t.delegate_mut().apply_saved(&rows, saved);
                             t.refresh(cx);
+                            gone
                         });
+                        if !gone.is_empty() {
+                            this.adjust_inspector_after_delete(&gone, &table, window, cx);
+                        }
                         this.update_count(&table, cx);
                         let text = match count {
                             (_, 0) => "Alterações salvas".to_string(),
