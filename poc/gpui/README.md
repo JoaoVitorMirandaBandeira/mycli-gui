@@ -68,6 +68,24 @@ A conexão vem de `MYGUI_DSN`, nunca de um argumento, porque o `ps` mostraria a 
 
 ## Testar
 
+**Para iterar (agentes e dia a dia), use o perfil `fast`**: sem otimização nem debuginfo; ~4 s incremental e ~0,5 GB de RAM (o `--release` leva ~1m40 e usa 12 núcleos). Só 1ª vez compila tudo (~3,5 min).
+
+```sh
+cargo test --profile fast --workspace
+cargo clippy --profile fast --workspace --all-targets
+```
+
+`--release` fica para medir desempenho (`MYGUI_MEASURE`) e para o CI/pacote.
+
+**Um só `target/` para todas as worktrees.** Cada worktree com `target/` próprio recompila as ~550 dependências do GPUI (~5 min, ~9 GB). Crie `~/Documentos/mycli-gui/.cargo/config.toml` (e o mesmo em outras pastas de worktrees) com:
+
+```toml
+[build]
+target-dir = "/home/<você>/.cache/mycli-gui-target"
+```
+
+As dependências compilam uma vez e todas as worktrees reaproveitam; só os 4 crates do projeto recompilam (segundos). Compilações simultâneas esperam o lock do cargo em vez de disputar CPU e memória. Essa pasta é local (fora do git).
+
 ```sh
 cargo test --release --workspace                                                    # fixtures + unitários
 MYGUI_TEST_DSN='mysql://root:demo@127.0.0.1:3398/demo' cargo test --release -p mygui-db   # com banco

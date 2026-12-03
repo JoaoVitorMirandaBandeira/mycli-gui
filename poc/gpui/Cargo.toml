@@ -57,3 +57,13 @@ panic = "abort"
 [profile.dist-small]
 inherits = "dist"
 opt-level = "s"
+
+# Perfil de iteração (agentes/CI de teste): compila rápido, usa pouca memória.
+[profile.fast]
+inherits = "dev"
+opt-level = 0
+debug = false
+incremental = true
+
+[profile.fast.package."*"]
+opt-level = 0
