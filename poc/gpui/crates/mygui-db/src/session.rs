@@ -123,7 +123,9 @@ impl Session {
 
     /// `EXPLAIN FORMAT=JSON` da instrução, sem executá-la.
     pub fn explain(&mut self, sql: &str) -> DbResult<serde_json::Value> {
-        let json: Option<String> = self.conn.query_first(format!("EXPLAIN FORMAT=JSON {sql}"))?;
+        let target = mygui_core::sql::explain_target_with_mode(sql, self.conn.no_backslash_escape())
+            .map_err(|e| DbError::Explain(e.0))?;
+        let json: Option<String> = self.conn.query_first(format!("EXPLAIN FORMAT=JSON {target}"))?;
         Ok(serde_json::from_str(&json.ok_or(DbError::EmptyPlan)?)?)
     }
 

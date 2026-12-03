@@ -2,7 +2,7 @@
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
-use mygui_core::sql::{ColumnOrigin, select_source, select_target, statements};
+use mygui_core::sql::{ColumnOrigin, select_source, select_target_parts, statements};
 use mygui_db::{ConnInfo, DbResult, ForeignKey, ResultSet, Session, TableEdit, kill_query};
 
 /// O que dá para fazer pela grade com o resultado (como o `edit`, `insert_target` e
@@ -101,11 +101,11 @@ fn editable(session: &mut Session, sql: &str, set: &ResultSet) -> Editable {
     };
     let is_select = single.get(..6).is_some_and(|s| s.eq_ignore_ascii_case("select"));
     let only_star = "A edição direta está disponível em SELECT * de uma única tabela.";
-    let Some((target, star)) = select_target(&single) else {
+    let Some((target_db, target_table, star)) = select_target_parts(&single) else {
         out.reason = is_select.then(|| only_star.into());
         return out;
     };
-    let eligible = session.check_edit_table(&target);
+    let eligible = session.check_edit_table(target_db.as_deref(), &target_table);
     let origins: Vec<ColumnOrigin> = set
         .origins
         .iter()

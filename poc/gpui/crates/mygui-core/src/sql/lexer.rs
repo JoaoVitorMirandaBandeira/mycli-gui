@@ -51,8 +51,9 @@ pub(super) fn trivia(s: &str, i: usize) -> Option<usize> {
     }
 }
 
-/// Texto entre aspas ou crases, aceitando o texto sem fechar até o fim.
-pub(super) fn quoted(s: &str, i: usize) -> Option<usize> {
+/// Texto entre aspas ou crases, aceitando o texto sem fechar até o fim; respeita
+/// `NO_BACKSLASH_ESCAPES` quando `no_backslash_escapes` é `true`.
+pub(super) fn quoted_with_mode(s: &str, i: usize, no_backslash_escapes: bool) -> Option<usize> {
     let b = s.as_bytes();
     let q = *b.get(i)?;
     if !matches!(q, b'\'' | b'"' | b'`') {
@@ -69,8 +70,8 @@ pub(super) fn quoted(s: &str, i: usize) -> Option<usize> {
                     return Some(j + 1);
                 }
             }
-            // Barra invertida escapa o próximo caractere, exceto em crases.
-            Some(b'\\') if q != b'`' => {
+            // Barra invertida escapa o próximo caractere, exceto em crases ou `NO_BACKSLASH_ESCAPES`.
+            Some(b'\\') if q != b'`' && !no_backslash_escapes => {
                 if j + 1 >= b.len() {
                     return Some(j + 1);
                 }

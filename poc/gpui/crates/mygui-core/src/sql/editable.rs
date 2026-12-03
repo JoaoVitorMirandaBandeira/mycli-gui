@@ -20,10 +20,7 @@ static UNSAFE: LazyLock<Regex> = LazyLock::new(|| {
 });
 static CLAUSE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)^(where|order\s+by|limit)\b").expect("regex"));
 
-/// `SELECT` direto de uma tabela, com `WHERE`, `ORDER BY` e `LIMIT` permitidos. Devolve a
-/// tabela como escrita (`banco.tabela` quando houver, crases inclusive) e se é `SELECT *`:
-/// a edição de células exige `*`; a inclusão de linhas, não.
-pub fn select_target(sql: &str) -> Option<(String, bool)> {
+fn select_target_raw(sql: &str) -> Option<(&str, Option<&str>, bool)> {
     let m = SELECT_TABLE.captures(sql)?;
     let end = m.get(0)?.end();
     // o `(?=\s|$)` da v1: o nome termina num espaço ou no fim
@@ -34,11 +31,33 @@ pub fn select_target(sql: &str) -> Option<(String, bool)> {
     if !tail.is_empty() && (!CLAUSE.is_match(tail) || UNSAFE.is_match(&QUOTED.replace_all(tail, "?"))) {
         return None;
     }
-    let table = match m.get(3) {
-        Some(member) => format!("{}.{}", &m[2], member.as_str()),
-        None => m[2].to_string(),
+    Some((m.get(2)?.as_str(), m.get(3).map(|x| x.as_str()), &m[1] == "*"))
+}
+
+fn unquote_ident(raw: &str) -> String {
+    raw.strip_prefix('`').and_then(|s| s.strip_suffix('`')).map_or_else(|| raw.to_string(), |s| s.replace("``", "`"))
+}
+
+/// `SELECT` direto de uma tabela, com `WHERE`, `ORDER BY` e `LIMIT` permitidos. Devolve a
+/// tabela como escrita (`banco.tabela` quando houver, crases inclusive) e se é `SELECT *`:
+/// a edição de células exige `*`; a inclusão de linhas, não.
+pub fn select_target(sql: &str) -> Option<(String, bool)> {
+    let (first, second, star) = select_target_raw(sql)?;
+    let table = match second {
+        Some(member) => format!("{first}.{member}"),
+        None => first.to_string(),
     };
-    Some((table, &m[1] == "*"))
+    Some((table, star))
+}
+
+/// Como [`select_target`], mas devolve `(banco, tabela, star)` já sem crases para passar com
+/// escape de identificadores ao banco.
+pub fn select_target_parts(sql: &str) -> Option<(Option<String>, String, bool)> {
+    let (first, second, star) = select_target_raw(sql)?;
+    Some(match second {
+        Some(table) => (Some(unquote_ident(first)), unquote_ident(table), star),
+        None => (None, unquote_ident(first), star),
+    })
 }
 
 /// Metadados de uma coluna do resultado, como o protocolo do MySQL devolve.
@@ -60,4 +79,20 @@ pub fn select_source(fields: &[ColumnOrigin]) -> Option<(String, String)> {
         return None;
     }
     Some((first.db.to_string(), first.org_table.to_string()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn select_target_parts_desfaz_crases_e_separa_banco() {
+        assert_eq!(select_target_parts("SELECT * FROM t"), Some((None, "t".into(), true)));
+        assert_eq!(select_target_parts("SELECT id FROM app . t"), Some((Some("app".into()), "t".into(), false)));
+        assert_eq!(
+            select_target_parts("SELECT * FROM `app``1`.`minha``tabela` WHERE id = 1"),
+            Some((Some("app`1".into()), "minha`tabela".into(), true))
+        );
+        assert_eq!(select_target_parts("SELECT * FROM `a.b`"), Some((None, "a.b".into(), true)));
+    }
 }

@@ -92,8 +92,17 @@ fn edit_update_delete_insert() {
         r
     };
     let r = run(&mut s);
-    assert!(s.check_edit_table("_mygui_ed").is_ok());
-    assert_eq!(s.check_edit_table("_mygui_ed_v").unwrap_err(), "A edição está disponível para tabelas permanentes.");
+    assert!(s.check_edit_table(None, "_mygui_ed").is_ok());
+    assert!(s.check_edit_table(Some(&dbname), "_mygui_ed").is_ok());
+    assert_eq!(
+        s.check_edit_table(None, "_mygui_ed_v").unwrap_err(),
+        "A edição está disponível para tabelas permanentes."
+    );
+    assert_eq!(
+        s.check_edit_table(None, "_mygui_ed; DELETE FROM _mygui_ed; -- ").unwrap_err(),
+        "A definição da tabela está indisponível."
+    );
+    assert_eq!(run(&mut s).rows.len(), 2); // injeção em check_edit_table não executa DELETE
     let ed = s.table_edit(&dbname, "_mygui_ed", &r.columns).unwrap();
     assert_eq!(ed.editable, [1, 2]); // id é a chave; dobro é gerada
 
@@ -129,4 +138,70 @@ fn edit_update_delete_insert() {
     let ids: Vec<_> = after.rows.iter().map(|r| r[0].as_deref().unwrap().to_string()).collect();
     assert_eq!(ids, ["1", "3"]);
     assert_eq!(after.rows[0][2].as_deref(), Some("y")); // a alteração recusada não gravou nada
+}
+
+#[test]
+fn explain_blocks_stacked_and_analyze_and_strips_prefix() {
+    let Some(mut s) = session() else { return };
+    if s.current_db().unwrap().is_none() {
+        return;
+    }
+    s.query("DROP TABLE IF EXISTS _mygui_explain_safe", 0).unwrap();
+    s.query("CREATE TABLE _mygui_explain_safe (id INT PRIMARY KEY)", 0).unwrap();
+    s.query("INSERT INTO _mygui_explain_safe VALUES (1)", 0).unwrap();
+
+    // Instrução empilhada após `;` nunca deve executar o DELETE.
+    assert!(matches!(s.explain("SELECT 1; DELETE FROM _mygui_explain_safe;"), Err(db::DbError::Explain(_))));
+    let count = s.query("SELECT COUNT(*) FROM _mygui_explain_safe", 10).unwrap();
+    assert_eq!(count[0].rows[0][0].as_deref(), Some("1"));
+
+    // Prefixo EXPLAIN já escrito pelo usuário é removido (não gera erro 1064).
+    let plan_val = s.explain("EXPLAIN SELECT * FROM _mygui_explain_safe").unwrap();
+    let p = plan::parse(&plan_val).unwrap();
+    assert!(p.nodes().iter().any(|(n, _)| n.kind == plan::Kind::Table));
+
+    // EXPLAIN ANALYZE é recusado.
+    assert!(matches!(s.explain("EXPLAIN ANALYZE SELECT * FROM _mygui_explain_safe"), Err(db::DbError::Explain(_))));
+
+    // Com NO_BACKSLASH_ESCAPES, `'\'` fecha a string e `; DELETE` não pode passar.
+    s.query("SET SESSION sql_mode = CONCAT(@@SESSION.sql_mode, ',NO_BACKSLASH_ESCAPES')", 0).unwrap();
+    assert!(matches!(s.explain("SELECT '\\'; DELETE FROM _mygui_explain_safe; -- '"), Err(db::DbError::Explain(_))));
+    let count = s.query("SELECT COUNT(*) FROM _mygui_explain_safe", 10).unwrap();
+    assert_eq!(count[0].rows[0][0].as_deref(), Some("1"));
+
+    s.query("DROP TABLE _mygui_explain_safe", 0).unwrap();
+}
+
+#[test]
+fn lookup_and_edit_preview_work_under_no_backslash_escapes() {
+    let Some(mut s) = session() else { return };
+    let Some(dbname) = s.current_db().unwrap() else { return };
+    s.query("DROP TABLE IF EXISTS _mygui_esc", 0).unwrap();
+    s.query("CREATE TABLE _mygui_esc (k VARCHAR(40) PRIMARY KEY, v VARCHAR(40)) ENGINE=InnoDB", 0).unwrap();
+
+    s.query("SET SESSION sql_mode = CONCAT(@@SESSION.sql_mode, ',NO_BACKSLASH_ESCAPES')", 0).unwrap();
+    let fk = db::ForeignKey {
+        name: "f".into(),
+        columns: vec!["k".into()],
+        ref_db: dbname.clone(),
+        ref_table: "_mygui_esc".into(),
+        ref_columns: vec!["k".into()],
+    };
+
+    for (tricky, expected_cell) in [("O'Brien \\ x", "O'Brien \\ x"), ("a\\b\0c", "0x615c620063")] {
+        let insert = db::edit::insert_sql(
+            &dbname,
+            "_mygui_esc",
+            &[("k".into(), Some(tricky.into())), ("v".into(), Some("ok".into()))],
+        );
+        s.query(&insert, 0).unwrap();
+
+        let lookup = fk.lookup_sql(&[(tricky, false)]).unwrap();
+        let res = s.query(&lookup, 10).unwrap();
+        assert_eq!(res[0].rows.len(), 1);
+        assert_eq!(res[0].rows[0][0].as_deref(), Some(expected_cell));
+        assert_eq!(res[0].rows[0][1].as_deref(), Some("ok"));
+    }
+
+    s.query("DROP TABLE _mygui_esc", 0).unwrap();
 }
