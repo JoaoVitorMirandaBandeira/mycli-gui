@@ -11,7 +11,7 @@ use mysql::Conn;
 use mysql::prelude::Queryable;
 
 use crate::session::Row;
-use crate::value::cell;
+use crate::value::row_cells;
 use crate::{ConnInfo, DbError, DbResult, Session};
 
 const INTEGER_TYPES: [&str; 6] = ["tinyint", "smallint", "mediumint", "int", "bigint", "year"];
@@ -94,7 +94,11 @@ impl TableEdit {
 
     /// `WHERE` da chave primária da linha.
     fn key_where(&self, columns: &[String], row: &Row) -> DbResult<String> {
+        if self.keys.is_empty() {
+            return Err(err("Chave primária inválida"));
+        }
         let parts = self.keys.iter().map(|&(j, kind)| {
+            let col = columns.get(j).ok_or_else(|| err("Chave primária inválida"))?;
             let v = row.get(j).and_then(|v| v.as_deref()).ok_or_else(|| err("Chave primária inválida"))?;
             let literal = match kind {
                 KeyKind::Integer | KeyKind::Decimal if !is_number(v, kind == KeyKind::Decimal) => {
@@ -103,7 +107,7 @@ impl TableEdit {
                 KeyKind::Integer | KeyKind::Decimal => v.to_string(),
                 KeyKind::Text => quote(v),
             };
-            Ok(format!("{} = {literal}", ident(&columns[j])))
+            Ok(format!("{} = {literal}", ident(col)))
         });
         Ok(parts.collect::<DbResult<Vec<_>>>()?.join(" AND "))
     }
@@ -117,8 +121,13 @@ impl TableEdit {
                 if values.is_empty() || values.iter().any(|(j, _)| !self.editable.contains(j)) {
                     return Err(err("Alteração inválida"));
                 }
-                let set: Vec<String> =
-                    values.iter().map(|(j, v)| format!("{} = {}", ident(&columns[*j]), value(v.as_deref()))).collect();
+                let set = values
+                    .iter()
+                    .map(|(j, v)| {
+                        let col = columns.get(*j).ok_or_else(|| err("Alteração inválida"))?;
+                        Ok(format!("{} = {}", ident(col), value(v.as_deref())))
+                    })
+                    .collect::<DbResult<Vec<_>>>()?;
                 format!("UPDATE {target} SET {} WHERE {key}", set.join(", "))
             }
             ChangeKind::Delete => format!("DELETE FROM {target} WHERE {key}"),
@@ -226,7 +235,7 @@ impl Session {
 
 /// Conexão só para gravar: transação, escape com barra e espera curta por locks.
 fn writer(info: &ConnInfo) -> DbResult<Conn> {
-    let mut conn = Conn::new(info.opts())?;
+    let mut conn = info.connect()?;
     conn.query_drop(
         "SET SESSION sql_mode = REPLACE(@@SESSION.sql_mode, 'NO_BACKSLASH_ESCAPES', ''), \
          SESSION innodb_lock_wait_timeout = 10",
@@ -241,7 +250,7 @@ fn rows(conn: &mut Conn, sql: &str) -> DbResult<(Vec<String>, Vec<Row>)> {
     if let Some(set) = result.iter() {
         out.0 = set.columns().as_ref().iter().map(|c| c.name_str().into_owned()).collect();
         for row in set {
-            out.1.push(row?.unwrap().into_iter().map(cell).collect());
+            out.1.push(row_cells(row?));
         }
     }
     Ok(out)
@@ -428,5 +437,24 @@ mod tests {
             insert_sql("a", "t", &[("n".into(), Some("x".into())), ("m".into(), None)]),
             "INSERT INTO `a`.`t` (`n`, `m`) VALUES ('x', NULL)"
         );
+    }
+
+    #[test]
+    fn recusa_indices_fora_dos_limites() {
+        let columns = vec!["id".to_string(), "nome".into()];
+        let bad_key_index =
+            TableEdit { db: "app".into(), table: "t".into(), keys: vec![(5, KeyKind::Integer)], editable: vec![1] };
+        let wide_row = row(&[Some("1"), Some("a"), None, None, None, Some("9")]);
+        let del = Change { row: wide_row.clone(), kind: ChangeKind::Delete };
+        assert!(bad_key_index.change_sql(&columns, &del).is_err());
+
+        let bad_edit_index =
+            TableEdit { db: "app".into(), table: "t".into(), keys: vec![(0, KeyKind::Integer)], editable: vec![5] };
+        let upd = Change { row: wide_row, kind: ChangeKind::Update(vec![(5, Some("x".into()))]) };
+        assert!(bad_edit_index.change_sql(&columns, &upd).is_err());
+
+        let empty_keys = TableEdit { db: "app".into(), table: "t".into(), keys: vec![], editable: vec![1] };
+        let del_empty = Change { row: row(&[Some("1"), Some("a")]), kind: ChangeKind::Delete };
+        assert!(empty_keys.change_sql(&columns, &del_empty).is_err());
     }
 }

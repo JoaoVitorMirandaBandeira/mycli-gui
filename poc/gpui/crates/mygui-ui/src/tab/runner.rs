@@ -357,14 +357,7 @@ mod tests {
     }
 
     fn mock_info(port: u16) -> Arc<ConnInfo> {
-        Arc::new(ConnInfo {
-            host: "127.0.0.1".into(),
-            port,
-            user: "root".into(),
-            password: String::new(),
-            db: Some("demo".into()),
-            ssl: false,
-        })
+        Arc::new(ConnInfo::from_url(&format!("mysql://root@127.0.0.1:{port}/demo")).unwrap())
     }
 
     #[test]

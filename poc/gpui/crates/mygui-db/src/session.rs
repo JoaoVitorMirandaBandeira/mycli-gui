@@ -4,7 +4,7 @@ use mysql::Conn;
 use mysql::consts::ColumnType;
 use mysql::prelude::Queryable;
 
-use crate::value::cell;
+use crate::value::row_cells;
 use crate::{ConnInfo, DbError, DbResult, ForeignKey, Schema};
 
 /// Uma linha: células formatadas como texto (`None` = NULL).
@@ -58,7 +58,7 @@ pub struct Session {
 
 impl Session {
     pub fn connect(info: &ConnInfo) -> DbResult<Self> {
-        let conn = Conn::new(info.opts())?;
+        let conn = info.connect()?;
         let server_version = conn.server_version();
         Ok(Session { info: info.clone(), conn: Some(conn), server_version })
     }
@@ -67,7 +67,7 @@ impl Session {
         match self.conn {
             Some(ref mut conn) => Ok(conn),
             None => {
-                let conn = Conn::new(self.info.opts())?;
+                let conn = self.info.connect()?;
                 self.server_version = conn.server_version();
                 Ok(self.conn.insert(conn))
             }
@@ -134,7 +134,7 @@ impl Session {
                         truncated = true;
                         break;
                     }
-                    rows.push(row.unwrap().into_iter().map(cell).collect());
+                    rows.push(row_cells(row));
                 }
                 out.push(ResultSet { columns, origins, numeric, rows, truncated, affected, elapsed: start.elapsed() });
                 if truncated {
@@ -198,7 +198,7 @@ pub fn kill_query(info: &ConnInfo, connection_id: u32) -> DbResult<()> {
     if connection_id == 0 {
         return Ok(());
     }
-    Conn::new(info.kill_opts())?.query_drop(format!("KILL QUERY {connection_id}"))?;
+    info.connect_kill()?.query_drop(format!("KILL QUERY {connection_id}"))?;
     Ok(())
 }
 
@@ -337,14 +337,11 @@ mod tests {
     }
 
     fn mock_info(port: u16, db: Option<&str>) -> ConnInfo {
-        ConnInfo {
-            host: "127.0.0.1".into(),
-            port,
-            user: "root".into(),
-            password: String::new(),
-            db: db.map(Into::into),
-            ssl: false,
-        }
+        let url = match db {
+            Some(name) => format!("mysql://root@127.0.0.1:{port}/{name}"),
+            None => format!("mysql://root@127.0.0.1:{port}"),
+        };
+        ConnInfo::from_url(&url).unwrap()
     }
 
     #[test]

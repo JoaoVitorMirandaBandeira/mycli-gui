@@ -10,7 +10,7 @@ mod schema;
 mod session;
 mod value;
 
-pub use conn_info::ConnInfo;
+pub use conn_info::{ConnInfo, SslMode};
 pub use edit::{Change, ChangeKind, InsertField, TableEdit};
 pub use error::{DbError, DbResult};
 pub use fk::ForeignKey;

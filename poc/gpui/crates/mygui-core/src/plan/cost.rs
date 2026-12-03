@@ -23,7 +23,7 @@ pub(super) fn analyze(root: &mut Node) -> f64 {
             m *= runs;
         }
         n.mult = m;
-        n.share = if n.kind == Kind::Table { n.est.cost.filter(|c| !c.is_nan()).unwrap_or(0.0) * m } else { 0.0 };
+        n.share = if n.kind == Kind::Table { n.est.cost.filter(|c| c.is_finite()).unwrap_or(0.0) * m } else { 0.0 };
         *total += n.share;
         let rows = out_rows(n);
         for c in &mut n.children {
@@ -31,7 +31,7 @@ pub(super) fn analyze(root: &mut Node) -> f64 {
         }
     }
     fn share(n: &mut Node, total: f64) {
-        n.pct = if total != 0.0 { n.share / total } else { 0.0 };
+        n.pct = if total != 0.0 && total.is_finite() && n.share.is_finite() { n.share / total } else { 0.0 };
         n.children.iter_mut().for_each(|c| share(c, total));
     }
     let mut total = 0.0;

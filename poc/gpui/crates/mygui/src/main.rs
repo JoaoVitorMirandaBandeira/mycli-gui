@@ -13,17 +13,39 @@ use mygui_ui::window::MainWindow;
 
 fn main() {
     let started = Instant::now();
-    // MYGUI_DSN manda; sem ele, a primeira conexão salva do ~/.myclirc; sem nenhuma, o MySQL local.
+    // Lê e limpa MYGUI_DSN imediatamente, enquanto o processo ainda tem uma única thread,
+    // para que processos filhos (portais XDG / diálogos nativos de arquivo) não herdem a senha.
+    #[allow(unsafe_code)]
+    let env_dsn = unsafe { mygui::dsn::take_env() };
+    let use_stdin = std::env::args().skip(1).any(|a| a == "--dsn-stdin");
+    let explicit_dsn = if use_stdin {
+        match mygui::dsn::read_from(std::io::stdin().lock()) {
+            Ok(line) if !line.is_empty() => Some(("stdin", line)),
+            Ok(_) => {
+                eprintln!("--dsn-stdin: nenhuma URL recebida na entrada padrão");
+                std::process::exit(2);
+            }
+            Err(e) => {
+                eprintln!("--dsn-stdin: erro ao ler entrada padrão: {e}");
+                std::process::exit(2);
+            }
+        }
+    } else {
+        env_dsn.map(|dsn| ("MYGUI_DSN", dsn))
+    };
+
+    // DSN explícita (--dsn-stdin / MYGUI_DSN) manda; sem ela, a primeira conexão salva do ~/.myclirc;
+    // sem nenhuma, o MySQL local.
     let saved = saved::myclirc_path().map(|p| saved::load(&p)).unwrap_or_default();
-    let (info, alias) = match std::env::var("MYGUI_DSN") {
-        Ok(dsn) => match ConnInfo::from_url(&dsn) {
+    let (info, alias) = match explicit_dsn {
+        Some((source, dsn)) => match ConnInfo::from_url(&dsn) {
             Ok(info) => (info, None),
             Err(e) => {
-                eprintln!("MYGUI_DSN: {e}");
+                eprintln!("{source}: {e}");
                 std::process::exit(2);
             }
         },
-        Err(_) => match saved.first() {
+        None => match saved.first() {
             Some(s) => (s.info.clone(), Some(s.alias.clone())),
             None => (ConnInfo::from_url("mysql://root@127.0.0.1:3306/").expect("URL fixa"), None),
         },

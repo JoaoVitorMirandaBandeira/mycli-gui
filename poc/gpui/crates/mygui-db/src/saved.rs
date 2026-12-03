@@ -51,7 +51,8 @@ mod tests {
         let saved = parse(text);
         assert_eq!(saved.iter().map(|s| s.alias.as_str()).collect::<Vec<_>>(), ["local", "prod"]);
         assert_eq!(saved[0].info.port, 3398);
-        assert!(saved[1].info.ssl);
+        assert!(saved[1].info.ssl());
+        assert_eq!(saved[1].info.ssl_mode, crate::SslMode::Required);
         assert_eq!(saved[1].info.db.as_deref(), Some("vendas"));
     }
 }
