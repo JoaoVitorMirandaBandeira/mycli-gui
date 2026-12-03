@@ -61,11 +61,15 @@ fn report(line: &str) {
     std::process::exit(0);
 }
 
+fn parse_start_ticks(stat: &str) -> Option<f64> {
+    let after = stat.rsplit_once(')')?.1.strip_prefix(' ')?;
+    after.split(' ').nth(19)?.parse().ok()
+}
+
 /// Milissegundos desde o `exec` do processo (inclui carregar as bibliotecas), pelo `/proc`.
 fn since_exec_ms() -> Option<f64> {
     let stat = std::fs::read_to_string("/proc/self/stat").ok()?;
-    let after = &stat[stat.rfind(')')? + 2..];
-    let start_ticks: f64 = after.split(' ').nth(19)?.parse().ok()?;
+    let start_ticks = parse_start_ticks(&stat)?;
     let uptime: f64 = std::fs::read_to_string("/proc/uptime").ok()?.split(' ').next()?.parse().ok()?;
     Some((uptime - start_ticks / 100.0) * 1000.0)
 }
@@ -84,14 +88,18 @@ fn memory_mib() -> (f64, f64) {
 }
 
 fn percentiles(mut v: Vec<f64>) -> String {
+    if v.is_empty() {
+        return r#""n":0,"p50_ms":0.0,"p95_ms":0.0,"max_ms":0.0,"acima_33ms":0"#.into();
+    }
     v.sort_by(f64::total_cmp);
-    let at = |q: f64| v[((v.len() - 1) as f64 * q).round() as usize];
+    let last = v.len() - 1;
+    let at = |q: f64| v[((last as f64 * q).round() as usize).min(last)];
     format!(
         r#""n":{},"p50_ms":{:.1},"p95_ms":{:.1},"max_ms":{:.1},"acima_33ms":{}"#,
         v.len(),
         at(0.5),
         at(0.95),
-        v[v.len() - 1],
+        v[last],
         v.iter().filter(|&&x| x > 33.4).count()
     )
 }
@@ -195,4 +203,24 @@ fn type_key(
             type_key(editor, lat, k + 1, set_ms, load_ms, window, cx);
         })
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn percentiles_handles_empty_input() {
+        assert_eq!(percentiles(vec![]), r#""n":0,"p50_ms":0.0,"p95_ms":0.0,"max_ms":0.0,"acima_33ms":0"#);
+        assert_eq!(percentiles(vec![10.0, 40.0]), r#""n":2,"p50_ms":40.0,"p95_ms":40.0,"max_ms":40.0,"acima_33ms":1"#);
+    }
+
+    #[test]
+    fn parse_start_ticks_handles_truncated_or_multibyte_stat() {
+        assert_eq!(parse_start_ticks("123 (comm)"), None);
+        assert_eq!(parse_start_ticks("123 (comm) "), None);
+        assert_eq!(parse_start_ticks("123 (comm)é"), None);
+        let valid = format!("123 (my-gui) S {}", (1..=20).map(|i| i.to_string()).collect::<Vec<_>>().join(" "));
+        assert_eq!(parse_start_ticks(&valid), Some(19.0));
+    }
 }
