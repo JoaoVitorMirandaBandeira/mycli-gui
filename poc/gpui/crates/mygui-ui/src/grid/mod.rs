@@ -42,6 +42,16 @@ pub enum Source {
 pub type FollowFk = Rc<dyn Fn(String, String, bool, &mut Window, &mut App)>;
 /// Aviso rápido no rodapé ("Copiado"), como o `toast` da v1.
 pub type Toast = Rc<dyn Fn(SharedString, &mut Window, &mut App)>;
+/// Abrir o painel lateral para inspecionar (ou editar, se `edit == true`) uma célula.
+pub type InspectCell = Rc<dyn Fn(Target, bool, &mut Window, &mut App)>;
+
+pub struct CellInfo {
+    pub column: String,
+    pub row_label: String,
+    pub value: Option<String>,
+    pub editable: bool,
+    pub nullable: bool,
+}
 
 /// Uma FK ligada às colunas do resultado: `columns[i]` é a posição da coluna `fk.columns[i]`.
 struct FkLink {
@@ -62,6 +72,7 @@ pub struct ResultGrid {
     fks: HashMap<usize, Rc<FkLink>>,
     follow: Option<FollowFk>,
     toast: Option<Toast>,
+    inspect: Option<InspectCell>,
     edit: EditState,
     /// Célula com o cursor (último clique): Ctrl+C copia, Delete marca a linha.
     current: Option<Target>,
@@ -89,6 +100,7 @@ impl ResultGrid {
             fks: HashMap::new(),
             follow: None,
             toast: None,
+            inspect: None,
             edit: EditState::default(),
             current: None,
             vertical: false,
@@ -120,6 +132,47 @@ impl ResultGrid {
 
     pub fn set_toast(&mut self, toast: Toast) {
         self.toast = Some(toast);
+    }
+
+    pub fn set_inspect(&mut self, inspect: InspectCell) {
+        self.inspect = Some(inspect);
+    }
+
+    pub fn current_target(&self) -> Option<Target> {
+        self.current
+    }
+
+    pub fn cell_info(&self, target: Target) -> Option<CellInfo> {
+        match target {
+            Target::Row(row, col) if col < self.numeric.len() => {
+                let value = match &self.source {
+                    Source::Result(_) => self.shown(row, col),
+                    Source::Synthetic { .. } => self.cell(row, col).map(|s| s.to_string()),
+                };
+                let editable = self.can_edit_column(col)
+                    && self.edit.new_row.is_none()
+                    && !self.edit.saving
+                    && !self.edit.deleted.contains(&row);
+                Some(CellInfo {
+                    column: self.names[col].clone(),
+                    row_label: format!("Linha {}", row + 1),
+                    value,
+                    editable,
+                    nullable: true,
+                })
+            }
+            Target::New(col) => {
+                let field = self.new_field(col)?;
+                Some(CellInfo {
+                    column: self.names.get(col)?.clone(),
+                    row_label: "Linha nova".into(),
+                    value: self.new_value(col).flatten(),
+                    editable: !self.edit.saving,
+                    nullable: field.nullable,
+                })
+            }
+            Target::Row(..) => None,
+        }
     }
 
     /// Liga as FKs da tabela às colunas do resultado pelo nome; FK com coluna fora do
@@ -281,7 +334,11 @@ impl ResultGrid {
             }
             if double && let Target::Row(row, col) = target {
                 if self.can_edit_column(col) && self.shown(row, col).is_some_and(|v| v.contains('\n')) {
-                    self.say("Texto com quebra de linha: altere pelo editor SQL", window, cx);
+                    if let Some(inspect) = self.inspect.clone() {
+                        inspect(target, true, window, cx);
+                    } else {
+                        self.say("Texto com quebra de linha: altere pelo editor SQL", window, cx);
+                    }
                 } else if let Some(text) = self.copy_text(target) {
                     self.copy(text, window, cx);
                 }
@@ -387,6 +444,9 @@ impl ResultGrid {
                     )
                     .on_click(cx.listener(move |state, e: &ClickEvent, window, cx| {
                         state.delegate_mut().click(target, e, window, cx);
+                        if state.delegate().edit.editor.is_none() {
+                            window.focus(&gpui_kit::Focusable::focus_handle(state, cx), cx);
+                        }
                         cx.notify();
                     }))
             })
@@ -404,6 +464,31 @@ fn say(toast: Option<Toast>, text: &str, window: &mut Window, cx: &mut App) {
 fn copy(toast: Option<Toast>, text: String, window: &mut Window, cx: &mut App) {
     cx.write_to_clipboard(ClipboardItem::new_string(text));
     say(toast, "Copiado", window, cx);
+}
+
+fn hover_chip(
+    id: (&'static str, usize),
+    group: &'static str,
+    label: &'static str,
+    p: &Palette,
+) -> gpui_kit::Stateful<Div> {
+    div()
+        .id(id)
+        .flex_none()
+        .ml(px(8.))
+        .px(px(6.))
+        .rounded(px(4.))
+        .border_1()
+        .border_color(p.acc)
+        .bg(p.bg)
+        .text_color(p.acc)
+        .text_size(px(12.))
+        .cursor_pointer()
+        .opacity(0.)
+        .group_hover(group, |s| s.opacity(1.))
+        .hover(|s| s.bg(p.acc).text_color(p.accfg))
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .child(label)
 }
 
 impl TableDelegate for ResultGrid {
@@ -510,39 +595,38 @@ impl TableDelegate for ResultGrid {
             )
             .on_click(cx.listener(move |state, e: &ClickEvent, window, cx| {
                 state.delegate_mut().click(target, e, window, cx);
+                if state.delegate().edit.editor.is_none() {
+                    window.focus(&gpui_kit::Focusable::focus_handle(state, cx), cx);
+                }
                 cx.notify();
             }));
         match self.cell(row, col) {
             Some(text) => {
+                let is_long = self.shown(row, col).as_deref().is_some_and(mygui_core::cell::is_long_or_json);
                 let cell = cell.child(div().min_w_0().truncate().child(text));
                 match (self.fk_target(row, col), self.follow.clone()) {
                     // ↗ aparece com o mouse sobre a célula (`.fkgo` da v1); Ctrl+clique abre noutra aba
                     (Some((sql, title)), Some(follow)) if !changed => cell
                         .group("fk-cell")
-                        .child(
-                            div()
-                                .id(("fk", row_ix * 4096 + col))
-                                .flex_none()
-                                .ml(px(8.))
-                                .px(px(6.))
-                                .rounded(px(4.))
-                                .border_1()
-                                .border_color(p.acc)
-                                .bg(p.bg)
-                                .text_color(p.acc)
-                                .text_size(px(12.))
-                                .cursor_pointer()
-                                .opacity(0.)
-                                .group_hover("fk-cell", |s| s.opacity(1.))
-                                .hover(|s| s.bg(p.acc).text_color(p.accfg))
-                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                                .on_click(move |e: &ClickEvent, window, cx| {
-                                    cx.stop_propagation();
-                                    follow(sql.clone(), title.clone(), e.modifiers().control, window, cx);
-                                })
-                                .child("↗"),
-                        )
+                        .child(hover_chip(("fk", row_ix * 4096 + col), "fk-cell", "↗", &p).on_click(
+                            move |e: &ClickEvent, window, cx| {
+                                cx.stop_propagation();
+                                follow(sql.clone(), title.clone(), e.modifiers().control, window, cx);
+                            },
+                        ))
                         .into_any_element(),
+                    _ if is_long => match self.inspect.clone() {
+                        Some(inspect) => cell
+                            .group("inspect-cell")
+                            .child(hover_chip(("inspect", row_ix * 4096 + col), "inspect-cell", "⤢", &p).on_click(
+                                move |_, window, cx| {
+                                    cx.stop_propagation();
+                                    inspect(target, false, window, cx);
+                                },
+                            ))
+                            .into_any_element(),
+                        None => cell.into_any_element(),
+                    },
                     _ => cell.into_any_element(),
                 }
             }
@@ -575,6 +659,11 @@ impl TableDelegate for ResultGrid {
                 }
             }
         }));
+        if let Some(inspect) = self.inspect.clone() {
+            menu = menu.item(PopupMenuItem::new("Inspecionar valor (Espaço)").on_click(move |_, window, cx| {
+                inspect(target, false, window, cx);
+            }));
+        }
         let edit = &self.edit;
         let free = edit.new_row.is_none() && !edit.saving;
         if self.can_edit_column(col) && free && !edit.deleted.contains(&row) {

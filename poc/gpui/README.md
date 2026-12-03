@@ -19,6 +19,7 @@ poc/gpui/
     ├── mygui-core/       regras puras, sem interface nem rede
     │   ├── src/sql/      lexer · statements (DELIMITER, rotinas) · command · document · editable
     │   ├── src/plan/     json (semântica do JS) · parse · cost · layout · format (pt-BR) · model
+    │   ├── src/cell.rs   detecção e formatação de células longas e JSON
     │   ├── src/export.rs exportação CSV (como na v1)
     │   └── tests/spec.rs as fixtures de tests/spec/ rodando contra o Rust
     ├── mygui-db/         MySQL/MariaDB: conn_info · session · value · schema · fk · edit · error
@@ -30,7 +31,7 @@ poc/gpui/
     │   ├── editor/       recolhimento pela especificação · autocomplete
     │   ├── grid/         grade virtualizada · edit (edição na grade, linha nova, exclusão)
     │   ├── plan_view/    transform (zoom/arrastar) · scene (arestas, losangos) · node (cartões)
-    │   ├── tab/          estado da aba · runner (sessão própria) · output · edit (ações, salvar, Vertical, CSV)
+    │   ├── tab/          estado da aba · runner (sessão própria) · output · edit (ações, salvar, Vertical, CSV) · inspector (painel lateral da célula)
     │   └── window/       janela · header · sidebar · tab_bar
     └── mygui/            o binário `my-gui`: main.rs, medições (measure.rs) e roteiro de cenas (script.rs)
 tools/ui-compare/         capturas lado a lado da v1 e da v2
@@ -62,6 +63,7 @@ A conexão vem de `MYGUI_DSN`, nunca de um argumento, porque o `ps` mostraria a 
 | Delete (na grade) | marca ou desmarca a linha para excluir |
 | Duplo clique (na célula) | edita a célula (ou copia se não editável) |
 | Ctrl+clique (na célula) | copia o valor da célula |
+| Espaço (na grade) | abre ou fecha o painel lateral da célula (JSON / texto grande) |
 | F, + e − (no plano) | ajusta, aproxima e afasta |
 
 ## Testar

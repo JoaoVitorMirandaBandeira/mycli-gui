@@ -3,6 +3,7 @@
 use std::time::Instant;
 
 use gpui_kit::component::input::{Input, InputState};
+use gpui_kit::component::resizable::{h_resizable, resizable_panel};
 use gpui_kit::component::table::{DataTable, TableState};
 use gpui_kit::component::{Sizable as _, Size};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -34,6 +35,8 @@ pub struct Extras {
     pub notice: Option<AnyElement>,
     /// No lugar da grade (o modo Vertical).
     pub body: Option<AnyElement>,
+    /// Painel lateral à direita da grade (inspeção de célula).
+    pub side: Option<AnyElement>,
 }
 
 pub enum Output {
@@ -131,19 +134,26 @@ impl Output {
                 .children(extras.notice)
                 .child(match extras.body {
                     Some(body) => body,
-                    None => div()
-                        .flex_1()
-                        .min_h_0()
-                        .font_family(Palette::mono(cx))
-                        .text_size(px(13.))
-                        .child(
+                    None => {
+                        let grid_div = div().size_full().font_family(Palette::mono(cx)).text_size(px(13.)).child(
                             DataTable::new(&g.table)
                                 .stripe(true)
                                 .bordered(false)
                                 .with_size(Size::Size(px(ROW_HEIGHT)))
                                 .header_row_height(px(30.)),
-                        )
-                        .into_any_element(),
+                        );
+                        div()
+                            .flex_1()
+                            .min_h_0()
+                            .child(match extras.side {
+                                Some(side) => h_resizable("grid-split")
+                                    .child(resizable_panel().size_range(px(280.)..px(4000.)).child(grid_div))
+                                    .child(resizable_panel().size(px(460.)).size_range(px(260.)..px(1200.)).child(side))
+                                    .into_any_element(),
+                                None => grid_div.into_any_element(),
+                            })
+                            .into_any_element()
+                    }
                 })
                 .into_any_element(),
             Output::Plan(view) => view.clone().into_any_element(),

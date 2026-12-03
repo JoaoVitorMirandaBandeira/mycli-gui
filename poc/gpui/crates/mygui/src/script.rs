@@ -73,9 +73,13 @@ fn apply(step: &Value, main: &Entity<MainWindow>, window: &mut Window, cx: &mut 
             };
             _ = window.dispatch_keystroke(keystroke, cx);
         }
+        window.refresh();
     } else if let Some(key) = step.get("key").and_then(Value::as_str) {
         match Keystroke::parse_with_os(key, cx.platform_info().os) {
-            Ok(k) => _ = window.dispatch_keystroke(k, cx),
+            Ok(k) => {
+                _ = window.dispatch_keystroke(k, cx);
+                window.refresh();
+            }
             Err(e) => eprintln!("tecla inválida {key}: {e}"),
         }
     } else if step.get("click").is_some() {
