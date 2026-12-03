@@ -41,7 +41,8 @@ pub struct Extras {
 
 pub enum Output {
     Empty,
-    Running(Instant),
+    Running { started: Instant, cancelling: bool },
+    Cancelled { sql: SharedString, meta: SharedString },
     Error(SharedString),
     Done { sql: SharedString, meta: SharedString },
     Grid(GridOutput),
@@ -70,10 +71,17 @@ impl Output {
                 "Ctrl+Enter executa a instrução sob o cursor (ou a seleção) · Ctrl+E mostra o plano de execução".into(),
             )
             .into_any_element(),
-            Output::Running(t) => {
-                message(format!("Executando… {:.1} s (Esc cancela)", t.elapsed().as_secs_f32()).into())
-                    .into_any_element()
+            Output::Running { started, cancelling } => {
+                let text = if *cancelling {
+                    format!("Cancelando… {:.1} s", started.elapsed().as_secs_f32())
+                } else {
+                    format!("Executando… {:.1} s (Esc cancela)", started.elapsed().as_secs_f32())
+                };
+                message(text.into()).into_any_element()
             }
+            Output::Cancelled { sql, meta } => result_bar(sql, p, cx)
+                .child(div().text_size(px(12.5)).text_color(p.warn).child(meta.clone()))
+                .into_any_element(),
             Output::Error(e) => div()
                 .m_3()
                 .px(px(14.))

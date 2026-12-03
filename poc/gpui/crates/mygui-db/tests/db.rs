@@ -11,6 +11,7 @@ fn session() -> Option<db::Session> {
 #[test]
 fn query_with_limit_and_types() {
     let Some(mut s) = session() else { return };
+    let id_before = s.connection_id();
     let r = s.query("SELECT 1 AS a, NULL AS b, 'x' AS c, 0xFF00 AS d UNION ALL SELECT 2, NULL, 'y', NULL", 1).unwrap();
     assert_eq!(r[0].columns, ["a", "b", "c", "d"]);
     assert_eq!(r[0].rows.len(), 1);
@@ -18,6 +19,14 @@ fn query_with_limit_and_types() {
     assert_eq!(r[0].rows[0][0].as_deref(), Some("1"));
     assert_eq!(r[0].rows[0][1], None);
     assert_eq!(r[0].rows[0][3].as_deref(), Some("0xff00"));
+    // Truncamento descarta o socket imediatamente; a consulta seguinte reconecta de forma transparente.
+    assert!(!s.is_connected());
+    assert_eq!(s.connection_id(), 0);
+    let r2 = s.query("SELECT 42 AS n", 10).unwrap();
+    assert!(!r2[0].truncated);
+    assert_eq!(r2[0].rows[0][0].as_deref(), Some("42"));
+    assert!(s.is_connected());
+    assert_ne!(s.connection_id(), id_before);
 }
 
 #[test]
@@ -36,7 +45,10 @@ fn explain_becomes_a_plan() {
 #[test]
 fn kill_query_cancels() {
     let Some(mut s) = session() else { return };
-    let (info, id) = (s.info().clone(), s.connection_id());
+    let mut info = s.info().clone();
+    // Mesmo que o banco configurado não exista mais, `KILL QUERY` precisa conectar sem `db_name`.
+    info.db = Some("_mygui_db_inexistente".into());
+    let id = s.connection_id();
     let killer = std::thread::spawn(move || {
         std::thread::sleep(std::time::Duration::from_millis(300));
         db::kill_query(&info, id).unwrap();
@@ -45,6 +57,29 @@ fn kill_query_cancels() {
     let r = s.query("SELECT SLEEP(10)", 10);
     killer.join().unwrap();
     assert!(t.elapsed().as_secs() < 5, "{r:?}");
+}
+
+#[test]
+fn kill_query_maps_error_1317_to_cancelled() {
+    let Some(mut s) = session() else { return };
+    let (info, id) = (s.info().clone(), s.connection_id());
+    let killer = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        db::kill_query(&info, id).unwrap();
+    });
+    let t = std::time::Instant::now();
+    // Consulta pesada (sem `SLEEP`): `KILL QUERY` devolve erro 1317 (`ER_QUERY_INTERRUPTED`).
+    let r = s.query(
+        "SELECT COUNT(*) FROM information_schema.columns a \
+         JOIN information_schema.columns b \
+         JOIN information_schema.columns c",
+        10,
+    );
+    killer.join().unwrap();
+    assert!(t.elapsed().as_secs() < 5, "{r:?}");
+    let err = r.unwrap_err();
+    assert!(matches!(err, db::DbError::Cancelled), "esperava DbError::Cancelled, veio {err:?}");
+    assert_eq!(err.to_string(), "Consulta cancelada");
 }
 
 #[test]

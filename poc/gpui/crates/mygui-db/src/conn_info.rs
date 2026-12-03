@@ -4,6 +4,19 @@ use mysql::{OptsBuilder, SslOpts};
 
 use crate::DbError;
 
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const READ_TIMEOUT: Duration = Duration::from_secs(900);
+const WRITE_TIMEOUT: Duration = Duration::from_secs(15);
+const KILL_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+const KILL_IO_TIMEOUT: Duration = Duration::from_secs(10);
+const TCP_KEEPALIVE_TIME_MS: u32 = 15_000;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+const TCP_KEEPALIVE_PROBE_INTERVAL_SECS: u32 = 5;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+const TCP_KEEPALIVE_PROBE_COUNT: u32 = 3;
+#[cfg(target_os = "linux")]
+const TCP_USER_TIMEOUT_MS: u32 = 15_000;
+
 /// Onde e como conectar. Vem de `MYGUI_DSN`, nunca da linha de comando (o `ps` mostraria a senha).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConnInfo {
@@ -49,15 +62,33 @@ impl ConnInfo {
         )
     }
 
-    pub(crate) fn opts(&self) -> OptsBuilder {
-        OptsBuilder::new()
+    fn base_opts(&self, connect_timeout: Duration, read_timeout: Duration, write_timeout: Duration) -> OptsBuilder {
+        let opts = OptsBuilder::new()
             .ip_or_hostname(Some(self.host.clone()))
             .tcp_port(self.port)
             .user(Some(self.user.clone()))
             .pass(Some(self.password.clone()))
-            .db_name(self.db.clone())
-            .tcp_connect_timeout(Some(Duration::from_secs(10)))
-            .ssl_opts(self.ssl.then(SslOpts::default))
+            .tcp_connect_timeout(Some(connect_timeout))
+            .read_timeout(Some(read_timeout))
+            .write_timeout(Some(write_timeout))
+            .tcp_keepalive_time_ms(Some(TCP_KEEPALIVE_TIME_MS))
+            .ssl_opts(self.ssl.then(SslOpts::default));
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        let opts = opts
+            .tcp_keepalive_probe_interval_secs(Some(TCP_KEEPALIVE_PROBE_INTERVAL_SECS))
+            .tcp_keepalive_probe_count(Some(TCP_KEEPALIVE_PROBE_COUNT));
+        #[cfg(target_os = "linux")]
+        let opts = opts.tcp_user_timeout_ms(Some(TCP_USER_TIMEOUT_MS));
+        opts
+    }
+
+    pub(crate) fn opts(&self) -> OptsBuilder {
+        self.base_opts(CONNECT_TIMEOUT, READ_TIMEOUT, WRITE_TIMEOUT).db_name(self.db.clone())
+    }
+
+    /// Opções para `KILL QUERY`: sem `db_name` (funciona mesmo se o banco foi removido) e timeouts curtos.
+    pub(crate) fn kill_opts(&self) -> OptsBuilder {
+        self.base_opts(KILL_CONNECT_TIMEOUT, KILL_IO_TIMEOUT, KILL_IO_TIMEOUT).db_name(None::<String>)
     }
 }
 
@@ -95,5 +126,34 @@ mod tests {
         assert!(!c.ssl);
         assert!(ConnInfo::from_url("mysql://u@h/?ssl=true").unwrap().ssl);
         assert_eq!(c.label(), "root@127.0.0.1:3398/demo");
+    }
+
+    #[test]
+    fn opts_configura_timeouts_e_keepalive() {
+        let info = ConnInfo::from_url("mysql://root:demo@127.0.0.1:3398/app").unwrap();
+        let opts = mysql::Opts::from(info.opts());
+        assert_eq!(opts.get_db_name(), Some("app"));
+        assert_eq!(opts.get_tcp_connect_timeout(), Some(CONNECT_TIMEOUT));
+        assert_eq!(opts.get_read_timeout(), Some(&READ_TIMEOUT));
+        assert_eq!(opts.get_write_timeout(), Some(&WRITE_TIMEOUT));
+        assert_eq!(opts.get_tcp_keepalive_time_ms(), Some(TCP_KEEPALIVE_TIME_MS));
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            assert_eq!(opts.get_tcp_keepalive_probe_interval_secs(), Some(TCP_KEEPALIVE_PROBE_INTERVAL_SECS));
+            assert_eq!(opts.get_tcp_keepalive_probe_count(), Some(TCP_KEEPALIVE_PROBE_COUNT));
+        }
+        #[cfg(target_os = "linux")]
+        assert_eq!(opts.get_tcp_user_timeout_ms(), Some(TCP_USER_TIMEOUT_MS));
+    }
+
+    #[test]
+    fn kill_opts_omite_db_name_e_usa_timeouts_curtos() {
+        let info = ConnInfo::from_url("mysql://root:demo@127.0.0.1:3398/banco_removido").unwrap();
+        let opts = mysql::Opts::from(info.kill_opts());
+        assert_eq!(opts.get_db_name(), None);
+        assert_eq!(opts.get_tcp_connect_timeout(), Some(KILL_CONNECT_TIMEOUT));
+        assert_eq!(opts.get_read_timeout(), Some(&KILL_IO_TIMEOUT));
+        assert_eq!(opts.get_write_timeout(), Some(&KILL_IO_TIMEOUT));
+        assert_eq!(opts.get_tcp_keepalive_time_ms(), Some(TCP_KEEPALIVE_TIME_MS));
     }
 }
