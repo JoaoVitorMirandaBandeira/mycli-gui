@@ -1,0 +1,9 @@
+[
+  {"name": "inicial", "steps": [{"wait": 2500}]},
+  {"name": "consulta", "steps": [
+    {"focus": "editor"}, {"text": "SELECT * FROM entregas;"}, {"key": "ctrl-enter"}, {"wait": 2500}]},
+  {"name": "plano", "steps": [
+    {"focus": "editor"},
+    {"text": "SELECT c.nome, p.id, p.valor\nFROM clientes c\nJOIN pedidos p ON p.cliente_id = c.id\nWHERE c.uf = 'SP'\nAND p.status = 'estornado';"},
+    {"key": "ctrl-e"}, {"wait": 3000}]}
+]

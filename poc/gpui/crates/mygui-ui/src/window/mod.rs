@@ -1,0 +1,169 @@
+//! A janela principal: cabeçalho, lateral de tabelas, abas e a aba ativa.
+mod header;
+mod sidebar;
+mod tab_bar;
+
+use std::collections::HashSet;
+
+use gpui_kit::component::input::{InputEvent, InputState};
+use gpui_kit::{
+    App, AppContext as _, Context, Entity, Focusable as _, InteractiveElement, IntoElement, KeyBinding, ParentElement,
+    Render, Styled, Subscription, Window, actions, div, px,
+};
+
+use crate::connection::Connection;
+use crate::tab::Tab;
+use crate::theme::Palette;
+
+actions!(window, [NewTab, CloseTab, NextTab, PrevTab]);
+
+pub(crate) fn bind_keys(cx: &mut App) {
+    cx.bind_keys([
+        KeyBinding::new("ctrl-t", NewTab, None),
+        KeyBinding::new("alt-n", NewTab, None),
+        KeyBinding::new("ctrl-w", CloseTab, None),
+        KeyBinding::new("alt-w", CloseTab, None),
+        KeyBinding::new("ctrl-tab", NextTab, None),
+        KeyBinding::new("ctrl-shift-tab", PrevTab, None),
+    ]);
+}
+
+pub struct MainWindow {
+    connection: Entity<Connection>,
+    tabs: Vec<Entity<Tab>>,
+    active: usize,
+    filter: Entity<InputState>,
+    sidebar: bool,
+    open_tables: HashSet<String>,
+    _subs: Vec<Subscription>,
+}
+
+impl MainWindow {
+    pub fn new(connection: Entity<Connection>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        crate::theme::follow_system(window, cx);
+        let filter = cx.new(|cx| InputState::new(window, cx).placeholder("filtrar tabelas…"));
+        let subs = vec![
+            cx.observe(&connection, |_, _, cx| cx.notify()),
+            cx.subscribe(&filter, |_, _, e: &InputEvent, cx| {
+                if matches!(e, InputEvent::Change) {
+                    cx.notify();
+                }
+            }),
+        ];
+        let mut this = MainWindow {
+            connection,
+            tabs: vec![],
+            active: 0,
+            filter,
+            sidebar: true,
+            open_tables: HashSet::new(),
+            _subs: subs,
+        };
+        this.new_tab("", window, cx);
+        this
+    }
+
+    pub fn connection(&self) -> &Entity<Connection> {
+        &self.connection
+    }
+
+    pub fn tabs(&self) -> &[Entity<Tab>] {
+        &self.tabs
+    }
+
+    pub fn active_tab(&self) -> &Entity<Tab> {
+        &self.tabs[self.active]
+    }
+
+    pub fn new_tab(&mut self, sql: &str, window: &mut Window, cx: &mut Context<Self>) -> Entity<Tab> {
+        let tab = cx.new(|cx| Tab::new(sql, &self.connection, window, cx));
+        self.tabs.push(tab.clone());
+        self.activate(self.tabs.len() - 1, window, cx);
+        tab
+    }
+
+    pub fn activate(&mut self, i: usize, window: &mut Window, cx: &mut Context<Self>) {
+        self.active = i.min(self.tabs.len().saturating_sub(1));
+        let editor = self.tabs[self.active].read(cx).editor.clone();
+        window.focus(&editor.focus_handle(cx), cx);
+        cx.notify();
+    }
+
+    /// Fechar a última aba abre uma vazia: a janela nunca fica sem editor.
+    pub fn close(&mut self, i: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if i >= self.tabs.len() {
+            return;
+        }
+        self.tabs.remove(i);
+        if self.tabs.is_empty() {
+            self.new_tab("", window, cx);
+        } else {
+            let next = if self.active > i || self.active == self.tabs.len() {
+                self.active.saturating_sub(1)
+            } else {
+                self.active
+            };
+            self.activate(next, window, cx);
+        }
+    }
+
+    pub fn toggle_sidebar(&mut self, cx: &mut Context<Self>) {
+        self.sidebar = !self.sidebar;
+        cx.notify();
+    }
+
+    /// ≡ na lateral: mostra ou esconde as colunas da tabela.
+    pub fn toggle_columns(&mut self, table: &str, cx: &mut Context<Self>) {
+        if !self.open_tables.remove(table) {
+            self.open_tables.insert(table.to_string());
+        }
+        cx.notify();
+    }
+
+    /// ⟳ na lateral: relê tabelas e colunas (depois de criar ou alterar tabelas).
+    pub fn reload_schema(&mut self, cx: &mut Context<Self>) {
+        self.connection.update(cx, |c, cx| c.reload(cx));
+    }
+
+    fn cycle(&mut self, step: isize, window: &mut Window, cx: &mut Context<Self>) {
+        let n = self.tabs.len() as isize;
+        self.activate((self.active as isize + step).rem_euclid(n) as usize, window, cx);
+    }
+}
+
+impl Render for MainWindow {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = Palette::of(cx);
+        let header = header::render(self, &p, cx);
+        let schema = self.connection.read(cx).schema.clone();
+        let sidebar =
+            self.sidebar.then(|| sidebar::render(&self.filter.clone(), &schema, &self.open_tables.clone(), &p, cx));
+        let subtitle = self.connection.read(cx).info.db.clone().unwrap_or_default().into();
+        let tab_bar = tab_bar::render(&self.tabs.clone(), self.active, subtitle, &p, cx);
+        div()
+            .key_context("MainWindow")
+            .on_action(cx.listener(|this, _: &NewTab, window, cx| _ = this.new_tab("", window, cx)))
+            .on_action(cx.listener(|this, _: &CloseTab, window, cx| this.close(this.active, window, cx)))
+            .on_action(cx.listener(|this, _: &NextTab, window, cx| this.cycle(1, window, cx)))
+            .on_action(cx.listener(|this, _: &PrevTab, window, cx| this.cycle(-1, window, cx)))
+            .size_full()
+            .flex()
+            .flex_col()
+            .bg(p.bg)
+            .text_color(p.fg)
+            .font_family(Palette::ui(cx))
+            .text_size(px(14.))
+            .child(header)
+            .child(
+                div().flex().flex_1().min_h_0().children(sidebar).child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .flex_1()
+                        .min_w_0()
+                        .child(tab_bar)
+                        .child(div().flex_1().min_h_0().child(self.active_tab().clone())),
+                ),
+            )
+    }
+}

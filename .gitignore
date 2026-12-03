@@ -5,3 +5,7 @@ __pycache__/
 .DS_Store
 
 /tools/sql-editor/node_modules/
+
+# Rust: saída da compilação
+target/
+/poc/gpui/.cargo/

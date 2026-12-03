@@ -1,0 +1,136 @@
+# my-gui v2: prova de conceito em Rust + GPUI (#43)
+
+Esta é a POC da casca nativa do my-gui. Ela traz:
+
+- editor SQL com destaque, autocomplete e recolhimento;
+- grade virtualizada;
+- consulta real com cancelamento;
+- diagrama do plano de execução com zoom e arrastar.
+
+A organização já é a da v2: as regras ficam separadas da interface e são verificadas pelas mesmas fixtures da v1 (`tests/spec/`).
+
+## Organização
+
+```
+poc/gpui/
+├── Cargo.toml            workspace: versões das dependências, lints e perfis num lugar só
+├── rustfmt.toml
+└── crates/
+    ├── mygui-core/       regras puras, sem interface nem rede
+    │   ├── src/sql/      lexer · statements (DELIMITER, rotinas) · command · document (cursor, recolhimento)
+    │   ├── src/plan/     json (semântica do JS) · parse · cost · layout · format (pt-BR) · model
+    │   └── tests/spec.rs as fixtures de tests/spec/ rodando contra o Rust
+    ├── mygui-db/         MySQL/MariaDB: conn_info · session · value (célula como na v1) · schema · error
+    │   └── tests/db.rs   integração (só roda com MYGUI_TEST_DSN)
+    ├── mygui-ui/         interface GPUI
+    │   ├── theme/        paleta da v1, claro e escuro seguindo o sistema
+    │   ├── widgets.rs    botões, kbd, select e grupo segmentado no estilo da v1
+    │   ├── connection.rs servidor da janela: estado e schema, carregados em segundo plano
+    │   ├── editor/       recolhimento pela especificação · autocomplete
+    │   ├── grid.rs       grade virtualizada (só as linhas visíveis são desenhadas)
+    │   ├── plan_view/    transform (zoom/arrastar) · scene (arestas, losangos) · node (cartões)
+    │   ├── tab/          estado da aba · runner (sessão própria, em segundo plano) · output
+    │   └── window/       janela · header · sidebar · tab_bar
+    └── mygui/            o binário `my-gui`: main.rs, medições (measure.rs) e roteiro de cenas (script.rs)
+tools/ui-compare/         capturas lado a lado da v1 e da v2
+```
+
+As dependências só vão num sentido: `mygui` → `mygui-ui` → `mygui-db` / `mygui-core`. O `mygui-core` não depende de nada da interface nem do banco, por isso os testes dele rodam em qualquer CI, sem tela.
+
+## Rodar
+
+```sh
+cargo build --release                      # ~6 min do zero; incremental em segundos
+MYGUI_DSN='mysql://root:demo@127.0.0.1:3398/demo' ./target/release/my-gui
+```
+
+A conexão vem de `MYGUI_DSN`, nunca de um argumento, porque o `ps` mostraria a senha (#21).
+
+**Atalhos**
+
+| Atalho | Ação |
+|---|---|
+| Ctrl+Enter ou F5 | executa a seleção ou a instrução sob o cursor |
+| Ctrl+E | mostra o plano |
+| Esc | cancela (`KILL QUERY` por outra conexão) |
+| Ctrl+T / Ctrl+W | abre / fecha aba |
+| Ctrl+Tab | troca de aba |
+| F, + e − (no plano) | ajusta, aproxima e afasta |
+
+## Testar
+
+```sh
+cargo test --release --workspace                                                    # fixtures + unitários
+MYGUI_TEST_DSN='mysql://root:demo@127.0.0.1:3398/demo' cargo test --release -p mygui-db   # com banco
+cargo clippy --release --workspace --all-targets && cargo fmt --all --check
+```
+
+## Medir
+
+`MYGUI_MEASURE=<medida>` faz o app imprimir uma linha JSON e sair.
+
+| Medida | O que mede |
+|---|---|
+| `startup` | do `exec` ao primeiro quadro desenhado |
+| `idle` | RSS/PSS com 3 abas e a conexão pronta, depois de 5 s parado |
+| `grid` | intervalo entre quadros rolando 40 linhas por quadro numa grade de 100 mil × 50 |
+| `editor` | carga de 300 mil caracteres e tempo de cada tecla até aparecer na tela |
+
+Para simular uma máquina **sem GPU** no Linux (desenho pela CPU, com o lavapipe):
+
+```sh
+VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/lvp_icd.json MYGUI_MEASURE=idle ./target/release/my-gui
+```
+
+### Números medidos (2026-12-02)
+
+Máquina: notebook com Core i5-13420H, Intel UHD + RTX 3050, Ubuntu 26.04, Wayland, tela de 144 Hz. Build `dist`.
+
+| Meta (#43) | Resultado | |
+|---|---|---|
+| abertura a frio < 300 ms | **340–390 ms** a frio (binário e bibliotecas fora do cache); 240–290 ms com cache; 190–225 ms sem GPU (lavapipe) | ❌ a frio |
+| RAM ociosa < 100 MB (1 conexão, 3 abas) | **~150 MB** PSS (220 MB RSS); 145 MB sem GPU | ❌ |
+| grade 100k × 50 sem travar | intervalo entre quadros p50 7 ms, p95 14 ms; 1 quadro acima de 33 ms em 600 | ✅ |
+| editor de 300 mil caracteres | carga até o quadro 63 ms; tecla até a tela p95 28 ms | ✅ |
+| diagrama com zoom e arrastar | fluido (redesenho é o mesmo caminho da grade) | ✅ |
+| pacote < 60 MB | binário 44,6 MB (`dist`) ou 36,4 MB (`dist-small`); compactado com xz 9,4 MB / 7,5 MB | ✅ |
+
+**Para onde vai a memória:** uns 44 MB são o próprio binário mapeado, uns 16 MB o driver EGL/Vulkan e o resto o atlas de glifos e os buffers da GPU. Baixar para menos de 100 MB exige trabalho no GPUI (atlas menor, carregar o editor sob demanda), não só no app.
+
+A abertura a frio foi medida com `posix_fadvise(DONTNEED)` no binário e nas 73 bibliotecas que ele carrega, sem root.
+
+## Comparar o visual com a v1
+
+`tools/ui-compare/` captura as mesmas cenas (`scenes.json`) na v1 e na v2 e junta lado a lado, sem mexer no mouse nem no teclado do usuário:
+
+```sh
+export MYGUI_DSN='mysql://root:demo@127.0.0.1:3398/demo'
+python3 tools/ui-compare/native.py ./target/release/my-gui /tmp/v2 dark    # v2: MYGUI_SCRIPT + captura X11
+node tools/ui-compare/v1.mjs /tmp/v1 dark                                 # v1: server.py + Chrome headless
+python3 tools/ui-compare/side_by_side.py /tmp/v1 /tmp/v2 /tmp/lado-a-lado
+```
+
+## Dependências de execução (Linux)
+
+O binário é um arquivo só. Ele liga direto apenas a `libxkbcommon` e a `libxcb`. Vulkan, EGL e Wayland são carregados na hora, e já vêm em qualquer desktop Linux. **O usuário não precisa de Rust**: ele baixa o executável pronto, como hoje baixa o pacote da v1.
+
+## Roteiro da matriz de máquinas (#43)
+
+Faça o teste em cada máquina da matriz, com o mesmo binário. Leva uns 10 minutos.
+
+1. **Abrir.** Rode `MYGUI_DSN='mysql://…' ./my-gui`.
+   - Anote se a janela abriu e quanto tempo levou, pela percepção: instantâneo, ~1 s ou lento.
+   - Se não abrir, anote a mensagem do terminal.
+2. **Visual.** Confira se as letras estão nítidas e se as cores e o claro/escuro seguem o sistema. Tire um print.
+3. **Digitar.** Escreva `SELECT * FROM ` e as primeiras letras de uma tabela; veja se o autocomplete aparece. Anote se a digitação acompanha sem atraso.
+4. **Consultar.** Use Ctrl+Enter numa tabela grande e role a grade rápido, para cima e para baixo. Anote se trava ou pisca.
+5. **Plano.** Use Ctrl+E numa consulta com JOIN. Dê zoom com a roda e arraste. Anote se o movimento é fluido.
+6. **Números.** Rode as 4 medidas e cole as linhas JSON:
+   ```sh
+   for m in startup idle grid editor; do MYGUI_MEASURE=$m ./my-gui; done
+   ```
+7. **Fechar.** Feche a janela e confirme que não sobrou processo: `pgrep my-gui` não deve mostrar nada.
+
+**Anote também:** sistema e versão, GPU, se é VM ou acesso remoto (RDP/VNC/X11) e Wayland ou X11 (`echo $XDG_SESSION_TYPE`).
+
+**Eliminatório:** se o app não abrir, ficar ilegível ou travar em qualquer item da matriz, o GPUI não passa.

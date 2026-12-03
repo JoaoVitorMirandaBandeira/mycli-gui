@@ -1,0 +1,59 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+default-members = ["crates/mygui"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+license = "GPL-3.0-only"
+publish = false
+
+[workspace.dependencies]
+# crates do próprio workspace
+mygui-core = { path = "crates/mygui-core" }
+mygui-db = { path = "crates/mygui-db" }
+mygui-ui = { path = "crates/mygui-ui" }
+# externas: versão fixada num lugar só
+anyhow = "1"
+gpui-kit = { version = "=0.12.0", features = ["tree-sitter-sql"] }
+lsp-types = { version = "0.97.0", features = ["proposed"] }
+mysql = { version = "28.0.4", default-features = false, features = ["minimal-rust", "rustls-tls-ring"] }
+regex = "1"
+serde_json = "1"
+thiserror = "2"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+unused_qualifications = "warn"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+dbg_macro = "warn"
+todo = "warn"
+unwrap_in_result = "warn"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 16
+strip = true
+
+[profile.dev]
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 3
+
+# Pacote para os usuários: mais lento de compilar, binário menor.
+[profile.dist]
+inherits = "release"
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+
+# Experimento: otimizado para tamanho (comparar desempenho antes de adotar).
+[profile.dist-small]
+inherits = "dist"
+opt-level = "s"
