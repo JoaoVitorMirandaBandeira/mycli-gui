@@ -11,7 +11,7 @@ use mysql::Conn;
 use mysql::prelude::Queryable;
 
 use crate::session::Row;
-use crate::value::cell;
+use crate::value::row_cells;
 use crate::{ConnInfo, DbError, DbResult, Session};
 
 const INTEGER_TYPES: [&str; 6] = ["tinyint", "smallint", "mediumint", "int", "bigint", "year"];
@@ -240,7 +240,7 @@ fn rows(conn: &mut Conn, sql: &str) -> DbResult<(Vec<String>, Vec<Row>)> {
     if let Some(set) = result.iter() {
         out.0 = set.columns().as_ref().iter().map(|c| c.name_str().into_owned()).collect();
         for row in set {
-            out.1.push(row?.unwrap().into_iter().map(cell).collect());
+            out.1.push(row_cells(row?));
         }
     }
     Ok(out)
