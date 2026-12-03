@@ -4,7 +4,7 @@ use mysql::Conn;
 use mysql::consts::ColumnType;
 use mysql::prelude::Queryable;
 
-use crate::value::cell;
+use crate::value::row_cells;
 use crate::{ConnInfo, DbError, DbResult, ForeignKey, Schema};
 
 /// Uma linha: células formatadas como texto (`None` = NULL).
@@ -114,7 +114,7 @@ impl Session {
                     truncated = true;
                     continue; // o resto é descartado ao ler o fim do resultado
                 }
-                rows.push(row.unwrap().into_iter().map(cell).collect());
+                rows.push(row_cells(row));
             }
             out.push(ResultSet { columns, origins, numeric, rows, truncated, affected, elapsed: start.elapsed() });
         }
