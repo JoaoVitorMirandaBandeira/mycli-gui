@@ -153,6 +153,7 @@ dialog input{width:calc(100% - 24px);margin:12px}
 #ad .af{display:flex;align-items:center;margin-top:16px}
 #ad .af a{color:var(--acc)}
 #ud{width:min(480px,92vw)}
+#ud [hidden]{display:none}
 #ud .ub{padding:16px 20px}
 #ud h3{margin:0 0 6px;font-size:16px}
 #ud p{margin:4px 0;color:var(--mut)}
@@ -389,17 +390,16 @@ tr.more td{text-align:center;color:var(--mut);background:var(--bg2)!important;cu
   <p id="ud-st"></p>
   <div id="ud-pre" class="up" hidden>
     <div class="uh"><b>Prévia da v2</b><code id="ud-tag" class="mono"></code></div>
-    <p>Versão nativa para testes, instalada separadamente em <code id="ud-path" class="mono">~/.local/bin/my-gui-v2</code> — não altera nem substitui a v1.</p>
+    <p>Versão nativa para testes. Ao instalar em <code id="ud-path" class="mono">~/.local/bin/my-gui-v2</code>, o ícone <code>my</code> passa a abrir a v2 (use <code>my --v1</code> no terminal para abrir a v1).</p>
     <div id="ud-msg"></div>
     <div class="uf">
       <button type="button" id="ud-try" class="pri"></button>
       <button type="button" id="ud-open" hidden>Abrir v2 instalada</button>
+      <button type="button" id="ud-def" hidden></button>
       <a id="ud-dl" target="_blank" rel="noopener noreferrer">Página de download</a>
-      <span class="sp"></span>
-      <button type="button" id="ud-x">Fechar</button>
     </div>
   </div>
-  <div id="ud-only-close" class="uf" hidden><span class="sp"></span><button type="button" id="ud-x2">Fechar</button></div>
+  <div class="uf"><span class="sp"></span><button type="button" id="ud-x">Fechar</button></div>
 </div></dialog>
 <dialog id="cd"><form id="cf" autocomplete="off">
   <h3 id="ct">Nova conexão</h3>
@@ -1955,36 +1955,48 @@ function drawUpd(r){
   if(!b.hidden){b.textContent='⬆ Atualizar para v'+r.latest;b.title='Nova versão disponível'+(r.notes?'\n\n'+r.notes.slice(0,400):'')}
 }
 const updStatus=()=>api('/api/update/status').then(drawUpd);
+function syncUpdV2(r){
+  const pre=r.prerelease,has=!!(pre||r.v2_installed),tag=pre?.tag||'v2';
+  $('#ud-pre').hidden=!has;
+  if(!has)return;
+  $('#ud-tag').hidden=!pre;
+  if(pre){$('#ud-tag').textContent=pre.tag;$('#ud-dl').href=pre.url}
+  $('#ud-dl').hidden=!pre;
+  $('#ud-path').textContent=r.v2_path||'~/.local/bin/my-gui-v2';
+  const btn=$('#ud-try');
+  btn.hidden=!(pre&&r.v2_supported);
+  btn.disabled=false;
+  btn.textContent=r.v2_installed?'Atualizar prévia ('+tag+')':'Testar prévia da v2 ('+tag+')';
+  $('#ud-open').hidden=!r.v2_installed;
+  const def=$('#ud-def');
+  def.hidden=!r.v2_installed;
+  def.textContent=r.v2_default?'Voltar ícone para a v1':'Usar v2 no ícone my';
+}
 function showUpdDialog(r){
-  const pre=r.prerelease;
   $('#ud-st').textContent=r.available?'Nova versão da v1 disponível: v'+r.latest:r.error?'Não foi possível verificar a versão estável agora':'Você está na versão mais recente (v'+(r.current||'')+').';
-  $('#ud-pre').hidden=!pre;
-  $('#ud-only-close').hidden=!!pre;
-  if(pre){
-    $('#ud-tag').textContent=pre.tag;
-    $('#ud-path').textContent=r.v2_path||'~/.local/bin/my-gui-v2';
-    $('#ud-dl').href=pre.url;
-    const btn=$('#ud-try');
-    btn.hidden=!r.v2_supported;
-    btn.disabled=false;
-    btn.textContent=r.v2_installed?'Atualizar prévia ('+pre.tag+')':'Testar prévia da v2 ('+pre.tag+')';
-    $('#ud-open').hidden=!r.v2_installed;
-    const msg=$('#ud-msg');msg.textContent='';msg.className='';
-  }
+  syncUpdV2(r);
+  const msg=$('#ud-msg');msg.textContent='';msg.className='';
   $('#ud').showModal();
 }
 $('#ver').addEventListener('click',async()=>{
   toast('Verificando atualizações…');
   const r=await api('/api/update/check');drawUpd(r);
-  if(r.prerelease)return showUpdDialog(r);
+  if(r.prerelease||r.v2_installed)return showUpdDialog(r);
   toast(r.available?'Nova versão: v'+r.latest:r.error?'Não foi possível verificar agora':'Você está na versão mais recente');
 });
 $('#ud-x').addEventListener('click',()=>$('#ud').close());
-$('#ud-x2').addEventListener('click',()=>$('#ud').close());
 $('#ud-open').addEventListener('click',async()=>{
   const r=await api('/api/update/prerelease/launch');
   if(r.error){const m=$('#ud-msg');m.textContent=r.error;m.className='bad';return}
   toast(r.message||'Abrindo a prévia da v2…');
+});
+$('#ud-def').addEventListener('click',async()=>{
+  const r=await api('/api/update/prerelease/default',{enabled:!UPD.v2_default});
+  const m=$('#ud-msg');
+  if(r.error){m.textContent=r.error;m.className='bad';return}
+  UPD.v2_default=!!r.v2_default;
+  syncUpdV2(UPD);
+  m.textContent=r.message||'';m.className='ok';
 });
 $('#ud-try').addEventListener('click',async()=>{
   const b=$('#ud-try'),m=$('#ud-msg'),tag=UPD.prerelease?.tag||'v2';
@@ -1996,9 +2008,8 @@ $('#ud-try').addEventListener('click',async()=>{
     b.textContent=UPD.v2_installed?'Atualizar prévia ('+tag+')':'Testar prévia da v2 ('+tag+')';
     m.textContent=r.error;m.className='bad';return;
   }
-  UPD.v2_installed=true;
-  b.textContent='Atualizar prévia ('+tag+')';
-  $('#ud-open').hidden=false;
+  UPD.v2_installed=true;UPD.v2_default=true;
+  syncUpdV2(UPD);
   m.textContent=r.message||'Prévia instalada.';m.className='ok';
   if(confirm((r.message||'Prévia instalada.')+'\n\nAbrir a prévia da v2 agora?')){
     const l=await api('/api/update/prerelease/launch');

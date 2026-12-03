@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# my            -> abre a janela gráfica (my-gui)
+# my            -> abre a janela gráfica (my-gui, ou v2 se ativada)
+# my --v1       -> abre a janela da v1 mesmo com a v2 ativa
 # my -g alias   -> janela gráfica já na conexão "alias"
 # my -m         -> escolhe a conexão no terminal (fzf ou menu numerado)
 # my -a         -> adiciona conexão
@@ -52,10 +53,15 @@ PY
   exit
 fi
 
-# my / my -g [alias] -> abre a interface gráfica (janela local, leve)
-if [ $# -eq 0 ] || [ "$1" = "-g" ]; then
-  shift 2>/dev/null
+# my / my -g [alias] -> abre a interface gráfica (ou v2 se ativada); my --v1 força a v1
+if [ $# -eq 0 ] || [ "$1" = "-g" ] || [ "$1" = "--v1" ]; then
+  force_v1=false
+  if [ "$1" = "--v1" ]; then force_v1=true; shift; elif [ "$1" = "-g" ]; then shift; fi
   mkdir -p "$HOME/.cache/my-gui"
+  if [ "$force_v1" = false ] && [ -f "$HOME/.config/my-gui/use-v2" ] && [ -x "$HOME/.local/bin/my-gui-v2" ]; then
+    setsid -f "$HOME/.local/bin/my-gui-v2" >>"$HOME/.cache/my-gui/log" 2>&1
+    exit
+  fi
   setsid -f python3 -I "$HOME/.local/share/my-gui/server.py" "$@" >>"$HOME/.cache/my-gui/log" 2>&1
   exit
 fi

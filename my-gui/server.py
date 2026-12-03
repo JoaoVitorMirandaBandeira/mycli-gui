@@ -977,6 +977,8 @@ def api(path, d):
         return prerelease_install()
     if path == '/api/update/prerelease/launch':
         return prerelease_launch()
+    if path == '/api/update/prerelease/default':
+        return prerelease_set_default(bool(d.get('enabled')))
     if path == '/api/aliases':
         return dict(aliases=[
             dict(name=k, host=v['host'], port=v['port'], user=v['user'],
@@ -1094,6 +1096,7 @@ V2_MAX_BINARY = 120_000_000
 SHARE_DIR = os.path.dirname(HTML_PATH)
 BIN_PATH = os.path.normpath(os.path.join(SHARE_DIR, '..', '..', 'bin', 'my'))
 V2_BIN_PATH = os.path.join(os.path.dirname(BIN_PATH), 'my-gui-v2')
+V2_FLAG_PATH = os.path.join(CONF_DIR, 'use-v2')
 ICON_PATH = os.path.normpath(os.path.join(SHARE_DIR, '..', 'icons', 'hicolor', 'scalable',
                                           'apps', 'my-gui.svg'))
 UPDATE_CACHE = os.path.join(CONF_DIR, 'update.json')
@@ -1254,6 +1257,7 @@ def update_status():
                 prerelease=UPD['prerelease'],
                 v2_supported=v2_supported(),
                 v2_installed=os.path.isfile(V2_BIN_PATH) and os.access(V2_BIN_PATH, os.X_OK),
+                v2_default=os.path.isfile(V2_FLAG_PATH),
                 v2_path=V2_BIN_PATH)
 
 
@@ -1480,8 +1484,11 @@ def prerelease_install():
             f.write(binary)
         os.chmod(tmp, 0o755)
         os.replace(tmp, V2_BIN_PATH)
-        return dict(ok=True, tag=tag, path=V2_BIN_PATH,
-                    message=f'Prévia {tag} instalada em {V2_BIN_PATH}')
+        os.makedirs(os.path.dirname(V2_FLAG_PATH), exist_ok=True)
+        with open(V2_FLAG_PATH, 'w', encoding='utf-8') as f:
+            f.write(tag + '\n')
+        return dict(ok=True, tag=tag, path=V2_BIN_PATH, v2_default=True,
+                    message=f'Prévia {tag} instalada em {V2_BIN_PATH} e ativada no ícone my (use "my --v1" para abrir a v1)')
     finally:
         if os.path.exists(tmp):
             try:
@@ -1498,6 +1505,22 @@ def prerelease_launch():
                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                      start_new_session=True)
     return dict(ok=True, message='Abrindo a prévia da v2…')
+
+
+def prerelease_set_default(enabled):
+    if enabled:
+        if not (os.path.isfile(V2_BIN_PATH) and os.access(V2_BIN_PATH, os.X_OK)):
+            raise ApiError('A prévia da v2 ainda não está instalada')
+        os.makedirs(os.path.dirname(V2_FLAG_PATH), exist_ok=True)
+        with open(V2_FLAG_PATH, 'w', encoding='utf-8') as f:
+            f.write('v2\n')
+        return dict(ok=True, v2_default=True,
+                    message='O ícone my agora abre a v2 (use "my --v1" no terminal para abrir a v1).')
+    try:
+        os.unlink(V2_FLAG_PATH)
+    except FileNotFoundError:
+        pass
+    return dict(ok=True, v2_default=False, message='O ícone my voltou a abrir a v1.')
 
 
 # ------------------------------------------------------------------- http ---
