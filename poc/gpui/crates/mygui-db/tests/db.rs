@@ -27,7 +27,8 @@ fn explain_becomes_a_plan() {
         return;
     }
     let schema = s.schema().unwrap();
-    let Some(t) = schema.tables.first() else { return };
+    // as tabelas `_mygui_*` são criadas e apagadas pelos outros testes, em paralelo
+    let Some(t) = schema.tables.iter().find(|t| !t.name.starts_with("_mygui")) else { return };
     let p = plan::parse(&s.explain(&format!("SELECT * FROM `{}` LIMIT 10", t.name)).unwrap()).unwrap();
     assert!(p.nodes().iter().any(|(n, _)| n.kind == plan::Kind::Table));
 }
@@ -66,4 +67,66 @@ fn databases_and_foreign_keys() {
     assert_eq!(fks[0].columns, ["x", "y"]);
     assert_eq!((fks[0].ref_db.as_str(), fks[0].ref_table.as_str()), (db.as_str(), "_mygui_fk_pai"));
     assert_eq!(fks[0].ref_columns, ["a", "b"]);
+}
+
+#[test]
+fn edit_update_delete_insert() {
+    use db::edit::{self, Change, ChangeKind};
+    let Some(mut s) = session() else { return };
+    let Some(dbname) = s.current_db().unwrap() else { return };
+    let info = s.info().clone();
+    s.query("DROP TABLE IF EXISTS _mygui_ed", 0).unwrap();
+    s.query("DROP VIEW IF EXISTS _mygui_ed_v", 0).unwrap();
+    s.query(
+        "CREATE TABLE _mygui_ed (id INT PRIMARY KEY, nome VARCHAR(20) NOT NULL, obs TEXT NULL, \
+         dobro INT AS (id * 2)) ENGINE=InnoDB",
+        0,
+    )
+    .unwrap();
+    s.query("CREATE VIEW _mygui_ed_v AS SELECT * FROM _mygui_ed", 0).unwrap();
+    s.query("INSERT INTO _mygui_ed (id, nome, obs) VALUES (1, 'a', NULL), (2, 'b', 'x')", 0).unwrap();
+
+    let run = |s: &mut db::Session| {
+        let r = s.query("SELECT * FROM _mygui_ed ORDER BY id", 100).unwrap().pop().unwrap();
+        assert_eq!((r.origins[0].db.as_str(), r.origins[0].org_table.as_str()), (dbname.as_str(), "_mygui_ed"));
+        r
+    };
+    let r = run(&mut s);
+    assert!(s.check_edit_table("_mygui_ed").is_ok());
+    assert_eq!(s.check_edit_table("_mygui_ed_v").unwrap_err(), "A edição está disponível para tabelas permanentes.");
+    let ed = s.table_edit(&dbname, "_mygui_ed", &r.columns).unwrap();
+    assert_eq!(ed.editable, [1, 2]); // id é a chave; dobro é gerada
+
+    let changes = [
+        Change {
+            row: r.rows[0].clone(),
+            kind: ChangeKind::Update(vec![(1, Some("O'Brien \\".into())), (2, Some("y".into()))]),
+        },
+        Change { row: r.rows[1].clone(), kind: ChangeKind::Delete },
+    ];
+    let saved = edit::apply_changes(&info, &ed, &r.columns, &changes).unwrap();
+    assert_eq!(saved[0].as_ref().unwrap()[1].as_deref(), Some("O'Brien \\"));
+    assert!(saved[1].is_none());
+
+    // a linha mudou desde a consulta: nada é gravado
+    let stale = [Change { row: r.rows[0].clone(), kind: ChangeKind::Update(vec![(2, None)]) }];
+    let e = edit::apply_changes(&info, &ed, &r.columns, &stale).unwrap_err().to_string();
+    assert!(e.contains("mudou"), "{e}");
+
+    let fields = edit::insert_fields(&info, &dbname, "_mygui_ed").unwrap();
+    assert_eq!(
+        fields.iter().map(|f| (f.name.as_str(), f.required)).collect::<Vec<_>>(),
+        [("id", true), ("nome", true), ("obs", false)]
+    );
+    let e = edit::insert_row(&info, &dbname, "_mygui_ed", &[("id".into(), Some("3".into()))]).unwrap_err();
+    assert_eq!(e.to_string(), "Informe um valor para nome.");
+    let values = [("id".into(), Some("3".into())), ("nome".into(), Some("c".into()))];
+    edit::insert_row(&info, &dbname, "_mygui_ed", &values).unwrap();
+
+    let after = run(&mut s);
+    s.query("DROP VIEW _mygui_ed_v", 0).unwrap();
+    s.query("DROP TABLE _mygui_ed", 0).unwrap();
+    let ids: Vec<_> = after.rows.iter().map(|r| r[0].as_deref().unwrap().to_string()).collect();
+    assert_eq!(ids, ["1", "3"]);
+    assert_eq!(after.rows[0][2].as_deref(), Some("y")); // a alteração recusada não gravou nada
 }

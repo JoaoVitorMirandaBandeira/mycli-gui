@@ -1,0 +1,612 @@
+//! Grade de resultado virtualizada (só as linhas visíveis são desenhadas), no visual da v1:
+//! mono 13, cabeçalho bg3 em negrito, números à direita, coluna # com fundo, zebra e filtro.
+//!
+//! Também é onde se edita (`edit.rs`): duplo clique abre o editor da célula, a linha nova fica
+//! no fim, e Ctrl+clique copia o valor, como na v1.
+mod edit;
+
+use std::collections::HashMap;
+use std::rc::Rc;
+
+use gpui_kit::component::Sizable as _;
+use gpui_kit::component::input::Input;
+use gpui_kit::component::menu::PopupMenu;
+use gpui_kit::component::menu::PopupMenuItem;
+use gpui_kit::component::table::{Column, TableDelegate, TableState};
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::{
+    AnyElement, App, ClickEvent, ClipboardItem, Context, Div, FontWeight, InteractiveElement, IntoElement,
+    KeyDownEvent, MouseButton, ParentElement, SharedString, StatefulInteractiveElement, Styled, Window, div, px,
+};
+use mygui_db::{ForeignKey, ResultSet};
+
+pub use edit::{EditState, NewRow, Target};
+
+use crate::theme::Palette;
+
+/// Altura de linha da v1: 3 + 13 × 1,4 + 3 + borda.
+pub const ROW_HEIGHT: f32 = 25.;
+/// Largura de um caractere da fonte mono a 13 px, para estimar a largura das colunas.
+const CHAR_W: f32 = 7.9;
+
+pub enum Source {
+    Result(ResultSet),
+    /// Dados gerados na hora, para medir a rolagem de 100 mil × 50 sem depender do banco.
+    Synthetic {
+        rows: usize,
+        cols: usize,
+    },
+}
+
+/// Abrir o registro apontado por uma FK: (SQL, título da aba, numa aba nova?).
+pub type FollowFk = Rc<dyn Fn(String, String, bool, &mut Window, &mut App)>;
+/// Aviso rápido no rodapé ("Copiado"), como o `toast` da v1.
+pub type Toast = Rc<dyn Fn(SharedString, &mut Window, &mut App)>;
+
+/// Uma FK ligada às colunas do resultado: `columns[i]` é a posição da coluna `fk.columns[i]`.
+struct FkLink {
+    fk: ForeignKey,
+    columns: Vec<usize>,
+}
+
+pub struct ResultGrid {
+    source: Source,
+    columns: Vec<Column>,
+    /// Nomes das colunas (as do resultado e, com a linha nova aberta, as que faltam da tabela).
+    names: Vec<String>,
+    numeric: Vec<bool>,
+    filter: String,
+    /// Linhas que passam no filtro (`None` = todas).
+    visible: Option<Vec<usize>>,
+    /// Coluna do resultado → FK que passa por ela (como o `fkMap` da v1).
+    fks: HashMap<usize, Rc<FkLink>>,
+    follow: Option<FollowFk>,
+    toast: Option<Toast>,
+    edit: EditState,
+    /// Célula com o cursor (último clique): Ctrl+C copia, Delete marca a linha.
+    current: Option<Target>,
+    /// "Vertical" (o `\G` do mycli): um registro por bloco.
+    pub vertical: bool,
+}
+
+impl ResultGrid {
+    /// `available`: largura da área da grade. Como a `<table>` da v1, as colunas crescem na mesma
+    /// proporção quando somadas não a preenchem.
+    pub fn new(source: Source, available: f32) -> Self {
+        let (names, numeric): (Vec<String>, Vec<bool>) = match &source {
+            Source::Result(r) => (r.columns.clone(), r.numeric.clone()),
+            Source::Synthetic { cols, .. } => {
+                ((0..*cols).map(|c| format!("coluna_{c}")).collect(), (0..*cols).map(|c| c % 5 == 0).collect())
+            }
+        };
+        let mut grid = ResultGrid {
+            source,
+            columns: vec![],
+            names,
+            numeric,
+            filter: String::new(),
+            visible: None,
+            fks: HashMap::new(),
+            follow: None,
+            toast: None,
+            edit: EditState::default(),
+            current: None,
+            vertical: false,
+        };
+        let digits = grid.rows().max(1).to_string().len() as f32;
+        let index_w = digits * CHAR_W + 26.;
+        let mut columns = vec![Column::new("#", "#").width(px(index_w)).fixed_left().resizable(false).p_0()];
+        let mut widths = Vec::with_capacity(grid.names.len());
+        for (i, name) in grid.names.iter().enumerate() {
+            // largura pelo maior texto entre o nome e as primeiras 200 linhas, como a tabela da v1
+            let longest = (0..grid.rows().min(200))
+                .filter_map(|r| grid.cell(r, i).map(|s| s.chars().count()))
+                .chain([name.chars().count() + 2])
+                .max()
+                .unwrap_or(4) as f32;
+            widths.push((longest * CHAR_W + 26.).clamp(48., 460.));
+        }
+        let used: f32 = widths.iter().sum();
+        let grow = if used > 0.0 { ((available - index_w) / used).max(1.0) } else { 1.0 };
+        for (i, (name, w)) in grid.names.iter().zip(widths).enumerate() {
+            let col = Column::new(SharedString::from(format!("c{i}")), SharedString::from(name.clone()))
+                .width(px((w * grow).floor()))
+                .p_0();
+            columns.push(col);
+        }
+        grid.columns = columns;
+        grid
+    }
+
+    pub fn set_toast(&mut self, toast: Toast) {
+        self.toast = Some(toast);
+    }
+
+    /// Liga as FKs da tabela às colunas do resultado pelo nome; FK com coluna fora do
+    /// resultado fica de fora (como na v1).
+    pub fn set_foreign_keys(&mut self, fks: Vec<ForeignKey>, follow: FollowFk) {
+        let Source::Result(r) = &self.source else { return };
+        for fk in fks {
+            let columns: Option<Vec<usize>> =
+                fk.columns.iter().map(|c| r.columns.iter().position(|x| x == c)).collect();
+            let Some(columns) = columns else { continue };
+            let link = Rc::new(FkLink { fk, columns });
+            for &j in &link.columns {
+                self.fks.entry(j).or_insert_with(|| link.clone());
+            }
+        }
+        self.follow = Some(follow);
+    }
+
+    /// SQL do registro apontado pela FK da coluna `col` na linha `row` (da fonte).
+    fn fk_target(&self, row: usize, col: usize) -> Option<(String, String)> {
+        let link = self.fks.get(&col)?;
+        let values: Option<Vec<(String, bool)>> =
+            link.columns.iter().map(|&j| self.raw_cell(row, j).map(|v| (v.to_string(), self.numeric[j]))).collect();
+        let values = values?;
+        let refs: Vec<(&str, bool)> = values.iter().map(|(v, n)| (v.as_str(), *n)).collect();
+        Some((link.fk.lookup_sql(&refs), link.fk.ref_table.clone()))
+    }
+
+    fn total(&self) -> usize {
+        match &self.source {
+            Source::Result(r) => r.rows.len(),
+            Source::Synthetic { rows, .. } => *rows,
+        }
+    }
+
+    /// Linhas mostradas (depois do filtro), sem a linha nova.
+    pub fn rows(&self) -> usize {
+        self.visible.as_ref().map_or_else(|| self.total(), Vec::len)
+    }
+
+    /// Colunas do resultado.
+    pub fn column_names(&self) -> &[String] {
+        &self.names[..self.numeric.len()]
+    }
+
+    /// Filtra as linhas que contêm `text` em alguma célula, sem diferenciar maiúsculas.
+    pub fn set_filter(&mut self, text: &str) {
+        self.filter = text.to_string();
+        let needle = text.trim().to_lowercase();
+        self.visible = (!needle.is_empty()).then(|| {
+            (0..self.total())
+                .filter(|&r| {
+                    (0..self.numeric.len()).any(|c| self.cell(r, c).is_some_and(|s| s.to_lowercase().contains(&needle)))
+                })
+                .collect()
+        });
+    }
+
+    fn source_row(&self, row: usize) -> usize {
+        self.visible.as_ref().map_or(row, |v| v[row])
+    }
+
+    /// Valor original, como veio do banco.
+    fn raw_cell(&self, row: usize, col: usize) -> Option<SharedString> {
+        match &self.source {
+            Source::Result(r) => r.rows[row].get(col)?.as_deref().map(|s| SharedString::from(s.to_string())),
+            Source::Synthetic { .. } => self.cell(row, col),
+        }
+    }
+
+    /// Texto da célula na grade (com o rascunho; quebra de linha vira ⏎).
+    fn cell(&self, row: usize, col: usize) -> Option<SharedString> {
+        match &self.source {
+            Source::Result(_) => self.shown(row, col).map(|s| SharedString::from(s.replace('\n', "⏎"))),
+            Source::Synthetic { cols, .. } => match col % 5 {
+                0 => Some(format!("{}", row * cols + col).into()),
+                1 => Some(format!("nome_{row}_{col}").into()),
+                2 => Some(format!("2026-{:02}-{:02} 12:{:02}:00", row % 12 + 1, row % 28 + 1, col % 60).into()),
+                3 => Some(format!("{}.{:02}", row * 7 % 10_000, col).into()),
+                _ => (!row.is_multiple_of(7)).then(|| SharedString::from(format!("texto {row} da coluna {col}"))),
+            },
+        }
+    }
+
+    /// Registros para o modo Vertical: até `limit`, na ordem da grade.
+    pub fn records(&self, limit: usize) -> Vec<Vec<(SharedString, Option<SharedString>)>> {
+        (0..self.rows().min(limit))
+            .map(|i| {
+                let row = self.source_row(i);
+                self.column_names()
+                    .iter()
+                    .enumerate()
+                    .map(|(c, name)| (SharedString::from(name.clone()), self.raw_cell(row, c)))
+                    .collect()
+            })
+            .collect()
+    }
+
+    /// CSV das linhas mostradas (depois do filtro), como o botão da v1.
+    pub fn csv(&self) -> String {
+        let rows: Vec<Vec<Option<SharedString>>> = (0..self.rows())
+            .map(|i| {
+                let row = self.source_row(i);
+                (0..self.numeric.len()).map(|c| self.raw_cell(row, c)).collect()
+            })
+            .collect();
+        mygui_core::export::csv(self.column_names(), rows.iter().map(|r| r.iter().map(|v| v.as_deref())))
+    }
+
+    fn say(&self, text: &str, window: &mut Window, cx: &mut App) {
+        say(self.toast.clone(), text, window, cx);
+    }
+
+    fn copy(&self, text: String, window: &mut Window, cx: &mut App) {
+        copy(self.toast.clone(), text, window, cx);
+    }
+
+    /// Valor de uma célula para copiar: o texto como está, NULL vazio (como a v1).
+    fn copy_text(&self, target: Target) -> Option<String> {
+        match target {
+            Target::Row(row, col) if col < self.numeric.len() => Some(match &self.source {
+                Source::Result(_) => self.shown(row, col).unwrap_or_default(),
+                Source::Synthetic { .. } => self.cell(row, col).map(|s| s.to_string()).unwrap_or_default(),
+            }),
+            Target::New(col) => Some(self.new_value(col).flatten().unwrap_or_default()),
+            Target::Row(..) => None,
+        }
+    }
+
+    /// Ctrl+C na grade: o valor da célula com o cursor.
+    pub fn current_text(&self) -> Option<String> {
+        self.current.and_then(|t| self.copy_text(t))
+    }
+
+    /// Delete na grade: marca (ou desmarca) a linha da célula com o cursor.
+    pub fn delete_current(&mut self) -> bool {
+        match self.current {
+            Some(Target::Row(row, _)) if self.edit.editable.table.is_some() => {
+                self.toggle_delete(row);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn click(&mut self, target: Target, e: &ClickEvent, window: &mut Window, cx: &mut Context<TableState<Self>>) {
+        self.current = Some(target);
+        if e.modifiers().control || e.modifiers().platform {
+            if let Some(text) = self.copy_text(target) {
+                self.copy(text, window, cx);
+            }
+            return;
+        }
+        let double = e.click_count() >= 2;
+        let editing = self.edit.drafts.is_some() || matches!(target, Target::New(_));
+        if (double || editing) && !self.is_editing(target) {
+            if self.start_editor(target, window, cx) {
+                return;
+            }
+            if double && let Target::Row(row, col) = target {
+                if self.can_edit_column(col) && self.shown(row, col).is_some_and(|v| v.contains('\n')) {
+                    self.say("Texto com quebra de linha: altere pelo editor SQL", window, cx);
+                } else if let Some(text) = self.copy_text(target) {
+                    self.copy(text, window, cx);
+                }
+            }
+        }
+    }
+
+    /// O editor aberto na célula, com NULL e DEFAULT ao lado (como o `.cell-editor` da v1).
+    fn render_editor(&self, null: bool, default: bool, p: &Palette, cx: &mut Context<TableState<Self>>) -> Div {
+        let Some(input) = self.editor_input() else { return div() };
+        let small = |label: &'static str| {
+            div()
+                .id(label)
+                .flex_none()
+                .px(px(5.))
+                .rounded(px(4.))
+                .border_1()
+                .border_color(p.line)
+                .bg(p.bg3)
+                .text_size(px(11.))
+                .cursor_pointer()
+                .child(label)
+        };
+        div()
+            .size_full()
+            .flex()
+            .items_center()
+            .gap_1()
+            .px(px(2.))
+            // clique dentro do editor (mover o cursor, o 2º clique do duplo) não chega à grade,
+            // que tomaria o foco e fecharia o editor
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .capture_key_down(cx.listener(|state, e: &KeyDownEvent, window, cx| {
+                if e.keystroke.key == "escape" {
+                    state.delegate_mut().cancel_editor();
+                    window.focus(&gpui_kit::Focusable::focus_handle(state, cx), cx);
+                    cx.stop_propagation();
+                    cx.notify();
+                }
+            }))
+            .child(div().flex_1().min_w(px(60.)).child(Input::new(input).xsmall()))
+            .when(null, |d| {
+                d.child(small("NULL").on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|state, _, window, cx| {
+                        window.prevent_default();
+                        cx.stop_propagation();
+                        state.delegate_mut().set_from_editor(Some(None));
+                        cx.notify();
+                    }),
+                ))
+            })
+            .when(default, |d| {
+                d.child(small("DEFAULT").on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|state, _, window, cx| {
+                        window.prevent_default();
+                        cx.stop_propagation();
+                        state.delegate_mut().set_from_editor(None);
+                        cx.notify();
+                    }),
+                ))
+            })
+    }
+
+    /// Célula da linha nova (fundo verde, como o `tr.new-row` da v1).
+    fn render_new_cell(&self, col_ix: usize, cell: Div, p: &Palette, cx: &mut Context<TableState<Self>>) -> AnyElement {
+        let cell = cell.bg(p.ok.opacity(0.13));
+        if col_ix == 0 {
+            return cell.justify_end().text_color(p.ok).child("＋").into_any_element();
+        }
+        let col = col_ix - 1;
+        let target = Target::New(col);
+        let field = self.new_field(col);
+        if self.is_editing(target) {
+            let (null, default) = field.map_or((false, false), |f| (f.nullable, !f.required));
+            return cell.px_0().child(self.render_editor(null, default, p, cx)).into_any_element();
+        }
+        let loaded = self.edit.new_row.as_ref().is_some_and(|n| n.fields.is_some());
+        let (label, muted): (SharedString, bool) = match (loaded, field) {
+            (false, _) => ("".into(), true),
+            (true, None) => ("—".into(), true),
+            (true, Some(f)) => match self.new_value(col) {
+                Some(Some(v)) => (v.into(), false),
+                Some(None) => ("NULL".into(), true),
+                None if f.required => ("".into(), true),
+                None => ("DEFAULT".into(), true),
+            },
+        };
+        let clickable = field.is_some() && !self.edit.saving;
+        cell.id(("new", col))
+            .when(muted, |d| d.text_color(p.nul).italic())
+            .when(clickable, |d| {
+                d.cursor_text()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |state, _, window, cx| {
+                            if state.delegate().is_editing(target) {
+                                window.prevent_default();
+                                cx.stop_propagation();
+                            }
+                        }),
+                    )
+                    .on_click(cx.listener(move |state, e: &ClickEvent, window, cx| {
+                        state.delegate_mut().click(target, e, window, cx);
+                        cx.notify();
+                    }))
+            })
+            .child(div().min_w_0().truncate().child(label))
+            .into_any_element()
+    }
+}
+
+fn say(toast: Option<Toast>, text: &str, window: &mut Window, cx: &mut App) {
+    if let Some(toast) = toast {
+        toast(SharedString::from(text.to_string()), window, cx);
+    }
+}
+
+fn copy(toast: Option<Toast>, text: String, window: &mut Window, cx: &mut App) {
+    cx.write_to_clipboard(ClipboardItem::new_string(text));
+    say(toast, "Copiado", window, cx);
+}
+
+impl TableDelegate for ResultGrid {
+    fn columns_count(&self, _: &App) -> usize {
+        self.columns.len()
+    }
+
+    fn rows_count(&self, _: &App) -> usize {
+        self.rows() + usize::from(self.edit.new_row.is_some())
+    }
+
+    fn column(&self, col_ix: usize, _: &App) -> Column {
+        self.columns[col_ix].clone()
+    }
+
+    fn render_th(&mut self, col_ix: usize, _: &mut Window, cx: &mut Context<TableState<Self>>) -> impl IntoElement {
+        let p = Palette::of(cx);
+        div()
+            .size_full()
+            .flex()
+            .items_center()
+            .px(px(12.))
+            .font_weight(FontWeight::SEMIBOLD)
+            .border_r_1()
+            .border_color(p.line)
+            .when(col_ix == 0, |d| d.bg(p.bg2).justify_end().text_color(p.mut_))
+            .child(self.columns[col_ix].name.clone())
+            .when(col_ix > 0 && self.fks.contains_key(&(col_ix - 1)), |d| {
+                // `.fkb` da v1
+                d.child(
+                    div()
+                        .ml(px(6.))
+                        .px(px(3.))
+                        .rounded(px(3.))
+                        .border_1()
+                        .border_color(p.acc)
+                        .text_color(p.acc)
+                        .text_size(px(10.))
+                        .font_weight(FontWeight::BOLD)
+                        .child("FK"),
+                )
+            })
+    }
+
+    fn render_td(
+        &mut self,
+        row_ix: usize,
+        col_ix: usize,
+        _: &mut Window,
+        cx: &mut Context<TableState<Self>>,
+    ) -> impl IntoElement {
+        let p = Palette::of(cx);
+        let cell = div().size_full().relative().flex().items_center().px(px(12.)).border_r_1().border_color(p.line);
+        if row_ix >= self.rows() {
+            return self.render_new_cell(col_ix, cell, &p, cx);
+        }
+        let row = self.source_row(row_ix);
+        let deleted = self.edit.deleted.contains(&row);
+        let cell = cell.when(deleted, |d| d.bg(p.err.opacity(0.14)).text_color(p.err).line_through());
+        if col_ix == 0 {
+            return cell
+                .bg(p.bg2)
+                .justify_end()
+                .text_color(if deleted { p.err } else { p.mut_ })
+                .child(SharedString::from((row_ix + 1).to_string()))
+                .into_any_element();
+        }
+        let col = col_ix - 1;
+        if col >= self.numeric.len() {
+            // coluna que só a linha nova tem
+            return cell.text_color(p.nul).child("—").into_any_element();
+        }
+        let target = Target::Row(row, col);
+        if self.is_editing(target) {
+            return cell.px_0().child(self.render_editor(true, false, &p, cx)).into_any_element();
+        }
+        let numeric = self.numeric[col];
+        let changed = self.is_changed(row, col);
+        let can_edit = self.can_edit_column(col) && self.edit.new_row.is_none() && !self.edit.saving;
+        let cell = cell
+            .id(("cell", row_ix * 4096 + col))
+            .when(can_edit, |d| d.cursor_text())
+            .when(numeric, |d| d.justify_end())
+            // `td.changed` da v1: barra amarela à esquerda
+            .when(changed, |d| d.child(div().absolute().left_0().top_0().bottom_0().w(px(3.)).bg(p.warn)))
+            .when(self.current == Some(target), |d| {
+                d.child(div().absolute().inset_0().border_1().border_color(p.acc.opacity(0.7)))
+            })
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |state, _, window, cx| {
+                    if state.delegate().is_editing(target) {
+                        window.prevent_default();
+                        cx.stop_propagation();
+                    }
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |state, _, _, cx| {
+                    state.delegate_mut().current = Some(target);
+                    cx.notify();
+                }),
+            )
+            .on_click(cx.listener(move |state, e: &ClickEvent, window, cx| {
+                state.delegate_mut().click(target, e, window, cx);
+                cx.notify();
+            }));
+        match self.cell(row, col) {
+            Some(text) => {
+                let cell = cell.child(div().min_w_0().truncate().child(text));
+                match (self.fk_target(row, col), self.follow.clone()) {
+                    // ↗ aparece com o mouse sobre a célula (`.fkgo` da v1); Ctrl+clique abre noutra aba
+                    (Some((sql, title)), Some(follow)) if !changed => cell
+                        .group("fk-cell")
+                        .child(
+                            div()
+                                .id(("fk", row_ix * 4096 + col))
+                                .flex_none()
+                                .ml(px(8.))
+                                .px(px(6.))
+                                .rounded(px(4.))
+                                .border_1()
+                                .border_color(p.acc)
+                                .bg(p.bg)
+                                .text_color(p.acc)
+                                .text_size(px(12.))
+                                .cursor_pointer()
+                                .opacity(0.)
+                                .group_hover("fk-cell", |s| s.opacity(1.))
+                                .hover(|s| s.bg(p.acc).text_color(p.accfg))
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                .on_click(move |e: &ClickEvent, window, cx| {
+                                    cx.stop_propagation();
+                                    follow(sql.clone(), title.clone(), e.modifiers().control, window, cx);
+                                })
+                                .child("↗"),
+                        )
+                        .into_any_element(),
+                    _ => cell.into_any_element(),
+                }
+            }
+            None => cell.text_color(p.nul).italic().child("NULL").into_any_element(),
+        }
+    }
+
+    /// Botão direito numa linha: copiar o valor, editar a célula, excluir a linha.
+    fn context_menu(
+        &mut self,
+        row_ix: usize,
+        menu: PopupMenu,
+        _: &mut Window,
+        cx: &mut Context<TableState<Self>>,
+    ) -> PopupMenu {
+        let Some(row) = self.source_row_at(row_ix) else { return menu };
+        let target = match self.current {
+            Some(Target::Row(r, c)) if r == row => Target::Row(row, c),
+            _ => Target::Row(row, 0),
+        };
+        let Target::Row(_, col) = target else { return menu };
+        let view = cx.entity();
+        let mut menu = menu.item(PopupMenuItem::new("Copiar valor").on_click({
+            let view = view.clone();
+            move |_, window, cx| {
+                let grid = view.read(cx).delegate();
+                let (text, toast) = (grid.copy_text(target), grid.toast.clone());
+                if let Some(text) = text {
+                    copy(toast, text, window, cx);
+                }
+            }
+        }));
+        let edit = &self.edit;
+        let free = edit.new_row.is_none() && !edit.saving;
+        if self.can_edit_column(col) && free && !edit.deleted.contains(&row) {
+            let view = view.clone();
+            menu = menu.item(PopupMenuItem::new("Editar célula").on_click(move |_, window, cx| {
+                view.update(cx, |s, cx| {
+                    s.delegate_mut().start_editor(target, window, cx);
+                    cx.notify();
+                });
+            }));
+        }
+        if edit.editable.table.is_some() && free {
+            let label = if edit.deleted.contains(&row) { "Desfazer exclusão" } else { "Excluir linha (Delete)" };
+            menu = menu.separator().item(PopupMenuItem::new(label).on_click(move |_, _, cx| {
+                view.update(cx, |s, cx| {
+                    s.delegate_mut().toggle_delete(row);
+                    cx.notify();
+                });
+            }));
+        }
+        menu
+    }
+
+    fn cell_label(&self, row_ix: usize, col_ix: usize, _: &App) -> Option<SharedString> {
+        if col_ix == 0 {
+            return Some((row_ix + 1).to_string().into());
+        }
+        let col = col_ix - 1;
+        match self.source_row_at(row_ix) {
+            Some(row) if col < self.numeric.len() => Some(self.cell(row, col).unwrap_or("NULL".into())),
+            Some(_) => None,
+            None => self.new_value(col).map(|v| v.unwrap_or_else(|| "NULL".into()).into()),
+        }
+    }
+}

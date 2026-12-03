@@ -5,12 +5,14 @@
 //! "Espaço" segue o `\s` do JavaScript da v1; palavras-chave comparam sem caixa, em ASCII.
 mod command;
 mod document;
+mod editable;
 mod lexer;
 mod simple_select;
 mod statements;
 
 pub use command::sql_command;
 pub use document::Document;
+pub use editable::{ColumnOrigin, select_source, select_target};
 pub use lexer::{is_js_space, trim_js};
 pub use simple_select::{SimpleSelect, simple_select};
 pub use statements::{Statement, statements};

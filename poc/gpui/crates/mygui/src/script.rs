@@ -2,8 +2,10 @@
 //! (os mesmos de `tools/ui-compare/scenes.json`). O app executa os passos pelo mesmo caminho da
 //! entrada real (keymap, foco, cliques), imprime `pronto` e fica aberto para a captura.
 //!
-//! Passos: `{"wait": ms}`, `{"focus": "editor"}`, `{"text": "…"}`, `{"key": "ctrl-enter"}`,
-//! `{"click": [x, y]}`, `{"move": [x, y]}` (passa o mouse por cima).
+//! Passos: `{"wait": ms}`, `{"focus": "editor"}`, `{"text": "…"}` (no editor SQL), `{"type": "…"}`
+//! (no que tiver o foco), `{"key": "ctrl-enter"}`,
+//! `{"click": [x, y]}` (com `"count": 2` para duplo clique, `"mods": "ctrl"` e
+//! `"button": "right"`), `{"move": [x, y]}` (passa o mouse por cima).
 use std::time::Duration;
 
 use gpui_kit::{
@@ -34,7 +36,18 @@ pub fn run(steps: Vec<Value>, main: Entity<MainWindow>, window: &mut Window, cx:
                     cx.background_executor().timer(Duration::from_millis(ms)).await;
                     continue;
                 }
-                _ = cx.update(|window, cx| apply(&step, &main, window, cx));
+                if let Some(count) =
+                    step.get("count").and_then(Value::as_u64).filter(|&c| c > 1 && step.get("click").is_some())
+                {
+                    for click_count in 1..=count {
+                        _ = cx.update(|window, cx| apply_click(&step, click_count as usize, window, cx));
+                        if click_count < count {
+                            cx.background_executor().timer(Duration::from_millis(30)).await;
+                        }
+                    }
+                } else {
+                    _ = cx.update(|window, cx| apply(&step, &main, window, cx));
+                }
                 // um quadro entre passos, como uma pessoa digitando
                 cx.background_executor().timer(Duration::from_millis(50)).await;
             }
@@ -50,25 +63,23 @@ fn apply(step: &Value, main: &Entity<MainWindow>, window: &mut Window, cx: &mut 
         window.focus(&editor.focus_handle(cx), cx);
     } else if let Some(text) = step.get("text").and_then(Value::as_str) {
         editor.update(cx, |e, cx| e.insert(text.to_string(), window, cx));
+    } else if let Some(text) = step.get("type").and_then(Value::as_str) {
+        // digita no que tiver o foco (ex.: o editor de uma célula), tecla por tecla
+        for c in text.chars() {
+            let keystroke = Keystroke {
+                modifiers: Modifiers::default(),
+                key: c.to_lowercase().to_string(),
+                key_char: Some(c.to_string()),
+            };
+            _ = window.dispatch_keystroke(keystroke, cx);
+        }
     } else if let Some(key) = step.get("key").and_then(Value::as_str) {
         match Keystroke::parse_with_os(key, cx.platform_info().os) {
             Ok(k) => _ = window.dispatch_keystroke(k, cx),
             Err(e) => eprintln!("tecla inválida {key}: {e}"),
         }
-    } else if let Some([x, y]) = step.get("click").and_then(Value::as_array).map(|a| [&a[0], &a[1]]) {
-        let position = point(px(x.as_f64().unwrap_or(0.0) as f32), px(y.as_f64().unwrap_or(0.0) as f32));
-        let (button, modifiers) = (MouseButton::Left, Modifiers::default());
-        window.dispatch_event(
-            PlatformInput::MouseDown(MouseDownEvent {
-                button,
-                position,
-                modifiers,
-                click_count: 1,
-                first_mouse: false,
-            }),
-            cx,
-        );
-        window.dispatch_event(PlatformInput::MouseUp(MouseUpEvent { button, position, modifiers, click_count: 1 }), cx);
+    } else if step.get("click").is_some() {
+        apply_click(step, 1, window, cx);
     } else if let Some([x, y]) = step.get("move").and_then(Value::as_array).map(|a| [&a[0], &a[1]]) {
         let position = point(px(x.as_f64().unwrap_or(0.0) as f32), px(y.as_f64().unwrap_or(0.0) as f32));
         window.dispatch_event(
@@ -82,4 +93,22 @@ fn apply(step: &Value, main: &Entity<MainWindow>, window: &mut Window, cx: &mut 
     } else {
         eprintln!("passo desconhecido: {step}");
     }
+}
+
+fn apply_click(step: &Value, click_count: usize, window: &mut Window, cx: &mut gpui_kit::App) {
+    let Some([x, y]) = step.get("click").and_then(Value::as_array).map(|a| [&a[0], &a[1]]) else {
+        return;
+    };
+    let position = point(px(x.as_f64().unwrap_or(0.0) as f32), px(y.as_f64().unwrap_or(0.0) as f32));
+    let button = match step.get("button").and_then(Value::as_str) {
+        Some("right") => MouseButton::Right,
+        _ => MouseButton::Left,
+    };
+    let modifiers =
+        Modifiers { control: step.get("mods").and_then(Value::as_str) == Some("ctrl"), ..Modifiers::default() };
+    window.dispatch_event(
+        PlatformInput::MouseDown(MouseDownEvent { button, position, modifiers, click_count, first_mouse: false }),
+        cx,
+    );
+    window.dispatch_event(PlatformInput::MouseUp(MouseUpEvent { button, position, modifiers, click_count }), cx);
 }

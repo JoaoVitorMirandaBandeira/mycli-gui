@@ -17,19 +17,20 @@ poc/gpui/
 ├── rustfmt.toml
 └── crates/
     ├── mygui-core/       regras puras, sem interface nem rede
-    │   ├── src/sql/      lexer · statements (DELIMITER, rotinas) · command · document (cursor, recolhimento)
+    │   ├── src/sql/      lexer · statements (DELIMITER, rotinas) · command · document · editable
     │   ├── src/plan/     json (semântica do JS) · parse · cost · layout · format (pt-BR) · model
+    │   ├── src/export.rs exportação CSV (como na v1)
     │   └── tests/spec.rs as fixtures de tests/spec/ rodando contra o Rust
-    ├── mygui-db/         MySQL/MariaDB: conn_info · session · value (célula como na v1) · schema · error
+    ├── mygui-db/         MySQL/MariaDB: conn_info · session · value · schema · fk · edit · error
     │   └── tests/db.rs   integração (só roda com MYGUI_TEST_DSN)
     ├── mygui-ui/         interface GPUI
     │   ├── theme/        paleta da v1, claro e escuro seguindo o sistema
     │   ├── widgets.rs    botões, kbd, select e grupo segmentado no estilo da v1
     │   ├── connection.rs servidor da janela: estado e schema, carregados em segundo plano
     │   ├── editor/       recolhimento pela especificação · autocomplete
-    │   ├── grid.rs       grade virtualizada (só as linhas visíveis são desenhadas)
+    │   ├── grid/         grade virtualizada · edit (edição na grade, linha nova, exclusão)
     │   ├── plan_view/    transform (zoom/arrastar) · scene (arestas, losangos) · node (cartões)
-    │   ├── tab/          estado da aba · runner (sessão própria, em segundo plano) · output
+    │   ├── tab/          estado da aba · runner (sessão própria) · output · edit (ações, salvar, Vertical, CSV)
     │   └── window/       janela · header · sidebar · tab_bar
     └── mygui/            o binário `my-gui`: main.rs, medições (measure.rs) e roteiro de cenas (script.rs)
 tools/ui-compare/         capturas lado a lado da v1 e da v2
@@ -55,6 +56,12 @@ A conexão vem de `MYGUI_DSN`, nunca de um argumento, porque o `ps` mostraria a 
 | Esc | cancela (`KILL QUERY` por outra conexão) |
 | Ctrl+T / Ctrl+W | abre / fecha aba |
 | Ctrl+Tab | troca de aba |
+| Alt+Insert | inclui linha nova na grade |
+| Ctrl+S | grava alterações da grade ou a linha nova |
+| Ctrl+C (na grade) | copia o valor da célula selecionada |
+| Delete (na grade) | marca ou desmarca a linha para excluir |
+| Duplo clique (na célula) | edita a célula (ou copia se não editável) |
+| Ctrl+clique (na célula) | copia o valor da célula |
 | F, + e − (no plano) | ajusta, aproxima e afasta |
 
 ## Testar

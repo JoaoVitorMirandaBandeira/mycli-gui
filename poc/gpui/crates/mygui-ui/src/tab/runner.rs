@@ -2,10 +2,24 @@
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
-use mygui_db::{ConnInfo, DbResult, ForeignKey, ResultSet, Session, kill_query};
+use mygui_core::sql::{ColumnOrigin, select_source, select_target, statements};
+use mygui_db::{ConnInfo, DbResult, ForeignKey, ResultSet, Session, TableEdit, kill_query};
+
+/// O que dá para fazer pela grade com o resultado (como o `edit`, `insert_target` e
+/// `edit_reason` da v1).
+#[derive(Debug, Default)]
+pub struct Editable {
+    /// Alterar e excluir linhas: `SELECT *` de uma tabela InnoDB com chave primária.
+    pub table: Option<TableEdit>,
+    /// Incluir linhas: `(banco, tabela)`.
+    pub insert: Option<(String, String)>,
+    /// Por que não dá para editar.
+    pub reason: Option<String>,
+}
 
 pub enum Answer {
-    Sets(Vec<ResultSet>),
+    /// Os resultados e, para o último com colunas, o que dá para editar.
+    Sets(Vec<ResultSet>, Editable),
     Plan(serde_json::Value),
     ForeignKeys(Vec<ForeignKey>),
 }
@@ -34,6 +48,11 @@ impl Runner {
         Arc::ptr_eq(&self.info, info)
     }
 
+    /// Conexão das gravações pela grade (cada uma abre a sua).
+    pub fn info(&self) -> &Arc<ConnInfo> {
+        &self.info
+    }
+
     /// Bloqueia: chamar fora da thread da interface.
     pub fn execute(&self, request: Request) -> DbResult<Answer> {
         let mut guard = self.session.lock().unwrap_or_else(PoisonError::into_inner);
@@ -46,7 +65,13 @@ impl Runner {
             }
         };
         let r = match request {
-            Request::Query { sql, limit } => session.query(&sql, limit).map(Answer::Sets),
+            Request::Query { sql, limit } => session.query(&sql, limit).map(|sets| {
+                let editable = match sets.iter().rfind(|s| !s.columns.is_empty()) {
+                    Some(set) => editable(session, &sql, set),
+                    None => Editable::default(),
+                };
+                Answer::Sets(sets, editable)
+            }),
             Request::Explain { sql } => session.explain(&sql).map(Answer::Plan),
             Request::ForeignKeys { db, table } => session.foreign_keys(&db, &table).map(Answer::ForeignKeys),
         };
@@ -63,4 +88,49 @@ impl Runner {
             _ = kill_query(&self.info, id);
         }
     }
+}
+
+/// A regra do `run_query` da v1 para o resultado de uma instrução só: o texto diz a tabela
+/// (`tests/spec/editable-select.json`), os metadados das colunas confirmam e o banco confere a
+/// tabela (permanente, sem transação aberta na aba, InnoDB com chave primária).
+fn editable(session: &mut Session, sql: &str, set: &ResultSet) -> Editable {
+    let mut out = Editable::default();
+    let single = match statements(sql) {
+        Ok(list) if list.len() == 1 => sql[list[0].from..list[0].body_end].trim().to_string(),
+        _ => return out,
+    };
+    let is_select = single.get(..6).is_some_and(|s| s.eq_ignore_ascii_case("select"));
+    let only_star = "A edição direta está disponível em SELECT * de uma única tabela.";
+    let Some((target, star)) = select_target(&single) else {
+        out.reason = is_select.then(|| only_star.into());
+        return out;
+    };
+    let eligible = session.check_edit_table(&target);
+    let origins: Vec<ColumnOrigin> = set
+        .origins
+        .iter()
+        .map(|o| ColumnOrigin { db: &o.db, org_table: &o.org_table, name: &o.name, org_name: &o.org_name })
+        .collect();
+    let Some((db, table)) = select_source(&origins) else {
+        out.reason = Some(only_star.into());
+        return out;
+    };
+    if eligible.is_ok() {
+        out.insert = Some((db.clone(), table.clone()));
+    }
+    if !star {
+        out.reason = Some(only_star.into());
+    } else if set.rows.is_empty() {
+        out.reason = Some("A consulta não retornou linhas para editar.".into());
+    } else if set.truncated {
+        out.reason = Some("Use LIMIT para carregar o resultado completo antes de editar.".into());
+    } else if let Err(reason) = eligible {
+        out.reason = Some(reason);
+    } else {
+        match session.table_edit(&db, &table, &set.columns) {
+            Ok(edit) => out.table = Some(edit),
+            Err(reason) => out.reason = Some(reason),
+        }
+    }
+    out
 }

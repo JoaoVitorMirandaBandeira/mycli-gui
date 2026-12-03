@@ -7,13 +7,26 @@ use mysql::prelude::Queryable;
 use crate::value::cell;
 use crate::{ConnInfo, DbError, DbResult, ForeignKey, Schema};
 
-/// Um resultado: colunas e linhas já formatadas como texto (`None` = NULL).
+/// Uma linha: células formatadas como texto (`None` = NULL).
+pub type Row = Box<[Option<Box<str>>]>;
+
+/// De onde vem uma coluna do resultado (metadados do protocolo), para saber se dá para editar.
+#[derive(Debug, Default, Clone)]
+pub struct Origin {
+    pub db: String,
+    pub org_table: String,
+    pub name: String,
+    pub org_name: String,
+}
+
+/// Um resultado: colunas e linhas já formatadas como texto.
 #[derive(Debug, Default)]
 pub struct ResultSet {
     pub columns: Vec<String>,
+    pub origins: Vec<Origin>,
     /// Coluna numérica (a grade alinha à direita, como a v1).
     pub numeric: Vec<bool>,
-    pub rows: Vec<Box<[Option<Box<str>>]>>,
+    pub rows: Vec<Row>,
     pub truncated: bool,
     pub affected: u64,
     pub elapsed: Duration,
@@ -47,6 +60,10 @@ impl Session {
         Ok(Session { info: info.clone(), conn: Conn::new(info.opts())? })
     }
 
+    pub(crate) fn conn(&mut self) -> &mut Conn {
+        &mut self.conn
+    }
+
     pub fn info(&self) -> &ConnInfo {
         &self.info
     }
@@ -77,6 +94,17 @@ impl Session {
         while let Some(set) = result.iter() {
             let columns = set.columns().as_ref().iter().map(|c| c.name_str().into_owned()).collect();
             let numeric = set.columns().as_ref().iter().map(|c| is_numeric(c.column_type())).collect();
+            let origins = set
+                .columns()
+                .as_ref()
+                .iter()
+                .map(|c| Origin {
+                    db: c.schema_str().into_owned(),
+                    org_table: c.org_table_str().into_owned(),
+                    name: c.name_str().into_owned(),
+                    org_name: c.org_name_str().into_owned(),
+                })
+                .collect();
             let affected = set.affected_rows();
             let mut rows = Vec::new();
             let mut truncated = false;
@@ -88,7 +116,7 @@ impl Session {
                 }
                 rows.push(row.unwrap().into_iter().map(cell).collect());
             }
-            out.push(ResultSet { columns, numeric, rows, truncated, affected, elapsed: start.elapsed() });
+            out.push(ResultSet { columns, origins, numeric, rows, truncated, affected, elapsed: start.elapsed() });
         }
         Ok(out)
     }
