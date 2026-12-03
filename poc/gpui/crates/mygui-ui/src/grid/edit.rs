@@ -342,4 +342,15 @@ impl ResultGrid {
             self.set_value(editor.target, value);
         }
     }
+
+    /// Aplica valor vindo do painel lateral no rascunho da grade (ou na linha nova).
+    pub fn apply_panel_value(&mut self, target: Target, value: Option<String>) {
+        if let Target::Row(row, col) = target {
+            if !self.can_edit_column(col) || self.edit.new_row.is_some() || self.edit.deleted.contains(&row) {
+                return;
+            }
+            self.begin_edits();
+        }
+        self.set_value(target, Some(value));
+    }
 }

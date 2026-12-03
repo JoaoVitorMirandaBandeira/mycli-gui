@@ -1,5 +1,6 @@
 //! Uma aba: editor SQL, a sessão própria da aba e o resultado.
 mod edit;
+mod inspector;
 pub mod output;
 mod runner;
 
@@ -12,7 +13,7 @@ use gpui_kit::component::resizable::{resizable_panel, v_resizable};
 use gpui_kit::component::table::TableState;
 use gpui_kit::{
     App, AppContext as _, Context, Entity, EventEmitter, Focusable as _, InteractiveElement, IntoElement, KeyBinding,
-    ParentElement, Render, SharedString, Styled, Subscription, Task, Window, actions, div, px, relative,
+    KeyDownEvent, ParentElement, Render, SharedString, Styled, Subscription, Task, Window, actions, div, px, relative,
     transparent_black,
 };
 use mygui_core::plan;
@@ -70,6 +71,7 @@ pub struct Tab {
     back: Vec<String>,
     /// Aviso rápido no rodapé ("Copiado", "Alterações salvas").
     toast: Option<SharedString>,
+    inspector: Option<inspector::CellInspector>,
     _toast_task: Task<()>,
     _edit_task: Task<()>,
     _fk_task: Task<()>,
@@ -112,6 +114,7 @@ impl Tab {
             last_raw: String::new(),
             back: Vec::new(),
             toast: None,
+            inspector: None,
             _toast_task: Task::ready(()),
             _edit_task: Task::ready(()),
             _fk_task: Task::ready(()),
@@ -182,6 +185,7 @@ impl Tab {
         }
         self.last_sql = sql.split_whitespace().collect::<Vec<_>>().join(" ").into();
         self.last_raw = sql.clone();
+        self.inspector = None;
         let (info, limit) = {
             let c = self.connection.read(cx);
             (c.info.clone(), c.limit)
@@ -202,6 +206,7 @@ impl Tab {
     }
 
     fn show(&mut self, answer: DbResult<Answer>, started: Instant, window: &mut Window, cx: &mut Context<Self>) {
+        self.inspector = None;
         let ms = started.elapsed().as_secs_f64() * 1000.0;
         let sql = self.last_sql.clone();
         self.output = match answer {
@@ -246,9 +251,14 @@ impl Tab {
         let toast: Toast = Rc::new(move |text, window, cx| {
             _ = tab.update(cx, |t, cx| t.toast(text, window, cx));
         });
+        let tab_inspect = cx.entity().downgrade();
+        let inspect: crate::grid::InspectCell = Rc::new(move |target, edit, window, cx| {
+            _ = tab_inspect.update(cx, |t, cx| t.inspect_cell(target, edit, window, cx));
+        });
         let mut grid = ResultGrid::new(Source::Result(set), grid_width(window));
         grid.set_editable(editable);
         grid.set_toast(toast);
+        grid.set_inspect(inspect);
         let table = cx.new(|cx| TableState::new(grid, window, cx));
         // a barra (Salvar, contagem) acompanha o que muda na grade
         self._subs.push(cx.observe(&table, |_, _, cx| cx.notify()));
@@ -331,10 +341,12 @@ impl Tab {
         self.run(false, window, cx);
     }
 
-    pub fn cancel(&mut self, cx: &mut Context<Self>) {
+    pub fn cancel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.is_running() {
             let runner = self.runner.clone();
             cx.background_spawn(async move { runner.cancel() }).detach();
+        } else {
+            self.close_inspector(window, cx);
         }
     }
 
@@ -375,6 +387,7 @@ impl Render for Tab {
         if self.is_running() {
             window.request_animation_frame(); // o contador de segundos anda
         }
+        self.sync_inspector(window, cx);
         // `#ed:focus-within` da v1: contorno azul de 2 px por dentro
         let focused = self.editor.focus_handle(cx).contains_focused(window, cx);
         let mut extras = Extras::default();
@@ -382,6 +395,7 @@ impl Render for Tab {
             extras.actions = Some(self.edit_actions(g, &p, cx));
             extras.notice = self.edit_notice(g, &p, cx);
             extras.body = self.vertical_view(g, &p, cx);
+            extras.side = self.render_inspector(&p, cx);
         }
         extras.back = self.can_go_back().then(|| {
             crate::widgets::button("go-back", &p)
@@ -396,12 +410,21 @@ impl Render for Tab {
             .key_context("Tab")
             .on_action(cx.listener(|this, _: &RunStatement, window, cx| this.run(false, window, cx)))
             .on_action(cx.listener(|this, _: &ExplainStatement, window, cx| this.run(true, window, cx)))
-            .on_action(cx.listener(|this, _: &CancelRun, _, cx| this.cancel(cx)))
+            .on_action(cx.listener(|this, _: &CancelRun, window, cx| this.cancel(window, cx)))
             .on_action(cx.listener(|this, _: &GoBack, window, cx| this.go_back(window, cx)))
             .on_action(cx.listener(|this, _: &AddRow, window, cx| this.add_row(window, cx)))
             .on_action(cx.listener(|this, _: &SaveEdits, window, cx| this.save_edits(window, cx)))
             .on_action(cx.listener(|this, _: &CopyCell, window, cx| this.copy_cell(window, cx)))
             .on_action(cx.listener(|this, _: &DeleteRow, _, cx| this.delete_row(cx)))
+            .on_key_down(cx.listener(|this, e: &KeyDownEvent, window, cx| {
+                if e.keystroke.key == "space"
+                    && !e.keystroke.modifiers.modified()
+                    && this.grid().is_some_and(|t| t.focus_handle(cx).is_focused(window))
+                {
+                    cx.stop_propagation();
+                    this.toggle_inspector(window, cx);
+                }
+            }))
             .relative()
             .size_full()
             .child(
