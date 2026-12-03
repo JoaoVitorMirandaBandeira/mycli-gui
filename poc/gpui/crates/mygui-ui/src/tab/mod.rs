@@ -8,7 +8,7 @@ use std::rc::Rc;
 use std::time::Instant;
 
 use gpui_kit::StatefulInteractiveElement as _;
-use gpui_kit::component::input::{Editor, EditorState, InputEvent, InputState};
+use gpui_kit::component::input::{Editor, EditorState, InputEvent, InputState, ShowCompletions};
 use gpui_kit::component::resizable::{resizable_panel, v_resizable};
 use gpui_kit::component::table::TableState;
 use gpui_kit::{
@@ -40,10 +40,9 @@ pub enum TabEvent {
 /// Quantas navegações por FK o "← Voltar" lembra (como a v1).
 const BACK_DEPTH: usize = 20;
 
-pub(crate) fn bind_keys(cx: &mut App) {
-    // Ctrl+Enter chega pelo InputEvent::PressEnter. F5 e Ctrl+E também valem dentro do
-    // editor ("Input"), acima dos atalhos dele.
-    cx.bind_keys([
+fn key_bindings() -> Vec<KeyBinding> {
+    vec![
+        KeyBinding::new("ctrl-space", ShowCompletions, Some("Input && mode == editor")),
         KeyBinding::new("f5", RunStatement, Some("Input")),
         KeyBinding::new("ctrl-e", ExplainStatement, Some("Input")),
         KeyBinding::new("f5", RunStatement, Some("Tab")),
@@ -55,7 +54,13 @@ pub(crate) fn bind_keys(cx: &mut App) {
         KeyBinding::new("ctrl-s", SaveEdits, Some("Tab")),
         KeyBinding::new("ctrl-c", CopyCell, Some("Tab")),
         KeyBinding::new("delete", DeleteRow, Some("Tab")),
-    ]);
+    ]
+}
+
+pub(crate) fn bind_keys(cx: &mut App) {
+    // Ctrl+Enter chega pelo InputEvent::PressEnter. F5 e Ctrl+E também valem dentro do
+    // editor ("Input"), acima dos atalhos dele.
+    cx.bind_keys(key_bindings());
 }
 
 pub struct Tab {
@@ -460,3 +465,23 @@ fn grid_width(window: &Window) -> f32 {
 }
 
 impl EventEmitter<TabEvent> for Tab {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui_kit::{KeyContext, Keymap, Keystroke};
+
+    #[test]
+    fn ctrl_space_dispatches_show_completions_only_in_editor() {
+        let keymap = Keymap::new(key_bindings());
+        let stroke = [Keystroke::parse("ctrl-space").expect("ctrl-space válido")];
+
+        let editor_ctx = [KeyContext::parse("Input mode=editor").expect("contexto do editor")];
+        let (matched, _) = keymap.bindings_for_input(&stroke, &editor_ctx);
+        assert!(matched.iter().any(|b| b.action().partial_eq(&ShowCompletions)));
+
+        let plain_input_ctx = [KeyContext::parse("Input").expect("contexto de input simples")];
+        let (matched, _) = keymap.bindings_for_input(&stroke, &plain_input_ctx);
+        assert!(matched.is_empty());
+    }
+}
