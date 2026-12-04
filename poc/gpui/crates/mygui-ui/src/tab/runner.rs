@@ -114,8 +114,38 @@ impl Runner {
         st.active_run == id && st.cancelled
     }
 
-    fn set_connection_id(&self, id: u32) {
+    pub(super) fn set_connection_id(&self, id: u32) {
         self.state.lock().unwrap_or_else(PoisonError::into_inner).connection_id = id;
+    }
+
+    fn ensure_connected<'a>(&self, guard: &'a mut Option<Session>, run_id: Option<u64>) -> DbResult<&'a mut Session> {
+        if self.is_cancelled(run_id) {
+            return Err(DbError::Cancelled);
+        }
+        if guard.as_ref().is_some_and(|s| !s.is_connected()) {
+            *guard = None;
+            self.set_connection_id(0);
+        }
+        if guard.is_none() {
+            let s = match Session::connect(&self.info) {
+                Ok(s) => s,
+                Err(e) => {
+                    return Err(if self.is_cancelled(run_id) { DbError::Cancelled } else { e });
+                }
+            };
+            // Publica `connection_id` e checa cancelamento sob o mesmo lock para evitar
+            // corrida com `request_cancel()` durante o `Session::connect()`.
+            {
+                let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+                if run_id.is_some_and(|id| st.active_run == id && st.cancelled) {
+                    st.connection_id = 0;
+                    return Err(DbError::Cancelled);
+                }
+                st.connection_id = s.connection_id();
+            }
+            *guard = Some(s);
+        }
+        Ok(guard.as_mut().expect("sessão conectada"))
     }
 
     /// Bloqueia: chamar fora da thread da interface.
@@ -125,73 +155,142 @@ impl Runner {
             return Err(DbError::Cancelled);
         }
         let mut guard = self.session.lock().unwrap_or_else(PoisonError::into_inner);
-        if self.is_cancelled(run_id) {
-            return Err(DbError::Cancelled);
-        }
-        if guard.as_ref().is_some_and(|s| !s.is_connected()) {
-            *guard = None;
-            self.set_connection_id(0);
-        }
-        let session = match guard.as_mut() {
-            Some(s) => s,
-            None => {
-                let s = match Session::connect(&self.info) {
-                    Ok(s) => s,
-                    Err(e) => {
-                        return Err(if self.is_cancelled(run_id) { DbError::Cancelled } else { e });
-                    }
-                };
-                // Publica `connection_id` e checa cancelamento sob o mesmo lock para evitar
-                // corrida com `request_cancel()` durante o `Session::connect()`.
-                {
-                    let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-                    if run_id.is_some_and(|id| st.active_run == id && st.cancelled) {
-                        st.connection_id = 0;
-                        return Err(DbError::Cancelled);
-                    }
-                    st.connection_id = s.connection_id();
-                }
-                guard.insert(s)
-            }
-        };
         let mut transport_err = false;
         let r = match request {
-            Request::Query { sql, limit } => match session.query(&sql, limit) {
-                Ok(_) if self.is_cancelled(run_id) => Err(DbError::Cancelled),
-                Ok(sets) => {
-                    let editable = match sets.iter().rfind(|s| !s.columns.is_empty()) {
-                        Some(set) => editable(session, &sql, set),
-                        None => Editable::default(),
-                    };
-                    Ok(Answer::Sets(sets, editable))
+            Request::Query { sql, limit } => {
+                let query_res = self.ensure_connected(&mut guard, run_id)?.query(&sql, limit);
+                match query_res {
+                    Ok(_) if self.is_cancelled(run_id) => {
+                        if guard.as_ref().is_some_and(|s| !s.is_connected()) {
+                            *guard = None;
+                            self.set_connection_id(0);
+                        }
+                        Err(DbError::Cancelled)
+                    }
+                    Ok(sets) => {
+                        if guard.as_ref().is_some_and(|s| !s.is_connected()) {
+                            *guard = None;
+                            self.set_connection_id(0);
+                        }
+                        let ed = match sets.iter().rfind(|s| !s.columns.is_empty()) {
+                            Some(set) => self.editable(&mut guard, run_id, &sql, set),
+                            None => Ok(Editable::default()),
+                        };
+                        match ed {
+                            Err(e) => Err(if self.is_cancelled(run_id) { DbError::Cancelled } else { e }),
+                            Ok(_) if self.is_cancelled(run_id) => Err(DbError::Cancelled),
+                            Ok(editable) => Ok(Answer::Sets(sets, editable)),
+                        }
+                    }
+                    Err(e) => {
+                        transport_err = e.is_connectivity_error();
+                        Err(if self.is_cancelled(run_id) { DbError::Cancelled } else { e })
+                    }
                 }
-                Err(e) => {
-                    transport_err = e.is_connectivity_error();
-                    Err(if self.is_cancelled(run_id) { DbError::Cancelled } else { e })
-                }
-            },
-            Request::Explain { sql } => match session.explain(&sql) {
-                Ok(_) if self.is_cancelled(run_id) => Err(DbError::Cancelled),
-                Ok(plan) => Ok(Answer::Plan(plan)),
-                Err(e) => {
-                    transport_err = e.is_connectivity_error();
-                    Err(if self.is_cancelled(run_id) { DbError::Cancelled } else { e })
-                }
-            },
-            Request::ForeignKeys { db, table } => {
-                session.foreign_keys(&db, &table).map(Answer::ForeignKeys).inspect_err(|e| {
-                    transport_err = e.is_connectivity_error();
-                })
             }
+            Request::Explain { sql } => {
+                let explain_res = self.ensure_connected(&mut guard, run_id)?.explain(&sql);
+                match explain_res {
+                    Ok(_) if self.is_cancelled(run_id) => Err(DbError::Cancelled),
+                    Ok(plan) => Ok(Answer::Plan(plan)),
+                    Err(e) => {
+                        transport_err = e.is_connectivity_error();
+                        Err(if self.is_cancelled(run_id) { DbError::Cancelled } else { e })
+                    }
+                }
+            }
+            Request::ForeignKeys { db, table } => self
+                .ensure_connected(&mut guard, run_id)?
+                .foreign_keys(&db, &table)
+                .map(Answer::ForeignKeys)
+                .inspect_err(|e| {
+                    transport_err = e.is_connectivity_error();
+                }),
         };
-        let drop_session = !session.is_connected() || transport_err || (r.is_err() && !session.ping());
+        let drop_session = match guard.as_mut() {
+            None => true,
+            Some(session) => !session.is_connected() || transport_err || (r.is_err() && !session.ping()),
+        };
         if drop_session {
             *guard = None; // a conexão caiu ou foi descartada no truncamento: a próxima execução reconecta
             self.set_connection_id(0);
-        } else {
+        } else if let Some(session) = guard.as_ref() {
             self.set_connection_id(session.connection_id());
         }
         r
+    }
+
+    /// A regra do `run_query` da v1 para o resultado de uma instrução só: o texto diz a tabela
+    /// (`tests/spec/editable-select.json`), os metadados das colunas confirmam e o banco confere a
+    /// tabela (permanente, sem transação aberta na aba, InnoDB com chave primária).
+    fn editable(
+        &self,
+        guard: &mut Option<Session>,
+        run_id: Option<u64>,
+        sql: &str,
+        set: &ResultSet,
+    ) -> DbResult<Editable> {
+        let mut out = Editable::default();
+        let single = match statements(sql) {
+            Ok(list) if list.len() == 1 => sql[list[0].from..list[0].body_end].trim().to_string(),
+            _ => return Ok(out),
+        };
+        let is_select = single.get(..6).is_some_and(|s| s.eq_ignore_ascii_case("select"));
+        let only_star = "A edição direta está disponível em SELECT * de uma única tabela.";
+        let Some((target_db, target_table, star)) = select_target_parts(&single) else {
+            out.reason = is_select.then(|| only_star.into());
+            return Ok(out);
+        };
+        let origins: Vec<ColumnOrigin> = set
+            .origins
+            .iter()
+            .map(|o| ColumnOrigin { db: &o.db, org_table: &o.org_table, name: &o.name, org_name: &o.org_name })
+            .collect();
+        let Some((db, table)) = select_source(&origins) else {
+            out.reason = Some(only_star.into());
+            return Ok(out);
+        };
+        // Resultado truncado já descartou o socket em `Session::query`: evita reconectar só para
+        // consultar metadados de uma grade que não pode ser editada, preservando a mensagem esperada.
+        if set.truncated {
+            out.reason = Some(if !star {
+                only_star.into()
+            } else if set.rows.is_empty() {
+                "A consulta não retornou linhas para editar.".into()
+            } else {
+                "Use LIMIT para carregar o resultado completo antes de editar.".into()
+            });
+            return Ok(out);
+        }
+        let session = self.ensure_connected(guard, run_id)?;
+        let eligible = match session.check_edit_table(target_db.as_deref(), &target_table) {
+            Ok(()) => Ok(()),
+            Err(DbError::Cancelled) => return Err(DbError::Cancelled),
+            Err(DbError::Edit(reason)) => Err(reason),
+            Err(e) => Err(e.to_string()),
+        };
+        if self.is_cancelled(run_id) {
+            return Err(DbError::Cancelled);
+        }
+        if eligible.is_ok() {
+            out.insert = Some((db.clone(), table.clone()));
+        }
+        if !star {
+            out.reason = Some(only_star.into());
+        } else if set.rows.is_empty() {
+            out.reason = Some("A consulta não retornou linhas para editar.".into());
+        } else if let Err(reason) = eligible {
+            out.reason = Some(reason);
+        } else {
+            let session = self.ensure_connected(guard, run_id)?;
+            match session.table_edit(&db, &table, &set.columns) {
+                Ok(edit) => out.table = Some(edit),
+                Err(DbError::Cancelled) => return Err(DbError::Cancelled),
+                Err(DbError::Edit(reason)) => out.reason = Some(reason),
+                Err(e) => out.reason = Some(e.to_string()),
+            }
+        }
+        Ok(out)
     }
 
     /// Marca a execução atual como cancelada e devolve a ação para interrompê-la. Não bloqueia.
@@ -210,51 +309,6 @@ impl Runner {
             _ = kill_query(&self.info, connection_id);
         }
     }
-}
-
-/// A regra do `run_query` da v1 para o resultado de uma instrução só: o texto diz a tabela
-/// (`tests/spec/editable-select.json`), os metadados das colunas confirmam e o banco confere a
-/// tabela (permanente, sem transação aberta na aba, InnoDB com chave primária).
-fn editable(session: &mut Session, sql: &str, set: &ResultSet) -> Editable {
-    let mut out = Editable::default();
-    let single = match statements(sql) {
-        Ok(list) if list.len() == 1 => sql[list[0].from..list[0].body_end].trim().to_string(),
-        _ => return out,
-    };
-    let is_select = single.get(..6).is_some_and(|s| s.eq_ignore_ascii_case("select"));
-    let only_star = "A edição direta está disponível em SELECT * de uma única tabela.";
-    let Some((target_db, target_table, star)) = select_target_parts(&single) else {
-        out.reason = is_select.then(|| only_star.into());
-        return out;
-    };
-    let eligible = session.check_edit_table(target_db.as_deref(), &target_table);
-    let origins: Vec<ColumnOrigin> = set
-        .origins
-        .iter()
-        .map(|o| ColumnOrigin { db: &o.db, org_table: &o.org_table, name: &o.name, org_name: &o.org_name })
-        .collect();
-    let Some((db, table)) = select_source(&origins) else {
-        out.reason = Some(only_star.into());
-        return out;
-    };
-    if eligible.is_ok() {
-        out.insert = Some((db.clone(), table.clone()));
-    }
-    if !star {
-        out.reason = Some(only_star.into());
-    } else if set.rows.is_empty() {
-        out.reason = Some("A consulta não retornou linhas para editar.".into());
-    } else if set.truncated {
-        out.reason = Some("Use LIMIT para carregar o resultado completo antes de editar.".into());
-    } else if let Err(reason) = eligible {
-        out.reason = Some(reason);
-    } else {
-        match session.table_edit(&db, &table, &set.columns) {
-            Ok(edit) => out.table = Some(edit),
-            Err(reason) => out.reason = Some(reason),
-        }
-    }
-    out
 }
 
 #[cfg(test)]
@@ -290,11 +344,15 @@ mod tests {
     }
 
     fn col_def_packet(name: &str) -> Vec<u8> {
+        col_def_packet_origin("", "", name)
+    }
+
+    fn col_def_packet_origin(db: &str, table: &str, name: &str) -> Vec<u8> {
         let mut p = Vec::new();
         lenenc_str(&mut p, b"def");
-        lenenc_str(&mut p, b"");
-        lenenc_str(&mut p, b"");
-        lenenc_str(&mut p, b"");
+        lenenc_str(&mut p, db.as_bytes());
+        lenenc_str(&mut p, table.as_bytes());
+        lenenc_str(&mut p, table.as_bytes());
         lenenc_str(&mut p, name.as_bytes());
         lenenc_str(&mut p, name.as_bytes());
         p.push(0x0c);
@@ -304,6 +362,15 @@ mod tests {
         p.extend_from_slice(&0u16.to_le_bytes());
         p.push(0);
         p.extend_from_slice(&[0, 0]);
+        p
+    }
+
+    fn err_packet(code: u16, state: &str, msg: &str) -> Vec<u8> {
+        let mut p = vec![0xff];
+        p.extend_from_slice(&code.to_le_bytes());
+        p.push(b'#');
+        p.extend_from_slice(state.as_bytes());
+        p.extend_from_slice(msg.as_bytes());
         p
     }
 
@@ -495,6 +562,304 @@ mod tests {
         assert!(matches!(err, DbError::Cancelled), "esperava Cancelled, veio {err:?}");
         assert_eq!(runner.connection_id(), 0);
 
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn truncamento_zera_connection_id_e_nao_reconecta_em_editable() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let connections = Arc::new(AtomicUsize::new(0));
+        let connections_srv = connections.clone();
+
+        let server = thread::spawn(move || {
+            // Conexão 1: `SELECT * FROM itens` trunca no limite 2 (envia 3 linhas e espera fechar o socket).
+            let (mut s1, _) = listener.accept().unwrap();
+            connections_srv.fetch_add(1, Ordering::SeqCst);
+            server_handshake(&mut s1, 401).unwrap();
+            let (_, cmd) = read_packet(&mut s1).unwrap();
+            assert_eq!(cmd[0], 0x03);
+            write_packet(&mut s1, 1, &[1]).unwrap();
+            write_packet(&mut s1, 2, &col_def_packet_origin("demo", "itens", "id")).unwrap();
+            write_packet(&mut s1, 3, &eof_packet()).unwrap();
+            for n in 0..3 {
+                let mut row = Vec::new();
+                lenenc_str(&mut row, format!("{n}").as_bytes());
+                write_packet(&mut s1, 4 + n as u8, &row).unwrap();
+            }
+            let _ = s1.set_read_timeout(Some(Duration::from_secs(3)));
+            let mut buf = [0u8; 64];
+            while let Ok(n) = s1.read(&mut buf) {
+                if n == 0 {
+                    break;
+                }
+            }
+
+            // Conexão 2: só deve abrir na próxima execução do usuário.
+            let (mut s2, _) = listener.accept().unwrap();
+            connections_srv.fetch_add(1, Ordering::SeqCst);
+            server_handshake(&mut s2, 402).unwrap();
+            let (_, cmd) = read_packet(&mut s2).unwrap();
+            assert_eq!(cmd[0], 0x03);
+            write_packet(&mut s2, 1, &ok_packet()).unwrap();
+            let _ = read_packet(&mut s2);
+        });
+
+        let runner = Runner::new(mock_info(port));
+        let r1 = runner.begin_run();
+        let answer = runner.execute(Some(r1), Request::Query { sql: "SELECT * FROM itens".into(), limit: 2 }).unwrap();
+        match answer {
+            Answer::Sets(sets, ed) => {
+                assert!(sets[0].truncated);
+                assert_eq!(sets[0].rows.len(), 2);
+                assert!(ed.table.is_none());
+                assert!(ed.insert.is_none());
+                assert_eq!(ed.reason.as_deref(), Some("Use LIMIT para carregar o resultado completo antes de editar."));
+            }
+            _ => panic!("esperava Answer::Sets"),
+        }
+        // Truncamento zera connection_id e não dispara reconexão oculta em `editable()`.
+        assert_eq!(runner.connection_id(), 0);
+        assert_eq!(connections.load(Ordering::SeqCst), 1);
+
+        let r2 = runner.begin_run();
+        runner.execute(Some(r2), Request::Query { sql: "DO 1".into(), limit: 10 }).unwrap();
+        assert_eq!(runner.connection_id(), 402);
+        assert_eq!(connections.load(Ordering::SeqCst), 2);
+
+        drop(runner);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn cancelamento_durante_editable_check_edit_table_retorna_cancelled() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (in_editable_tx, in_editable_rx) = mpsc::channel();
+        let (killed_tx, killed_rx) = mpsc::channel();
+
+        let server = thread::spawn(move || {
+            let (mut s_main, _) = listener.accept().unwrap();
+            server_handshake(&mut s_main, 601).unwrap();
+
+            let killer_srv = thread::spawn(move || {
+                let (mut s_kill, _) = listener.accept().unwrap();
+                server_handshake(&mut s_kill, 602).unwrap();
+                let (_, cmd) = read_packet(&mut s_kill).unwrap();
+                assert_eq!(String::from_utf8_lossy(&cmd[1..]), "KILL QUERY 601");
+                write_packet(&mut s_kill, 1, &ok_packet()).unwrap();
+                let _ = killed_tx.send(());
+                let _ = read_packet(&mut s_kill);
+            });
+
+            // 1. Consulta principal retorna 1 linha normal (não truncada) de `demo.itens`
+            let (_, cmd) = read_packet(&mut s_main).unwrap();
+            assert_eq!(cmd[0], 0x03);
+            write_packet(&mut s_main, 1, &[1]).unwrap();
+            write_packet(&mut s_main, 2, &col_def_packet_origin("demo", "itens", "id")).unwrap();
+            write_packet(&mut s_main, 3, &eof_packet()).unwrap();
+            let mut row = Vec::new();
+            lenenc_str(&mut row, b"1");
+            write_packet(&mut s_main, 4, &row).unwrap();
+            write_packet(&mut s_main, 5, &eof_packet()).unwrap();
+
+            // 2. Dentro de `editable()` -> `check_edit_table()` -> `innodb_trx`: pausa até o KILL QUERY
+            let (_, meta_cmd) = read_packet(&mut s_main).unwrap();
+            assert_eq!(meta_cmd[0], 0x03);
+            assert!(String::from_utf8_lossy(&meta_cmd[1..]).contains("innodb_trx"));
+            in_editable_tx.send(()).unwrap();
+            killed_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+            write_packet(&mut s_main, 1, &err_packet(1317, "70100", "Query execution was interrupted")).unwrap();
+
+            // 3. Runner checa se a sessão continua viva via COM_PING
+            let (_, ping_cmd) = read_packet(&mut s_main).unwrap();
+            assert_eq!(ping_cmd[0], 0x0e);
+            write_packet(&mut s_main, 1, &ok_packet()).unwrap();
+
+            killer_srv.join().unwrap();
+            let _ = read_packet(&mut s_main);
+        });
+
+        let runner = Runner::new(mock_info(port));
+        let run_id = runner.begin_run();
+        let r_exec = runner.clone();
+        let handle = thread::spawn(move || {
+            r_exec.execute(Some(run_id), Request::Query { sql: "SELECT * FROM itens".into(), limit: 10 })
+        });
+
+        in_editable_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert_eq!(runner.request_cancel(), CancelAction::Kill(601));
+        runner.kill(601);
+
+        let err = handle.join().unwrap().err().unwrap();
+        assert!(matches!(err, DbError::Cancelled), "esperava Cancelled, veio {err:?}");
+        assert_eq!(err.to_string(), "Consulta cancelada");
+        assert_eq!(runner.connection_id(), 601);
+
+        drop(runner);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn cancelamento_durante_editable_table_edit_retorna_cancelled() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (in_table_edit_tx, in_table_edit_rx) = mpsc::channel();
+        let (killed_tx, killed_rx) = mpsc::channel();
+
+        let server = thread::spawn(move || {
+            let (mut s_main, _) = listener.accept().unwrap();
+            server_handshake(&mut s_main, 701).unwrap();
+
+            let killer_srv = thread::spawn(move || {
+                let (mut s_kill, _) = listener.accept().unwrap();
+                server_handshake(&mut s_kill, 702).unwrap();
+                let (_, cmd) = read_packet(&mut s_kill).unwrap();
+                assert_eq!(String::from_utf8_lossy(&cmd[1..]), "KILL QUERY 701");
+                write_packet(&mut s_kill, 1, &ok_packet()).unwrap();
+                let _ = killed_tx.send(());
+                let _ = read_packet(&mut s_kill);
+            });
+
+            // 1. Consulta principal retorna 1 linha de `demo.itens`
+            let (_, cmd) = read_packet(&mut s_main).unwrap();
+            assert_eq!(cmd[0], 0x03);
+            write_packet(&mut s_main, 1, &[1]).unwrap();
+            write_packet(&mut s_main, 2, &col_def_packet_origin("demo", "itens", "id")).unwrap();
+            write_packet(&mut s_main, 3, &eof_packet()).unwrap();
+            let mut row = Vec::new();
+            lenenc_str(&mut row, b"1");
+            write_packet(&mut s_main, 4, &row).unwrap();
+            write_packet(&mut s_main, 5, &eof_packet()).unwrap();
+
+            // 2. `innodb_trx`: 0 linhas (sem transação aberta)
+            let (_, trx_cmd) = read_packet(&mut s_main).unwrap();
+            assert_eq!(trx_cmd[0], 0x03);
+            write_packet(&mut s_main, 1, &[1]).unwrap();
+            write_packet(&mut s_main, 2, &col_def_packet("1")).unwrap();
+            write_packet(&mut s_main, 3, &eof_packet()).unwrap();
+            write_packet(&mut s_main, 4, &eof_packet()).unwrap();
+
+            // 3. `SHOW CREATE TABLE`: devolve tabela permanente
+            let (_, show_cmd) = read_packet(&mut s_main).unwrap();
+            assert_eq!(show_cmd[0], 0x03);
+            assert!(String::from_utf8_lossy(&show_cmd[1..]).starts_with("SHOW CREATE TABLE"));
+            write_packet(&mut s_main, 1, &[2]).unwrap();
+            write_packet(&mut s_main, 2, &col_def_packet("Table")).unwrap();
+            write_packet(&mut s_main, 3, &col_def_packet("Create Table")).unwrap();
+            write_packet(&mut s_main, 4, &eof_packet()).unwrap();
+            let mut show_row = Vec::new();
+            lenenc_str(&mut show_row, b"itens");
+            lenenc_str(&mut show_row, b"CREATE TABLE `itens` (`id` int PRIMARY KEY)");
+            write_packet(&mut s_main, 5, &show_row).unwrap();
+            write_packet(&mut s_main, 6, &eof_packet()).unwrap();
+
+            // 4. `table_edit()` -> `COM_STMT_PREPARE` em `information_schema`: cancela com erro 1317
+            let (_, prep_cmd) = read_packet(&mut s_main).unwrap();
+            assert_eq!(prep_cmd[0], 0x16); // COM_STMT_PREPARE
+            in_table_edit_tx.send(()).unwrap();
+            killed_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+            write_packet(&mut s_main, 1, &err_packet(1317, "70100", "Query execution was interrupted")).unwrap();
+
+            // 5. Runner valida a sessão via COM_PING
+            let (_, ping_cmd) = read_packet(&mut s_main).unwrap();
+            assert_eq!(ping_cmd[0], 0x0e);
+            write_packet(&mut s_main, 1, &ok_packet()).unwrap();
+
+            killer_srv.join().unwrap();
+            let _ = read_packet(&mut s_main);
+        });
+
+        let runner = Runner::new(mock_info(port));
+        let run_id = runner.begin_run();
+        let r_exec = runner.clone();
+        let handle = thread::spawn(move || {
+            r_exec.execute(Some(run_id), Request::Query { sql: "SELECT * FROM itens".into(), limit: 10 })
+        });
+
+        in_table_edit_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert_eq!(runner.request_cancel(), CancelAction::Kill(701));
+        runner.kill(701);
+
+        let err = handle.join().unwrap().err().unwrap();
+        assert!(matches!(err, DbError::Cancelled), "esperava Cancelled, veio {err:?}");
+        assert_eq!(err.to_string(), "Consulta cancelada");
+        assert_eq!(runner.connection_id(), 701);
+
+        drop(runner);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn cancelamento_tardio_em_editable_sem_erro_1317_retorna_cancelled() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (in_show_tx, in_show_rx) = mpsc::channel();
+        let (resume_tx, resume_rx) = mpsc::channel();
+
+        let server = thread::spawn(move || {
+            let (mut s_main, _) = listener.accept().unwrap();
+            server_handshake(&mut s_main, 801).unwrap();
+
+            // 1. Consulta principal
+            let (_, cmd) = read_packet(&mut s_main).unwrap();
+            assert_eq!(cmd[0], 0x03);
+            write_packet(&mut s_main, 1, &[1]).unwrap();
+            write_packet(&mut s_main, 2, &col_def_packet_origin("demo", "itens", "id")).unwrap();
+            write_packet(&mut s_main, 3, &eof_packet()).unwrap();
+            let mut row = Vec::new();
+            lenenc_str(&mut row, b"1");
+            write_packet(&mut s_main, 4, &row).unwrap();
+            write_packet(&mut s_main, 5, &eof_packet()).unwrap();
+
+            // 2. `innodb_trx`: 0 linhas
+            let _ = read_packet(&mut s_main).unwrap();
+            write_packet(&mut s_main, 1, &[1]).unwrap();
+            write_packet(&mut s_main, 2, &col_def_packet("1")).unwrap();
+            write_packet(&mut s_main, 3, &eof_packet()).unwrap();
+            write_packet(&mut s_main, 4, &eof_packet()).unwrap();
+
+            // 3. `SHOW CREATE TABLE`: espera o usuário acionar Esc, mas responde Ok (simulando corrida
+            //    em que a consulta de metadados terminou antes de o KILL QUERY chegar).
+            let _ = read_packet(&mut s_main).unwrap();
+            in_show_tx.send(()).unwrap();
+            resume_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+            write_packet(&mut s_main, 1, &[2]).unwrap();
+            write_packet(&mut s_main, 2, &col_def_packet("Table")).unwrap();
+            write_packet(&mut s_main, 3, &col_def_packet("Create Table")).unwrap();
+            write_packet(&mut s_main, 4, &eof_packet()).unwrap();
+            let mut show_row = Vec::new();
+            lenenc_str(&mut show_row, b"itens");
+            lenenc_str(&mut show_row, b"CREATE VIEW `itens` AS SELECT 1");
+            write_packet(&mut s_main, 5, &show_row).unwrap();
+            write_packet(&mut s_main, 6, &eof_packet()).unwrap();
+
+            // 4. Runner valida a sessão via COM_PING (não deve nem chegar a chamar `table_edit`)
+            let (_, ping_cmd) = read_packet(&mut s_main).unwrap();
+            assert_eq!(ping_cmd[0], 0x0e);
+            write_packet(&mut s_main, 1, &ok_packet()).unwrap();
+
+            let _ = read_packet(&mut s_main);
+        });
+
+        let runner = Runner::new(mock_info(port));
+        let run_id = runner.begin_run();
+        let r_exec = runner.clone();
+        let handle = thread::spawn(move || {
+            r_exec.execute(Some(run_id), Request::Query { sql: "SELECT * FROM itens".into(), limit: 10 })
+        });
+
+        in_show_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert_eq!(runner.request_cancel(), CancelAction::Kill(801));
+        resume_tx.send(()).unwrap();
+
+        let err = handle.join().unwrap().err().unwrap();
+        assert!(matches!(err, DbError::Cancelled), "esperava Cancelled, veio {err:?}");
+        assert_eq!(runner.connection_id(), 801);
+
+        drop(runner);
         server.join().unwrap();
     }
 }

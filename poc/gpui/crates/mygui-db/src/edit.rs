@@ -230,39 +230,61 @@ fn edit_columns(
 }
 
 impl Session {
-    /// A tabela da consulta é permanente e não há transação aberta nesta sessão? `Err` traz o
-    /// motivo, como a v1 mostra em "Edição indisponível".
-    pub fn check_edit_table(&mut self, db: Option<&str>, table: &str) -> Result<(), String> {
+    /// A tabela da consulta é permanente e não há transação aberta nesta sessão? `Err(DbError::Edit)`
+    /// traz o motivo, como a v1 mostra em "Edição indisponível"; `Err(DbError::Cancelled)` preserva
+    /// o cancelamento (`KILL QUERY` / erro 1317) sem mascará-lo.
+    pub fn check_edit_table(&mut self, db: Option<&str>, table: &str) -> DbResult<()> {
         let Some(sql) = show_create_table_sql(db, table) else {
-            return Err("A definição da tabela está indisponível.".into());
+            return Err(err("A definição da tabela está indisponível."));
         };
-        let conn = self.conn().map_err(|_| "A definição da tabela está indisponível.".to_string())?;
+        let conn = self.conn().map_err(|e| match e {
+            DbError::Cancelled => DbError::Cancelled,
+            _ => err("A definição da tabela está indisponível."),
+        })?;
         // Transação aberta na aba: a gravação, por outra conexão, esperaria os locks dela.
         // Sem permissão de ler `innodb_trx`, segue (o tempo de espera da gravação é curto).
-        let open: Result<Option<u8>, _> =
-            conn.query_first("SELECT 1 FROM information_schema.innodb_trx WHERE trx_mysql_thread_id = CONNECTION_ID()");
-        if let Ok(Some(_)) = open {
-            return Err("Finalize a transação do editor antes de editar pela tabela.".into());
+        match conn.query_first::<u8, _>(
+            "SELECT 1 FROM information_schema.innodb_trx WHERE trx_mysql_thread_id = CONNECTION_ID()",
+        ) {
+            Ok(Some(_)) => return Err(err("Finalize a transação do editor antes de editar pela tabela.")),
+            Ok(None) => {}
+            Err(e) => {
+                if matches!(DbError::from(e), DbError::Cancelled) {
+                    return Err(DbError::Cancelled);
+                }
+            }
         }
         // view devolve 4 colunas; tabela, 2: a definição é sempre a segunda
-        let definition: Result<Option<mysql::Row>, _> = conn.query_first(sql);
-        match definition.map(|r| r.and_then(|r| r.get_opt::<String, _>(1).and_then(Result::ok))) {
-            Ok(Some(d)) if d.starts_with("CREATE TABLE ") => Ok(()),
-            Ok(Some(_)) => Err("A edição está disponível para tabelas permanentes.".into()),
-            _ => Err("A definição da tabela está indisponível.".into()),
+        match conn.query_first::<mysql::Row, _>(sql) {
+            Ok(Some(r)) => match r.get_opt::<String, _>(1).and_then(Result::ok) {
+                Some(d) if d.starts_with("CREATE TABLE ") => Ok(()),
+                Some(_) => Err(err("A edição está disponível para tabelas permanentes.")),
+                None => Err(err("A definição da tabela está indisponível.")),
+            },
+            Ok(None) => Err(err("A definição da tabela está indisponível.")),
+            Err(e) => match DbError::from(e) {
+                DbError::Cancelled => Err(DbError::Cancelled),
+                _ => Err(err("A definição da tabela está indisponível.")),
+            },
         }
     }
 
     /// Chave primária e colunas editáveis de `db.table` para as colunas do resultado.
-    pub fn table_edit(&mut self, db: &str, table: &str, columns: &[String]) -> Result<TableEdit, String> {
-        let conn = self.conn().map_err(|_| "Os metadados da tabela estão indisponíveis.".to_string())?;
-        let (keys, editable) = edit_columns(conn, db, table, columns)
-            .map_err(|_| "Os metadados da tabela estão indisponíveis.".to_string())?;
+    /// `Err(DbError::Cancelled)` é preservado sem mascaramento quando interrompida por `KILL QUERY`.
+    pub fn table_edit(&mut self, db: &str, table: &str, columns: &[String]) -> DbResult<TableEdit> {
+        let conn = self.conn().map_err(|e| match e {
+            DbError::Cancelled => DbError::Cancelled,
+            _ => err("Os metadados da tabela estão indisponíveis."),
+        })?;
+        let (keys, editable) = edit_columns(conn, db, table, columns).map_err(|e| match e {
+            DbError::Cancelled => DbError::Cancelled,
+            _ => err("Os metadados da tabela estão indisponíveis."),
+        })?;
         if keys.is_empty() {
-            return Err("A edição exige uma tabela InnoDB com chave primária visível e compatível.".into());
+            return Err(err("A edição exige uma tabela InnoDB com chave primária visível e compatível."));
         }
         if editable.is_empty() {
-            return Err("A tabela não tem colunas compatíveis para edição.".into());
+            return Err(err("A tabela não tem colunas compatíveis para edição."));
         }
         let keys = columns
             .iter()

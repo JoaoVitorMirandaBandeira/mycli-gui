@@ -59,22 +59,69 @@ fn kill_query_cancels() {
     assert!(t.elapsed().as_secs() < 5, "{r:?}");
 }
 
+/// Espera até o servidor listar a conexão `id` executando a consulta marcada por `marker` em
+/// `SHOW PROCESSLIST`, evitando `sleep` arbitrário antes de enviar `KILL QUERY`.
+fn wait_for_query_running(info: &db::ConnInfo, id: u32, marker: &str) {
+    let mut observer = db::Session::connect(info).expect("conectar observador");
+    let target_id = id.to_string();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while std::time::Instant::now() < deadline {
+        if let Ok(sets) = observer.query("SHOW FULL PROCESSLIST", 1000)
+            && let Some(set) = sets.first()
+        {
+            let id_col = set.columns.iter().position(|c| c.eq_ignore_ascii_case("Id"));
+            let cmd_col = set.columns.iter().position(|c| c.eq_ignore_ascii_case("Command"));
+            let info_col = set.columns.iter().position(|c| c.eq_ignore_ascii_case("Info"));
+            if let (Some(ic), Some(cc), Some(qc)) = (id_col, cmd_col, info_col) {
+                let running = set.rows.iter().any(|row| {
+                    row.get(ic).and_then(|v| v.as_deref()) == Some(target_id.as_str())
+                        && row.get(cc).and_then(|v| v.as_deref()) == Some("Query")
+                        && row.get(qc).and_then(|v| v.as_deref()).is_some_and(|sql| sql.contains(marker))
+                });
+                if running {
+                    return;
+                }
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    panic!("consulta com marcador {marker} na conexão {id} não apareceu em SHOW FULL PROCESSLIST");
+}
+
 #[test]
 fn kill_query_maps_error_1317_to_cancelled() {
     let Some(mut s) = session() else { return };
     let (info, id) = (s.info().clone(), s.connection_id());
+    let marker = format!("_mygui_kill_1317_{id}");
+    // Consulta autossuficiente (sem depender de `information_schema` ou tabelas/privilégios) que
+    // sempre produz erro 1317 (`ER_QUERY_INTERRUPTED`) ao ser interrompida por `KILL QUERY`.
+    let sql = format!(
+        "SELECT /* {marker} */ SUM(a.n + b.n + c.n + d.n + e.n + f.n + g.n + h.n + i.n) \
+         FROM (SELECT 0 n UNION ALL SELECT 1 UNION ALL SELECT 2 UNION ALL SELECT 3 UNION ALL SELECT 4 \
+               UNION ALL SELECT 5 UNION ALL SELECT 6 UNION ALL SELECT 7 UNION ALL SELECT 8 UNION ALL SELECT 9) a \
+         JOIN (SELECT 0 n UNION ALL SELECT 1 UNION ALL SELECT 2 UNION ALL SELECT 3 UNION ALL SELECT 4 \
+               UNION ALL SELECT 5 UNION ALL SELECT 6 UNION ALL SELECT 7 UNION ALL SELECT 8 UNION ALL SELECT 9) b \
+         JOIN (SELECT 0 n UNION ALL SELECT 1 UNION ALL SELECT 2 UNION ALL SELECT 3 UNION ALL SELECT 4 \
+               UNION ALL SELECT 5 UNION ALL SELECT 6 UNION ALL SELECT 7 UNION ALL SELECT 8 UNION ALL SELECT 9) c \
+         JOIN (SELECT 0 n UNION ALL SELECT 1 UNION ALL SELECT 2 UNION ALL SELECT 3 UNION ALL SELECT 4 \
+               UNION ALL SELECT 5 UNION ALL SELECT 6 UNION ALL SELECT 7 UNION ALL SELECT 8 UNION ALL SELECT 9) d \
+         JOIN (SELECT 0 n UNION ALL SELECT 1 UNION ALL SELECT 2 UNION ALL SELECT 3 UNION ALL SELECT 4 \
+               UNION ALL SELECT 5 UNION ALL SELECT 6 UNION ALL SELECT 7 UNION ALL SELECT 8 UNION ALL SELECT 9) e \
+         JOIN (SELECT 0 n UNION ALL SELECT 1 UNION ALL SELECT 2 UNION ALL SELECT 3 UNION ALL SELECT 4 \
+               UNION ALL SELECT 5 UNION ALL SELECT 6 UNION ALL SELECT 7 UNION ALL SELECT 8 UNION ALL SELECT 9) f \
+         JOIN (SELECT 0 n UNION ALL SELECT 1 UNION ALL SELECT 2 UNION ALL SELECT 3 UNION ALL SELECT 4 \
+               UNION ALL SELECT 5 UNION ALL SELECT 6 UNION ALL SELECT 7 UNION ALL SELECT 8 UNION ALL SELECT 9) g \
+         JOIN (SELECT 0 n UNION ALL SELECT 1 UNION ALL SELECT 2 UNION ALL SELECT 3 UNION ALL SELECT 4 \
+               UNION ALL SELECT 5 UNION ALL SELECT 6 UNION ALL SELECT 7 UNION ALL SELECT 8 UNION ALL SELECT 9) h \
+         JOIN (SELECT 0 n UNION ALL SELECT 1 UNION ALL SELECT 2 UNION ALL SELECT 3 UNION ALL SELECT 4 \
+               UNION ALL SELECT 5 UNION ALL SELECT 6 UNION ALL SELECT 7 UNION ALL SELECT 8 UNION ALL SELECT 9) i"
+    );
     let killer = std::thread::spawn(move || {
-        std::thread::sleep(std::time::Duration::from_millis(300));
+        wait_for_query_running(&info, id, &marker);
         db::kill_query(&info, id).unwrap();
     });
     let t = std::time::Instant::now();
-    // Consulta pesada (sem `SLEEP`): `KILL QUERY` devolve erro 1317 (`ER_QUERY_INTERRUPTED`).
-    let r = s.query(
-        "SELECT COUNT(*) FROM information_schema.columns a \
-         JOIN information_schema.columns b \
-         JOIN information_schema.columns c",
-        10,
-    );
+    let r = s.query(&sql, 10);
     killer.join().unwrap();
     assert!(t.elapsed().as_secs() < 5, "{r:?}");
     let err = r.unwrap_err();
@@ -130,11 +177,11 @@ fn edit_update_delete_insert() {
     assert!(s.check_edit_table(None, "_mygui_ed").is_ok());
     assert!(s.check_edit_table(Some(&dbname), "_mygui_ed").is_ok());
     assert_eq!(
-        s.check_edit_table(None, "_mygui_ed_v").unwrap_err(),
+        s.check_edit_table(None, "_mygui_ed_v").unwrap_err().to_string(),
         "A edição está disponível para tabelas permanentes."
     );
     assert_eq!(
-        s.check_edit_table(None, "_mygui_ed; DELETE FROM _mygui_ed; -- ").unwrap_err(),
+        s.check_edit_table(None, "_mygui_ed; DELETE FROM _mygui_ed; -- ").unwrap_err().to_string(),
         "A definição da tabela está indisponível."
     );
     assert_eq!(run(&mut s).rows.len(), 2); // injeção em check_edit_table não executa DELETE
