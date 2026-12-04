@@ -8,8 +8,7 @@ use std::time::Instant;
 use gpui_kit::component::TitleBar;
 use gpui_kit::{AppContext as _, Bounds, WindowBounds, WindowDecorations, WindowOptions, px, size};
 use mygui_db::{ConnInfo, saved};
-use mygui_ui::connection::Connection;
-use mygui_ui::window::MainWindow;
+use mygui_ui::window::{Home, MainWindow};
 
 fn main() {
     let started = Instant::now();
@@ -62,7 +61,6 @@ fn main() {
     gpui_kit::application().with_assets(gpui_kit::assets::Assets).run(move |cx| {
         gpui_kit::init(cx);
         mygui_ui::init(cx);
-        let connection = cx.new(|cx| Connection::new(info, alias, saved, cx));
         let options = WindowOptions {
             app_id: Some("my-gui".into()),
             window_bounds: Some(WindowBounds::Windowed(Bounds::centered(None, size(px(1280.), px(800.)), cx))),
@@ -72,7 +70,7 @@ fn main() {
             ..TitleBar::window_options()
         };
         let opened = gpui_kit::open_window(options, cx, move |window, cx| {
-            let main = cx.new(|cx| MainWindow::new(connection, relaunch, window, cx));
+            let main = cx.new(|cx| MainWindow::new(Home { alias, info }, saved, relaunch, window, cx));
             probe.attach(&main, window, cx);
             if let Some(steps) = script {
                 script::run(steps, main.clone(), window, cx);

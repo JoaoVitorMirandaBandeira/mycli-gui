@@ -2,25 +2,20 @@
 //! editor e um traço azul em cima. ＋ abre uma aba nova.
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, Context, Entity, InteractiveElement, IntoElement, ParentElement, SharedString,
-    StatefulInteractiveElement, Styled, div, px,
+    AnyElement, Context, Entity, InteractiveElement, IntoElement, ParentElement, StatefulInteractiveElement, Styled,
+    div, px,
 };
 
 use super::MainWindow;
 use crate::tab::Tab;
 use crate::theme::Palette;
 
-pub(super) fn render(
-    tabs: &[Entity<Tab>],
-    active: usize,
-    subtitle: SharedString,
-    p: &Palette,
-    cx: &mut Context<MainWindow>,
-) -> AnyElement {
+pub(super) fn render(tabs: &[Entity<Tab>], active: usize, p: &Palette, cx: &mut Context<MainWindow>) -> AnyElement {
     let (bg3, err) = (p.bg3, p.err);
     let items = tabs.iter().enumerate().map(|(i, tab)| {
         let on = i == active;
         let title = tab.read(cx).title.clone();
+        let subtitle = tab.read(cx).subtitle(cx);
         div()
             .id(("tab", i))
             .flex()
