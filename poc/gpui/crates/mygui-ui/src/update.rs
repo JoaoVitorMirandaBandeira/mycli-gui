@@ -31,9 +31,13 @@ pub struct Updater {
     current: Version,
     /// Devolvido ao fim de cada checagem (guarda o ETag e as releases).
     checker: Option<Checker>,
+    /// Geração da checagem: incrementada ao iniciar checagem ou instalação para impedir que uma
+    /// checagem anterior em voo sobrescreva o estado ou erro da instalação.
+    check_gen: u64,
     relaunch: Relaunch,
     _timer: Task<()>,
-    _work: Task<()>,
+    _check: Task<()>,
+    _install: Task<()>,
 }
 
 impl Updater {
@@ -44,9 +48,11 @@ impl Updater {
             checking: false,
             current: Version::parse(env!("CARGO_PKG_VERSION")).unwrap_or_default(),
             checker: Some(Checker::default()),
+            check_gen: 0,
             relaunch,
             _timer: Task::ready(()),
-            _work: Task::ready(()),
+            _check: Task::ready(()),
+            _install: Task::ready(()),
         };
         this._timer = cx.spawn(async move |this, cx| {
             loop {
@@ -66,6 +72,8 @@ impl Updater {
         }
         let Some(mut checker) = self.checker.take() else { return };
         self.checking = true;
+        self.check_gen = self.check_gen.wrapping_add(1);
+        let check_gen = self.check_gen;
         if manual {
             self.note = Some(Note { text: "verificando…".into(), error: false });
         }
@@ -77,51 +85,67 @@ impl Updater {
             };
             (checker, result)
         });
-        self._work = cx.spawn(async move |this, cx| {
+        self._check = cx.spawn(async move |this, cx| {
             let (checker, result) = work.await;
             _ = this.update(cx, |u, cx| {
-                u.checker = Some(checker);
-                u.checking = false;
-                match result {
-                    Ok(Some(pkg)) => {
-                        u.note = None;
-                        u.phase = Phase::Available(pkg);
-                    }
-                    Ok(None) => {
-                        if matches!(u.phase, Phase::Available(_)) {
-                            u.phase = Phase::Idle;
-                        }
-                        if manual {
-                            u.note = Some(Note { text: "já está na versão mais recente".into(), error: false });
-                        }
-                    }
-                    // Sem rede ou GitHub fora: só a checagem manual avisa.
-                    Err(_) if manual => {
-                        u.note = Some(Note { text: "não foi possível verificar agora".into(), error: true });
-                    }
-                    Err(_) => {}
-                }
+                u.finish_check(check_gen, checker, manual, result);
                 cx.notify();
             });
         });
         cx.notify();
     }
 
-    /// Baixa e instala a versão oferecida. Chamar só depois de confirmar edições pendentes.
-    pub fn install(&mut self, cx: &mut Context<Self>) {
-        if self.checking {
+    fn finish_check(
+        &mut self,
+        check_gen: u64,
+        checker: Checker,
+        manual: bool,
+        result: Result<Option<Package>, mygui_update::Error>,
+    ) {
+        self.checker = Some(checker);
+        self.checking = false;
+        if self.check_gen != check_gen || matches!(self.phase, Phase::Installing(_)) {
             return;
         }
-        let Phase::Available(pkg) = &self.phase else { return };
+        match result {
+            Ok(Some(pkg)) => {
+                self.note = None;
+                self.phase = Phase::Available(pkg);
+            }
+            Ok(None) => {
+                if matches!(self.phase, Phase::Available(_)) {
+                    self.phase = Phase::Idle;
+                }
+                if manual {
+                    self.note = Some(Note { text: "já está na versão mais recente".into(), error: false });
+                }
+            }
+            // Sem rede ou GitHub fora: só a checagem manual avisa.
+            Err(_) if manual => {
+                self.note = Some(Note { text: "não foi possível verificar agora".into(), error: true });
+            }
+            Err(_) => {}
+        }
+    }
+
+    fn begin_install(&mut self) -> Option<(Package, Package, Relaunch)> {
+        let Phase::Available(pkg) = &self.phase else { return None };
         let (pkg, retry) = (pkg.clone(), pkg.clone());
         let relaunch = self.relaunch.clone();
+        self.check_gen = self.check_gen.wrapping_add(1);
         self.phase = Phase::Installing("atualizando…");
         self.note = None;
+        Some((pkg, retry, relaunch))
+    }
+
+    /// Baixa e instala a versão oferecida. Chamar só depois de confirmar edições pendentes.
+    pub fn install(&mut self, cx: &mut Context<Self>) {
+        let Some((pkg, retry, relaunch)) = self.begin_install() else { return };
         let work = cx.background_executor().spawn(async move {
             let exe = std::env::current_exe().map_err(mygui_update::Error::from)?;
             mygui_update::install(&pkg, &exe, &relaunch)
         });
-        self._work = cx.spawn(async move |this, cx| {
+        self._install = cx.spawn(async move |this, cx| {
             let result = work.await;
             _ = this.update(cx, |u, cx| {
                 match result {
@@ -136,5 +160,75 @@ impl Updater {
             });
         });
         cx.notify();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use mygui_update::release::Asset;
+    use mygui_update::{Checker, Error, Package, Relaunch, Version};
+
+    use super::{Note, Phase, Updater};
+
+    fn sample_pkg() -> Package {
+        Package {
+            tag: "v2.0.0-alpha.6".into(),
+            version: Version::parse("2.0.0-alpha.6").unwrap(),
+            archive: Asset {
+                name: "my-gui-v2.0.0-alpha.6-linux-x86_64.tar.xz".into(),
+                url: "https://github.com/o/r/releases/download/v2.0.0-alpha.6/a.tar.xz".into(),
+            },
+            checksum: Asset {
+                name: "my-gui-v2.0.0-alpha.6-linux-x86_64.tar.xz.sha256".into(),
+                url: "https://github.com/o/r/releases/download/v2.0.0-alpha.6/a.sha256".into(),
+            },
+        }
+    }
+
+    fn test_updater(phase: Phase) -> Updater {
+        Updater {
+            phase,
+            note: None,
+            checking: false,
+            current: Version::parse("2.0.0-alpha.5").unwrap(),
+            checker: Some(Checker::default()),
+            check_gen: 0,
+            relaunch: Relaunch { args: vec![], dsn: None },
+            _timer: gpui_kit::Task::ready(()),
+            _check: gpui_kit::Task::ready(()),
+            _install: gpui_kit::Task::ready(()),
+        }
+    }
+
+    #[test]
+    fn install_nao_e_ignorado_durante_checagem_e_checagem_antiga_nao_sobrescreve_instalacao() {
+        let pkg = sample_pkg();
+        let mut updater = test_updater(Phase::Available(pkg.clone()));
+        // Simula uma checagem em voo enquanto há atualização disponível
+        let checker = updater.checker.take().unwrap();
+        updater.checking = true;
+        updater.check_gen = 1;
+
+        // Confirmar atualização deve iniciar imediatamente (sem no-op silencioso)
+        let started = updater.begin_install();
+        assert!(started.is_some(), "install não deve ser ignorado quando checking == true");
+        assert!(matches!(updater.phase, Phase::Installing(_)));
+
+        // Checagem anterior termina enquanto instala: devolve checker/checking mas não derruba Installing
+        updater.finish_check(1, checker, true, Ok(None));
+        assert!(!updater.checking);
+        assert!(updater.checker.is_some());
+        assert!(matches!(updater.phase, Phase::Installing(_)));
+        assert!(updater.note.is_none());
+
+        // Mesmo se a instalação falhar antes da checagem antiga retornar, o erro da instalação é preservado
+        let checker2 = updater.checker.take().unwrap();
+        updater.checking = true;
+        updater.phase = Phase::Available(pkg);
+        updater.note = Some(Note { text: "falha ao atualizar: erro".into(), error: true });
+        updater.finish_check(1, checker2, true, Err(Error::Network("offline".into())));
+        assert!(!updater.checking);
+        assert!(updater.checker.is_some());
+        assert_eq!(updater.note.as_ref().map(|n| n.text.as_ref()), Some("falha ao atualizar: erro"));
     }
 }

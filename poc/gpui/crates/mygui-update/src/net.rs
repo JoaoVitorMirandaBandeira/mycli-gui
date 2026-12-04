@@ -59,22 +59,32 @@ pub struct Checker {
 impl Checker {
     /// Consulta as releases e devolve o pacote mais novo para `current` (`None` se estiver em dia).
     pub fn check(&mut self, current: &Version, platform: &str) -> Result<Option<Package>, Error> {
-        let mut req =
-            agent().get(RELEASES_URL).set("User-Agent", USER_AGENT).set("Accept", "application/vnd.github+json");
+        self.check_url(RELEASES_URL, check_origin, current, platform)
+    }
+
+    fn check_url(
+        &mut self,
+        url: &str,
+        verify_origin: fn(&ureq::Response) -> Result<(), Error>,
+        current: &Version,
+        platform: &str,
+    ) -> Result<Option<Package>, Error> {
+        let mut req = agent().get(url).set("User-Agent", USER_AGENT).set("Accept", "application/vnd.github+json");
         if let (Some(etag), Some(_)) = (&self.etag, &self.releases) {
             req = req.set("If-None-Match", etag);
         }
-        match req.call() {
-            Ok(resp) => {
-                check_origin(&resp)?;
-                let etag = resp.header("ETag").map(str::to_owned);
-                let mut body = String::new();
-                resp.into_reader().take(MAX_RELEASES).read_to_string(&mut body)?;
-                self.releases = Some(crate::release::parse_releases(&body)?);
-                self.etag = etag;
+        let resp = req.call().map_err(map_err)?;
+        verify_origin(&resp)?;
+        if resp.status() == 304 {
+            if let Some(etag) = resp.header("ETag") {
+                self.etag = Some(etag.to_owned());
             }
-            Err(ureq::Error::Status(304, _)) => {}
-            Err(e) => return Err(map_err(e)),
+        } else {
+            let etag = resp.header("ETag").map(str::to_owned);
+            let mut body = String::new();
+            resp.into_reader().take(MAX_RELEASES).read_to_string(&mut body)?;
+            self.releases = Some(crate::release::parse_releases(&body)?);
+            self.etag = etag;
         }
         Ok(select_update(self.releases.as_deref().unwrap_or_default(), current, platform))
     }
@@ -113,7 +123,56 @@ fn get(url: &str) -> Result<ureq::Response, Error> {
 
 #[cfg(test)]
 mod tests {
-    use super::allowed_url;
+    use std::io::{BufRead as _, BufReader, Write as _};
+    use std::net::TcpListener;
+    use std::thread;
+
+    use super::{Checker, allowed_url, check_origin};
+    use crate::Error;
+    use crate::version::Version;
+
+    const SAMPLE_RELEASES: &str = r#"[
+      {
+        "tag_name": "v2.0.0-alpha.6",
+        "prerelease": true,
+        "draft": false,
+        "assets": [
+          {
+            "name": "my-gui-v2.0.0-alpha.6-linux-x86_64.tar.xz",
+            "browser_download_url": "https://github.com/o/r/releases/download/v2.0.0-alpha.6/a.tar.xz"
+          },
+          {
+            "name": "my-gui-v2.0.0-alpha.6-linux-x86_64.tar.xz.sha256",
+            "browser_download_url": "https://github.com/o/r/releases/download/v2.0.0-alpha.6/a.sha256"
+          }
+        ]
+      }
+    ]"#;
+
+    fn read_http_headers(stream: &mut std::net::TcpStream) -> Vec<String> {
+        let mut reader = BufReader::new(stream);
+        let mut lines = Vec::new();
+        loop {
+            let mut line = String::new();
+            let n = reader.read_line(&mut line).unwrap();
+            if n == 0 || line == "\r\n" || line == "\n" {
+                break;
+            }
+            lines.push(line.trim_end_matches(['\r', '\n']).to_string());
+        }
+        lines
+    }
+
+    fn header_value<'a>(headers: &'a [String], name: &str) -> Option<&'a str> {
+        headers.iter().find_map(|line| {
+            let (k, v) = line.split_once(':')?;
+            k.eq_ignore_ascii_case(name).then(|| v.trim())
+        })
+    }
+
+    fn accept_any_origin(_: &ureq::Response) -> Result<(), Error> {
+        Ok(())
+    }
 
     #[test]
     fn so_aceita_https_do_github() {
@@ -131,5 +190,77 @@ mod tests {
         assert!(!allowed_url("https://github.com@evil.example/x"));
         assert!(!allowed_url("https://evilgithub.com/x"));
         assert!(!allowed_url("ftp://github.com/x"));
+    }
+
+    #[test]
+    fn trata_304_com_etag_e_mantem_releases_em_cache() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let url = format!("http://{addr}/releases");
+
+        let server = thread::spawn(move || {
+            // 1ª checagem: sem If-None-Match -> 200 com ETag
+            let (mut s1, _) = listener.accept().unwrap();
+            let h1 = read_http_headers(&mut s1);
+            assert!(header_value(&h1, "If-None-Match").is_none(), "1ª checagem não deve enviar If-None-Match: {h1:?}");
+            write!(
+                s1,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nETag: W/\"v1\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                SAMPLE_RELEASES.len(),
+                SAMPLE_RELEASES
+            )
+            .unwrap();
+
+            // 2ª checagem: envia If-None-Match: W/"v1" -> 304 com novo ETag e corpo vazio
+            let (mut s2, _) = listener.accept().unwrap();
+            let h2 = read_http_headers(&mut s2);
+            assert_eq!(header_value(&h2, "If-None-Match"), Some("W/\"v1\""));
+            write!(s2, "HTTP/1.1 304 Not Modified\r\nETag: W/\"v2\"\r\nConnection: close\r\n\r\n").unwrap();
+
+            // 3ª checagem: envia If-None-Match: W/"v2" -> 304 sem ETag (mantém o anterior)
+            let (mut s3, _) = listener.accept().unwrap();
+            let h3 = read_http_headers(&mut s3);
+            assert_eq!(header_value(&h3, "If-None-Match"), Some("W/\"v2\""));
+            write!(s3, "HTTP/1.1 304 Not Modified\r\nConnection: close\r\n\r\n").unwrap();
+        });
+
+        let mut checker = Checker::default();
+        let current = Version::parse("2.0.0-alpha.5").unwrap();
+
+        let pkg1 = checker.check_url(&url, accept_any_origin, &current, "linux-x86_64").unwrap().unwrap();
+        assert_eq!(pkg1.tag, "v2.0.0-alpha.6");
+        assert_eq!(checker.etag.as_deref(), Some("W/\"v1\""));
+
+        let pkg2 = checker.check_url(&url, accept_any_origin, &current, "linux-x86_64").unwrap().unwrap();
+        assert_eq!(pkg2, pkg1);
+        assert_eq!(checker.etag.as_deref(), Some("W/\"v2\""));
+
+        // Já atualizado: 304 sem novo ETag mantém o ETag anterior e devolve Ok(None) sem erro
+        let newer = Version::parse("2.0.0-alpha.6").unwrap();
+        assert!(checker.check_url(&url, accept_any_origin, &newer, "linux-x86_64").unwrap().is_none());
+        assert_eq!(checker.etag.as_deref(), Some("W/\"v2\""));
+
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn recusa_304_de_origem_nao_permitida_sem_alterar_etag() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let url = format!("http://{addr}/releases");
+
+        let server = thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let _ = read_http_headers(&mut s);
+            write!(s, "HTTP/1.1 304 Not Modified\r\nETag: W/\"evil\"\r\nConnection: close\r\n\r\n").unwrap();
+        });
+
+        let mut checker = Checker { etag: Some("W/\"old\"".into()), releases: None };
+        let current = Version::parse("2.0.0-alpha.5").unwrap();
+        let err = checker.check_url(&url, check_origin, &current, "linux-x86_64").unwrap_err();
+        assert!(matches!(err, Error::Origin(_)), "esperado Error::Origin, veio {err:?}");
+        assert_eq!(checker.etag.as_deref(), Some("W/\"old\""));
+
+        server.join().unwrap();
     }
 }

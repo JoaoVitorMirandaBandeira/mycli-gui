@@ -136,9 +136,13 @@ impl MainWindow {
         self.updater.update(cx, |u, cx| u.check(true, cx));
     }
 
-    /// Botão "⬆ Atualizar": se há edições pendentes em alguma aba, pergunta antes (o descarte é
-    /// irreversível, como o "Voltar" do alerta de descarte).
+    /// Botão "⬆ Atualizar": se há edições pendentes em alguma aba, pergunta antes. Não descarta
+    /// antecipadamente: em sucesso o app encerra (`cx.quit()`); em falha/rollback as edições seguem
+    /// preservadas na janela aberta.
     pub fn request_update(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !matches!(self.updater.read(cx).phase, crate::update::Phase::Available(_)) {
+            return;
+        }
         let pending = self.tabs.iter().filter(|t| t.read(cx).has_pending_edits(cx)).count();
         if pending == 0 {
             self.updater.update(cx, |u, cx| u.install(cx));
@@ -157,9 +161,6 @@ impl MainWindow {
                 .show_cancel(true)
                 .on_ok(move |_, _, cx| {
                     _ = this.update(cx, |w, cx| {
-                        for tab in w.tabs.clone() {
-                            tab.update(cx, |t, cx| t.discard_edits(cx));
-                        }
                         w.updater.update(cx, |u, cx| u.install(cx));
                     });
                     true

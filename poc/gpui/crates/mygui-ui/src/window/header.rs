@@ -110,6 +110,8 @@ fn version_and_update(
     };
     let note = note.map(|(text, error)| {
         div()
+            .max_w(px(220.))
+            .min_w_0()
             .text_size(px(12.5))
             .text_color(if error { p.err } else { p.mut_ })
             .truncate()

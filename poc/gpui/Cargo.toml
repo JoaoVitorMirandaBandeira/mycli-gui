@@ -19,7 +19,7 @@ mygui-update = { path = "crates/mygui-update" }
 # externas: versão fixada num lugar só
 anyhow = "1"
 gpui-kit = { version = "=0.12.0", features = ["tree-sitter-sql"] }
-liblzma = "0.4"
+liblzma = { version = "0.4", features = ["static"] }
 lsp-types = { version = "0.97.0", features = ["proposed"] }
 mysql = { version = "28.0.4", default-features = false, features = ["minimal-rust", "rustls-tls-ring"] }
 regex = "1"

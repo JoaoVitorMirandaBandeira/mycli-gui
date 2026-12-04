@@ -8,6 +8,7 @@ pub mod sha;
 pub mod version;
 
 use std::ffi::OsString;
+use std::fmt;
 use std::path::{Path, PathBuf};
 
 pub use net::Checker;
@@ -34,10 +35,16 @@ pub enum Error {
 
 /// Como reiniciar o app depois de trocar o executável: os mesmos argumentos e, se a conexão
 /// veio de `MYGUI_DSN` ou da entrada padrão, a mesma URL (pela entrada padrão, nunca por argumento).
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct Relaunch {
     pub args: Vec<OsString>,
     pub dsn: Option<String>,
+}
+
+impl fmt::Debug for Relaunch {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Relaunch").field("args", &self.args).field("dsn", &self.dsn.as_ref().map(|_| "***")).finish()
+    }
 }
 
 /// Baixa, confere e instala `pkg` no lugar de `current_exe`. Em sucesso, o processo novo já
@@ -60,10 +67,15 @@ pub fn install(pkg: &Package, current_exe: &Path, relaunch: &Relaunch) -> Result
     replace::apply(current_exe, &staged, |exe| relaunch_and_check(exe, relaunch))
 }
 
-/// Um build de desenvolvimento (dentro de `target/` ou de um checkout git) não é trocado.
+/// Um build de desenvolvimento (dentro de `target/`, de um `CARGO_TARGET_DIR` como
+/// `cargo-target/` ou de um checkout git) não é trocado.
 pub fn is_dev_build(exe: &Path) -> bool {
-    exe.components().any(|c| c.as_os_str() == "target")
-        || exe.ancestors().skip(1).take(4).any(|d| d.join(".git").exists())
+    exe.components().any(|c| matches!(c.as_os_str().to_str(), Some("target" | "cargo-target")))
+        || exe
+            .ancestors()
+            .skip(1)
+            .take(4)
+            .any(|d| d.join(".git").exists() || d.join(".cargo-lock").exists() || d.join(".rustc_info.json").exists())
 }
 
 /// Sobe o executável novo com os argumentos antigos e confere que ele se mantém de pé.
@@ -135,5 +147,70 @@ pub(crate) mod testutil {
         let dir = std::env::temp_dir().join(format!("mygui-update-test-{}-{name}-{stamp}", std::process::id()));
         std::fs::create_dir_all(&dir).expect("pasta de teste");
         dir
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::ffi::OsString;
+    use std::path::Path;
+
+    use super::{Relaunch, is_dev_build, testutil::scratch};
+
+    #[test]
+    fn relaunch_debug_redacts_dsn() {
+        let secret = "s3nha_super_secreta_91";
+        let relaunch = Relaunch {
+            args: vec![OsString::from("--flag")],
+            dsn: Some(format!("mysql://root:{secret}@127.0.0.1:3306/demo")),
+        };
+        let dbg = format!("{relaunch:?}");
+        assert!(!dbg.contains(secret), "Relaunch Debug vazou a senha: {dbg}");
+        assert!(!dbg.contains("mysql://"), "Relaunch Debug vazou a DSN: {dbg}");
+        assert!(dbg.contains("***"), "Relaunch Debug deveria redatar dsn com ***: {dbg}");
+        assert!(dbg.contains("--flag"), "Relaunch Debug deve preservar args: {dbg}");
+
+        let no_dsn = Relaunch { args: vec![], dsn: None };
+        let dbg_none = format!("{no_dsn:?}");
+        assert!(dbg_none.contains("None"), "Relaunch sem DSN deveria exibir None: {dbg_none}");
+        assert!(!dbg_none.contains("***"), "Relaunch sem DSN não deveria exibir ***: {dbg_none}");
+    }
+
+    #[test]
+    fn is_dev_build_detecta_target_compartilhado_e_git() {
+        assert!(is_dev_build(Path::new("/repo/poc/gpui/target/debug/my-gui")));
+        assert!(is_dev_build(Path::new("/repo/poc/gpui/target/release/my-gui")));
+        assert!(is_dev_build(Path::new("/home/user/.cache/cargo-target/mycli-gui/debug/my-gui")));
+        assert!(is_dev_build(Path::new("/home/user/.cache/cargo-target/mycli-gui/release/my-gui")));
+        assert!(!is_dev_build(Path::new("/usr/local/bin/my-gui")));
+        assert!(!is_dev_build(Path::new("/opt/my-gui/my-gui")));
+
+        // Instalação comum em diretório temporário limpo
+        let installed = scratch("dev-installed").join("bin");
+        std::fs::create_dir_all(&installed).unwrap();
+        assert!(!is_dev_build(&installed.join("my-gui")));
+
+        // CARGO_TARGET_DIR com nome arbitrário (identificado por .cargo-lock / .rustc_info.json)
+        let custom_target = scratch("dev-custom-target");
+        let profile = custom_target.join("debug");
+        std::fs::create_dir_all(&profile).unwrap();
+        std::fs::write(custom_target.join(".rustc_info.json"), "{}").unwrap();
+        assert!(is_dev_build(&profile.join("my-gui")));
+
+        let custom_lock = scratch("dev-custom-lock").join("release");
+        std::fs::create_dir_all(&custom_lock).unwrap();
+        std::fs::write(custom_lock.join(".cargo-lock"), "").unwrap();
+        assert!(is_dev_build(&custom_lock.join("my-gui")));
+
+        // Checkout git (diretório .git ou arquivo .git de worktree)
+        let git_repo = scratch("dev-git");
+        std::fs::create_dir_all(git_repo.join(".git")).unwrap();
+        let nested = git_repo.join("dist").join("bin");
+        std::fs::create_dir_all(&nested).unwrap();
+        assert!(is_dev_build(&nested.join("my-gui")));
+
+        let worktree = scratch("dev-worktree");
+        std::fs::write(worktree.join(".git"), "gitdir: /tmp/main/.git/worktrees/wt\n").unwrap();
+        assert!(is_dev_build(&worktree.join("my-gui")));
     }
 }
