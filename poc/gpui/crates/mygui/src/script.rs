@@ -4,6 +4,7 @@
 //!
 //! Passos: `{"wait": ms}`, `{"focus": "editor"}`, `{"text": "…"}` (no editor SQL), `{"type": "…"}`
 //! (no que tiver o foco), `{"key": "ctrl-enter"}`,
+//! `{"resize": [w, h]}` (tamanho da janela em px, para testar o cabeçalho estreito),
 //! `{"click": [x, y]}` (com `"count": 2` para duplo clique, `"mods": "ctrl"` e
 //! `"button": "right"`), `{"move": [x, y]}` (passa o mouse por cima).
 use std::time::Duration;
@@ -58,6 +59,14 @@ pub fn run(steps: Vec<Value>, main: Entity<MainWindow>, window: &mut Window, cx:
 }
 
 fn apply(step: &Value, main: &Entity<MainWindow>, window: &mut Window, cx: &mut gpui_kit::App) {
+    if let Some([w, h]) = step.get("resize").and_then(Value::as_array).and_then(|a| match a.as_slice() {
+        [w, h] => Some([w.as_f64()? as f32, h.as_f64()? as f32]),
+        _ => None,
+    }) {
+        window.resize(gpui_kit::size(px(w), px(h)));
+        window.refresh();
+        return;
+    }
     let editor = main.read(cx).active_tab().read(cx).editor.clone();
     if step.get("focus").is_some() {
         window.focus(&editor.focus_handle(cx), cx);
