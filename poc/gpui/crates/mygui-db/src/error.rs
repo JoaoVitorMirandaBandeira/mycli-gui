@@ -14,6 +14,9 @@ pub enum DbError {
     Json(#[from] serde_json::Error),
     #[error("o servidor não devolveu o plano")]
     EmptyPlan,
+    /// `EXPLAIN` recusado antes de ir ao servidor, com o motivo para o usuário.
+    #[error("{0}")]
+    Explain(String),
     /// Gravação pela grade recusada, com o motivo para o usuário.
     #[error("{0}")]
     Edit(String),

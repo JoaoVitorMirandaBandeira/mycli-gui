@@ -13,6 +13,10 @@ struct Frame<'a> {
 
 /// O comando sem comentários comuns e com textos trocados por `?`.
 pub fn sql_command(sql: &str) -> String {
+    sql_command_with_mode(sql, false)
+}
+
+pub(super) fn sql_command_with_mode(sql: &str, no_backslash_escapes: bool) -> String {
     let mut out = String::with_capacity(sql.len());
     let mut frames = vec![Frame { sql, i: 0, has_content: false, in_directive: false }];
     let mut pending_spaces: usize = 0;
@@ -42,7 +46,7 @@ pub fn sql_command(sql: &str) -> String {
                 pending_spaces += 1;
             }
             f.i = end;
-        } else if let Some(end) = quoted(s, i) {
+        } else if let Some(end) = quoted(s, i, no_backslash_escapes) {
             if pending_spaces > 0 {
                 out.extend(std::iter::repeat_n(' ', pending_spaces));
                 pending_spaces = 0;
@@ -50,9 +54,11 @@ pub fn sql_command(sql: &str) -> String {
             out.push('?');
             f.has_content = true;
             f.i = end;
-        } else if let Some((end, body)) =
-            if f.in_directive { directive_body_start(s, i).map(|j| (s.len(), &s[j..])) } else { directive(s, i) }
-        {
+        } else if let Some((end, body)) = if f.in_directive {
+            directive_body_start(s, i).map(|j| (s.len(), &s[j..]))
+        } else {
+            directive(s, i, no_backslash_escapes)
+        } {
             if !f.has_content && end == s.len() {
                 f.sql = body;
                 f.i = 0;

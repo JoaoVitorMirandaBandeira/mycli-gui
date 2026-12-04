@@ -71,10 +71,57 @@ pub(crate) fn ident(name: &str) -> String {
     format!("`{}`", name.replace('`', "``"))
 }
 
-/// Texto entre aspas. A conexão de gravação desliga `NO_BACKSLASH_ESCAPES`, então barra e aspa
-/// escapadas bastam.
-fn quote(v: &str) -> String {
-    format!("'{}'", v.replace('\\', "\\\\").replace('\'', "''"))
+/// Literal de texto SQL seguro em qualquer `sql_mode` (inclusive `NO_BACKSLASH_ESCAPES`) e com
+/// bytes nulos: sem `\` nem `\0`, usa `'...'` com `'` dobrado; com `\` ou `\0`, monta com
+/// `CHAR(... USING ascii)` e `CONCAT(...)` para nunca emitir barra invertida nem byte nulo cru.
+pub(crate) fn quote(v: &str) -> String {
+    if !v.contains(['\\', '\0']) {
+        return format!("'{}'", v.replace('\'', "''"));
+    }
+    let mut parts: Vec<String> = Vec::new();
+    let mut text = String::new();
+    let mut codes: Vec<&'static str> = Vec::new();
+    let flush_text = |text: &mut String, parts: &mut Vec<String>| {
+        if !text.is_empty() {
+            parts.push(format!("'{}'", text.replace('\'', "''")));
+            text.clear();
+        }
+    };
+    let flush_codes = |codes: &mut Vec<&'static str>, parts: &mut Vec<String>| {
+        if !codes.is_empty() {
+            parts.push(format!("CHAR({} USING ascii)", codes.join(", ")));
+            codes.clear();
+        }
+    };
+    for ch in v.chars() {
+        match ch {
+            '\\' => {
+                flush_text(&mut text, &mut parts);
+                codes.push("92");
+            }
+            '\0' => {
+                flush_text(&mut text, &mut parts);
+                codes.push("0");
+            }
+            _ => {
+                flush_codes(&mut codes, &mut parts);
+                text.push(ch);
+            }
+        }
+    }
+    flush_text(&mut text, &mut parts);
+    flush_codes(&mut codes, &mut parts);
+    if parts.len() == 1 { parts.pop().unwrap_or_else(|| "''".into()) } else { format!("CONCAT({})", parts.join(", ")) }
+}
+
+pub(crate) fn show_create_table_sql(db: Option<&str>, table: &str) -> Option<String> {
+    if table.is_empty() || table.contains('\0') || db.is_some_and(|d| d.is_empty() || d.contains('\0')) {
+        return None;
+    }
+    Some(match db {
+        Some(db) => format!("SHOW CREATE TABLE {}.{}", ident(db), ident(table)),
+        None => format!("SHOW CREATE TABLE {}", ident(table)),
+    })
 }
 
 fn value(v: Option<&str>) -> String {
@@ -185,7 +232,10 @@ fn edit_columns(
 impl Session {
     /// A tabela da consulta é permanente e não há transação aberta nesta sessão? `Err` traz o
     /// motivo, como a v1 mostra em "Edição indisponível".
-    pub fn check_edit_table(&mut self, target: &str) -> Result<(), String> {
+    pub fn check_edit_table(&mut self, db: Option<&str>, table: &str) -> Result<(), String> {
+        let Some(sql) = show_create_table_sql(db, table) else {
+            return Err("A definição da tabela está indisponível.".into());
+        };
         let conn = self.conn().map_err(|_| "A definição da tabela está indisponível.".to_string())?;
         // Transação aberta na aba: a gravação, por outra conexão, esperaria os locks dela.
         // Sem permissão de ler `innodb_trx`, segue (o tempo de espera da gravação é curto).
@@ -195,7 +245,7 @@ impl Session {
             return Err("Finalize a transação do editor antes de editar pela tabela.".into());
         }
         // view devolve 4 colunas; tabela, 2: a definição é sempre a segunda
-        let definition: Result<Option<mysql::Row>, _> = conn.query_first(format!("SHOW CREATE TABLE {target}"));
+        let definition: Result<Option<mysql::Row>, _> = conn.query_first(sql);
         match definition.map(|r| r.and_then(|r| r.get_opt::<String, _>(1).and_then(Result::ok))) {
             Ok(Some(d)) if d.starts_with("CREATE TABLE ") => Ok(()),
             Ok(Some(_)) => Err("A edição está disponível para tabelas permanentes.".into()),
@@ -233,7 +283,7 @@ impl Session {
     }
 }
 
-/// Conexão só para gravar: transação, escape com barra e espera curta por locks.
+/// Conexão só para gravar: transação e espera curta por locks.
 fn writer(info: &ConnInfo) -> DbResult<Conn> {
     let mut conn = info.connect()?;
     conn.query_drop(
@@ -415,7 +465,7 @@ mod tests {
         ];
         assert_eq!(
             edit().preview(&columns, &changes).unwrap(),
-            "UPDATE `app`.`t``x` SET `nome` = 'O''Brien \\\\ x', `obs` = NULL WHERE `id` = 7;\n\
+            "UPDATE `app`.`t``x` SET `nome` = CONCAT('O''Brien ', CHAR(92 USING ascii), ' x'), `obs` = NULL WHERE `id` = 7;\n\
              DELETE FROM `app`.`t``x` WHERE `id` = 8;"
         );
     }
@@ -437,6 +487,33 @@ mod tests {
             insert_sql("a", "t", &[("n".into(), Some("x".into())), ("m".into(), None)]),
             "INSERT INTO `a`.`t` (`n`, `m`) VALUES ('x', NULL)"
         );
+    }
+
+    #[test]
+    fn quote_seguro_sem_barra_nem_nulo() {
+        assert_eq!(quote("O'Brien"), "'O''Brien'");
+        assert_eq!(quote("\\"), "CHAR(92 USING ascii)");
+        assert_eq!(quote("\0"), "CHAR(0 USING ascii)");
+        assert_eq!(quote("a\\\0b"), "CONCAT('a', CHAR(92, 0 USING ascii), 'b')");
+        let sql = insert_sql("a", "t", &[("n".into(), Some("O'Brien \\ \0 x".into()))]);
+        assert_eq!(
+            sql,
+            "INSERT INTO `a`.`t` (`n`) VALUES (CONCAT('O''Brien ', CHAR(92 USING ascii), ' ', CHAR(0 USING ascii), ' x'))"
+        );
+        assert!(!sql.contains('\\'), "não deve emitir barra invertida: {sql}");
+        assert!(!sql.contains('\0'), "não deve emitir byte nulo cru: {sql}");
+    }
+
+    #[test]
+    fn show_create_table_escapa_identificadores() {
+        assert_eq!(show_create_table_sql(None, "clientes").as_deref(), Some("SHOW CREATE TABLE `clientes`"));
+        assert_eq!(
+            show_create_table_sql(Some("app`1"), "t`; DROP TABLE x; --").as_deref(),
+            Some("SHOW CREATE TABLE `app``1`.`t``; DROP TABLE x; --`")
+        );
+        assert_eq!(show_create_table_sql(None, ""), None);
+        assert_eq!(show_create_table_sql(Some(""), "t"), None);
+        assert_eq!(show_create_table_sql(None, "t\0x"), None);
     }
 
     #[test]

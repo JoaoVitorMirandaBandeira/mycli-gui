@@ -199,7 +199,7 @@ impl ResultGrid {
             link.columns.iter().map(|&j| self.raw_cell(row, j).map(|v| (v.to_string(), self.numeric[j]))).collect();
         let values = values?;
         let refs: Vec<(&str, bool)> = values.iter().map(|(v, n)| (v.as_str(), *n)).collect();
-        Some((link.fk.lookup_sql(&refs), link.fk.ref_table.clone()))
+        Some((link.fk.lookup_sql(&refs)?, link.fk.ref_table.clone()))
     }
 
     fn total(&self) -> usize {
