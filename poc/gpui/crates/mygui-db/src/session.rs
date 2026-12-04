@@ -52,84 +52,121 @@ fn is_numeric(t: ColumnType) -> bool {
 /// Uma sessão por aba: a conexão e o id dela, para cancelar por outra conexão.
 pub struct Session {
     info: ConnInfo,
-    conn: Conn,
+    conn: Option<Conn>,
+    server_version: (u16, u16, u16),
 }
 
 impl Session {
     pub fn connect(info: &ConnInfo) -> DbResult<Self> {
-        Ok(Session { info: info.clone(), conn: info.connect()? })
+        let conn = info.connect()?;
+        let server_version = conn.server_version();
+        Ok(Session { info: info.clone(), conn: Some(conn), server_version })
     }
 
-    pub(crate) fn conn(&mut self) -> &mut Conn {
-        &mut self.conn
+    pub(crate) fn conn(&mut self) -> DbResult<&mut Conn> {
+        match self.conn {
+            Some(ref mut conn) => Ok(conn),
+            None => {
+                let conn = self.info.connect()?;
+                self.server_version = conn.server_version();
+                Ok(self.conn.insert(conn))
+            }
+        }
     }
 
     pub fn info(&self) -> &ConnInfo {
         &self.info
     }
 
+    /// A sessão ainda mantém um socket aberto? (`false` após truncamento que descartou a conexão).
+    pub fn is_connected(&self) -> bool {
+        self.conn.is_some()
+    }
+
     /// A conexão ainda responde?
     pub fn ping(&mut self) -> bool {
-        self.conn.ping().is_ok()
+        self.conn.as_mut().is_some_and(|c| c.ping().is_ok())
     }
 
     pub fn connection_id(&self) -> u32 {
-        self.conn.connection_id()
+        self.conn.as_ref().map_or(0, Conn::connection_id)
     }
 
     pub fn server_version(&self) -> String {
-        let (a, b, c) = self.conn.server_version();
+        let (a, b, c) = self.server_version;
         format!("{a}.{b}.{c}")
     }
 
     pub fn current_db(&mut self) -> DbResult<Option<String>> {
-        Ok(self.conn.query_first::<Option<String>, _>("SELECT DATABASE()")?.flatten())
+        Ok(self.conn()?.query_first::<Option<String>, _>("SELECT DATABASE()")?.flatten())
     }
 
     /// Roda uma instrução e devolve todos os resultados, cada um com no máximo `limit` linhas.
+    /// Ao atingir `limit` e receber mais uma linha, interrompe imediatamente sem drenar o restante
+    /// do result set pela rede e descarta o socket (como a v1); a próxima operação reconecta.
     pub fn query(&mut self, sql: &str, limit: usize) -> DbResult<Vec<ResultSet>> {
         let start = Instant::now();
         let mut out = vec![];
-        let mut result = self.conn.query_iter(sql)?;
-        while let Some(set) = result.iter() {
-            let columns = set.columns().as_ref().iter().map(|c| c.name_str().into_owned()).collect();
-            let numeric = set.columns().as_ref().iter().map(|c| is_numeric(c.column_type())).collect();
-            let origins = set
-                .columns()
-                .as_ref()
-                .iter()
-                .map(|c| Origin {
-                    db: c.schema_str().into_owned(),
-                    org_table: c.org_table_str().into_owned(),
-                    name: c.name_str().into_owned(),
-                    org_name: c.org_name_str().into_owned(),
-                })
-                .collect();
-            let affected = set.affected_rows();
-            let mut rows = Vec::new();
-            let mut truncated = false;
-            for row in set {
-                let row = row?;
-                if rows.len() == limit {
-                    truncated = true;
-                    continue; // o resto é descartado ao ler o fim do resultado
+        let mut truncated_any = false;
+        {
+            let conn = self.conn()?;
+            let mut result = conn.query_iter(sql)?;
+            while let Some(mut set) = result.iter() {
+                let columns = set.columns().as_ref().iter().map(|c| c.name_str().into_owned()).collect();
+                let numeric = set.columns().as_ref().iter().map(|c| is_numeric(c.column_type())).collect();
+                let origins = set
+                    .columns()
+                    .as_ref()
+                    .iter()
+                    .map(|c| Origin {
+                        db: c.schema_str().into_owned(),
+                        org_table: c.org_table_str().into_owned(),
+                        name: c.name_str().into_owned(),
+                        org_name: c.org_name_str().into_owned(),
+                    })
+                    .collect();
+                let affected = set.affected_rows();
+                let mut rows = Vec::new();
+                let mut truncated = false;
+                for row in &mut set {
+                    let row = row?;
+                    if rows.len() == limit {
+                        truncated = true;
+                        break;
+                    }
+                    rows.push(row_cells(row));
                 }
-                rows.push(row_cells(row));
+                out.push(ResultSet { columns, origins, numeric, rows, truncated, affected, elapsed: start.elapsed() });
+                if truncated {
+                    // `ResultSet::drop` e `QueryResult::drop` drenam todos os pacotes restantes
+                    // do socket. Esquecer ambos (contêm apenas `&mut Conn` e metadados das
+                    // colunas) e derrubar `self.conn` logo abaixo fecha o socket imediatamente.
+                    std::mem::forget(set);
+                    truncated_any = true;
+                    break;
+                }
             }
-            out.push(ResultSet { columns, origins, numeric, rows, truncated, affected, elapsed: start.elapsed() });
+            if truncated_any {
+                std::mem::forget(result);
+            }
+        }
+        if truncated_any {
+            self.conn = None;
         }
         Ok(out)
     }
 
     /// `EXPLAIN FORMAT=JSON` da instrução, sem executá-la.
     pub fn explain(&mut self, sql: &str) -> DbResult<serde_json::Value> {
-        let json: Option<String> = self.conn.query_first(format!("EXPLAIN FORMAT=JSON {sql}"))?;
+        let nbe = self.conn()?.no_backslash_escape();
+        let target = mygui_core::sql::explain_target_with_mode(sql, nbe).map_err(|e| DbError::Explain(e.0))?;
+        let json: Option<String> = self.conn()?.query_first(format!("EXPLAIN FORMAT=JSON {target}"))?;
         Ok(serde_json::from_str(&json.ok_or(DbError::EmptyPlan)?)?)
     }
 
     /// Tabelas do banco atual e colunas de cada uma.
     pub fn schema(&mut self) -> DbResult<Schema> {
-        let rows: Vec<(String, String, String, String)> = self.conn.query(
+        let rows: Vec<(String, String, String, String)> = self.conn()?.query(
             "SELECT c.table_name, c.column_name, c.column_type, c.column_key FROM information_schema.columns c \
              WHERE c.table_schema = DATABASE() ORDER BY c.table_name, c.ordinal_position",
         )?;
@@ -140,13 +177,13 @@ impl Session {
 impl Session {
     /// Bancos que o usuário enxerga, para o seletor do cabeçalho.
     pub fn databases(&mut self) -> DbResult<Vec<String>> {
-        Ok(self.conn.query("SHOW DATABASES")?)
+        Ok(self.conn()?.query("SHOW DATABASES")?)
     }
 
     /// FKs que saem de `db.table`, numa consulta só. O filtro é por constantes para o MySQL
     /// usar os índices do `information_schema` (como a v1).
     pub fn foreign_keys(&mut self, db: &str, table: &str) -> DbResult<Vec<ForeignKey>> {
-        let rows = self.conn.exec(
+        let rows = self.conn()?.exec(
             "SELECT k.constraint_name, k.column_name, k.referenced_table_schema, k.referenced_table_name, \
              k.referenced_column_name FROM information_schema.key_column_usage k \
              WHERE k.table_schema = ? AND k.table_name = ? AND k.referenced_table_name IS NOT NULL \
@@ -158,7 +195,329 @@ impl Session {
 }
 
 /// Cancela a consulta em andamento de uma sessão, por outra conexão (`KILL QUERY`).
+/// Conecta sem `db_name` (funciona mesmo se o banco da aba tiver sido removido) e com timeouts curtos.
 pub fn kill_query(info: &ConnInfo, connection_id: u32) -> DbResult<()> {
-    info.connect()?.query_drop(format!("KILL QUERY {connection_id}"))?;
+    if connection_id == 0 {
+        return Ok(());
+    }
+    info.connect_kill()?.query_drop(format!("KILL QUERY {connection_id}"))?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::{Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+    use std::thread;
+
+    use super::*;
+
+    fn write_packet(stream: &mut TcpStream, seq: u8, payload: &[u8]) -> std::io::Result<()> {
+        let len = payload.len();
+        let header = [(len & 0xff) as u8, ((len >> 8) & 0xff) as u8, ((len >> 16) & 0xff) as u8, seq];
+        stream.write_all(&header)?;
+        stream.write_all(payload)?;
+        stream.flush()
+    }
+
+    fn read_packet(stream: &mut TcpStream) -> std::io::Result<(u8, Vec<u8>)> {
+        let mut header = [0u8; 4];
+        stream.read_exact(&mut header)?;
+        let len = (header[0] as usize) | ((header[1] as usize) << 8) | ((header[2] as usize) << 16);
+        let mut payload = vec![0u8; len];
+        stream.read_exact(&mut payload)?;
+        Ok((header[3], payload))
+    }
+
+    fn lenenc_str(buf: &mut Vec<u8>, s: &[u8]) {
+        assert!(s.len() < 251);
+        buf.push(s.len() as u8);
+        buf.extend_from_slice(s);
+    }
+
+    fn col_def_packet(name: &str) -> Vec<u8> {
+        let mut p = Vec::new();
+        lenenc_str(&mut p, b"def");
+        lenenc_str(&mut p, b"");
+        lenenc_str(&mut p, b"");
+        lenenc_str(&mut p, b"");
+        lenenc_str(&mut p, name.as_bytes());
+        lenenc_str(&mut p, name.as_bytes());
+        p.push(0x0c);
+        p.extend_from_slice(&33u16.to_le_bytes()); // utf8
+        p.extend_from_slice(&255u32.to_le_bytes());
+        p.push(0xfd); // VAR_STRING
+        p.extend_from_slice(&0u16.to_le_bytes());
+        p.push(0);
+        p.extend_from_slice(&[0, 0]);
+        p
+    }
+
+    fn ok_packet() -> Vec<u8> {
+        vec![0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00]
+    }
+
+    fn eof_packet() -> Vec<u8> {
+        vec![0xfe, 0x00, 0x00, 0x02, 0x00]
+    }
+
+    fn err_packet(code: u16, state: &str, msg: &str) -> Vec<u8> {
+        let mut p = vec![0xff];
+        p.extend_from_slice(&code.to_le_bytes());
+        p.push(b'#');
+        p.extend_from_slice(state.as_bytes());
+        p.extend_from_slice(msg.as_bytes());
+        p
+    }
+
+    /// Executa handshake MySQL v10 e devolve o `db_name` enviado pelo cliente (se houver).
+    fn server_handshake(stream: &mut TcpStream, conn_id: u32) -> std::io::Result<Option<String>> {
+        let mut hs = Vec::new();
+        hs.push(10); // protocol v10
+        hs.extend_from_slice(b"8.0.36-mock\0");
+        hs.extend_from_slice(&conn_id.to_le_bytes());
+        hs.extend_from_slice(b"12345678");
+        hs.push(0);
+        // CLIENT_LONG_PASSWORD | CLIENT_CONNECT_WITH_DB | CLIENT_PROTOCOL_41 | CLIENT_TRANSACTIONS | CLIENT_SECURE_CONNECTION
+        hs.extend_from_slice(&0xa209u16.to_le_bytes());
+        hs.push(45); // utf8mb4
+        hs.extend_from_slice(&0x0002u16.to_le_bytes());
+        // CLIENT_PLUGIN_AUTH
+        hs.extend_from_slice(&0x0008u16.to_le_bytes());
+        hs.push(21);
+        hs.extend_from_slice(&[0u8; 10]);
+        hs.extend_from_slice(b"123456789012\0");
+        hs.extend_from_slice(b"mysql_native_password\0");
+        write_packet(stream, 0, &hs)?;
+
+        let (_, resp) = read_packet(stream)?;
+        let flags = u32::from_le_bytes([resp[0], resp[1], resp[2], resp[3]]);
+        let mut i = 32; // flags(4) + max_packet(4) + charset(1) + reserved(23)
+        while i < resp.len() && resp[i] != 0 {
+            i += 1;
+        }
+        i += 1; // null após user
+        if i < resp.len() {
+            let auth_len = resp[i] as usize;
+            i += 1 + auth_len;
+        }
+        let db = if (flags & 0x0008) != 0 && i < resp.len() {
+            let start = i;
+            while i < resp.len() && resp[i] != 0 {
+                i += 1;
+            }
+            Some(String::from_utf8_lossy(&resp[start..i]).into_owned())
+        } else {
+            None
+        };
+
+        write_packet(stream, 2, &ok_packet())?;
+
+        // `mysql::Conn::new` consulta `SELECT @@max_allowed_packet` e, em loopback, `SELECT @@socket`.
+        for _ in 0..2 {
+            let (_, cmd) = read_packet(stream)?;
+            assert_eq!(cmd[0], 0x03); // COM_QUERY
+            let sql = String::from_utf8_lossy(&cmd[1..]);
+            write_packet(stream, 1, &[1])?;
+            if sql.contains("max_allowed_packet") {
+                write_packet(stream, 2, &col_def_packet("@@max_allowed_packet"))?;
+                write_packet(stream, 3, &eof_packet())?;
+                let mut row = Vec::new();
+                lenenc_str(&mut row, b"16777216");
+                write_packet(stream, 4, &row)?;
+                write_packet(stream, 5, &eof_packet())?;
+            } else {
+                write_packet(stream, 2, &col_def_packet("@@socket"))?;
+                write_packet(stream, 3, &eof_packet())?;
+                write_packet(stream, 4, &[0x00])?; // string vazia (sem unix socket)
+                write_packet(stream, 5, &eof_packet())?;
+            }
+        }
+        Ok(db)
+    }
+
+    fn mock_info(port: u16, db: Option<&str>) -> ConnInfo {
+        let url = match db {
+            Some(name) => format!("mysql://root@127.0.0.1:{port}/{name}"),
+            None => format!("mysql://root@127.0.0.1:{port}"),
+        };
+        ConnInfo::from_url(&url).unwrap()
+    }
+
+    #[test]
+    fn truncamento_para_imediatamente_sem_drenar_e_reconecta() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let next_id = Arc::new(AtomicU32::new(100));
+        let rows_sent = Arc::new(AtomicUsize::new(0));
+        let rows_sent_srv = rows_sent.clone();
+        let next_id_srv = next_id.clone();
+
+        let server = thread::spawn(move || {
+            // Conexão 1: envia 5 linhas e depois BLOQUEIA tentando detectar que o cliente fechou o socket
+            // (se o cliente drenasse todas as 100.000 linhas, o teste falharia / estouraria o contador).
+            let (mut s1, _) = listener.accept().unwrap();
+            let id1 = next_id_srv.fetch_add(1, Ordering::SeqCst);
+            let _ = server_handshake(&mut s1, id1).unwrap();
+            let (_, cmd) = read_packet(&mut s1).unwrap();
+            assert_eq!(cmd[0], 0x03);
+            write_packet(&mut s1, 1, &[1]).unwrap();
+            write_packet(&mut s1, 2, &col_def_packet("v")).unwrap();
+            write_packet(&mut s1, 3, &eof_packet()).unwrap();
+            let mut seq = 4u8;
+            // Envia exatamente `limit + 1` (= 4) linhas, depois aguarda o cliente fechar sem enviar EOF:
+            // se o cliente tentasse drenar o result set, ficaria bloqueado esperando a linha 5!
+            for n in 0..4 {
+                let mut row = Vec::new();
+                lenenc_str(&mut row, format!("r{n}").as_bytes());
+                write_packet(&mut s1, seq, &row).unwrap();
+                seq = seq.wrapping_add(1);
+                rows_sent_srv.fetch_add(1, Ordering::SeqCst);
+            }
+            // Espera fechamento do socket pelo cliente (ou COM_QUIT seguido de EOF)
+            let _ = s1.set_read_timeout(Some(Duration::from_secs(3)));
+            let mut buf = [0u8; 64];
+            while let Ok(n) = s1.read(&mut buf) {
+                if n == 0 {
+                    break;
+                }
+            }
+
+            // Conexão 2: reconexão automática após truncamento, sem truncar (exatamente 2 linhas)
+            let (mut s2, _) = listener.accept().unwrap();
+            let id2 = next_id_srv.fetch_add(1, Ordering::SeqCst);
+            let _ = server_handshake(&mut s2, id2).unwrap();
+            let (_, cmd) = read_packet(&mut s2).unwrap();
+            assert_eq!(cmd[0], 0x03);
+            write_packet(&mut s2, 1, &[1]).unwrap();
+            write_packet(&mut s2, 2, &col_def_packet("v")).unwrap();
+            write_packet(&mut s2, 3, &eof_packet()).unwrap();
+            let mut r0 = Vec::new();
+            lenenc_str(&mut r0, b"ok1");
+            write_packet(&mut s2, 4, &r0).unwrap();
+            let mut r1 = Vec::new();
+            lenenc_str(&mut r1, b"ok2");
+            write_packet(&mut s2, 5, &r1).unwrap();
+            write_packet(&mut s2, 6, &eof_packet()).unwrap();
+            let _ = read_packet(&mut s2);
+        });
+
+        let info = mock_info(port, Some("demo"));
+        let mut session = Session::connect(&info).unwrap();
+        assert_eq!(session.connection_id(), 100);
+
+        let started = Instant::now();
+        let sets = session.query("SELECT * FROM tabela_gigante", 3).unwrap();
+        assert!(started.elapsed() < Duration::from_secs(2), "truncamento não pode drenar o socket");
+        assert_eq!(sets.len(), 1);
+        assert!(sets[0].truncated);
+        assert_eq!(sets[0].rows.len(), 3);
+        assert_eq!(rows_sent.load(Ordering::SeqCst), 4);
+        assert!(!session.is_connected());
+        assert_eq!(session.connection_id(), 0);
+        assert!(!session.ping());
+
+        // Próxima consulta reconecta automaticamente em uma nova conexão e preserva o socket
+        let sets2 = session.query("SELECT 'ok'", 2).unwrap();
+        assert!(!sets2[0].truncated);
+        assert_eq!(sets2[0].rows.len(), 2);
+        assert!(session.is_connected());
+        assert_eq!(session.connection_id(), 101);
+
+        drop(session);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn kill_query_conecta_sem_db_name() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+
+        let server = thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let db = server_handshake(&mut s, 77).unwrap();
+            let (_, cmd) = read_packet(&mut s).unwrap();
+            assert_eq!(cmd[0], 0x03);
+            let sql = String::from_utf8_lossy(&cmd[1..]).into_owned();
+            write_packet(&mut s, 1, &ok_packet()).unwrap();
+            let _ = read_packet(&mut s);
+            (db, sql)
+        });
+
+        let info = mock_info(port, Some("banco_removido"));
+        kill_query(&info, 42).unwrap();
+        let (db, sql) = server.join().unwrap();
+        assert_eq!(db, None);
+        assert_eq!(sql, "KILL QUERY 42");
+    }
+
+    #[test]
+    fn erro_1317_do_servidor_retorna_cancelled() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+
+        let server = thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let _ = server_handshake(&mut s, 55).unwrap();
+            let (_, cmd) = read_packet(&mut s).unwrap();
+            assert_eq!(cmd[0], 0x03);
+            write_packet(&mut s, 1, &err_packet(1317, "70100", "Query execution was interrupted")).unwrap();
+            let _ = read_packet(&mut s);
+        });
+
+        let info = mock_info(port, None);
+        let mut session = Session::connect(&info).unwrap();
+        let err = session.query("SELECT SLEEP(10)", 10).unwrap_err();
+        assert!(matches!(err, DbError::Cancelled));
+        assert_eq!(err.to_string(), "Consulta cancelada");
+
+        drop(session);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn read_timeout_destrava_query_e_ping_em_conexao_silenciosa() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+
+        let server = thread::spawn(move || {
+            let mut held = Vec::new();
+            // 3 conexões silenciosas após o handshake: query, ping e kill_query
+            for id in 10..13 {
+                let (mut s, _) = listener.accept().unwrap();
+                let _ = server_handshake(&mut s, id).unwrap();
+                let _ = read_packet(&mut s);
+                // Mantém o socket aberto sem responder (simula queda silenciosa de VPN)
+                held.push(s);
+            }
+            thread::sleep(Duration::from_millis(400));
+            drop(held);
+        });
+
+        let info = mock_info(port, None);
+        let short = info.opts().read_timeout(Some(Duration::from_millis(150)));
+        let conn = Conn::new(short.clone()).unwrap();
+        let mut s_query = Session { info: info.clone(), server_version: conn.server_version(), conn: Some(conn) };
+        let t0 = Instant::now();
+        let err = s_query.query("SELECT 1", 10).unwrap_err();
+        assert!(err.is_connectivity_error(), "{err:?}");
+        assert!(t0.elapsed() < Duration::from_secs(2));
+
+        let conn2 = Conn::new(short).unwrap();
+        let mut s_ping = Session { info: info.clone(), server_version: conn2.server_version(), conn: Some(conn2) };
+        let t1 = Instant::now();
+        assert!(!s_ping.ping());
+        assert!(t1.elapsed() < Duration::from_secs(2));
+
+        let short_kill = info.kill_opts().read_timeout(Some(Duration::from_millis(150)));
+        let t2 = Instant::now();
+        let err_kill: DbError =
+            Conn::new(short_kill).and_then(|mut c| c.query_drop("KILL QUERY 99")).unwrap_err().into();
+        assert!(err_kill.is_connectivity_error(), "{err_kill:?}");
+        assert!(t2.elapsed() < Duration::from_secs(2));
+
+        server.join().unwrap();
+    }
 }

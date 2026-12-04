@@ -1,4 +1,4 @@
-use crate::edit::ident;
+use crate::edit::{ident, quote};
 
 /// Chave estrangeira que sai de uma tabela (várias colunas quando composta).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -10,31 +10,31 @@ pub struct ForeignKey {
     pub ref_columns: Vec<String>,
 }
 
-/// Literal SQL de um valor da grade: número como está, texto entre aspas (como o `lit` da v1).
+/// Literal SQL de um valor da grade: número finito como está, texto escapado sem barra invertida.
 fn literal(value: &str, numeric: bool) -> String {
-    if numeric && value.parse::<f64>().is_ok() {
-        value.to_string()
-    } else {
-        format!("'{}'", value.replace('\\', "\\\\").replace('\'', "''"))
-    }
+    if numeric && value.parse::<f64>().is_ok_and(f64::is_finite) { value.to_string() } else { quote(value) }
 }
 
 impl ForeignKey {
     /// O registro apontado: `SELECT * FROM banco.tabela WHERE col = valor … LIMIT 200;`.
     /// `values` vêm na ordem de `columns`, com a indicação de coluna numérica.
-    pub fn lookup_sql(&self, values: &[(&str, bool)]) -> String {
+    /// Devolve `None` se a FK não tem colunas ou se a quantidade de valores não bate.
+    pub fn lookup_sql(&self, values: &[(&str, bool)]) -> Option<String> {
+        if self.ref_columns.is_empty() || values.len() != self.ref_columns.len() {
+            return None;
+        }
         let cond: Vec<String> = self
             .ref_columns
             .iter()
             .zip(values)
             .map(|(c, (v, numeric))| format!("{} = {}", ident(c), literal(v, *numeric)))
             .collect();
-        format!(
+        Some(format!(
             "SELECT * FROM {}.{} WHERE {} LIMIT 200;",
             ident(&self.ref_db),
             ident(&self.ref_table),
             cond.join(" AND ")
-        )
+        ))
     }
 
     /// Agrupa as linhas do `information_schema` (já ordenadas por restrição e posição).
@@ -73,8 +73,10 @@ mod tests {
             ref_columns: vec!["a".into(), "b".into()],
         };
         assert_eq!(
-            fk.lookup_sql(&[("42", true), ("d'Ávila\\", false)]),
-            "SELECT * FROM `app`.`pai``s` WHERE `a` = 42 AND `b` = 'd''Ávila\\\\' LIMIT 200;"
+            fk.lookup_sql(&[("42", true), ("d'Ávila\\", false)]).as_deref(),
+            Some(
+                "SELECT * FROM `app`.`pai``s` WHERE `a` = 42 AND `b` = CONCAT('d''Ávila', CHAR(92 USING ascii)) LIMIT 200;"
+            )
         );
     }
 
@@ -85,5 +87,51 @@ mod tests {
         assert_eq!(fks.len(), 2);
         assert_eq!(fks[1].columns, ["y1", "y2"]);
         assert_eq!(fks[1].ref_columns, ["k1", "k2"]);
+    }
+
+    #[test]
+    fn lookup_rejeita_nan_inf_e_escapa_sem_barra_invertida() {
+        let fk = ForeignKey {
+            name: "f".into(),
+            columns: vec!["x".into()],
+            ref_db: "app".into(),
+            ref_table: "t".into(),
+            ref_columns: vec!["a".into()],
+        };
+        for bad_num in ["NaN", "nan", "inf", "-inf", "+inf", "Infinity", "-Infinity", "1e9999"] {
+            let sql = fk.lookup_sql(&[(bad_num, true)]).unwrap();
+            assert!(sql.contains(&format!("`a` = '{bad_num}'")), "esperava {bad_num} entre aspas, veio: {sql}");
+        }
+        let sql_bs = fk.lookup_sql(&[("a\\b\0c", false)]).unwrap();
+        assert_eq!(
+            sql_bs,
+            "SELECT * FROM `app`.`t` WHERE `a` = CONCAT('a', CHAR(92 USING ascii), 'b', CHAR(0 USING ascii), 'c') LIMIT 200;"
+        );
+        assert!(!sql_bs.contains('\\'), "não deve conter barra invertida: {sql_bs}");
+        assert!(!sql_bs.contains('\0'), "não deve conter byte nulo cru: {sql_bs}");
+    }
+
+    #[test]
+    fn lookup_valida_cardinalidade_da_chave() {
+        let fk = ForeignKey {
+            name: "f".into(),
+            columns: vec!["x".into(), "y".into()],
+            ref_db: "app".into(),
+            ref_table: "t".into(),
+            ref_columns: vec!["a".into(), "b".into()],
+        };
+        assert_eq!(fk.lookup_sql(&[]), None);
+        assert_eq!(fk.lookup_sql(&[("1", true)]), None);
+        assert_eq!(fk.lookup_sql(&[("1", true), ("2", true), ("3", true)]), None);
+        assert!(fk.lookup_sql(&[("1", true), ("2", true)]).is_some());
+
+        let empty_fk = ForeignKey {
+            name: "vazia".into(),
+            columns: vec![],
+            ref_db: "app".into(),
+            ref_table: "t".into(),
+            ref_columns: vec![],
+        };
+        assert_eq!(empty_fk.lookup_sql(&[]), None);
     }
 }

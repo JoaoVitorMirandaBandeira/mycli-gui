@@ -11,6 +11,7 @@ fn session() -> Option<db::Session> {
 #[test]
 fn query_with_limit_and_types() {
     let Some(mut s) = session() else { return };
+    let id_before = s.connection_id();
     let r = s.query("SELECT 1 AS a, NULL AS b, 'x' AS c, 0xFF00 AS d UNION ALL SELECT 2, NULL, 'y', NULL", 1).unwrap();
     assert_eq!(r[0].columns, ["a", "b", "c", "d"]);
     assert_eq!(r[0].rows.len(), 1);
@@ -18,6 +19,14 @@ fn query_with_limit_and_types() {
     assert_eq!(r[0].rows[0][0].as_deref(), Some("1"));
     assert_eq!(r[0].rows[0][1], None);
     assert_eq!(r[0].rows[0][3].as_deref(), Some("0xff00"));
+    // Truncamento descarta o socket imediatamente; a consulta seguinte reconecta de forma transparente.
+    assert!(!s.is_connected());
+    assert_eq!(s.connection_id(), 0);
+    let r2 = s.query("SELECT 42 AS n", 10).unwrap();
+    assert!(!r2[0].truncated);
+    assert_eq!(r2[0].rows[0][0].as_deref(), Some("42"));
+    assert!(s.is_connected());
+    assert_ne!(s.connection_id(), id_before);
 }
 
 #[test]
@@ -36,7 +45,10 @@ fn explain_becomes_a_plan() {
 #[test]
 fn kill_query_cancels() {
     let Some(mut s) = session() else { return };
-    let (info, id) = (s.info().clone(), s.connection_id());
+    let mut info = s.info().clone();
+    // Mesmo que o banco configurado não exista mais, `KILL QUERY` precisa conectar sem `db_name`.
+    info.db = Some("_mygui_db_inexistente".into());
+    let id = s.connection_id();
     let killer = std::thread::spawn(move || {
         std::thread::sleep(std::time::Duration::from_millis(300));
         db::kill_query(&info, id).unwrap();
@@ -45,6 +57,29 @@ fn kill_query_cancels() {
     let r = s.query("SELECT SLEEP(10)", 10);
     killer.join().unwrap();
     assert!(t.elapsed().as_secs() < 5, "{r:?}");
+}
+
+#[test]
+fn kill_query_maps_error_1317_to_cancelled() {
+    let Some(mut s) = session() else { return };
+    let (info, id) = (s.info().clone(), s.connection_id());
+    let killer = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        db::kill_query(&info, id).unwrap();
+    });
+    let t = std::time::Instant::now();
+    // Consulta pesada (sem `SLEEP`): `KILL QUERY` devolve erro 1317 (`ER_QUERY_INTERRUPTED`).
+    let r = s.query(
+        "SELECT COUNT(*) FROM information_schema.columns a \
+         JOIN information_schema.columns b \
+         JOIN information_schema.columns c",
+        10,
+    );
+    killer.join().unwrap();
+    assert!(t.elapsed().as_secs() < 5, "{r:?}");
+    let err = r.unwrap_err();
+    assert!(matches!(err, db::DbError::Cancelled), "esperava DbError::Cancelled, veio {err:?}");
+    assert_eq!(err.to_string(), "Consulta cancelada");
 }
 
 #[test]
@@ -92,8 +127,17 @@ fn edit_update_delete_insert() {
         r
     };
     let r = run(&mut s);
-    assert!(s.check_edit_table("_mygui_ed").is_ok());
-    assert_eq!(s.check_edit_table("_mygui_ed_v").unwrap_err(), "A edição está disponível para tabelas permanentes.");
+    assert!(s.check_edit_table(None, "_mygui_ed").is_ok());
+    assert!(s.check_edit_table(Some(&dbname), "_mygui_ed").is_ok());
+    assert_eq!(
+        s.check_edit_table(None, "_mygui_ed_v").unwrap_err(),
+        "A edição está disponível para tabelas permanentes."
+    );
+    assert_eq!(
+        s.check_edit_table(None, "_mygui_ed; DELETE FROM _mygui_ed; -- ").unwrap_err(),
+        "A definição da tabela está indisponível."
+    );
+    assert_eq!(run(&mut s).rows.len(), 2); // injeção em check_edit_table não executa DELETE
     let ed = s.table_edit(&dbname, "_mygui_ed", &r.columns).unwrap();
     assert_eq!(ed.editable, [1, 2]); // id é a chave; dobro é gerada
 
@@ -220,4 +264,70 @@ fn value_conversion_preserves_text_and_formats_binary_as_hex() {
     let saved = edit_res.unwrap();
     assert_eq!(saved[0].as_ref().unwrap()[1].as_deref(), Some("novo\tvalor"));
     assert_eq!(saved[0].as_ref().unwrap()[2].as_deref(), Some("com\rretorno"));
+}
+
+#[test]
+fn explain_blocks_stacked_and_analyze_and_strips_prefix() {
+    let Some(mut s) = session() else { return };
+    if s.current_db().unwrap().is_none() {
+        return;
+    }
+    s.query("DROP TABLE IF EXISTS _mygui_explain_safe", 0).unwrap();
+    s.query("CREATE TABLE _mygui_explain_safe (id INT PRIMARY KEY)", 0).unwrap();
+    s.query("INSERT INTO _mygui_explain_safe VALUES (1)", 0).unwrap();
+
+    // Instrução empilhada após `;` nunca deve executar o DELETE.
+    assert!(matches!(s.explain("SELECT 1; DELETE FROM _mygui_explain_safe;"), Err(db::DbError::Explain(_))));
+    let count = s.query("SELECT COUNT(*) FROM _mygui_explain_safe", 10).unwrap();
+    assert_eq!(count[0].rows[0][0].as_deref(), Some("1"));
+
+    // Prefixo EXPLAIN já escrito pelo usuário é removido (não gera erro 1064).
+    let plan_val = s.explain("EXPLAIN SELECT * FROM _mygui_explain_safe").unwrap();
+    let p = plan::parse(&plan_val).unwrap();
+    assert!(p.nodes().iter().any(|(n, _)| n.kind == plan::Kind::Table));
+
+    // EXPLAIN ANALYZE é recusado.
+    assert!(matches!(s.explain("EXPLAIN ANALYZE SELECT * FROM _mygui_explain_safe"), Err(db::DbError::Explain(_))));
+
+    // Com NO_BACKSLASH_ESCAPES, `'\'` fecha a string e `; DELETE` não pode passar.
+    s.query("SET SESSION sql_mode = CONCAT(@@SESSION.sql_mode, ',NO_BACKSLASH_ESCAPES')", 0).unwrap();
+    assert!(matches!(s.explain("SELECT '\\'; DELETE FROM _mygui_explain_safe; -- '"), Err(db::DbError::Explain(_))));
+    let count = s.query("SELECT COUNT(*) FROM _mygui_explain_safe", 10).unwrap();
+    assert_eq!(count[0].rows[0][0].as_deref(), Some("1"));
+
+    s.query("DROP TABLE _mygui_explain_safe", 0).unwrap();
+}
+
+#[test]
+fn lookup_and_edit_preview_work_under_no_backslash_escapes() {
+    let Some(mut s) = session() else { return };
+    let Some(dbname) = s.current_db().unwrap() else { return };
+    s.query("DROP TABLE IF EXISTS _mygui_esc", 0).unwrap();
+    s.query("CREATE TABLE _mygui_esc (k VARCHAR(40) PRIMARY KEY, v VARCHAR(40)) ENGINE=InnoDB", 0).unwrap();
+
+    s.query("SET SESSION sql_mode = CONCAT(@@SESSION.sql_mode, ',NO_BACKSLASH_ESCAPES')", 0).unwrap();
+    let fk = db::ForeignKey {
+        name: "f".into(),
+        columns: vec!["k".into()],
+        ref_db: dbname.clone(),
+        ref_table: "_mygui_esc".into(),
+        ref_columns: vec!["k".into()],
+    };
+
+    for (tricky, expected_cell) in [("O'Brien \\ x", "O'Brien \\ x"), ("a\\b\0c", "a\\b\0c")] {
+        let insert = db::edit::insert_sql(
+            &dbname,
+            "_mygui_esc",
+            &[("k".into(), Some(tricky.into())), ("v".into(), Some("ok".into()))],
+        );
+        s.query(&insert, 0).unwrap();
+
+        let lookup = fk.lookup_sql(&[(tricky, false)]).unwrap();
+        let res = s.query(&lookup, 10).unwrap();
+        assert_eq!(res[0].rows.len(), 1);
+        assert_eq!(res[0].rows[0][0].as_deref(), Some(expected_cell));
+        assert_eq!(res[0].rows[0][1].as_deref(), Some("ok"));
+    }
+
+    s.query("DROP TABLE _mygui_esc", 0).unwrap();
 }
