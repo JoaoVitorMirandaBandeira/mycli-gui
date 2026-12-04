@@ -11,7 +11,7 @@ use mysql::Conn;
 use mysql::prelude::Queryable;
 
 use crate::session::Row;
-use crate::value::cell;
+use crate::value::row_cells;
 use crate::{ConnInfo, DbError, DbResult, Session};
 
 const INTEGER_TYPES: [&str; 6] = ["tinyint", "smallint", "mediumint", "int", "bigint", "year"];
@@ -141,7 +141,11 @@ impl TableEdit {
 
     /// `WHERE` da chave primária da linha.
     fn key_where(&self, columns: &[String], row: &Row) -> DbResult<String> {
+        if self.keys.is_empty() {
+            return Err(err("Chave primária inválida"));
+        }
         let parts = self.keys.iter().map(|&(j, kind)| {
+            let col = columns.get(j).ok_or_else(|| err("Chave primária inválida"))?;
             let v = row.get(j).and_then(|v| v.as_deref()).ok_or_else(|| err("Chave primária inválida"))?;
             let literal = match kind {
                 KeyKind::Integer | KeyKind::Decimal if !is_number(v, kind == KeyKind::Decimal) => {
@@ -150,7 +154,7 @@ impl TableEdit {
                 KeyKind::Integer | KeyKind::Decimal => v.to_string(),
                 KeyKind::Text => quote(v),
             };
-            Ok(format!("{} = {literal}", ident(&columns[j])))
+            Ok(format!("{} = {literal}", ident(col)))
         });
         Ok(parts.collect::<DbResult<Vec<_>>>()?.join(" AND "))
     }
@@ -164,8 +168,13 @@ impl TableEdit {
                 if values.is_empty() || values.iter().any(|(j, _)| !self.editable.contains(j)) {
                     return Err(err("Alteração inválida"));
                 }
-                let set: Vec<String> =
-                    values.iter().map(|(j, v)| format!("{} = {}", ident(&columns[*j]), value(v.as_deref()))).collect();
+                let set = values
+                    .iter()
+                    .map(|(j, v)| {
+                        let col = columns.get(*j).ok_or_else(|| err("Alteração inválida"))?;
+                        Ok(format!("{} = {}", ident(col), value(v.as_deref())))
+                    })
+                    .collect::<DbResult<Vec<_>>>()?;
                 format!("UPDATE {target} SET {} WHERE {key}", set.join(", "))
             }
             ChangeKind::Delete => format!("DELETE FROM {target} WHERE {key}"),
@@ -224,19 +233,19 @@ impl Session {
     /// A tabela da consulta é permanente e não há transação aberta nesta sessão? `Err` traz o
     /// motivo, como a v1 mostra em "Edição indisponível".
     pub fn check_edit_table(&mut self, db: Option<&str>, table: &str) -> Result<(), String> {
-        // Transação aberta na aba: a gravação, por outra conexão, esperaria os locks dela.
-        // Sem permissão de ler `innodb_trx`, segue (o tempo de espera da gravação é curto).
-        let open: Result<Option<u8>, _> = self
-            .conn()
-            .query_first("SELECT 1 FROM information_schema.innodb_trx WHERE trx_mysql_thread_id = CONNECTION_ID()");
-        if let Ok(Some(_)) = open {
-            return Err("Finalize a transação do editor antes de editar pela tabela.".into());
-        }
         let Some(sql) = show_create_table_sql(db, table) else {
             return Err("A definição da tabela está indisponível.".into());
         };
+        let conn = self.conn().map_err(|_| "A definição da tabela está indisponível.".to_string())?;
+        // Transação aberta na aba: a gravação, por outra conexão, esperaria os locks dela.
+        // Sem permissão de ler `innodb_trx`, segue (o tempo de espera da gravação é curto).
+        let open: Result<Option<u8>, _> =
+            conn.query_first("SELECT 1 FROM information_schema.innodb_trx WHERE trx_mysql_thread_id = CONNECTION_ID()");
+        if let Ok(Some(_)) = open {
+            return Err("Finalize a transação do editor antes de editar pela tabela.".into());
+        }
         // view devolve 4 colunas; tabela, 2: a definição é sempre a segunda
-        let definition: Result<Option<mysql::Row>, _> = self.conn().query_first(sql);
+        let definition: Result<Option<mysql::Row>, _> = conn.query_first(sql);
         match definition.map(|r| r.and_then(|r| r.get_opt::<String, _>(1).and_then(Result::ok))) {
             Ok(Some(d)) if d.starts_with("CREATE TABLE ") => Ok(()),
             Ok(Some(_)) => Err("A edição está disponível para tabelas permanentes.".into()),
@@ -246,7 +255,8 @@ impl Session {
 
     /// Chave primária e colunas editáveis de `db.table` para as colunas do resultado.
     pub fn table_edit(&mut self, db: &str, table: &str, columns: &[String]) -> Result<TableEdit, String> {
-        let (keys, editable) = edit_columns(self.conn(), db, table, columns)
+        let conn = self.conn().map_err(|_| "Os metadados da tabela estão indisponíveis.".to_string())?;
+        let (keys, editable) = edit_columns(conn, db, table, columns)
             .map_err(|_| "Os metadados da tabela estão indisponíveis.".to_string())?;
         if keys.is_empty() {
             return Err("A edição exige uma tabela InnoDB com chave primária visível e compatível.".into());
@@ -275,8 +285,11 @@ impl Session {
 
 /// Conexão só para gravar: transação e espera curta por locks.
 fn writer(info: &ConnInfo) -> DbResult<Conn> {
-    let mut conn = Conn::new(info.opts())?;
-    conn.query_drop("SET SESSION innodb_lock_wait_timeout = 10")?;
+    let mut conn = info.connect()?;
+    conn.query_drop(
+        "SET SESSION sql_mode = REPLACE(@@SESSION.sql_mode, 'NO_BACKSLASH_ESCAPES', ''), \
+         SESSION innodb_lock_wait_timeout = 10",
+    )?;
     Ok(conn)
 }
 
@@ -287,7 +300,7 @@ fn rows(conn: &mut Conn, sql: &str) -> DbResult<(Vec<String>, Vec<Row>)> {
     if let Some(set) = result.iter() {
         out.0 = set.columns().as_ref().iter().map(|c| c.name_str().into_owned()).collect();
         for row in set {
-            out.1.push(row?.unwrap().into_iter().map(cell).collect());
+            out.1.push(row_cells(row?));
         }
     }
     Ok(out)
@@ -501,5 +514,24 @@ mod tests {
         assert_eq!(show_create_table_sql(None, ""), None);
         assert_eq!(show_create_table_sql(Some(""), "t"), None);
         assert_eq!(show_create_table_sql(None, "t\0x"), None);
+    }
+
+    #[test]
+    fn recusa_indices_fora_dos_limites() {
+        let columns = vec!["id".to_string(), "nome".into()];
+        let bad_key_index =
+            TableEdit { db: "app".into(), table: "t".into(), keys: vec![(5, KeyKind::Integer)], editable: vec![1] };
+        let wide_row = row(&[Some("1"), Some("a"), None, None, None, Some("9")]);
+        let del = Change { row: wide_row.clone(), kind: ChangeKind::Delete };
+        assert!(bad_key_index.change_sql(&columns, &del).is_err());
+
+        let bad_edit_index =
+            TableEdit { db: "app".into(), table: "t".into(), keys: vec![(0, KeyKind::Integer)], editable: vec![5] };
+        let upd = Change { row: wide_row, kind: ChangeKind::Update(vec![(5, Some("x".into()))]) };
+        assert!(bad_edit_index.change_sql(&columns, &upd).is_err());
+
+        let empty_keys = TableEdit { db: "app".into(), table: "t".into(), keys: vec![], editable: vec![1] };
+        let del_empty = Change { row: row(&[Some("1"), Some("a")]), kind: ChangeKind::Delete };
+        assert!(empty_keys.change_sql(&columns, &del_empty).is_err());
     }
 }

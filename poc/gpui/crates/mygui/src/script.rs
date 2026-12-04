@@ -84,8 +84,8 @@ fn apply(step: &Value, main: &Entity<MainWindow>, window: &mut Window, cx: &mut 
         }
     } else if step.get("click").is_some() {
         apply_click(step, 1, window, cx);
-    } else if let Some([x, y]) = step.get("move").and_then(Value::as_array).map(|a| [&a[0], &a[1]]) {
-        let position = point(px(x.as_f64().unwrap_or(0.0) as f32), px(y.as_f64().unwrap_or(0.0) as f32));
+    } else if let Some((x, y)) = coords(step, "move") {
+        let position = point(px(x), px(y));
         window.dispatch_event(
             PlatformInput::MouseMove(MouseMoveEvent {
                 position,
@@ -99,11 +99,18 @@ fn apply(step: &Value, main: &Entity<MainWindow>, window: &mut Window, cx: &mut 
     }
 }
 
+fn coords(step: &Value, key: &str) -> Option<(f32, f32)> {
+    let [x, y, ..] = step.get(key).and_then(Value::as_array)?.as_slice() else {
+        return None;
+    };
+    Some((x.as_f64().unwrap_or(0.0) as f32, y.as_f64().unwrap_or(0.0) as f32))
+}
+
 fn apply_click(step: &Value, click_count: usize, window: &mut Window, cx: &mut gpui_kit::App) {
-    let Some([x, y]) = step.get("click").and_then(Value::as_array).map(|a| [&a[0], &a[1]]) else {
+    let Some((x, y)) = coords(step, "click") else {
         return;
     };
-    let position = point(px(x.as_f64().unwrap_or(0.0) as f32), px(y.as_f64().unwrap_or(0.0) as f32));
+    let position = point(px(x), px(y));
     let button = match step.get("button").and_then(Value::as_str) {
         Some("right") => MouseButton::Right,
         _ => MouseButton::Left,
@@ -115,4 +122,19 @@ fn apply_click(step: &Value, click_count: usize, window: &mut Window, cx: &mut g
         cx,
     );
     window.dispatch_event(PlatformInput::MouseUp(MouseUpEvent { button, position, modifiers, click_count }), cx);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn coords_ignores_short_or_invalid_arrays() {
+        assert_eq!(coords(&json!({"click": []}), "click"), None);
+        assert_eq!(coords(&json!({"click": [10]}), "click"), None);
+        assert_eq!(coords(&json!({"move": []}), "move"), None);
+        assert_eq!(coords(&json!({"move": "invalid"}), "move"), None);
+        assert_eq!(coords(&json!({"click": [10, 20]}), "click"), Some((10.0, 20.0)));
+    }
 }

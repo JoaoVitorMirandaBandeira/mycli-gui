@@ -11,6 +11,7 @@ fn session() -> Option<db::Session> {
 #[test]
 fn query_with_limit_and_types() {
     let Some(mut s) = session() else { return };
+    let id_before = s.connection_id();
     let r = s.query("SELECT 1 AS a, NULL AS b, 'x' AS c, 0xFF00 AS d UNION ALL SELECT 2, NULL, 'y', NULL", 1).unwrap();
     assert_eq!(r[0].columns, ["a", "b", "c", "d"]);
     assert_eq!(r[0].rows.len(), 1);
@@ -18,6 +19,14 @@ fn query_with_limit_and_types() {
     assert_eq!(r[0].rows[0][0].as_deref(), Some("1"));
     assert_eq!(r[0].rows[0][1], None);
     assert_eq!(r[0].rows[0][3].as_deref(), Some("0xff00"));
+    // Truncamento descarta o socket imediatamente; a consulta seguinte reconecta de forma transparente.
+    assert!(!s.is_connected());
+    assert_eq!(s.connection_id(), 0);
+    let r2 = s.query("SELECT 42 AS n", 10).unwrap();
+    assert!(!r2[0].truncated);
+    assert_eq!(r2[0].rows[0][0].as_deref(), Some("42"));
+    assert!(s.is_connected());
+    assert_ne!(s.connection_id(), id_before);
 }
 
 #[test]
@@ -36,7 +45,10 @@ fn explain_becomes_a_plan() {
 #[test]
 fn kill_query_cancels() {
     let Some(mut s) = session() else { return };
-    let (info, id) = (s.info().clone(), s.connection_id());
+    let mut info = s.info().clone();
+    // Mesmo que o banco configurado não exista mais, `KILL QUERY` precisa conectar sem `db_name`.
+    info.db = Some("_mygui_db_inexistente".into());
+    let id = s.connection_id();
     let killer = std::thread::spawn(move || {
         std::thread::sleep(std::time::Duration::from_millis(300));
         db::kill_query(&info, id).unwrap();
@@ -45,6 +57,29 @@ fn kill_query_cancels() {
     let r = s.query("SELECT SLEEP(10)", 10);
     killer.join().unwrap();
     assert!(t.elapsed().as_secs() < 5, "{r:?}");
+}
+
+#[test]
+fn kill_query_maps_error_1317_to_cancelled() {
+    let Some(mut s) = session() else { return };
+    let (info, id) = (s.info().clone(), s.connection_id());
+    let killer = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        db::kill_query(&info, id).unwrap();
+    });
+    let t = std::time::Instant::now();
+    // Consulta pesada (sem `SLEEP`): `KILL QUERY` devolve erro 1317 (`ER_QUERY_INTERRUPTED`).
+    let r = s.query(
+        "SELECT COUNT(*) FROM information_schema.columns a \
+         JOIN information_schema.columns b \
+         JOIN information_schema.columns c",
+        10,
+    );
+    killer.join().unwrap();
+    assert!(t.elapsed().as_secs() < 5, "{r:?}");
+    let err = r.unwrap_err();
+    assert!(matches!(err, db::DbError::Cancelled), "esperava DbError::Cancelled, veio {err:?}");
+    assert_eq!(err.to_string(), "Consulta cancelada");
 }
 
 #[test]
@@ -138,6 +173,97 @@ fn edit_update_delete_insert() {
     let ids: Vec<_> = after.rows.iter().map(|r| r[0].as_deref().unwrap().to_string()).collect();
     assert_eq!(ids, ["1", "3"]);
     assert_eq!(after.rows[0][2].as_deref(), Some("y")); // a alteração recusada não gravou nada
+}
+
+#[test]
+fn value_conversion_preserves_text_and_formats_binary_as_hex() {
+    let Some(mut s) = session() else { return };
+    if s.current_db().unwrap().is_none() {
+        return;
+    }
+
+    // Literais e expressões que reproduzem a issue #62
+    let r = s
+        .query(
+            "SELECT 'a\tb' AS tab_txt, 'a\rb' AS cr_txt, 'ação\n2' AS utf8_txt, \
+             0x000a01 AS bin_nul_lf, b'01000001' AS bit_lit, CAST(0x4142 AS BINARY(2)) AS cast_bin",
+            10,
+        )
+        .unwrap();
+    let row = &r[0].rows[0];
+    assert_eq!(row[0].as_deref(), Some("a\tb"));
+    assert_eq!(row[1].as_deref(), Some("a\rb"));
+    assert_eq!(row[2].as_deref(), Some("ação\n2"));
+    assert_eq!(row[3].as_deref(), Some("0x000a01"));
+    assert_eq!(row[4].as_deref(), Some("0x41"));
+    assert_eq!(row[5].as_deref(), Some("0x4142"));
+
+    // Colunas tipadas em tabela real: BIT, BINARY, VARBINARY, BLOB, VARCHAR/TEXT (com e sem *_bin), JSON, DATE, INT
+    s.query("DROP TABLE IF EXISTS _mygui_val62", 0).unwrap();
+    s.query(
+        "CREATE TABLE _mygui_val62 ( \
+         id INT PRIMARY KEY, \
+         v_tab VARCHAR(32) CHARACTER SET utf8mb4, \
+         v_cr VARCHAR(32) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin, \
+         t_utf8 TEXT CHARACTER SET utf8mb4, \
+         j_val JSON, \
+         d_val DATE, \
+         b_bit BIT(8), \
+         b_bin BINARY(2), \
+         b_varbin VARBINARY(8), \
+         b_blob BLOB \
+         ) ENGINE=InnoDB",
+        0,
+    )
+    .unwrap();
+    s.query(
+        "INSERT INTO _mygui_val62 VALUES ( \
+         1, 'col1\tcol2', 'linha1\rlinha2', 'olá\tmundo\r\nfim', '{\"a\":1}', '2026-01-02', \
+         b'01000001', 0x4142, 0x000a01, 0x410a42 \
+         )",
+        0,
+    )
+    .unwrap();
+
+    let res = s.query("SELECT * FROM _mygui_val62", 10);
+    let latin1_res = (|| -> db::DbResult<_> {
+        s.query("SET NAMES latin1", 0)?;
+        let out = s.query("SELECT t_utf8 FROM _mygui_val62", 10)?;
+        s.query("SET NAMES utf8mb4", 0)?;
+        Ok(out)
+    })();
+    let edit_res = (|| -> db::DbResult<_> {
+        let dbname = s.current_db()?.unwrap();
+        let info = s.info().clone();
+        let before = s.query("SELECT * FROM _mygui_val62", 10)?.pop().unwrap();
+        let ed = s.table_edit(&dbname, "_mygui_val62", &before.columns).unwrap();
+        let changes = [db::Change {
+            row: before.rows[0].clone(),
+            kind: db::ChangeKind::Update(vec![(1, Some("novo\tvalor".into())), (2, Some("com\rretorno".into()))]),
+        }];
+        db::edit::apply_changes(&info, &ed, &before.columns, &changes)
+    })();
+    s.query("DROP TABLE IF EXISTS _mygui_val62", 0).unwrap();
+
+    let r = res.unwrap();
+    let row = &r[0].rows[0];
+    assert_eq!(row[0].as_deref(), Some("1"));
+    assert_eq!(row[1].as_deref(), Some("col1\tcol2"));
+    assert_eq!(row[2].as_deref(), Some("linha1\rlinha2"));
+    assert_eq!(row[3].as_deref(), Some("olá\tmundo\r\nfim"));
+    assert!(matches!(row[4].as_deref(), Some("{\"a\": 1}" | "{\"a\":1}")), "{:?}", row[4]);
+    assert_eq!(row[5].as_deref(), Some("2026-01-02"));
+    assert_eq!(row[6].as_deref(), Some("0x41"));
+    assert_eq!(row[7].as_deref(), Some("0x4142"));
+    assert_eq!(row[8].as_deref(), Some("0x000a01"));
+    assert_eq!(row[9].as_deref(), Some("0x410a42"));
+
+    let lr = latin1_res.unwrap();
+    assert_eq!(lr[0].rows[0][0].as_deref(), Some("olá\tmundo\r\nfim"));
+
+    let saved = edit_res.unwrap();
+    assert_eq!(saved[0].as_ref().unwrap()[1].as_deref(), Some("novo\tvalor"));
+    assert_eq!(saved[0].as_ref().unwrap()[2].as_deref(), Some("com\rretorno"));
 }
 
 #[test]

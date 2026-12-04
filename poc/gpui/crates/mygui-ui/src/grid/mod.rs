@@ -20,6 +20,7 @@ use gpui_kit::{
 };
 use mygui_db::{ForeignKey, ResultSet};
 
+pub(crate) use edit::remap_target;
 pub use edit::{EditState, NewRow, Target};
 
 use crate::theme::Palette;
@@ -144,7 +145,7 @@ impl ResultGrid {
 
     pub fn cell_info(&self, target: Target) -> Option<CellInfo> {
         match target {
-            Target::Row(row, col) if col < self.numeric.len() => {
+            Target::Row(row, col) if row < self.total() && col < self.numeric.len() => {
                 let value = match &self.source {
                     Source::Result(_) => self.shown(row, col),
                     Source::Synthetic { .. } => self.cell(row, col).map(|s| s.to_string()),
@@ -208,6 +209,10 @@ impl ResultGrid {
         }
     }
 
+    pub(crate) fn total_rows(&self) -> usize {
+        self.total()
+    }
+
     /// Linhas mostradas (depois do filtro), sem a linha nova.
     pub fn rows(&self) -> usize {
         self.visible.as_ref().map_or_else(|| self.total(), Vec::len)
@@ -238,7 +243,7 @@ impl ResultGrid {
     /// Valor original, como veio do banco.
     fn raw_cell(&self, row: usize, col: usize) -> Option<SharedString> {
         match &self.source {
-            Source::Result(r) => r.rows[row].get(col)?.as_deref().map(|s| SharedString::from(s.to_string())),
+            Source::Result(r) => r.rows.get(row)?.get(col)?.as_deref().map(|s| SharedString::from(s.to_string())),
             Source::Synthetic { .. } => self.cell(row, col),
         }
     }
@@ -247,13 +252,18 @@ impl ResultGrid {
     fn cell(&self, row: usize, col: usize) -> Option<SharedString> {
         match &self.source {
             Source::Result(_) => self.shown(row, col).map(|s| SharedString::from(s.replace('\n', "⏎"))),
-            Source::Synthetic { cols, .. } => match col % 5 {
-                0 => Some(format!("{}", row * cols + col).into()),
-                1 => Some(format!("nome_{row}_{col}").into()),
-                2 => Some(format!("2026-{:02}-{:02} 12:{:02}:00", row % 12 + 1, row % 28 + 1, col % 60).into()),
-                3 => Some(format!("{}.{:02}", row * 7 % 10_000, col).into()),
-                _ => (!row.is_multiple_of(7)).then(|| SharedString::from(format!("texto {row} da coluna {col}"))),
-            },
+            Source::Synthetic { rows, cols } => {
+                if row >= *rows || col >= *cols {
+                    return None;
+                }
+                match col % 5 {
+                    0 => Some(format!("{}", row * cols + col).into()),
+                    1 => Some(format!("nome_{row}_{col}").into()),
+                    2 => Some(format!("2026-{:02}-{:02} 12:{:02}:00", row % 12 + 1, row % 28 + 1, col % 60).into()),
+                    3 => Some(format!("{}.{:02}", row * 7 % 10_000, col).into()),
+                    _ => (!row.is_multiple_of(7)).then(|| SharedString::from(format!("texto {row} da coluna {col}"))),
+                }
+            }
         }
     }
 
@@ -293,7 +303,7 @@ impl ResultGrid {
     /// Valor de uma célula para copiar: o texto como está, NULL vazio (como a v1).
     fn copy_text(&self, target: Target) -> Option<String> {
         match target {
-            Target::Row(row, col) if col < self.numeric.len() => Some(match &self.source {
+            Target::Row(row, col) if row < self.total() && col < self.numeric.len() => Some(match &self.source {
                 Source::Result(_) => self.shown(row, col).unwrap_or_default(),
                 Source::Synthetic { .. } => self.cell(row, col).map(|s| s.to_string()).unwrap_or_default(),
             }),
@@ -310,7 +320,7 @@ impl ResultGrid {
     /// Delete na grade: marca (ou desmarca) a linha da célula com o cursor.
     pub fn delete_current(&mut self) -> bool {
         match self.current {
-            Some(Target::Row(row, _)) if self.edit.editable.table.is_some() => {
+            Some(Target::Row(row, _)) if row < self.total() && self.edit.editable.table.is_some() => {
                 self.toggle_delete(row);
                 true
             }
@@ -697,5 +707,79 @@ impl TableDelegate for ResultGrid {
             Some(_) => None,
             None => self.new_value(col).map(|v| v.unwrap_or_else(|| "NULL".into()).into()),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tab::Editable;
+    use mygui_db::TableEdit;
+    use mygui_db::edit::KeyKind;
+
+    fn editable_grid() -> ResultGrid {
+        let row = |cells: &[Option<&str>]| cells.iter().map(|c| c.map(Into::into)).collect();
+        let set = ResultSet {
+            columns: vec!["id".into(), "nome".into()],
+            numeric: vec![true, false],
+            rows: vec![row(&[Some("1"), Some("Ana")]), row(&[Some("2"), Some("Bia")])],
+            ..Default::default()
+        };
+        let mut grid = ResultGrid::new(Source::Result(set), 800.0);
+        grid.set_editable(Editable {
+            table: Some(TableEdit {
+                db: "app".into(),
+                table: "clientes".into(),
+                keys: vec![(0, KeyKind::Integer)],
+                editable: vec![1],
+            }),
+            insert: None,
+            reason: None,
+        });
+        grid
+    }
+
+    #[test]
+    fn deleting_last_row_clears_current_and_bounds_checks_accesses() {
+        let mut grid = editable_grid();
+        grid.current = Some(Target::Row(1, 1));
+        assert!(grid.delete_current());
+        let (rows, _): (Vec<_>, Vec<_>) = grid.changes().into_iter().unzip();
+        grid.apply_saved(&rows, vec![None]);
+        assert_eq!(grid.rows(), 1);
+        assert_eq!(grid.current_target(), None);
+        assert_eq!(grid.current_text(), None);
+        assert!(grid.cell_info(Target::Row(1, 1)).is_none());
+        assert_eq!(grid.raw_cell(1, 1), None);
+    }
+
+    #[test]
+    fn deleting_earlier_row_shifts_current_target() {
+        let mut grid = editable_grid();
+        grid.current = Some(Target::Row(1, 1));
+        grid.toggle_delete(0);
+        let (rows, _): (Vec<_>, Vec<_>) = grid.changes().into_iter().unzip();
+        let gone = grid.apply_saved(&rows, vec![None]);
+        assert_eq!(gone, std::collections::BTreeSet::from([0]));
+        assert_eq!(grid.rows(), 1);
+        assert_eq!(grid.current_target(), Some(Target::Row(0, 1)));
+        assert_eq!(grid.current_text().as_deref(), Some("Bia"));
+    }
+
+    #[test]
+    fn out_of_bounds_grid_operations_do_not_panic() {
+        let mut grid = editable_grid();
+        grid.toggle_delete(99);
+        grid.apply_panel_value(Target::Row(99, 1), Some("x".into()));
+        assert!(grid.changes().is_empty());
+        assert!(grid.cell_info(Target::Row(99, 1)).is_none());
+        assert_eq!(grid.raw_cell(99, 1), None);
+
+        let gone = std::collections::BTreeSet::from([0, 2]);
+        assert_eq!(remap_target(Target::Row(0, 1), &gone, 2), None);
+        assert_eq!(remap_target(Target::Row(1, 1), &gone, 2), Some(Target::Row(0, 1)));
+        assert_eq!(remap_target(Target::Row(3, 1), &gone, 2), Some(Target::Row(1, 1)));
+        assert_eq!(remap_target(Target::Row(5, 1), &gone, 2), None);
+        assert_eq!(remap_target(Target::New(0), &gone, 2), Some(Target::New(0)));
     }
 }

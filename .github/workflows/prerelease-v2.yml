@@ -35,42 +35,18 @@ jobs:
           echo "ver=$ver" >> "$GITHUB_OUTPUT"
           echo "tag=v$ver" >> "$GITHUB_OUTPUT"
 
-      - name: Instalar dependências de compilação
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y \
-            build-essential \
-            pkg-config \
-            libxkbcommon-dev \
-            libxkbcommon-x11-dev \
-            libxcb1-dev \
-            libxcb-xkb-dev \
-            libxcb-shape0-dev \
-            libxcb-xfixes0-dev \
-            libxcb-render0-dev \
-            libx11-dev \
-            libfontconfig1-dev \
-            libfreetype-dev \
-            libwayland-dev
+      - uses: ./.github/actions/deps-gpui
 
       - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: rustfmt, clippy
 
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: poc/gpui
-
-      - name: Verificações (fmt, clippy e testes)
-        working-directory: poc/gpui
-        run: |
-          cargo fmt --all --check
-          cargo clippy --release --workspace --all-targets
-          cargo test --release --workspace
+          shared-key: gpui-dist
 
       - name: Compilar binário dist
         working-directory: poc/gpui
-        run: cargo build --profile dist
+        run: cargo build --locked --profile dist
 
       - name: Auditar bibliotecas dinâmicas e GLIBC
         working-directory: poc/gpui

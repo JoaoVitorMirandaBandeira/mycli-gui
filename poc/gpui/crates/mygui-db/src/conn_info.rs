@@ -1,22 +1,100 @@
+use std::fmt;
+use std::path::PathBuf;
 use std::time::Duration;
 
-use mysql::{OptsBuilder, SslOpts};
+use mysql::{ClientIdentity, Conn, OptsBuilder, SslOpts};
 
-use crate::DbError;
+use crate::{DbError, DbResult};
 
-/// Onde e como conectar. Vem de `MYGUI_DSN`, nunca da linha de comando (o `ps` mostraria a senha).
-#[derive(Debug, Clone, PartialEq, Eq)]
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const READ_TIMEOUT: Duration = Duration::from_secs(900);
+const WRITE_TIMEOUT: Duration = Duration::from_secs(15);
+const KILL_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+const KILL_IO_TIMEOUT: Duration = Duration::from_secs(10);
+const TCP_KEEPALIVE_TIME_MS: u32 = 15_000;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+const TCP_KEEPALIVE_PROBE_INTERVAL_SECS: u32 = 5;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+const TCP_KEEPALIVE_PROBE_COUNT: u32 = 3;
+#[cfg(target_os = "linux")]
+const TCP_USER_TIMEOUT_MS: u32 = 15_000;
+
+/// Política TLS da conexão, compatível com `--ssl-mode` do MySQL/mycli (#23).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum SslMode {
+    /// Sem TLS.
+    #[default]
+    Disabled,
+    /// Tenta TLS (sem validar certificado) e cai para conexão sem TLS se o servidor não suportar.
+    Preferred,
+    /// Exige TLS sem validar certificado nem hostname (compatível com `?ssl=true` da v1,
+    /// certificados autoassinados do MySQL/MariaDB padrão e túneis SSH).
+    Required,
+    /// Exige TLS e valida a cadeia do certificado (CA customizada ou CAs do sistema + Mozilla),
+    /// sem validar o nome do host (útil com túnel SSH ou IP).
+    VerifyCa,
+    /// Exige TLS e valida a cadeia do certificado e o nome do host.
+    VerifyIdentity,
+}
+
+impl SslMode {
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "disabled" | "off" | "false" => Some(Self::Disabled),
+            "preferred" | "auto" => Some(Self::Preferred),
+            "required" | "on" => Some(Self::Required),
+            "verify-ca" | "verify_ca" => Some(Self::VerifyCa),
+            "verify-identity" | "verify_identity" => Some(Self::VerifyIdentity),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Disabled => "disabled",
+            Self::Preferred => "preferred",
+            Self::Required => "required",
+            Self::VerifyCa => "verify-ca",
+            Self::VerifyIdentity => "verify-identity",
+        }
+    }
+}
+
+/// Onde e como conectar. Vem de `MYGUI_DSN` ou `~/.myclirc`, nunca da linha de comando (o `ps`
+/// mostraria a senha).
+#[derive(Clone, PartialEq, Eq)]
 pub struct ConnInfo {
     pub host: String,
     pub port: u16,
     pub user: String,
     pub password: String,
     pub db: Option<String>,
-    pub ssl: bool,
+    pub ssl_mode: SslMode,
+    pub ssl_ca: Option<PathBuf>,
+    pub ssl_cert: Option<PathBuf>,
+    pub ssl_key: Option<PathBuf>,
+}
+
+impl fmt::Debug for ConnInfo {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ConnInfo")
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("user", &self.user)
+            .field("password", &"***")
+            .field("db", &self.db)
+            .field("ssl_mode", &self.ssl_mode)
+            .field("ssl_ca", &self.ssl_ca)
+            .field("ssl_cert", &self.ssl_cert)
+            .field("ssl_key", &self.ssl_key)
+            .finish()
+    }
 }
 
 impl ConnInfo {
     /// `mysql://usuário:senha@host:porta/banco?ssl=true`, o formato do `~/.myclirc`.
+    /// Suporta também `ssl_mode` (`disabled`, `preferred`, `required`, `verify-ca`,
+    /// `verify-identity`), `ssl_ca`, `ssl_cert` e `ssl_key`.
     pub fn from_url(url: &str) -> Result<Self, DbError> {
         let bad = |m: &str| DbError::InvalidUrl(m.into());
         let rest = url.strip_prefix("mysql://").ok_or_else(|| bad("a URL precisa começar com mysql://"))?;
@@ -25,17 +103,80 @@ impl ConnInfo {
         let (user, password) = auth.split_once(':').unwrap_or((auth, ""));
         let (hostport, db) = location.split_once('/').unwrap_or((location, ""));
         let (host, port) = match hostport.rsplit_once(':') {
-            Some((h, p)) => (h, p.parse().map_err(|_| bad(&format!("porta {p}")))?),
+            Some((h, p)) => (h, p.parse().map_err(|_| bad("porta inválida"))?),
             None => (hostport, 3306),
         };
+
+        let mut ssl_flag: Option<bool> = None;
+        let mut ssl_mode: Option<SslMode> = None;
+        let mut ssl_ca: Option<PathBuf> = None;
+        let mut ssl_cert: Option<PathBuf> = None;
+        let mut ssl_key: Option<PathBuf> = None;
+
+        for kv in query.split('&').filter(|s| !s.is_empty()) {
+            let Some((k, v)) = kv.split_once('=') else { continue };
+            let v = percent_decode(v);
+            match k.to_ascii_lowercase().as_str() {
+                "ssl" => {
+                    ssl_flag = Some(match v.trim().to_ascii_lowercase().as_str() {
+                        "true" | "1" | "yes" | "on" => true,
+                        "false" | "0" | "no" | "off" | "" => false,
+                        _ => return Err(bad("parâmetro ssl inválido")),
+                    });
+                }
+                "ssl_mode" | "ssl-mode" => {
+                    ssl_mode = Some(SslMode::parse(&v).ok_or_else(|| {
+                        bad("ssl_mode inválido (use disabled, preferred, required, verify-ca ou verify-identity)")
+                    })?);
+                }
+                "ssl_ca" | "ssl-ca" if !v.is_empty() => ssl_ca = Some(PathBuf::from(v)),
+                "ssl_cert" | "ssl-cert" if !v.is_empty() => ssl_cert = Some(PathBuf::from(v)),
+                "ssl_key" | "ssl-key" if !v.is_empty() => ssl_key = Some(PathBuf::from(v)),
+                _ => {}
+            }
+        }
+
+        if ssl_cert.is_some() != ssl_key.is_some() {
+            return Err(bad("ssl_cert e ssl_key precisam ser informados juntos"));
+        }
+
+        let ssl_mode = match (ssl_mode, ssl_flag) {
+            (Some(mode), _) => mode,
+            (None, Some(false)) => SslMode::Disabled,
+            (None, Some(true)) => {
+                if ssl_ca.is_some() {
+                    SslMode::VerifyCa
+                } else {
+                    SslMode::Required
+                }
+            }
+            (None, None) => {
+                if ssl_ca.is_some() {
+                    SslMode::VerifyCa
+                } else if ssl_cert.is_some() {
+                    SslMode::Required
+                } else {
+                    SslMode::Disabled
+                }
+            }
+        };
+
         Ok(ConnInfo {
             host: host.into(),
             port,
             user: percent_decode(user),
             password: percent_decode(password),
             db: (!db.is_empty()).then(|| percent_decode(db)),
-            ssl: query.split('&').any(|kv| kv.eq_ignore_ascii_case("ssl=true")),
+            ssl_mode,
+            ssl_ca,
+            ssl_cert,
+            ssl_key,
         })
+    }
+
+    /// `true` quando TLS está habilitado (qualquer modo diferente de `Disabled`).
+    pub fn ssl(&self) -> bool {
+        self.ssl_mode != SslMode::Disabled
     }
 
     /// `usuário@host:porta/banco`, sem a senha, para o cabeçalho da janela.
@@ -49,16 +190,118 @@ impl ConnInfo {
         )
     }
 
-    pub(crate) fn opts(&self) -> OptsBuilder {
-        OptsBuilder::new()
+    pub(crate) fn ssl_opts(&self) -> Option<SslOpts> {
+        let mut opts = match self.ssl_mode {
+            SslMode::Disabled => return None,
+            SslMode::Preferred | SslMode::Required => {
+                SslOpts::default().with_danger_accept_invalid_certs(true).with_danger_skip_domain_validation(true)
+            }
+            SslMode::VerifyCa => SslOpts::default()
+                .with_danger_skip_domain_validation(true)
+                .with_root_cert_path(self.effective_root_cert_path()),
+            SslMode::VerifyIdentity => SslOpts::default().with_root_cert_path(self.effective_root_cert_path()),
+        };
+        if let (Some(cert), Some(key)) = (&self.ssl_cert, &self.ssl_key) {
+            opts = opts.with_client_identity(Some(ClientIdentity::new(cert.clone(), key.clone())));
+        }
+        Some(opts)
+    }
+
+    fn effective_root_cert_path(&self) -> Option<PathBuf> {
+        if let Some(ca) = &self.ssl_ca {
+            return Some(ca.clone());
+        }
+        system_ca_bundle()
+    }
+
+    fn base_opts(
+        &self,
+        ssl_opts: Option<SslOpts>,
+        db: Option<String>,
+        connect_timeout: Duration,
+        read_timeout: Duration,
+        write_timeout: Duration,
+    ) -> OptsBuilder {
+        let prefer_socket = ssl_opts.is_none();
+        let opts = OptsBuilder::new()
             .ip_or_hostname(Some(self.host.clone()))
             .tcp_port(self.port)
             .user(Some(self.user.clone()))
             .pass(Some(self.password.clone()))
-            .db_name(self.db.clone())
-            .tcp_connect_timeout(Some(Duration::from_secs(10)))
-            .ssl_opts(self.ssl.then(SslOpts::default))
+            .db_name(db)
+            .tcp_connect_timeout(Some(connect_timeout))
+            .read_timeout(Some(read_timeout))
+            .write_timeout(Some(write_timeout))
+            .tcp_keepalive_time_ms(Some(TCP_KEEPALIVE_TIME_MS))
+            .prefer_socket(prefer_socket)
+            .ssl_opts(ssl_opts);
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        let opts = opts
+            .tcp_keepalive_probe_interval_secs(Some(TCP_KEEPALIVE_PROBE_INTERVAL_SECS))
+            .tcp_keepalive_probe_count(Some(TCP_KEEPALIVE_PROBE_COUNT));
+        #[cfg(target_os = "linux")]
+        let opts = opts.tcp_user_timeout_ms(Some(TCP_USER_TIMEOUT_MS));
+        opts
     }
+
+    fn opts_with_ssl(&self, ssl_opts: Option<SslOpts>) -> OptsBuilder {
+        self.base_opts(ssl_opts, self.db.clone(), CONNECT_TIMEOUT, READ_TIMEOUT, WRITE_TIMEOUT)
+    }
+
+    fn kill_opts_with_ssl(&self, ssl_opts: Option<SslOpts>) -> OptsBuilder {
+        self.base_opts(ssl_opts, None, KILL_CONNECT_TIMEOUT, KILL_IO_TIMEOUT, KILL_IO_TIMEOUT)
+    }
+
+    pub(crate) fn opts(&self) -> OptsBuilder {
+        self.opts_with_ssl(self.ssl_opts())
+    }
+
+    /// Opções para `KILL QUERY`: sem `db_name` (funciona mesmo se o banco foi removido) e timeouts curtos.
+    pub(crate) fn kill_opts(&self) -> OptsBuilder {
+        self.kill_opts_with_ssl(self.ssl_opts())
+    }
+
+    /// Abre a conexão respeitando `ssl_mode` (incluindo fallback sem TLS em `Preferred`).
+    pub(crate) fn connect(&self) -> DbResult<Conn> {
+        match Conn::new(self.opts()) {
+            Ok(conn) => Ok(conn),
+            Err(mysql::Error::DriverError(mysql::DriverError::TlsNotSupported))
+                if self.ssl_mode == SslMode::Preferred =>
+            {
+                Ok(Conn::new(self.opts_with_ssl(None))?)
+            }
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    /// Abre conexão para `KILL QUERY` sem `db_name`, com timeouts curtos e respeitando `ssl_mode`.
+    pub(crate) fn connect_kill(&self) -> DbResult<Conn> {
+        match Conn::new(self.kill_opts()) {
+            Ok(conn) => Ok(conn),
+            Err(mysql::Error::DriverError(mysql::DriverError::TlsNotSupported))
+                if self.ssl_mode == SslMode::Preferred =>
+            {
+                Ok(Conn::new(self.kill_opts_with_ssl(None))?)
+            }
+            Err(e) => Err(e.into()),
+        }
+    }
+}
+
+fn system_ca_bundle() -> Option<PathBuf> {
+    if let Some(p) = std::env::var_os("SSL_CERT_FILE").filter(|v| !v.is_empty()).map(PathBuf::from)
+        && p.is_file()
+    {
+        return Some(p);
+    }
+    const CANDIDATES: &[&str] = &[
+        "/etc/ssl/certs/ca-certificates.crt",
+        "/etc/pki/tls/certs/ca-bundle.crt",
+        "/etc/ssl/ca-bundle.pem",
+        "/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem",
+        "/etc/ssl/cert.pem",
+    ];
+    CANDIDATES.iter().map(PathBuf::from).find(|p| p.is_file())
 }
 
 fn percent_decode(s: &str) -> String {
@@ -92,8 +335,129 @@ mod tests {
             ("127.0.0.1", 3398, "root", "s@nha")
         );
         assert_eq!(c.db.as_deref(), Some("demo"));
-        assert!(!c.ssl);
-        assert!(ConnInfo::from_url("mysql://u@h/?ssl=true").unwrap().ssl);
+        assert!(!c.ssl());
+        assert_eq!(c.ssl_mode, SslMode::Disabled);
+        let ssl_on = ConnInfo::from_url("mysql://u@h/?ssl=true").unwrap();
+        assert!(ssl_on.ssl());
+        assert_eq!(ssl_on.ssl_mode, SslMode::Required);
         assert_eq!(c.label(), "root@127.0.0.1:3398/demo");
+    }
+
+    #[test]
+    fn opts_configura_timeouts_e_keepalive() {
+        let info = ConnInfo::from_url("mysql://root:demo@127.0.0.1:3398/app").unwrap();
+        let opts = mysql::Opts::from(info.opts());
+        assert_eq!(opts.get_db_name(), Some("app"));
+        assert_eq!(opts.get_tcp_connect_timeout(), Some(CONNECT_TIMEOUT));
+        assert_eq!(opts.get_read_timeout(), Some(&READ_TIMEOUT));
+        assert_eq!(opts.get_write_timeout(), Some(&WRITE_TIMEOUT));
+        assert_eq!(opts.get_tcp_keepalive_time_ms(), Some(TCP_KEEPALIVE_TIME_MS));
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            assert_eq!(opts.get_tcp_keepalive_probe_interval_secs(), Some(TCP_KEEPALIVE_PROBE_INTERVAL_SECS));
+            assert_eq!(opts.get_tcp_keepalive_probe_count(), Some(TCP_KEEPALIVE_PROBE_COUNT));
+        }
+        #[cfg(target_os = "linux")]
+        assert_eq!(opts.get_tcp_user_timeout_ms(), Some(TCP_USER_TIMEOUT_MS));
+    }
+
+    #[test]
+    fn kill_opts_omite_db_name_e_usa_timeouts_curtos() {
+        let info = ConnInfo::from_url("mysql://root:demo@127.0.0.1:3398/banco_removido").unwrap();
+        let opts = mysql::Opts::from(info.kill_opts());
+        assert_eq!(opts.get_db_name(), None);
+        assert_eq!(opts.get_tcp_connect_timeout(), Some(KILL_CONNECT_TIMEOUT));
+        assert_eq!(opts.get_read_timeout(), Some(&KILL_IO_TIMEOUT));
+        assert_eq!(opts.get_write_timeout(), Some(&KILL_IO_TIMEOUT));
+        assert_eq!(opts.get_tcp_keepalive_time_ms(), Some(TCP_KEEPALIVE_TIME_MS));
+    }
+
+    #[test]
+    fn ssl_modes_and_paths_from_url() {
+        let cases = [
+            ("mysql://u@h/", SslMode::Disabled),
+            ("mysql://u@h/?ssl=false", SslMode::Disabled),
+            ("mysql://u@h/?ssl=true", SslMode::Required),
+            ("mysql://u@h/?ssl_mode=disabled", SslMode::Disabled),
+            ("mysql://u@h/?ssl_mode=preferred", SslMode::Preferred),
+            ("mysql://u@h/?ssl_mode=auto", SslMode::Preferred),
+            ("mysql://u@h/?ssl_mode=required", SslMode::Required),
+            ("mysql://u@h/?ssl_mode=verify-ca", SslMode::VerifyCa),
+            ("mysql://u@h/?ssl-mode=VERIFY_CA", SslMode::VerifyCa),
+            ("mysql://u@h/?ssl_mode=verify-identity", SslMode::VerifyIdentity),
+            ("mysql://u@h/?ssl_mode=VERIFY_IDENTITY", SslMode::VerifyIdentity),
+            ("mysql://u@h/?ssl=true&ssl_mode=disabled", SslMode::Disabled),
+            ("mysql://u@h/?ssl=true&ssl_ca=/etc/ca.pem", SslMode::VerifyCa),
+            ("mysql://u@h/?ssl_ca=/etc/ca.pem", SslMode::VerifyCa),
+        ];
+        for (url, expected) in cases {
+            let info = ConnInfo::from_url(url).unwrap();
+            assert_eq!(info.ssl_mode, expected, "url: {url}");
+        }
+
+        let mtls = ConnInfo::from_url(
+            "mysql://u@h/db?ssl_mode=verify-identity&ssl_ca=%2Ftmp%2Fca.pem&ssl_cert=/tmp/c.pem&ssl_key=/tmp/k.pem",
+        )
+        .unwrap();
+        assert_eq!(mtls.ssl_ca, Some(PathBuf::from("/tmp/ca.pem")));
+        assert_eq!(mtls.ssl_cert, Some(PathBuf::from("/tmp/c.pem")));
+        assert_eq!(mtls.ssl_key, Some(PathBuf::from("/tmp/k.pem")));
+
+        let err = ConnInfo::from_url("mysql://u@h/?ssl_cert=/tmp/c.pem").unwrap_err();
+        assert!(err.to_string().contains("ssl_cert e ssl_key"));
+    }
+
+    #[test]
+    fn ssl_opts_match_mode_policy() {
+        let disabled = ConnInfo::from_url("mysql://u@h/").unwrap();
+        assert!(disabled.ssl_opts().is_none());
+
+        let required = ConnInfo::from_url("mysql://u@h/?ssl=true").unwrap();
+        let req_opts = required.ssl_opts().unwrap();
+        assert!(req_opts.accept_invalid_certs());
+        assert!(req_opts.skip_domain_validation());
+
+        let verify_ca = ConnInfo::from_url("mysql://u@h/?ssl_mode=verify-ca&ssl_ca=/tmp/ca.pem").unwrap();
+        let ca_opts = verify_ca.ssl_opts().unwrap();
+        assert!(!ca_opts.accept_invalid_certs());
+        assert!(ca_opts.skip_domain_validation());
+        assert_eq!(ca_opts.root_cert_path(), Some(std::path::Path::new("/tmp/ca.pem")));
+
+        let verify_id = ConnInfo::from_url("mysql://u@h/?ssl_mode=verify-identity&ssl_ca=/tmp/ca.pem").unwrap();
+        let id_opts = verify_id.ssl_opts().unwrap();
+        assert!(!id_opts.accept_invalid_certs());
+        assert!(!id_opts.skip_domain_validation());
+        assert_eq!(id_opts.root_cert_path(), Some(std::path::Path::new("/tmp/ca.pem")));
+    }
+
+    #[test]
+    fn debug_redacts_password() {
+        let secret = "s3nha_super_secreta_64";
+        let info = ConnInfo::from_url(&format!("mysql://root:{secret}@127.0.0.1:3306/demo")).unwrap();
+        let dbg_info = format!("{info:?}");
+        assert!(!dbg_info.contains(secret), "ConnInfo Debug vazou a senha: {dbg_info}");
+        assert!(dbg_info.contains("***"), "ConnInfo Debug deveria redigir a senha com ***: {dbg_info}");
+
+        let saved = crate::SavedConnection { alias: "prod".into(), info };
+        let dbg_saved = format!("{saved:?}");
+        assert!(!dbg_saved.contains(secret), "SavedConnection Debug vazou a senha: {dbg_saved}");
+        assert!(dbg_saved.contains("***"), "SavedConnection Debug deveria redigir a senha com ***: {dbg_saved}");
+    }
+
+    #[test]
+    fn invalid_url_does_not_leak_password_fragment() {
+        for url in [
+            "mysql://user:p@ss:segredo_nao_vazar",
+            "mysql://user:p@ss:segredo_nao_vazar/db",
+            "mysql://user:pass@host/db?ssl_mode=segredo_nao_vazar",
+            "mysql://user:pass@host/db?ssl=segredo_nao_vazar",
+        ] {
+            let err = ConnInfo::from_url(url).unwrap_err();
+            let msg = err.to_string();
+            assert!(!msg.contains("segredo_nao_vazar"), "erro de URL vazou trecho da senha ({url}): {msg}");
+            assert!(!msg.contains("p@ss"), "erro de URL vazou trecho da senha ({url}): {msg}");
+            let dbg = format!("{err:?}");
+            assert!(!dbg.contains("segredo_nao_vazar"), "Debug do erro vazou trecho da senha ({url}): {dbg}");
+        }
     }
 }

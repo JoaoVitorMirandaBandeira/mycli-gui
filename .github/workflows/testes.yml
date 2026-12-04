@@ -41,10 +41,51 @@ jobs:
       - name: shellcheck
         run: shellcheck -S warning bin/my install.sh tools/release.sh tools/demo-db/demo-db.sh
 
+  # Rust v2 em dois jobs paralelos (clippy usa artefatos de `check`, os testes os de `build`).
+  # Perfil dev leve (sem otimização/debuginfo), `--locked`; cache salvo só na main.
+  rust-lint:
+    name: Rust v2 (fmt e clippy)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/deps-gpui
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: poc/gpui
+          shared-key: gpui-lint
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Formatação (cargo fmt)
+        working-directory: poc/gpui
+        run: cargo fmt --all --check
+      - name: Lint (cargo clippy)
+        working-directory: poc/gpui
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
+
+  rust-testes:
+    name: Rust v2 (testes)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/deps-gpui
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: poc/gpui
+          shared-key: gpui-test
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Testes Rust (unitários e fixtures de tests/spec)
+        working-directory: poc/gpui
+        run: cargo test --locked --workspace
+
   integracao:
     name: Integração (${{ matrix.db }})
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
@@ -62,6 +103,12 @@ jobs:
         with:
           python-version: '3.12'
       - run: pip install pymysql
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: poc/gpui
+          shared-key: gpui-db
+          save-if: ${{ github.ref == 'refs/heads/main' && matrix.db == 'mysql:8.0' }}
       - name: Esperar o banco
         run: |
           for i in $(seq 90); do
@@ -69,7 +116,25 @@ jobs:
             sleep 2
           done
           echo "o banco não subiu"; exit 1
-      - name: Testes de integração
+      - name: Testes de integração (v1 Python)
         env:
           MYGUI_TEST_DSN: mysql://root:it@127.0.0.1:3306/
         run: python -m unittest tests.test_integration -v
+      - name: Preparar banco para integração Rust (v2)
+        run: |
+          python - <<'EOF'
+          import pymysql
+          conn = pymysql.connect(host='127.0.0.1', port=3306, user='root', password='it', autocommit=True)
+          with conn.cursor() as cur:
+              cur.execute('DROP DATABASE IF EXISTS mygui_it_v2')
+              cur.execute('CREATE DATABASE mygui_it_v2')
+              cur.execute('USE mygui_it_v2')
+              cur.execute('CREATE TABLE itens (id INT PRIMARY KEY, nome VARCHAR(50) NOT NULL) ENGINE=InnoDB')
+              cur.execute("INSERT INTO itens VALUES (1, 'a'), (2, 'b')")
+          conn.close()
+          EOF
+      - name: Testes de integração (v2 Rust - mygui-db)
+        working-directory: poc/gpui
+        env:
+          MYGUI_TEST_DSN: mysql://root:it@127.0.0.1:3306/mygui_it_v2
+        run: cargo test --locked -p mygui-db --test db

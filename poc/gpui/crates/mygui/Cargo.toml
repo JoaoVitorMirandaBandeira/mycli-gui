@@ -11,11 +11,24 @@ publish.workspace = true
 name = "my-gui"
 path = "src/main.rs"
 
+[[test]]
+name = "env_cleanup"
+harness = false
+
 [dependencies]
 gpui-kit.workspace = true
 mygui-db.workspace = true
 mygui-ui.workspace = true
 serde_json.workspace = true
 
-[lints]
-workspace = true
+[lints.rust]
+# `deny` em vez de `forbid` apenas neste crate para permitir o único `remove_var("MYGUI_DSN")`
+# antes de iniciar threads (#64); os crates de biblioteca mantêm `unsafe_code = "forbid"`.
+unsafe_code = "deny"
+unused_qualifications = "warn"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+dbg_macro = "warn"
+todo = "warn"
+unwrap_in_result = "warn"

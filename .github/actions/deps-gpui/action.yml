@@ -1,0 +1,21 @@
+name: Dependências de sistema do GPUI
+description: Pacotes -dev necessários para compilar o my-gui v2 no Ubuntu 22.04
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      run: |
+        sudo apt-get update -o Acquire::Languages=none
+        sudo apt-get install -y --no-install-recommends \
+          pkg-config \
+          libxkbcommon-dev \
+          libxkbcommon-x11-dev \
+          libxcb1-dev \
+          libxcb-xkb-dev \
+          libxcb-shape0-dev \
+          libxcb-xfixes0-dev \
+          libxcb-render0-dev \
+          libx11-dev \
+          libfontconfig1-dev \
+          libfreetype-dev \
+          libwayland-dev

@@ -53,7 +53,7 @@ pub(super) fn trivia(s: &str, i: usize) -> Option<usize> {
 
 /// Texto entre aspas ou crases, aceitando o texto sem fechar até o fim; respeita
 /// `NO_BACKSLASH_ESCAPES` quando `no_backslash_escapes` é `true`.
-pub(super) fn quoted_with_mode(s: &str, i: usize, no_backslash_escapes: bool) -> Option<usize> {
+pub(super) fn quoted(s: &str, i: usize, no_backslash_escapes: bool) -> Option<usize> {
     let b = s.as_bytes();
     let q = *b.get(i)?;
     if !matches!(q, b'\'' | b'"' | b'`') {
@@ -70,7 +70,7 @@ pub(super) fn quoted_with_mode(s: &str, i: usize, no_backslash_escapes: bool) ->
                     return Some(j + 1);
                 }
             }
-            // Barra invertida escapa o próximo caractere, exceto em crases ou `NO_BACKSLASH_ESCAPES`.
+            // Barra invertida escapa o próximo caractere, exceto em crases e com `NO_BACKSLASH_ESCAPES`.
             Some(b'\\') if q != b'`' && !no_backslash_escapes => {
                 if j + 1 >= b.len() {
                     return Some(j + 1);
@@ -82,9 +82,8 @@ pub(super) fn quoted_with_mode(s: &str, i: usize, no_backslash_escapes: bool) ->
     }
 }
 
-/// Comentário executável (`/*!…*/`, `/*M!…*/`): devolve (fim, conteúdo). O `*/` que fecha a
-/// diretiva é o primeiro fora de textos e crases, como o servidor o lê (ex.: `/*! '*/' */`).
-pub(super) fn directive(s: &str, i: usize, no_backslash_escapes: bool) -> Option<(usize, &str)> {
+/// Início do corpo de um comentário executável (`/*!…*/`, `/*M!…*/`), depois da versão e dos espaços.
+pub(super) fn directive_body_start(s: &str, i: usize) -> Option<usize> {
     if !is_directive_open(s, i) {
         return None;
     }
@@ -95,14 +94,21 @@ pub(super) fn directive(s: &str, i: usize, no_backslash_escapes: bool) -> Option
     while let Some(c) = char_at(s, j).filter(|&c| is_js_space(c)) {
         j += c.len_utf8();
     }
-    let body = j;
+    Some(j)
+}
+
+/// Comentário executável (`/*!…*/`, `/*M!…*/`): devolve (fim, conteúdo). O `*/` que fecha a
+/// diretiva é o primeiro fora de textos e crases, como o servidor o lê (ex.: `/*! '*/' */`).
+pub(super) fn directive(s: &str, i: usize, no_backslash_escapes: bool) -> Option<(usize, &str)> {
+    let j = directive_body_start(s, i)?;
     let b = s.as_bytes();
+    let mut k = j;
     loop {
-        match b.get(j) {
-            None => return Some((s.len(), &s[body..])),
-            Some(b'*') if b.get(j + 1) == Some(&b'/') => return Some((j + 2, &s[body..j])),
-            Some(b'\'' | b'"' | b'`') => j = quoted_with_mode(s, j, no_backslash_escapes).unwrap_or(s.len()),
-            Some(_) => j += char_at(s, j).map_or(1, char::len_utf8),
+        match b.get(k) {
+            None => return Some((s.len(), &s[j..])),
+            Some(b'*') if b.get(k + 1) == Some(&b'/') => return Some((k + 2, &s[j..k])),
+            Some(b'\'' | b'"' | b'`') => k = quoted(s, k, no_backslash_escapes).unwrap_or(s.len()),
+            Some(_) => k += char_at(s, k).map_or(1, char::len_utf8),
         }
     }
 }

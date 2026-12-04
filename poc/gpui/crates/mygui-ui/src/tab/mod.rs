@@ -8,7 +8,7 @@ use std::rc::Rc;
 use std::time::Instant;
 
 use gpui_kit::StatefulInteractiveElement as _;
-use gpui_kit::component::input::{Editor, EditorState, InputEvent, InputState};
+use gpui_kit::component::input::{Editor, EditorState, InputEvent, InputState, ShowCompletions};
 use gpui_kit::component::resizable::{resizable_panel, v_resizable};
 use gpui_kit::component::table::TableState;
 use gpui_kit::{
@@ -18,7 +18,7 @@ use gpui_kit::{
 };
 use mygui_core::plan;
 use mygui_core::sql::{Document, simple_select};
-use mygui_db::DbResult;
+use mygui_db::{DbError, DbResult};
 
 use crate::connection::{Connection, Status};
 use crate::editor::{SqlCompletion, fold_ranges};
@@ -27,7 +27,7 @@ use crate::plan_view::PlanView;
 use crate::theme::Palette;
 use output::{Extras, GridOutput, Output};
 pub use runner::Editable;
-use runner::{Answer, Request, Runner};
+use runner::{Answer, CancelAction, Request, Runner};
 
 actions!(tab, [RunStatement, ExplainStatement, CancelRun, GoBack, AddRow, SaveEdits, CopyCell, DeleteRow]);
 
@@ -40,10 +40,9 @@ pub enum TabEvent {
 /// Quantas navegações por FK o "← Voltar" lembra (como a v1).
 const BACK_DEPTH: usize = 20;
 
-pub(crate) fn bind_keys(cx: &mut App) {
-    // Ctrl+Enter chega pelo InputEvent::PressEnter. F5 e Ctrl+E também valem dentro do
-    // editor ("Input"), acima dos atalhos dele.
-    cx.bind_keys([
+fn key_bindings() -> Vec<KeyBinding> {
+    vec![
+        KeyBinding::new("ctrl-space", ShowCompletions, Some("Input && mode == editor")),
         KeyBinding::new("f5", RunStatement, Some("Input")),
         KeyBinding::new("ctrl-e", ExplainStatement, Some("Input")),
         KeyBinding::new("f5", RunStatement, Some("Tab")),
@@ -55,7 +54,13 @@ pub(crate) fn bind_keys(cx: &mut App) {
         KeyBinding::new("ctrl-s", SaveEdits, Some("Tab")),
         KeyBinding::new("ctrl-c", CopyCell, Some("Tab")),
         KeyBinding::new("delete", DeleteRow, Some("Tab")),
-    ]);
+    ]
+}
+
+pub(crate) fn bind_keys(cx: &mut App) {
+    // Ctrl+Enter chega pelo InputEvent::PressEnter. F5 e Ctrl+E também valem dentro do
+    // editor ("Input"), acima dos atalhos dele.
+    cx.bind_keys(key_bindings());
 }
 
 pub struct Tab {
@@ -143,7 +148,7 @@ impl Tab {
     }
 
     pub fn is_running(&self) -> bool {
-        matches!(self.output, Output::Running(_))
+        matches!(self.output, Output::Running { .. })
     }
 
     /// A seleção ou, sem seleção, a instrução sob o cursor (`tests/spec/statement-at.json`).
@@ -194,10 +199,11 @@ impl Tab {
             self.runner = Runner::new(info); // trocou a conexão ou o banco
         }
         let request = if explain { Request::Explain { sql } } else { Request::Query { sql, limit } };
+        let run_id = self.runner.begin_run();
         let runner = self.runner.clone();
-        let work = cx.background_spawn(async move { runner.execute(request) });
+        let work = cx.background_spawn(async move { runner.execute(Some(run_id), request) });
         let started = Instant::now();
-        self.output = Output::Running(started);
+        self.output = Output::Running { started, cancelling: false };
         cx.notify();
         self.task = cx.spawn_in(window, async move |this, cx| {
             let answer = work.await;
@@ -210,6 +216,9 @@ impl Tab {
         let ms = started.elapsed().as_secs_f64() * 1000.0;
         let sql = self.last_sql.clone();
         self.output = match answer {
+            Err(DbError::Cancelled) => {
+                Output::Cancelled { sql, meta: format!("Consulta cancelada · {ms:.0} ms").into() }
+            }
             Err(e) => Output::Error(e.to_string().into()),
             Ok(Answer::Plan(json)) => match plan::parse(&json) {
                 Ok(p) => {
@@ -282,7 +291,8 @@ impl Tab {
         let Some(source) = simple_select(&self.last_raw) else { return };
         let Some(db) = source.db.or_else(|| self.runner_db(cx)) else { return };
         let runner = self.runner.clone();
-        let work = cx.background_spawn(async move { runner.execute(Request::ForeignKeys { db, table: source.table }) });
+        let work =
+            cx.background_spawn(async move { runner.execute(None, Request::ForeignKeys { db, table: source.table }) });
         let (table, tab) = (table.downgrade(), cx.entity().downgrade());
         self._fk_task = cx.spawn(async move |_, cx| {
             let Ok(Answer::ForeignKeys(fks)) = work.await else { return };
@@ -342,9 +352,29 @@ impl Tab {
     }
 
     pub fn cancel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.is_running() {
-            let runner = self.runner.clone();
-            cx.background_spawn(async move { runner.cancel() }).detach();
+        if let Output::Running { started, ref mut cancelling } = self.output {
+            *cancelling = true;
+            match self.runner.request_cancel() {
+                CancelAction::Kill(id) => {
+                    let runner = self.runner.clone();
+                    cx.background_spawn(async move { runner.kill(id) }).detach();
+                }
+                CancelAction::AbortConnect => {
+                    // Ainda em `Session::connect`: nenhuma consulta foi enviada ao servidor.
+                    // Troca o runner para destravar a aba imediatamente; a tentativa antiga
+                    // fecha a conexão se ela completar depois.
+                    let info = self.runner.info().clone();
+                    self.runner = Runner::new(info);
+                    self.task = Task::ready(());
+                    let ms = started.elapsed().as_secs_f64() * 1000.0;
+                    self.output = Output::Cancelled {
+                        sql: self.last_sql.clone(),
+                        meta: format!("Consulta cancelada · {ms:.0} ms").into(),
+                    };
+                }
+                CancelAction::None => {}
+            }
+            cx.notify();
         } else {
             self.close_inspector(window, cx);
         }
@@ -460,3 +490,23 @@ fn grid_width(window: &Window) -> f32 {
 }
 
 impl EventEmitter<TabEvent> for Tab {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui_kit::{KeyContext, Keymap, Keystroke};
+
+    #[test]
+    fn ctrl_space_dispatches_show_completions_only_in_editor() {
+        let keymap = Keymap::new(key_bindings());
+        let stroke = [Keystroke::parse("ctrl-space").expect("ctrl-space válido")];
+
+        let editor_ctx = [KeyContext::parse("Input mode=editor").expect("contexto do editor")];
+        let (matched, _) = keymap.bindings_for_input(&stroke, &editor_ctx);
+        assert!(matched.iter().any(|b| b.action().partial_eq(&ShowCompletions)));
+
+        let plain_input_ctx = [KeyContext::parse("Input").expect("contexto de input simples")];
+        let (matched, _) = keymap.bindings_for_input(&stroke, &plain_input_ctx);
+        assert!(matched.is_empty());
+    }
+}
