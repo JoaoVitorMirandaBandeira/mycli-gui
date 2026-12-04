@@ -27,7 +27,17 @@ pub fn explain_target(sql: &str) -> Result<String, SqlParseError> {
 }
 
 /// Como [`explain_target`], respeitando `NO_BACKSLASH_ESCAPES` da sessão quando `true`.
+///
+/// `ANSI_QUOTES` não aparece no protocolo: sob ele `"` é identificador e `\` não escapa. Por isso a
+/// instrução é validada nas duas leituras de barra invertida; se qualquer uma acusar mais de uma
+/// instrução, a consulta é recusada.
 pub fn explain_target_with_mode(sql: &str, no_backslash_escapes: bool) -> Result<String, SqlParseError> {
+    let target = explain_target_once(sql, no_backslash_escapes)?;
+    explain_target_once(sql, !no_backslash_escapes)?;
+    Ok(target)
+}
+
+fn explain_target_once(sql: &str, no_backslash_escapes: bool) -> Result<String, SqlParseError> {
     let list = statements_with_mode(sql, no_backslash_escapes)?;
     let [stmt] = list.as_slice() else {
         return Err(SqlParseError(if list.is_empty() { ERR_EMPTY } else { ERR_MULTI }.into()));
@@ -105,12 +115,35 @@ mod tests {
     }
 
     #[test]
+    fn recusa_empilhamento_escondido_em_diretiva_com_texto() {
+        // `'*/'` é texto dentro da diretiva executável: não fecha o comentário.
+        let payload = "SELECT /*! '*/' */ ; DELETE FROM tabela; -- '";
+        let err = explain_target_with_mode(payload, false).expect_err("deveria recusar");
+        assert!(err.0.contains("única consulta"), "{err}");
+        let err = explain_target_with_mode(payload, true).expect_err("deveria recusar");
+        assert!(err.0.contains("única consulta"), "{err}");
+        // Sem o `;` extra, a diretiva inteira é o corpo de uma só consulta.
+        assert_eq!(explain_target("SELECT /*! '*/' */ 1").unwrap(), "SELECT /*! '*/' */ 1");
+    }
+
+    #[test]
+    fn recusa_aspas_duplas_com_barra_sob_ansi_quotes() {
+        // Sob ANSI_QUOTES, `"\"` é um identificador e o `;` seguinte inicia outra instrução.
+        let payload = r#"SELECT 1 AS "\"; DELETE FROM tabela; -- ""#;
+        let err = explain_target_with_mode(payload, false).expect_err("deveria recusar");
+        assert!(err.0.contains("única consulta"), "{err}");
+        let err = explain_target_with_mode(payload, true).expect_err("deveria recusar");
+        assert!(err.0.contains("única consulta"), "{err}");
+    }
+
+    #[test]
     fn respeita_no_backslash_escapes_contra_empilhamento() {
         let payload = "SELECT '\\'; DELETE FROM tabela; -- '";
-        // No modo padrão do MySQL, `\'` escapa a aspa: é um único literal de texto.
-        assert_eq!(explain_target_with_mode(payload, false).unwrap(), payload);
         // Com `NO_BACKSLASH_ESCAPES`, `'\'` fecha a string e `; DELETE` vira 2ª instrução.
         let err = explain_target_with_mode(payload, true).expect_err("deveria recusar");
+        assert!(err.0.contains("única consulta"), "{err}");
+        // No modo padrão a leitura é uma só, mas a outra leitura da barra ainda acusa: recusa conservadora.
+        let err = explain_target_with_mode(payload, false).expect_err("deveria recusar");
         assert!(err.0.contains("única consulta"), "{err}");
     }
 }

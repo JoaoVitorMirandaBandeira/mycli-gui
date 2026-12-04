@@ -98,7 +98,7 @@ pub(super) fn statements_with_mode(sql: &str, no_backslash_escapes: bool) -> Res
         }
         from.get_or_insert(i);
         let token = quoted_with_mode(sql, i, no_backslash_escapes)
-            .or_else(|| directive(sql, i).map(|(end, _)| end))
+            .or_else(|| directive(sql, i, no_backslash_escapes).map(|(end, _)| end))
             .or_else(|| if delimiter == ";" { plain(sql, i) } else { None });
         i = token.unwrap_or_else(|| i + char_at(sql, i).map_or(1, char::len_utf8));
         body_end = i;

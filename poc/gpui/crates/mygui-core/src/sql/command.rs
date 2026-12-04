@@ -16,7 +16,7 @@ pub(super) fn sql_command_with_mode(sql: &str, no_backslash_escapes: bool) -> St
         } else if let Some(end) = quoted_with_mode(sql, i, no_backslash_escapes) {
             Some((end, "?".to_string()))
         } else {
-            directive(sql, i)
+            directive(sql, i, no_backslash_escapes)
                 .map(|(end, body)| (end, format!(" {} ", sql_command_with_mode(body, no_backslash_escapes))))
         };
         match token {

@@ -82,8 +82,9 @@ pub(super) fn quoted_with_mode(s: &str, i: usize, no_backslash_escapes: bool) ->
     }
 }
 
-/// Comentário executável (`/*!…*/`, `/*M!…*/`): devolve (fim, conteúdo).
-pub(super) fn directive(s: &str, i: usize) -> Option<(usize, &str)> {
+/// Comentário executável (`/*!…*/`, `/*M!…*/`): devolve (fim, conteúdo). O `*/` que fecha a
+/// diretiva é o primeiro fora de textos e crases, como o servidor o lê (ex.: `/*! '*/' */`).
+pub(super) fn directive(s: &str, i: usize, no_backslash_escapes: bool) -> Option<(usize, &str)> {
     if !is_directive_open(s, i) {
         return None;
     }
@@ -94,9 +95,15 @@ pub(super) fn directive(s: &str, i: usize) -> Option<(usize, &str)> {
     while let Some(c) = char_at(s, j).filter(|&c| is_js_space(c)) {
         j += c.len_utf8();
     }
-    match s[j..].find("*/") {
-        Some(k) => Some((j + k + 2, &s[j..j + k])),
-        None => Some((s.len(), &s[j..])),
+    let body = j;
+    let b = s.as_bytes();
+    loop {
+        match b.get(j) {
+            None => return Some((s.len(), &s[body..])),
+            Some(b'*') if b.get(j + 1) == Some(&b'/') => return Some((j + 2, &s[body..j])),
+            Some(b'\'' | b'"' | b'`') => j = quoted_with_mode(s, j, no_backslash_escapes).unwrap_or(s.len()),
+            Some(_) => j += char_at(s, j).map_or(1, char::len_utf8),
+        }
     }
 }
 
