@@ -4,4 +4,5 @@
 pub mod cell;
 pub mod export;
 pub mod plan;
+pub mod session;
 pub mod sql;

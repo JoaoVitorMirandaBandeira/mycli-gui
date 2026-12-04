@@ -8,6 +8,7 @@ mod fk;
 pub mod saved;
 mod schema;
 mod session;
+pub mod state_file;
 mod value;
 
 pub use conn_info::{ConnInfo, SslMode};
