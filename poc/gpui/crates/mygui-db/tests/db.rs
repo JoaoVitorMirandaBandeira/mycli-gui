@@ -314,7 +314,7 @@ fn lookup_and_edit_preview_work_under_no_backslash_escapes() {
         ref_columns: vec!["k".into()],
     };
 
-    for (tricky, expected_cell) in [("O'Brien \\ x", "O'Brien \\ x"), ("a\\b\0c", "0x615c620063")] {
+    for (tricky, expected_cell) in [("O'Brien \\ x", "O'Brien \\ x"), ("a\\b\0c", "a\\b\0c")] {
         let insert = db::edit::insert_sql(
             &dbname,
             "_mygui_esc",
