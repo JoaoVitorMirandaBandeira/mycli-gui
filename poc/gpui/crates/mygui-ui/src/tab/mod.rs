@@ -395,32 +395,33 @@ impl Tab {
     }
 
     pub fn cancel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Output::Running { started, ref mut cancelling } = self.output {
-            *cancelling = true;
-            match self.runner.request_cancel() {
-                CancelAction::Kill(id) => {
-                    let runner = self.runner.clone();
-                    cx.background_spawn(async move { runner.kill(id) }).detach();
-                }
-                CancelAction::AbortConnect => {
-                    // Ainda em `Session::connect`: nenhuma consulta foi enviada ao servidor.
-                    // Troca o runner para destravar a aba imediatamente; a tentativa antiga
-                    // fecha a conexão se ela completar depois.
-                    let info = self.runner.info().clone();
-                    self.runner = Runner::new(info);
-                    self.task = Task::ready(());
-                    let ms = started.elapsed().as_secs_f64() * 1000.0;
-                    self.output = Output::Cancelled {
-                        sql: self.last_sql.clone(),
-                        meta: format!("Consulta cancelada · {ms:.0} ms").into(),
-                    };
-                }
-                CancelAction::None => {}
+        let Some((started, action)) = begin_cancel(&mut self.output, &self.runner) else {
+            if !self.is_running() {
+                self.close_inspector(window, cx);
             }
-            cx.notify();
-        } else {
-            self.close_inspector(window, cx);
+            return;
+        };
+        match action {
+            CancelAction::Kill(id) => {
+                let runner = self.runner.clone();
+                cx.background_spawn(async move { runner.kill(id) }).detach();
+            }
+            CancelAction::AbortConnect => {
+                // Ainda em `Session::connect`: nenhuma consulta foi enviada ao servidor.
+                // Troca o runner para destravar a aba imediatamente; a tentativa antiga
+                // fecha a conexão se ela completar depois.
+                let info = self.runner.info().clone();
+                self.runner = Runner::new(info);
+                self.task = Task::ready(());
+                let ms = started.elapsed().as_secs_f64() * 1000.0;
+                self.output = Output::Cancelled {
+                    sql: self.last_sql.clone(),
+                    meta: format!("Consulta cancelada · {ms:.0} ms").into(),
+                };
+            }
+            CancelAction::None => {}
         }
+        cx.notify();
     }
 
     /// Grade sintética (para medir a rolagem sem depender do banco).
@@ -445,6 +446,20 @@ impl Tab {
         cx.notify();
         table
     }
+}
+
+/// Inicia o cancelamento quando a aba está executando e ainda não entrou em `cancelling`.
+/// Chamadas repetidas enquanto `cancelling == true` são ignoradas para evitar abrir múltiplas
+/// conexões `KILL QUERY` concorrentes ao segurar ou apertar `Esc` várias vezes.
+fn begin_cancel(output: &mut Output, runner: &Runner) -> Option<(Instant, CancelAction)> {
+    let Output::Running { started, cancelling } = output else {
+        return None;
+    };
+    if *cancelling {
+        return None;
+    }
+    *cancelling = true;
+    Some((*started, runner.request_cancel()))
 }
 
 /// Título da aba como na v1.
@@ -551,5 +566,27 @@ mod tests {
         let plain_input_ctx = [KeyContext::parse("Input").expect("contexto de input simples")];
         let (matched, _) = keymap.bindings_for_input(&stroke, &plain_input_ctx);
         assert!(matched.is_empty());
+    }
+
+    #[test]
+    fn cancel_ignora_chamadas_repetidas_enquanto_cancelling() {
+        let info = std::sync::Arc::new(mygui_db::ConnInfo::from_url("mysql://root@127.0.0.1:3306/demo").unwrap());
+        let runner = Runner::new(info);
+        let _run_id = runner.begin_run();
+        runner.set_connection_id(777);
+
+        let mut output = Output::Running { started: Instant::now(), cancelling: false };
+        let first = begin_cancel(&mut output, &runner);
+        assert!(matches!(first, Some((_, CancelAction::Kill(777)))), "primeira chamada deve disparar KILL QUERY");
+        assert!(matches!(output, Output::Running { cancelling: true, .. }));
+
+        // Chamadas subsequentes enquanto `cancelling == true` devem ser ignoradas (idempotente).
+        assert!(begin_cancel(&mut output, &runner).is_none());
+        assert!(begin_cancel(&mut output, &runner).is_none());
+        assert!(matches!(output, Output::Running { cancelling: true, .. }));
+
+        // Fora de `Output::Running`, não dispara cancelamento.
+        let mut empty = Output::Empty;
+        assert!(begin_cancel(&mut empty, &runner).is_none());
     }
 }

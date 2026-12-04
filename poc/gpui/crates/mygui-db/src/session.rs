@@ -478,6 +478,67 @@ mod tests {
     }
 
     #[test]
+    fn edit_preserva_cancelled_em_erro_1317() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+
+        let server = thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let _ = server_handshake(&mut s, 66).unwrap();
+
+            // 1. check_edit_table: erro 1317 em `innodb_trx` -> DbError::Cancelled
+            let (_, cmd) = read_packet(&mut s).unwrap();
+            assert_eq!(cmd[0], 0x03);
+            assert!(String::from_utf8_lossy(&cmd[1..]).contains("innodb_trx"));
+            write_packet(&mut s, 1, &err_packet(1317, "70100", "Query execution was interrupted")).unwrap();
+
+            // 2. check_edit_table: `innodb_trx` vazio + erro 1317 em `SHOW CREATE TABLE` -> DbError::Cancelled
+            let _ = read_packet(&mut s).unwrap();
+            write_packet(&mut s, 1, &[1]).unwrap();
+            write_packet(&mut s, 2, &col_def_packet("1")).unwrap();
+            write_packet(&mut s, 3, &eof_packet()).unwrap();
+            write_packet(&mut s, 4, &eof_packet()).unwrap();
+            let (_, show_cmd) = read_packet(&mut s).unwrap();
+            assert!(String::from_utf8_lossy(&show_cmd[1..]).starts_with("SHOW CREATE TABLE"));
+            write_packet(&mut s, 1, &err_packet(1317, "70100", "Query execution was interrupted")).unwrap();
+
+            // 3. check_edit_table: erro não-cancelamento em `SHOW CREATE TABLE` -> DbError::Edit
+            let _ = read_packet(&mut s).unwrap();
+            write_packet(&mut s, 1, &[1]).unwrap();
+            write_packet(&mut s, 2, &col_def_packet("1")).unwrap();
+            write_packet(&mut s, 3, &eof_packet()).unwrap();
+            write_packet(&mut s, 4, &eof_packet()).unwrap();
+            let _ = read_packet(&mut s).unwrap();
+            write_packet(&mut s, 1, &err_packet(1146, "42S02", "Table doesn't exist")).unwrap();
+
+            // 4. table_edit: erro 1317 em `COM_STMT_PREPARE` -> DbError::Cancelled
+            let (_, prep_cmd) = read_packet(&mut s).unwrap();
+            assert_eq!(prep_cmd[0], 0x16);
+            write_packet(&mut s, 1, &err_packet(1317, "70100", "Query execution was interrupted")).unwrap();
+
+            let _ = read_packet(&mut s);
+        });
+
+        let info = mock_info(port, Some("demo"));
+        let mut session = Session::connect(&info).unwrap();
+
+        let e1 = session.check_edit_table(Some("demo"), "itens").unwrap_err();
+        assert!(matches!(e1, DbError::Cancelled), "esperava Cancelled em innodb_trx, veio {e1:?}");
+
+        let e2 = session.check_edit_table(Some("demo"), "itens").unwrap_err();
+        assert!(matches!(e2, DbError::Cancelled), "esperava Cancelled em SHOW CREATE TABLE, veio {e2:?}");
+
+        let e3 = session.check_edit_table(Some("demo"), "itens").unwrap_err();
+        assert!(matches!(e3, DbError::Edit(ref m) if m == "A definição da tabela está indisponível."), "{e3:?}");
+
+        let e4 = session.table_edit("demo", "itens", &["id".into()]).unwrap_err();
+        assert!(matches!(e4, DbError::Cancelled), "esperava Cancelled em table_edit, veio {e4:?}");
+
+        drop(session);
+        server.join().unwrap();
+    }
+
+    #[test]
     fn read_timeout_destrava_query_e_ping_em_conexao_silenciosa() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
