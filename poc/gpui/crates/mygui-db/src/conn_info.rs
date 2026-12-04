@@ -6,6 +6,19 @@ use mysql::{ClientIdentity, Conn, OptsBuilder, SslOpts};
 
 use crate::{DbError, DbResult};
 
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const READ_TIMEOUT: Duration = Duration::from_secs(900);
+const WRITE_TIMEOUT: Duration = Duration::from_secs(15);
+const KILL_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+const KILL_IO_TIMEOUT: Duration = Duration::from_secs(10);
+const TCP_KEEPALIVE_TIME_MS: u32 = 15_000;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+const TCP_KEEPALIVE_PROBE_INTERVAL_SECS: u32 = 5;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+const TCP_KEEPALIVE_PROBE_COUNT: u32 = 3;
+#[cfg(target_os = "linux")]
+const TCP_USER_TIMEOUT_MS: u32 = 15_000;
+
 /// Política TLS da conexão, compatível com `--ssl-mode` do MySQL/mycli (#23).
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub enum SslMode {
@@ -201,21 +214,51 @@ impl ConnInfo {
         system_ca_bundle()
     }
 
-    fn opts_with_ssl(&self, ssl_opts: Option<SslOpts>) -> OptsBuilder {
+    fn base_opts(
+        &self,
+        ssl_opts: Option<SslOpts>,
+        db: Option<String>,
+        connect_timeout: Duration,
+        read_timeout: Duration,
+        write_timeout: Duration,
+    ) -> OptsBuilder {
         let prefer_socket = ssl_opts.is_none();
-        OptsBuilder::new()
+        let opts = OptsBuilder::new()
             .ip_or_hostname(Some(self.host.clone()))
             .tcp_port(self.port)
             .user(Some(self.user.clone()))
             .pass(Some(self.password.clone()))
-            .db_name(self.db.clone())
-            .tcp_connect_timeout(Some(Duration::from_secs(10)))
+            .db_name(db)
+            .tcp_connect_timeout(Some(connect_timeout))
+            .read_timeout(Some(read_timeout))
+            .write_timeout(Some(write_timeout))
+            .tcp_keepalive_time_ms(Some(TCP_KEEPALIVE_TIME_MS))
             .prefer_socket(prefer_socket)
-            .ssl_opts(ssl_opts)
+            .ssl_opts(ssl_opts);
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        let opts = opts
+            .tcp_keepalive_probe_interval_secs(Some(TCP_KEEPALIVE_PROBE_INTERVAL_SECS))
+            .tcp_keepalive_probe_count(Some(TCP_KEEPALIVE_PROBE_COUNT));
+        #[cfg(target_os = "linux")]
+        let opts = opts.tcp_user_timeout_ms(Some(TCP_USER_TIMEOUT_MS));
+        opts
+    }
+
+    fn opts_with_ssl(&self, ssl_opts: Option<SslOpts>) -> OptsBuilder {
+        self.base_opts(ssl_opts, self.db.clone(), CONNECT_TIMEOUT, READ_TIMEOUT, WRITE_TIMEOUT)
+    }
+
+    fn kill_opts_with_ssl(&self, ssl_opts: Option<SslOpts>) -> OptsBuilder {
+        self.base_opts(ssl_opts, None, KILL_CONNECT_TIMEOUT, KILL_IO_TIMEOUT, KILL_IO_TIMEOUT)
     }
 
     pub(crate) fn opts(&self) -> OptsBuilder {
         self.opts_with_ssl(self.ssl_opts())
+    }
+
+    /// Opções para `KILL QUERY`: sem `db_name` (funciona mesmo se o banco foi removido) e timeouts curtos.
+    pub(crate) fn kill_opts(&self) -> OptsBuilder {
+        self.kill_opts_with_ssl(self.ssl_opts())
     }
 
     /// Abre a conexão respeitando `ssl_mode` (incluindo fallback sem TLS em `Preferred`).
@@ -226,6 +269,19 @@ impl ConnInfo {
                 if self.ssl_mode == SslMode::Preferred =>
             {
                 Ok(Conn::new(self.opts_with_ssl(None))?)
+            }
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    /// Abre conexão para `KILL QUERY` sem `db_name`, com timeouts curtos e respeitando `ssl_mode`.
+    pub(crate) fn connect_kill(&self) -> DbResult<Conn> {
+        match Conn::new(self.kill_opts()) {
+            Ok(conn) => Ok(conn),
+            Err(mysql::Error::DriverError(mysql::DriverError::TlsNotSupported))
+                if self.ssl_mode == SslMode::Preferred =>
+            {
+                Ok(Conn::new(self.kill_opts_with_ssl(None))?)
             }
             Err(e) => Err(e.into()),
         }
@@ -285,6 +341,35 @@ mod tests {
         assert!(ssl_on.ssl());
         assert_eq!(ssl_on.ssl_mode, SslMode::Required);
         assert_eq!(c.label(), "root@127.0.0.1:3398/demo");
+    }
+
+    #[test]
+    fn opts_configura_timeouts_e_keepalive() {
+        let info = ConnInfo::from_url("mysql://root:demo@127.0.0.1:3398/app").unwrap();
+        let opts = mysql::Opts::from(info.opts());
+        assert_eq!(opts.get_db_name(), Some("app"));
+        assert_eq!(opts.get_tcp_connect_timeout(), Some(CONNECT_TIMEOUT));
+        assert_eq!(opts.get_read_timeout(), Some(&READ_TIMEOUT));
+        assert_eq!(opts.get_write_timeout(), Some(&WRITE_TIMEOUT));
+        assert_eq!(opts.get_tcp_keepalive_time_ms(), Some(TCP_KEEPALIVE_TIME_MS));
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            assert_eq!(opts.get_tcp_keepalive_probe_interval_secs(), Some(TCP_KEEPALIVE_PROBE_INTERVAL_SECS));
+            assert_eq!(opts.get_tcp_keepalive_probe_count(), Some(TCP_KEEPALIVE_PROBE_COUNT));
+        }
+        #[cfg(target_os = "linux")]
+        assert_eq!(opts.get_tcp_user_timeout_ms(), Some(TCP_USER_TIMEOUT_MS));
+    }
+
+    #[test]
+    fn kill_opts_omite_db_name_e_usa_timeouts_curtos() {
+        let info = ConnInfo::from_url("mysql://root:demo@127.0.0.1:3398/banco_removido").unwrap();
+        let opts = mysql::Opts::from(info.kill_opts());
+        assert_eq!(opts.get_db_name(), None);
+        assert_eq!(opts.get_tcp_connect_timeout(), Some(KILL_CONNECT_TIMEOUT));
+        assert_eq!(opts.get_read_timeout(), Some(&KILL_IO_TIMEOUT));
+        assert_eq!(opts.get_write_timeout(), Some(&KILL_IO_TIMEOUT));
+        assert_eq!(opts.get_tcp_keepalive_time_ms(), Some(TCP_KEEPALIVE_TIME_MS));
     }
 
     #[test]

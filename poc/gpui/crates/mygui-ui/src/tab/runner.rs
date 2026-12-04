@@ -1,9 +1,8 @@
 //! A sessão de uma aba e a execução em segundo plano (a interface nunca espera o banco).
-use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use mygui_core::sql::{ColumnOrigin, select_source, select_target, statements};
-use mygui_db::{ConnInfo, DbResult, ForeignKey, ResultSet, Session, TableEdit, kill_query};
+use mygui_db::{ConnInfo, DbError, DbResult, ForeignKey, ResultSet, Session, TableEdit, kill_query};
 
 /// O que dá para fazer pela grade com o resultado (como o `edit`, `insert_target` e
 /// `edit_reason` da v1).
@@ -30,17 +29,57 @@ pub enum Request {
     ForeignKeys { db: String, table: String },
 }
 
+/// Ação devolvida por [`Runner::request_cancel`] para a aba saber como cancelar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CancelAction {
+    /// Sessão já conectada: enviar `KILL QUERY <id>` em outra conexão.
+    Kill(u32),
+    /// Ainda em `Session::connect`: nenhuma consulta foi enviada ao servidor.
+    AbortConnect,
+    /// Nenhuma execução cancelável em andamento.
+    None,
+}
+
+#[derive(Default)]
+struct ActiveState {
+    /// `connection_id` da sessão ativa (`0` quando desconectada ou ainda conectando).
+    connection_id: u32,
+    /// Identificador da execução do usuário em andamento (`0` quando ociosa).
+    active_run: u64,
+    /// Usuário solicitou cancelamento para `active_run`.
+    cancelled: bool,
+    /// Próximo identificador de execução.
+    next_run: u64,
+}
+
+struct RunGuard<'a> {
+    state: &'a Mutex<ActiveState>,
+    run_id: Option<u64>,
+}
+
+impl Drop for RunGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(id) = self.run_id {
+            let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            if st.active_run == id {
+                st.active_run = 0;
+                st.cancelled = false;
+            }
+        }
+    }
+}
+
 /// Aberta na primeira execução; uma por aba, para uma aba não esperar a outra.
 #[derive(Clone)]
 pub struct Runner {
     info: Arc<ConnInfo>,
     session: Arc<Mutex<Option<Session>>>,
-    connection_id: Arc<AtomicU32>,
+    state: Arc<Mutex<ActiveState>>,
 }
 
 impl Runner {
     pub fn new(info: Arc<ConnInfo>) -> Self {
-        Runner { info, session: Arc::default(), connection_id: Arc::default() }
+        Runner { info, session: Arc::default(), state: Arc::default() }
     }
 
     /// A sessão foi aberta com estes dados? (troca de conexão ou de banco cria um `Arc` novo)
@@ -53,39 +92,122 @@ impl Runner {
         &self.info
     }
 
+    /// `connection_id` atual (`0` quando desconectada).
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn connection_id(&self) -> u32 {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner).connection_id
+    }
+
+    /// Registra uma execução cancelável pelo usuário antes de disparar o trabalho em segundo plano.
+    pub fn begin_run(&self) -> u64 {
+        let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        st.next_run += 1;
+        let id = st.next_run;
+        st.active_run = id;
+        st.cancelled = false;
+        id
+    }
+
+    fn is_cancelled(&self, run_id: Option<u64>) -> bool {
+        let Some(id) = run_id else { return false };
+        let st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        st.active_run == id && st.cancelled
+    }
+
+    fn set_connection_id(&self, id: u32) {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner).connection_id = id;
+    }
+
     /// Bloqueia: chamar fora da thread da interface.
-    pub fn execute(&self, request: Request) -> DbResult<Answer> {
+    pub fn execute(&self, run_id: Option<u64>, request: Request) -> DbResult<Answer> {
+        let _run_guard = RunGuard { state: &self.state, run_id };
+        if self.is_cancelled(run_id) {
+            return Err(DbError::Cancelled);
+        }
         let mut guard = self.session.lock().unwrap_or_else(PoisonError::into_inner);
+        if self.is_cancelled(run_id) {
+            return Err(DbError::Cancelled);
+        }
+        if guard.as_ref().is_some_and(|s| !s.is_connected()) {
+            *guard = None;
+            self.set_connection_id(0);
+        }
         let session = match guard.as_mut() {
             Some(s) => s,
             None => {
-                let s = Session::connect(&self.info)?;
-                self.connection_id.store(s.connection_id(), Ordering::Relaxed);
+                let s = match Session::connect(&self.info) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        return Err(if self.is_cancelled(run_id) { DbError::Cancelled } else { e });
+                    }
+                };
+                // Publica `connection_id` e checa cancelamento sob o mesmo lock para evitar
+                // corrida com `request_cancel()` durante o `Session::connect()`.
+                {
+                    let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+                    if run_id.is_some_and(|id| st.active_run == id && st.cancelled) {
+                        st.connection_id = 0;
+                        return Err(DbError::Cancelled);
+                    }
+                    st.connection_id = s.connection_id();
+                }
                 guard.insert(s)
             }
         };
+        let mut transport_err = false;
         let r = match request {
-            Request::Query { sql, limit } => session.query(&sql, limit).map(|sets| {
-                let editable = match sets.iter().rfind(|s| !s.columns.is_empty()) {
-                    Some(set) => editable(session, &sql, set),
-                    None => Editable::default(),
-                };
-                Answer::Sets(sets, editable)
-            }),
-            Request::Explain { sql } => session.explain(&sql).map(Answer::Plan),
-            Request::ForeignKeys { db, table } => session.foreign_keys(&db, &table).map(Answer::ForeignKeys),
+            Request::Query { sql, limit } => match session.query(&sql, limit) {
+                Ok(_) if self.is_cancelled(run_id) => Err(DbError::Cancelled),
+                Ok(sets) => {
+                    let editable = match sets.iter().rfind(|s| !s.columns.is_empty()) {
+                        Some(set) => editable(session, &sql, set),
+                        None => Editable::default(),
+                    };
+                    Ok(Answer::Sets(sets, editable))
+                }
+                Err(e) => {
+                    transport_err = e.is_connectivity_error();
+                    Err(if self.is_cancelled(run_id) { DbError::Cancelled } else { e })
+                }
+            },
+            Request::Explain { sql } => match session.explain(&sql) {
+                Ok(_) if self.is_cancelled(run_id) => Err(DbError::Cancelled),
+                Ok(plan) => Ok(Answer::Plan(plan)),
+                Err(e) => {
+                    transport_err = e.is_connectivity_error();
+                    Err(if self.is_cancelled(run_id) { DbError::Cancelled } else { e })
+                }
+            },
+            Request::ForeignKeys { db, table } => {
+                session.foreign_keys(&db, &table).map(Answer::ForeignKeys).inspect_err(|e| {
+                    transport_err = e.is_connectivity_error();
+                })
+            }
         };
-        if r.is_err() && !session.ping() {
-            *guard = None; // a conexão caiu: a próxima execução reconecta
+        let drop_session = !session.is_connected() || transport_err || (r.is_err() && !session.ping());
+        if drop_session {
+            *guard = None; // a conexão caiu ou foi descartada no truncamento: a próxima execução reconecta
+            self.set_connection_id(0);
+        } else {
+            self.set_connection_id(session.connection_id());
         }
         r
     }
 
-    /// Cancela a execução em andamento por outra conexão (`KILL QUERY`). Bloqueia.
-    pub fn cancel(&self) {
-        let id = self.connection_id.load(Ordering::Relaxed);
-        if id != 0 {
-            _ = kill_query(&self.info, id);
+    /// Marca a execução atual como cancelada e devolve a ação para interrompê-la. Não bloqueia.
+    pub fn request_cancel(&self) -> CancelAction {
+        let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if st.active_run == 0 {
+            return CancelAction::None;
+        }
+        st.cancelled = true;
+        if st.connection_id != 0 { CancelAction::Kill(st.connection_id) } else { CancelAction::AbortConnect }
+    }
+
+    /// Cancela a consulta em andamento por outra conexão (`KILL QUERY`). Bloqueia.
+    pub fn kill(&self, connection_id: u32) {
+        if connection_id != 0 {
+            _ = kill_query(&self.info, connection_id);
         }
     }
 }
@@ -133,4 +255,246 @@ fn editable(session: &mut Session, sql: &str, set: &ResultSet) -> Editable {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::{Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::sync::mpsc;
+    use std::thread;
+    use std::time::Duration;
+
+    use super::*;
+
+    fn write_packet(stream: &mut TcpStream, seq: u8, payload: &[u8]) -> std::io::Result<()> {
+        let len = payload.len();
+        let header = [(len & 0xff) as u8, ((len >> 8) & 0xff) as u8, ((len >> 16) & 0xff) as u8, seq];
+        stream.write_all(&header)?;
+        stream.write_all(payload)?;
+        stream.flush()
+    }
+
+    fn read_packet(stream: &mut TcpStream) -> std::io::Result<(u8, Vec<u8>)> {
+        let mut header = [0u8; 4];
+        stream.read_exact(&mut header)?;
+        let len = (header[0] as usize) | ((header[1] as usize) << 8) | ((header[2] as usize) << 16);
+        let mut payload = vec![0u8; len];
+        stream.read_exact(&mut payload)?;
+        Ok((header[3], payload))
+    }
+
+    fn lenenc_str(buf: &mut Vec<u8>, s: &[u8]) {
+        buf.push(s.len() as u8);
+        buf.extend_from_slice(s);
+    }
+
+    fn col_def_packet(name: &str) -> Vec<u8> {
+        let mut p = Vec::new();
+        lenenc_str(&mut p, b"def");
+        lenenc_str(&mut p, b"");
+        lenenc_str(&mut p, b"");
+        lenenc_str(&mut p, b"");
+        lenenc_str(&mut p, name.as_bytes());
+        lenenc_str(&mut p, name.as_bytes());
+        p.push(0x0c);
+        p.extend_from_slice(&33u16.to_le_bytes());
+        p.extend_from_slice(&255u32.to_le_bytes());
+        p.push(0xfd);
+        p.extend_from_slice(&0u16.to_le_bytes());
+        p.push(0);
+        p.extend_from_slice(&[0, 0]);
+        p
+    }
+
+    fn ok_packet() -> Vec<u8> {
+        vec![0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00]
+    }
+
+    fn eof_packet() -> Vec<u8> {
+        vec![0xfe, 0x00, 0x00, 0x02, 0x00]
+    }
+
+    fn server_handshake(stream: &mut TcpStream, conn_id: u32) -> std::io::Result<()> {
+        let mut hs = Vec::new();
+        hs.push(10);
+        hs.extend_from_slice(b"8.0.36-mock\0");
+        hs.extend_from_slice(&conn_id.to_le_bytes());
+        hs.extend_from_slice(b"12345678");
+        hs.push(0);
+        hs.extend_from_slice(&0xa209u16.to_le_bytes());
+        hs.push(45);
+        hs.extend_from_slice(&0x0002u16.to_le_bytes());
+        hs.extend_from_slice(&0x0008u16.to_le_bytes());
+        hs.push(21);
+        hs.extend_from_slice(&[0u8; 10]);
+        hs.extend_from_slice(b"123456789012\0");
+        hs.extend_from_slice(b"mysql_native_password\0");
+        write_packet(stream, 0, &hs)?;
+        let _ = read_packet(stream)?;
+        write_packet(stream, 2, &ok_packet())?;
+
+        // `SELECT @@max_allowed_packet` e `SELECT @@socket` (em loopback)
+        for _ in 0..2 {
+            let (_, cmd) = read_packet(stream)?;
+            let sql = String::from_utf8_lossy(&cmd[1..]);
+            write_packet(stream, 1, &[1])?;
+            if sql.contains("max_allowed_packet") {
+                write_packet(stream, 2, &col_def_packet("@@max_allowed_packet"))?;
+                write_packet(stream, 3, &eof_packet())?;
+                let mut row = Vec::new();
+                lenenc_str(&mut row, b"16777216");
+                write_packet(stream, 4, &row)?;
+                write_packet(stream, 5, &eof_packet())?;
+            } else {
+                write_packet(stream, 2, &col_def_packet("@@socket"))?;
+                write_packet(stream, 3, &eof_packet())?;
+                write_packet(stream, 4, &[0x00])?; // string vazia (sem unix socket)
+                write_packet(stream, 5, &eof_packet())?;
+            }
+        }
+        Ok(())
+    }
+
+    fn mock_info(port: u16) -> Arc<ConnInfo> {
+        Arc::new(ConnInfo::from_url(&format!("mysql://root@127.0.0.1:{port}/demo")).unwrap())
+    }
+
+    #[test]
+    fn zera_connection_id_ao_derrubar_sessao_morta() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+
+        let server = thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            server_handshake(&mut s, 321).unwrap();
+            // Primeira query funciona
+            let (_, cmd) = read_packet(&mut s).unwrap();
+            assert_eq!(cmd[0], 0x03);
+            write_packet(&mut s, 1, &ok_packet()).unwrap();
+            // Segunda query: servidor derruba o socket abruptamente
+            let _ = read_packet(&mut s).unwrap();
+            drop(s);
+        });
+
+        let runner = Runner::new(mock_info(port));
+        let r1 = runner.begin_run();
+        runner.execute(Some(r1), Request::Query { sql: "DO 1".into(), limit: 10 }).unwrap();
+        assert_eq!(runner.connection_id(), 321);
+
+        let r2 = runner.begin_run();
+        let err = runner.execute(Some(r2), Request::Query { sql: "DO 2".into(), limit: 10 }).err().unwrap();
+        assert!(err.is_connectivity_error(), "{err:?}");
+        // Após queda, connection_id precisa voltar para 0 (não pode matar outro thread_id)
+        assert_eq!(runner.connection_id(), 0);
+        assert_eq!(runner.request_cancel(), CancelAction::None);
+
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn sleep_cancelado_que_retorna_1_vira_consulta_cancelada() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (query_started_tx, query_started_rx) = mpsc::channel();
+        let (killed_tx, killed_rx) = mpsc::channel();
+
+        let server = thread::spawn(move || {
+            let (mut s_main, _) = listener.accept().unwrap();
+            server_handshake(&mut s_main, 888).unwrap();
+
+            // Thread auxiliar aceita a conexão de `KILL QUERY 888`
+            let killer_srv = thread::spawn(move || {
+                let (mut s_kill, _) = listener.accept().unwrap();
+                server_handshake(&mut s_kill, 889).unwrap();
+                let (_, cmd) = read_packet(&mut s_kill).unwrap();
+                assert_eq!(String::from_utf8_lossy(&cmd[1..]), "KILL QUERY 888");
+                write_packet(&mut s_kill, 1, &ok_packet()).unwrap();
+                let _ = killed_tx.send(());
+                let _ = read_packet(&mut s_kill);
+            });
+
+            // Recebe `SELECT SLEEP(10)`, sinaliza início e espera o KILL QUERY chegar
+            let (_, cmd) = read_packet(&mut s_main).unwrap();
+            assert_eq!(cmd[0], 0x03);
+            query_started_tx.send(()).unwrap();
+            killed_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+
+            // Como o MySQL real faz com SLEEP(): devolve 1 linha com valor "1" sem erro
+            write_packet(&mut s_main, 1, &[1]).unwrap();
+            write_packet(&mut s_main, 2, &col_def_packet("SLEEP(10)")).unwrap();
+            write_packet(&mut s_main, 3, &eof_packet()).unwrap();
+            let mut row = Vec::new();
+            lenenc_str(&mut row, b"1");
+            write_packet(&mut s_main, 4, &row).unwrap();
+            write_packet(&mut s_main, 5, &eof_packet()).unwrap();
+
+            // Runner chama ping() para conferir se a sessão continua viva
+            let (_, ping_cmd) = read_packet(&mut s_main).unwrap();
+            assert_eq!(ping_cmd[0], 0x0e); // COM_PING
+            write_packet(&mut s_main, 1, &ok_packet()).unwrap();
+
+            killer_srv.join().unwrap();
+            let _ = read_packet(&mut s_main);
+        });
+
+        let runner = Runner::new(mock_info(port));
+        let run_id = runner.begin_run();
+        let r_exec = runner.clone();
+        let handle = thread::spawn(move || {
+            r_exec.execute(Some(run_id), Request::Query { sql: "SELECT SLEEP(10)".into(), limit: 10 })
+        });
+
+        query_started_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        let action = runner.request_cancel();
+        assert_eq!(action, CancelAction::Kill(888));
+        runner.kill(888);
+
+        let err = handle.join().unwrap().err().unwrap();
+        assert!(matches!(err, DbError::Cancelled), "esperava Cancelled, veio {err:?}");
+        assert_eq!(err.to_string(), "Consulta cancelada");
+        // Sessão segue viva após KILL QUERY
+        assert_eq!(runner.connection_id(), 888);
+
+        drop(runner);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn cancelamento_durante_connect_aborta_sem_executar_query() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (accepted_tx, accepted_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+
+        let server = thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            accepted_tx.send(()).unwrap();
+            // Segura o handshake até o cliente pedir cancelamento
+            release_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+            server_handshake(&mut s, 505).unwrap();
+            // O cliente deve fechar a conexão (COM_QUIT ou EOF) SEM enviar COM_QUERY
+            let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+            if let Ok((_, cmd)) = read_packet(&mut s) {
+                assert_ne!(cmd[0], 0x03, "não deveria enviar COM_QUERY após cancelamento no connect");
+            }
+        });
+
+        let runner = Runner::new(mock_info(port));
+        let run_id = runner.begin_run();
+        let r_exec = runner.clone();
+        let handle =
+            thread::spawn(move || r_exec.execute(Some(run_id), Request::Query { sql: "SELECT 1".into(), limit: 10 }));
+
+        accepted_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert_eq!(runner.connection_id(), 0);
+        assert_eq!(runner.request_cancel(), CancelAction::AbortConnect);
+        release_tx.send(()).unwrap();
+
+        let err = handle.join().unwrap().err().unwrap();
+        assert!(matches!(err, DbError::Cancelled), "esperava Cancelled, veio {err:?}");
+        assert_eq!(runner.connection_id(), 0);
+
+        server.join().unwrap();
+    }
 }

@@ -186,16 +186,16 @@ impl Session {
     /// A tabela da consulta é permanente e não há transação aberta nesta sessão? `Err` traz o
     /// motivo, como a v1 mostra em "Edição indisponível".
     pub fn check_edit_table(&mut self, target: &str) -> Result<(), String> {
+        let conn = self.conn().map_err(|_| "A definição da tabela está indisponível.".to_string())?;
         // Transação aberta na aba: a gravação, por outra conexão, esperaria os locks dela.
         // Sem permissão de ler `innodb_trx`, segue (o tempo de espera da gravação é curto).
-        let open: Result<Option<u8>, _> = self
-            .conn()
-            .query_first("SELECT 1 FROM information_schema.innodb_trx WHERE trx_mysql_thread_id = CONNECTION_ID()");
+        let open: Result<Option<u8>, _> =
+            conn.query_first("SELECT 1 FROM information_schema.innodb_trx WHERE trx_mysql_thread_id = CONNECTION_ID()");
         if let Ok(Some(_)) = open {
             return Err("Finalize a transação do editor antes de editar pela tabela.".into());
         }
         // view devolve 4 colunas; tabela, 2: a definição é sempre a segunda
-        let definition: Result<Option<mysql::Row>, _> = self.conn().query_first(format!("SHOW CREATE TABLE {target}"));
+        let definition: Result<Option<mysql::Row>, _> = conn.query_first(format!("SHOW CREATE TABLE {target}"));
         match definition.map(|r| r.and_then(|r| r.get_opt::<String, _>(1).and_then(Result::ok))) {
             Ok(Some(d)) if d.starts_with("CREATE TABLE ") => Ok(()),
             Ok(Some(_)) => Err("A edição está disponível para tabelas permanentes.".into()),
@@ -205,7 +205,8 @@ impl Session {
 
     /// Chave primária e colunas editáveis de `db.table` para as colunas do resultado.
     pub fn table_edit(&mut self, db: &str, table: &str, columns: &[String]) -> Result<TableEdit, String> {
-        let (keys, editable) = edit_columns(self.conn(), db, table, columns)
+        let conn = self.conn().map_err(|_| "Os metadados da tabela estão indisponíveis.".to_string())?;
+        let (keys, editable) = edit_columns(conn, db, table, columns)
             .map_err(|_| "Os metadados da tabela estão indisponíveis.".to_string())?;
         if keys.is_empty() {
             return Err("A edição exige uma tabela InnoDB com chave primária visível e compatível.".into());
