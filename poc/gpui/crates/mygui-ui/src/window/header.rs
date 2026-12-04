@@ -18,7 +18,27 @@ use crate::widgets::{MenuTrigger, button, kbd, primary, select_box};
 /// Altura do cabeçalho da v1 (botões de 30 px + 8 de cada lado).
 const HEIGHT: f32 = 46.;
 
-pub(super) fn render(this: &MainWindow, p: &Palette, cx: &mut Context<MainWindow>) -> AnyElement {
+/// O que cabe na barra com a janela nesta largura. Abaixo de cada limite, o item some (os
+/// botões do sistema e "Executar" ficam sempre).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Fit {
+    /// "linhas máx." como rótulo antes do seletor.
+    pub limit_label: bool,
+    /// Texto do estado ("conectado", a mensagem de erro); o ponto colorido sempre fica.
+    pub status_text: bool,
+    /// Número da versão ao lado do botão de atualizar.
+    pub version: bool,
+    /// Dica "Ctrl+↵" dentro do botão Executar.
+    pub run_hint: bool,
+}
+
+/// Regras de largura da barra (em px). Janela mínima do app: 640.
+pub fn fit(width: f32) -> Fit {
+    Fit { limit_label: width >= 1120., status_text: width >= 960., version: width >= 820., run_hint: width >= 760. }
+}
+
+pub(super) fn render(this: &MainWindow, p: &Palette, width: f32, cx: &mut Context<MainWindow>) -> AnyElement {
+    let fit = fit(width);
     let conn_entity = this.active_connection(cx);
     let connection = conn_entity.read(cx);
     let (dot, status, color): (_, SharedString, _) = match &connection.status {
@@ -41,10 +61,14 @@ pub(super) fn render(this: &MainWindow, p: &Palette, cx: &mut Context<MainWindow
         .bg(p.bg2)
         .border_color(p.line)
         .child(
+            // largura zero: o conteúdo não empurra os botões do sistema para fora; o que
+            // não cabe é cortado (e os itens de menor prioridade já saem em `fit`)
             div()
                 .flex()
                 .flex_1()
+                .w_0()
                 .min_w_0()
+                .overflow_hidden()
                 .items_center()
                 .gap_2()
                 .pr_2()
@@ -63,24 +87,24 @@ pub(super) fn render(this: &MainWindow, p: &Palette, cx: &mut Context<MainWindow
                         .text_size(px(12.5))
                         .text_color(color)
                         .child(div().size(px(8.)).rounded_full().bg(dot).flex_none())
-                        .child(div().truncate().child(status)),
+                        .children(fit.status_text.then(|| div().truncate().child(status))),
                 )
                 .child(div().flex_1())
-                .child(version_and_update(this, mono.clone(), &server, p, cx))
-                .child(
+                .child(version_and_update(this, mono.clone(), &server, fit.version, p, cx))
+                .children(fit.limit_label.then(|| {
                     div()
                         .flex_none()
                         .font_family(mono.clone())
                         .text_size(px(12.5))
                         .text_color(p.mut_)
-                        .child("linhas máx."),
-                )
+                        .child("linhas máx.")
+                }))
                 .child(limit_menu(&win, limit, mono, p))
                 .child(
                     primary("run", p)
                         .on_click(|_, window, cx| window.dispatch_action(Box::new(RunStatement), cx))
                         .child("▶ Executar")
-                        .child(kbd("Ctrl+↵", true, p, cx)),
+                        .children(fit.run_hint.then(|| kbd("Ctrl+↵", true, p, cx))),
                 ),
         )
         .into_any_element()
@@ -92,12 +116,14 @@ fn version_and_update(
     this: &MainWindow,
     mono: SharedString,
     server: &str,
+    show_version: bool,
     p: &Palette,
     cx: &mut Context<MainWindow>,
 ) -> AnyElement {
     let updater = this.updater().read(cx);
     let note = updater.note.as_ref().map(|n| (n.text.clone(), n.error));
     let version = format!("v{}{server}", env!("CARGO_PKG_VERSION"));
+    let version = show_version.then_some(version);
     let action = match &updater.phase {
         Phase::Available(pkg) => Some(
             primary("update", p)
@@ -132,7 +158,7 @@ fn version_and_update(
                 .text_size(px(12.5))
                 .text_color(p.mut_)
                 .on_click(cx.listener(|this, _, _, cx| this.check_updates(cx)))
-                .child(version),
+                .children(version),
         )
         .children(note)
         .children(action)
@@ -200,4 +226,24 @@ fn limit_menu(win: &Entity<MainWindow>, limit: usize, mono: SharedString, p: &Pa
             )
         })
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::fit;
+
+    #[test]
+    fn largura_minima_do_app_mantem_o_essencial() {
+        let f = fit(640.);
+        assert!(!f.limit_label && !f.status_text && !f.version && !f.run_hint);
+    }
+
+    #[test]
+    fn cada_item_some_em_ordem_ao_estreitar() {
+        assert!(fit(1280.).limit_label && fit(1280.).status_text && fit(1280.).version && fit(1280.).run_hint);
+        assert!(!fit(1000.).limit_label && fit(1000.).status_text);
+        assert!(!fit(900.).status_text && fit(900.).version);
+        assert!(!fit(800.).version && fit(800.).run_hint);
+        assert!(!fit(700.).run_hint);
+    }
 }

@@ -387,9 +387,10 @@ impl MainWindow {
 }
 
 impl Render for MainWindow {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = Palette::of(cx);
-        let header = header::render(self, &p, cx);
+        let width = f32::from(window.viewport_size().width);
+        let header = header::render(self, &p, width, cx);
         let schema = self.active_connection(cx).read(cx).schema.clone();
         let sidebar =
             self.sidebar.then(|| sidebar::render(&self.filter.clone(), &schema, &self.open_tables.clone(), &p, cx));
