@@ -6,9 +6,9 @@ pub mod edit;
 mod error;
 mod fk;
 pub mod saved;
-pub mod state_file;
 mod schema;
 mod session;
+pub mod state_file;
 mod value;
 
 pub use conn_info::{ConnInfo, SslMode};

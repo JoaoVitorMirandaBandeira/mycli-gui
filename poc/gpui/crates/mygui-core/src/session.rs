@@ -67,12 +67,7 @@ impl Session {
             })
             .collect();
         let act = ui.get("act").and_then(Value::as_u64).unwrap_or(0) as usize;
-        Session {
-            alias: text(ui, "alias"),
-            dbs,
-            act: act.min(tabs.len().saturating_sub(1)),
-            tabs,
-        }
+        Session { alias: text(ui, "alias"), dbs, act: act.min(tabs.len().saturating_sub(1)), tabs }
     }
 
     /// Grava a seção `ui` em `doc` e mantém o resto. `dbs` de outras conexões, já salvos,
@@ -81,11 +76,7 @@ impl Session {
         if !doc.is_object() {
             *doc = Value::Object(Map::new());
         }
-        let mut dbs = doc
-            .pointer("/ui/dbs")
-            .and_then(Value::as_object)
-            .cloned()
-            .unwrap_or_default();
+        let mut dbs = doc.pointer("/ui/dbs").and_then(Value::as_object).cloned().unwrap_or_default();
         for (alias, db) in &self.dbs {
             dbs.insert(alias.clone(), json!(db));
         }
