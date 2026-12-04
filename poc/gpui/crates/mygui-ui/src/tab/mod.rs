@@ -18,6 +18,7 @@ use gpui_kit::{
 };
 use mygui_core::plan;
 use mygui_core::sql::{Document, simple_select};
+use mygui_core::target::use_database;
 use mygui_db::{DbError, DbResult};
 
 use crate::connection::{Connection, Status};
@@ -37,7 +38,12 @@ pub enum TabEvent {
     Open { sql: String },
     /// O SQL mudou: a janela agenda a gravação da sessão.
     Changed,
+    /// Um `USE banco` deu certo: a aba passa a usar esse banco (e só ela).
+    UseDb { db: String },
 }
+
+/// Linhas por resultado de uma aba nova (a opção "1000" da v1).
+const DEFAULT_LIMIT: usize = 1000;
 
 /// Quantas navegações por FK o "← Voltar" lembra (como a v1).
 const BACK_DEPTH: usize = 20;
@@ -69,7 +75,10 @@ pub struct Tab {
     pub title: SharedString,
     pub editor: Entity<EditorState>,
     runner: Runner,
+    /// Destino da aba: conexão salva e banco. Trocar aqui não mexe nas outras abas.
     connection: Entity<Connection>,
+    /// "linhas máx." da aba.
+    pub limit: usize,
     output: Output,
     /// SQL da última execução: achatado para a barra do resultado, e como foi escrito.
     last_sql: SharedString,
@@ -117,6 +126,7 @@ impl Tab {
             editor,
             runner: Runner::new(connection.read(cx).info.clone()),
             connection: connection.clone(),
+            limit: DEFAULT_LIMIT,
             output: Output::Empty,
             last_sql: SharedString::default(),
             last_raw: String::new(),
@@ -194,10 +204,8 @@ impl Tab {
         self.last_sql = sql.split_whitespace().collect::<Vec<_>>().join(" ").into();
         self.last_raw = sql.clone();
         self.inspector = None;
-        let (info, limit) = {
-            let c = self.connection.read(cx);
-            (c.info.clone(), c.limit)
-        };
+        let info = self.connection.read(cx).info.clone();
+        let limit = self.limit;
         if !self.runner.uses(&info) {
             self.runner = Runner::new(info); // trocou a conexão ou o banco
         }
@@ -214,8 +222,40 @@ impl Tab {
         });
     }
 
+    /// Destino da aba: a janela troca quando o usuário escolhe outra conexão ou banco.
+    /// O autocomplete passa a ler o schema do novo destino.
+    pub fn set_connection(&mut self, connection: Entity<Connection>, cx: &mut Context<Self>) {
+        if self.connection == connection {
+            return;
+        }
+        let completion = Rc::new(SqlCompletion::new(connection.clone()));
+        self.editor.update(cx, |state, cx| {
+            state.lsp_mut().completion_provider = Some(completion);
+            cx.notify();
+        });
+        self.connection = connection;
+        cx.notify();
+    }
+
+    pub fn connection(&self) -> &Entity<Connection> {
+        &self.connection
+    }
+
+    /// "conexão · banco" embaixo do título da aba.
+    pub fn subtitle(&self, cx: &App) -> SharedString {
+        let c = self.connection.read(cx);
+        let alias = c.alias.clone().unwrap_or_else(|| c.info.user.clone());
+        let db = c.info.db.clone().unwrap_or_else(|| "(sem banco)".into());
+        format!("{alias} · {db}").into()
+    }
+
     fn show(&mut self, answer: DbResult<Answer>, started: Instant, window: &mut Window, cx: &mut Context<Self>) {
         self.inspector = None;
+        if answer.is_ok()
+            && let Some(db) = use_database(&self.last_raw)
+        {
+            cx.emit(TabEvent::UseDb { db });
+        }
         let ms = started.elapsed().as_secs_f64() * 1000.0;
         let sql = self.last_sql.clone();
         self.output = match answer {

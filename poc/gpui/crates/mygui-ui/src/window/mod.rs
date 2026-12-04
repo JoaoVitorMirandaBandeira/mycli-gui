@@ -1,9 +1,13 @@
 //! A janela principal: cabeçalho, lateral de tabelas, abas e a aba ativa.
+//!
+//! Cada aba tem o seu destino (conexão salva + banco). Os destinos são compartilhados por
+//! (alias, banco): duas abas no mesmo banco usam o mesmo schema e o mesmo status. Trocar a
+//! conexão ou o banco na aba ativa troca só o destino dela.
 mod header;
 mod sidebar;
 mod tab_bar;
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -13,7 +17,8 @@ use gpui_kit::{
     Render, Styled, Subscription, Task, Window, actions, div, px,
 };
 use mygui_core::session::{Session, TabState};
-use mygui_db::state_file;
+use mygui_core::target::resolve_alias;
+use mygui_db::{ConnInfo, SavedConnection, state_file};
 
 use gpui_kit::component::WindowExt as _;
 
@@ -35,8 +40,28 @@ pub(crate) fn bind_keys(cx: &mut App) {
     ]);
 }
 
+/// Quanto esperar depois da última mudança antes de gravar a sessão.
+const SAVE_DELAY: Duration = Duration::from_millis(300);
+
+/// De onde a janela abriu: a conexão inicial (alias `None` se veio de `MYGUI_DSN`).
+pub struct Home {
+    pub alias: Option<String>,
+    pub info: ConnInfo,
+}
+
+/// Um destino aberto: o estado da conexão e a observação que repinta a janela.
+struct Target {
+    conn: Entity<Connection>,
+    _sub: Subscription,
+}
+
 pub struct MainWindow {
-    connection: Entity<Connection>,
+    home: Home,
+    saved: Vec<SavedConnection>,
+    /// Último banco escolhido em cada conexão salva (ao trocar de conexão, volta a ele).
+    last_db: BTreeMap<String, String>,
+    /// Destinos abertos, por (alias, banco); "" quando não há alias ou banco.
+    targets: HashMap<(String, String), Target>,
     tabs: Vec<Entity<Tab>>,
     active: usize,
     filter: Entity<InputState>,
@@ -50,13 +75,11 @@ pub struct MainWindow {
     _subs: Vec<Subscription>,
 }
 
-/// Quanto esperar depois da última mudança antes de gravar a sessão.
-const SAVE_DELAY: Duration = Duration::from_millis(300);
-
 impl MainWindow {
     /// `relaunch` diz como reabrir o app depois de uma atualização (argumentos e DSN).
     pub fn new(
-        connection: Entity<Connection>,
+        home: Home,
+        saved: Vec<SavedConnection>,
         relaunch: mygui_update::Relaunch,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -65,7 +88,6 @@ impl MainWindow {
         let filter = cx.new(|cx| InputState::new(window, cx).placeholder("filtrar tabelas…"));
         let updater = cx.new(|cx| Updater::new(relaunch, cx));
         let subs = vec![
-            cx.observe(&connection, |_, _, cx| cx.notify()),
             cx.observe(&updater, |_, _, cx| cx.notify()),
             cx.subscribe(&filter, |_, _, e: &InputEvent, cx| {
                 if matches!(e, InputEvent::Change) {
@@ -74,9 +96,12 @@ impl MainWindow {
             }),
         ];
         let state_path = state_file::path();
-        let saved = state_path.as_deref().map(state_file::load_session).unwrap_or_default();
+        let session = state_path.as_deref().map(state_file::load_session).unwrap_or_default();
         let mut this = MainWindow {
-            connection,
+            home,
+            saved,
+            last_db: session.dbs.clone(),
+            targets: HashMap::new(),
             tabs: vec![],
             active: 0,
             filter,
@@ -87,29 +112,25 @@ impl MainWindow {
             _save: Task::ready(()),
             _subs: subs,
         };
-        // conexão e banco da última sessão, como na v1; não se aplica a conexão vinda de MYGUI_DSN
-        if this.connection.read(cx).alias.is_some() && !saved.alias.is_empty() {
-            let want = saved.alias.clone();
-            let db = saved.dbs.get(&want).filter(|d| !d.is_empty()).cloned();
-            this.connection.update(cx, |c, cx| {
-                if c.alias.as_deref() != Some(want.as_str()) {
-                    c.switch_to(&want, cx);
-                }
-                if let (Some(db), true) = (db, c.alias.as_deref() == Some(want.as_str())) {
-                    c.use_db(&db, cx);
-                }
-            });
-        }
-        // a sessão anterior volta: as abas com o SQL e a aba ativa
-        if saved.tabs.is_empty() {
+        // a sessão anterior volta: cada aba com o próprio alias e banco, e a aba ativa
+        if session.tabs.is_empty() {
             this.new_tab("", window, cx);
         } else {
-            for t in &saved.tabs {
-                this.new_tab(&t.sql, window, cx);
+            let aliases: Vec<String> = this.saved.iter().map(|s| s.alias.clone()).collect();
+            for t in &session.tabs {
+                let alias = resolve_alias(&t.alias, &aliases, this.home.alias.as_deref());
+                // sem alias (MYGUI_DSN) o banco salvo não vale: é o da URL
+                let db = match &alias {
+                    None => None,
+                    Some(a) if t.db.is_empty() => this.last_db.get(a).cloned(),
+                    Some(_) => Some(t.db.clone()),
+                };
+                let conn = this.target(alias, db, cx);
+                this.open_tab(&t.sql, conn, window, cx);
             }
-            this.activate(saved.act, window, cx);
+            this.activate(session.act, window, cx);
         }
-        // Cmd/Ctrl+Q ou fechar a janela grava na hora, sem esperar o debounce
+        // fechar a janela grava na hora, sem esperar o debounce
         let weak = cx.entity().downgrade();
         window.on_window_should_close(cx, move |_, cx| {
             _ = weak.update(cx, |w, cx| w.save_now(cx));
@@ -118,8 +139,8 @@ impl MainWindow {
         this
     }
 
-    pub fn connection(&self) -> &Entity<Connection> {
-        &self.connection
+    pub fn saved(&self) -> &[SavedConnection] {
+        &self.saved
     }
 
     pub fn updater(&self) -> &Entity<Updater> {
@@ -134,19 +155,108 @@ impl MainWindow {
         &self.tabs[self.active]
     }
 
+    /// Destino da aba ativa: o que o cabeçalho e a lateral mostram.
+    pub fn active_connection(&self, cx: &App) -> Entity<Connection> {
+        self.tabs[self.active].read(cx).connection().clone()
+    }
+
+    /// Destino aberto para (alias, banco), criado (e conectado em segundo plano) na primeira vez.
+    fn target(&mut self, alias: Option<String>, db: Option<String>, cx: &mut Context<Self>) -> Entity<Connection> {
+        let key = (alias.clone().unwrap_or_default(), db.clone().unwrap_or_default());
+        if let Some(t) = self.targets.get(&key) {
+            return t.conn.clone();
+        }
+        let base = match alias.as_deref().and_then(|a| self.saved.iter().find(|s| s.alias == a)) {
+            Some(s) => s.info.clone(),
+            None => self.home.info.clone(),
+        };
+        let info = match db.filter(|d| !d.is_empty()) {
+            Some(d) => ConnInfo { db: Some(d), ..base },
+            None => base,
+        };
+        let conn = cx.new(|cx| Connection::new(info, alias, cx));
+        let sub = cx.observe(&conn, |_, _, cx| cx.notify());
+        self.targets.insert(key, Target { conn: conn.clone(), _sub: sub });
+        conn
+    }
+
+    /// Destino para uma aba nova: o da aba ativa (como a v1), ou o da janela sem abas.
+    fn current_target(&mut self, cx: &mut Context<Self>) -> Entity<Connection> {
+        match self.tabs.get(self.active) {
+            Some(t) => t.read(cx).connection().clone(),
+            None => {
+                let alias = self.home.alias.clone();
+                self.target(alias, None, cx)
+            }
+        }
+    }
+
     pub fn new_tab(&mut self, sql: &str, window: &mut Window, cx: &mut Context<Self>) -> Entity<Tab> {
-        let tab = cx.new(|cx| Tab::new(sql, &self.connection, window, cx));
-        // Ctrl+clique no ↗ de uma FK: o registro abre numa aba nova, já executado
-        self._subs.push(cx.subscribe_in(&tab, window, |this, _, e: &TabEvent, window, cx| match e {
+        let conn = self.current_target(cx);
+        self.open_tab(sql, conn, window, cx)
+    }
+
+    fn open_tab(
+        &mut self,
+        sql: &str,
+        conn: Entity<Connection>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Entity<Tab> {
+        let tab = cx.new(|cx| Tab::new(sql, &conn, window, cx));
+        self._subs.push(cx.subscribe_in(&tab, window, |this, emitter, e: &TabEvent, window, cx| match e {
+            // Ctrl+clique no ↗ de uma FK: o registro abre numa aba nova, no mesmo destino
             TabEvent::Open { sql } => {
-                let tab = this.new_tab(sql, window, cx);
+                let conn = emitter.read(cx).connection().clone();
+                let tab = this.open_tab(sql, conn, window, cx);
                 tab.update(cx, |t, cx| t.run(false, window, cx));
             }
             TabEvent::Changed => this.schedule_save(cx),
+            // `USE banco` deu certo: só esta aba passa a usar esse banco
+            TabEvent::UseDb { db } => {
+                let alias = emitter.read(cx).connection().read(cx).alias.clone();
+                this.retarget(emitter, alias, Some(db.clone()), cx);
+            }
         }));
         self.tabs.push(tab.clone());
         self.activate(self.tabs.len() - 1, window, cx);
         tab
+    }
+
+    /// Põe a aba num destino (alias + banco). As outras abas ficam como estavam.
+    fn retarget(&mut self, tab: &Entity<Tab>, alias: Option<String>, db: Option<String>, cx: &mut Context<Self>) {
+        if let (Some(a), Some(d)) = (&alias, db.as_ref().filter(|d| !d.is_empty())) {
+            self.last_db.insert(a.clone(), d.clone());
+        }
+        let conn = self.target(alias, db, cx);
+        tab.update(cx, |t, cx| t.set_connection(conn, cx));
+        self.schedule_save(cx);
+        cx.notify();
+    }
+
+    /// Seletor de conexão do cabeçalho: a aba ativa passa para a conexão, no último banco dela.
+    pub fn choose_alias(&mut self, alias: &str, cx: &mut Context<Self>) {
+        if !self.saved.iter().any(|s| s.alias == alias) {
+            return;
+        }
+        let db = self.last_db.get(alias).cloned();
+        let tab = self.active_tab().clone();
+        self.retarget(&tab, Some(alias.to_string()), db, cx);
+    }
+
+    /// Seletor de banco do cabeçalho: a aba ativa passa para o banco, na mesma conexão.
+    pub fn choose_db(&mut self, db: &str, cx: &mut Context<Self>) {
+        let alias = self.active_connection(cx).read(cx).alias.clone();
+        let tab = self.active_tab().clone();
+        self.retarget(&tab, alias, Some(db.to_string()), cx);
+    }
+
+    /// "linhas máx." do cabeçalho: vale para a aba ativa.
+    pub fn choose_limit(&mut self, limit: usize, cx: &mut Context<Self>) {
+        self.active_tab().update(cx, |t, cx| {
+            t.limit = limit;
+            cx.notify();
+        });
     }
 
     pub fn activate(&mut self, i: usize, window: &mut Window, cx: &mut Context<Self>) {
@@ -165,33 +275,58 @@ impl MainWindow {
         });
     }
 
-    /// Grava abas, SQL, aba ativa e a conexão/banco em uso. Sem alias (conexão vinda de
+    /// Grava abas, SQL, aba ativa e o alias e banco de cada uma. Sem alias (conexão vinda de
     /// `MYGUI_DSN`), não grava: uma URL de teste não deve trocar a sessão salva do dia a dia.
     fn save_now(&self, cx: &App) {
         let Some(path) = &self.state_path else { return };
-        let conn = self.connection.read(cx);
-        let Some(alias) = conn.alias.clone() else { return };
-        let db = conn.info.db.clone().unwrap_or_default();
-        let tabs = self
+        if self.home.alias.is_none() {
+            return;
+        }
+        let tabs: Vec<TabState> = self
             .tabs
             .iter()
-            .map(|t| TabState {
-                title: t.read(cx).title.to_string(),
-                sql: t.read(cx).editor.read(cx).value().to_string(),
-                // a v2 ainda não tem abas fixadas; o flag da v1 não é mexido aqui
-                pinned: false,
-                alias: alias.clone(),
-                db: db.clone(),
+            .map(|t| {
+                let t = t.read(cx);
+                let c = t.connection().read(cx);
+                TabState {
+                    title: t.title.to_string(),
+                    sql: t.editor.read(cx).value().to_string(),
+                    // a v2 ainda não tem abas fixadas; o flag da v1 não é mexido aqui
+                    pinned: false,
+                    alias: c.alias.clone().unwrap_or_default(),
+                    db: c.info.db.clone().unwrap_or_default(),
+                }
             })
             .collect();
-        let mut dbs = BTreeMap::new();
-        if !db.is_empty() {
-            dbs.insert(alias.clone(), db);
-        }
-        let session = Session { alias, dbs, act: self.active, tabs };
+        let alias = self.active_connection(cx).read(cx).alias.clone().unwrap_or_default();
+        let session = Session { alias, dbs: self.last_db.clone(), act: self.active, tabs };
         if let Err(e) = state_file::save_session(path, &session) {
             eprintln!("não foi possível gravar a sessão: {e}");
         }
+    }
+
+    pub fn toggle_sidebar(&mut self, cx: &mut Context<Self>) {
+        self.sidebar = !self.sidebar;
+        cx.notify();
+    }
+
+    /// ≡ na lateral: mostra ou esconde as colunas da tabela.
+    pub fn toggle_columns(&mut self, table: &str, cx: &mut Context<Self>) {
+        if !self.open_tables.remove(table) {
+            self.open_tables.insert(table.to_string());
+        }
+        cx.notify();
+    }
+
+    /// ⟳ na lateral: relê tabelas e colunas do destino da aba ativa.
+    pub fn reload_schema(&mut self, cx: &mut Context<Self>) {
+        let conn = self.active_connection(cx);
+        conn.update(cx, |c, cx| c.reload(cx));
+    }
+
+    /// Clique na versão do cabeçalho: checagem manual.
+    pub fn check_updates(&mut self, cx: &mut Context<Self>) {
+        self.updater.update(cx, |u, cx| u.check(true, cx));
     }
 
     /// Fechar a última aba abre uma vazia: a janela nunca fica sem editor.
@@ -211,11 +346,6 @@ impl MainWindow {
             self.activate(next, window, cx);
         }
         self.schedule_save(cx);
-    }
-
-    /// Clique na versão do cabeçalho: checagem manual.
-    pub fn check_updates(&mut self, cx: &mut Context<Self>) {
-        self.updater.update(cx, |u, cx| u.check(true, cx));
     }
 
     /// Botão "⬆ Atualizar": se há edições pendentes em alguma aba, pergunta antes. Não descarta
@@ -250,24 +380,6 @@ impl MainWindow {
         });
     }
 
-    pub fn toggle_sidebar(&mut self, cx: &mut Context<Self>) {
-        self.sidebar = !self.sidebar;
-        cx.notify();
-    }
-
-    /// ≡ na lateral: mostra ou esconde as colunas da tabela.
-    pub fn toggle_columns(&mut self, table: &str, cx: &mut Context<Self>) {
-        if !self.open_tables.remove(table) {
-            self.open_tables.insert(table.to_string());
-        }
-        cx.notify();
-    }
-
-    /// ⟳ na lateral: relê tabelas e colunas (depois de criar ou alterar tabelas).
-    pub fn reload_schema(&mut self, cx: &mut Context<Self>) {
-        self.connection.update(cx, |c, cx| c.reload(cx));
-    }
-
     fn cycle(&mut self, step: isize, window: &mut Window, cx: &mut Context<Self>) {
         let n = self.tabs.len() as isize;
         self.activate((self.active as isize + step).rem_euclid(n) as usize, window, cx);
@@ -278,11 +390,10 @@ impl Render for MainWindow {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = Palette::of(cx);
         let header = header::render(self, &p, cx);
-        let schema = self.connection.read(cx).schema.clone();
+        let schema = self.active_connection(cx).read(cx).schema.clone();
         let sidebar =
             self.sidebar.then(|| sidebar::render(&self.filter.clone(), &schema, &self.open_tables.clone(), &p, cx));
-        let subtitle = self.connection.read(cx).info.db.clone().unwrap_or_default().into();
-        let tab_bar = tab_bar::render(&self.tabs.clone(), self.active, subtitle, &p, cx);
+        let tab_bar = tab_bar::render(&self.tabs.clone(), self.active, &p, cx);
         div()
             .key_context("MainWindow")
             .on_action(cx.listener(|this, _: &NewTab, window, cx| _ = this.new_tab("", window, cx)))

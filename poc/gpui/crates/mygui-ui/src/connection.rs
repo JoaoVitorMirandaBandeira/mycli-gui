@@ -1,11 +1,11 @@
-//! O servidor da janela: dados de conexão, estado, schema (para o autocomplete e a lateral), os
-//! bancos do servidor e o limite de linhas. Cada aba abre a própria sessão; esta só confere a
-//! conexão e lê os metadados. Trocar de conexão ou de banco troca o `info` (um `Arc` novo): as
-//! abas percebem na próxima execução e reconectam.
+//! Um destino de conexão (alias + banco): dados de conexão, schema (para o autocomplete e a
+//! lateral), os bancos do servidor e o status. Cada aba aponta para um destino; abas no mesmo
+//! alias e banco compartilham este estado. Trocar de conexão ou de banco numa aba troca o
+//! destino só dela. As abas percebem o `info` novo na próxima execução e reconectam.
 use std::sync::Arc;
 
 use gpui_kit::{AppContext as _, Context, SharedString, Task};
-use mygui_db::{ConnInfo, DbError, SavedConnection, Schema, Session};
+use mygui_db::{ConnInfo, DbError, Schema, Session};
 
 pub enum Status {
     Connecting,
@@ -20,25 +20,20 @@ pub struct Connection {
     pub info: Arc<ConnInfo>,
     /// Nome da conexão salva em uso (`None` quando veio de `MYGUI_DSN` sem alias).
     pub alias: Option<String>,
-    /// Conexões do `~/.myclirc`, para o seletor do cabeçalho.
-    pub saved: Vec<SavedConnection>,
     pub schema: Arc<Schema>,
     pub databases: Arc<Vec<String>>,
     pub status: Status,
-    pub limit: usize,
     _load: Task<()>,
 }
 
 impl Connection {
-    pub fn new(info: ConnInfo, alias: Option<String>, saved: Vec<SavedConnection>, cx: &mut Context<Self>) -> Self {
+    pub fn new(info: ConnInfo, alias: Option<String>, cx: &mut Context<Self>) -> Self {
         let mut this = Connection {
             info: Arc::new(info),
             alias,
-            saved,
             schema: Arc::default(),
             databases: Arc::default(),
             status: Status::Connecting,
-            limit: 1000,
             _load: Task::ready(()),
         };
         this.reload(cx);
@@ -75,30 +70,6 @@ impl Connection {
                 cx.notify();
             });
         });
-        cx.notify();
-    }
-
-    /// Troca para uma conexão salva (seletor de conexão).
-    pub fn switch_to(&mut self, alias: &str, cx: &mut Context<Self>) {
-        let Some(saved) = self.saved.iter().find(|s| s.alias == alias) else { return };
-        self.info = Arc::new(saved.info.clone());
-        self.alias = Some(saved.alias.clone());
-        self.schema = Arc::default();
-        self.databases = Arc::default();
-        self.reload(cx);
-    }
-
-    /// Troca o banco atual (seletor de banco): schema da lateral e do autocomplete relidos.
-    pub fn use_db(&mut self, db: &str, cx: &mut Context<Self>) {
-        if self.info.db.as_deref() == Some(db) {
-            return;
-        }
-        self.info = Arc::new(ConnInfo { db: Some(db.to_string()), ..(*self.info).clone() });
-        self.reload(cx);
-    }
-
-    pub fn set_limit(&mut self, limit: usize, cx: &mut Context<Self>) {
-        self.limit = limit;
         cx.notify();
     }
 }
