@@ -11,9 +11,12 @@ use gpui_kit::{
     Render, Styled, Subscription, Window, actions, div, px,
 };
 
+use gpui_kit::component::WindowExt as _;
+
 use crate::connection::Connection;
 use crate::tab::{Tab, TabEvent};
 use crate::theme::Palette;
+use crate::update::Updater;
 
 actions!(window, [NewTab, CloseTab, NextTab, PrevTab]);
 
@@ -35,15 +38,24 @@ pub struct MainWindow {
     filter: Entity<InputState>,
     sidebar: bool,
     open_tables: HashSet<String>,
+    updater: Entity<Updater>,
     _subs: Vec<Subscription>,
 }
 
 impl MainWindow {
-    pub fn new(connection: Entity<Connection>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    /// `relaunch` diz como reabrir o app depois de uma atualização (argumentos e DSN).
+    pub fn new(
+        connection: Entity<Connection>,
+        relaunch: mygui_update::Relaunch,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         crate::theme::follow_system(window, cx);
         let filter = cx.new(|cx| InputState::new(window, cx).placeholder("filtrar tabelas…"));
+        let updater = cx.new(|cx| Updater::new(relaunch, cx));
         let subs = vec![
             cx.observe(&connection, |_, _, cx| cx.notify()),
+            cx.observe(&updater, |_, _, cx| cx.notify()),
             cx.subscribe(&filter, |_, _, e: &InputEvent, cx| {
                 if matches!(e, InputEvent::Change) {
                     cx.notify();
@@ -57,6 +69,7 @@ impl MainWindow {
             filter,
             sidebar: true,
             open_tables: HashSet::new(),
+            updater,
             _subs: subs,
         };
         this.new_tab("", window, cx);
@@ -65,6 +78,10 @@ impl MainWindow {
 
     pub fn connection(&self) -> &Entity<Connection> {
         &self.connection
+    }
+
+    pub fn updater(&self) -> &Entity<Updater> {
+        &self.updater
     }
 
     pub fn tabs(&self) -> &[Entity<Tab>] {
@@ -112,6 +129,42 @@ impl MainWindow {
             };
             self.activate(next, window, cx);
         }
+    }
+
+    /// Clique na versão do cabeçalho: checagem manual.
+    pub fn check_updates(&mut self, cx: &mut Context<Self>) {
+        self.updater.update(cx, |u, cx| u.check(true, cx));
+    }
+
+    /// Botão "⬆ Atualizar": se há edições pendentes em alguma aba, pergunta antes (o descarte é
+    /// irreversível, como o "Voltar" do alerta de descarte).
+    pub fn request_update(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let pending = self.tabs.iter().filter(|t| t.read(cx).has_pending_edits(cx)).count();
+        if pending == 0 {
+            self.updater.update(cx, |u, cx| u.install(cx));
+            return;
+        }
+        let this = cx.entity().downgrade();
+        window.open_alert_dialog(cx, move |alert, _, _| {
+            let this = this.clone();
+            alert
+                .title("Atualizar e descartar as alterações pendentes?")
+                .description(format!(
+                    "{pending} aba(s) têm células alteradas, linhas marcadas para excluir ou linha nova que ainda não foram gravadas. Elas se perdem ao reiniciar."
+                ))
+                .ok_text("Descartar e atualizar")
+                .cancel_text("Voltar")
+                .show_cancel(true)
+                .on_ok(move |_, _, cx| {
+                    _ = this.update(cx, |w, cx| {
+                        for tab in w.tabs.clone() {
+                            tab.update(cx, |t, cx| t.discard_edits(cx));
+                        }
+                        w.updater.update(cx, |u, cx| u.install(cx));
+                    });
+                    true
+                })
+        });
     }
 
     pub fn toggle_sidebar(&mut self, cx: &mut Context<Self>) {

@@ -13,6 +13,7 @@ gpui-kit.workspace = true
 lsp-types.workspace = true
 mygui-core.workspace = true
 mygui-db.workspace = true
+mygui-update.workspace = true
 regex.workspace = true
 serde_json.workspace = true
 

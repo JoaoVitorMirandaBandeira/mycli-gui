@@ -34,6 +34,13 @@ fn main() {
         env_dsn.map(|dsn| ("MYGUI_DSN", dsn))
     };
 
+    // Atualizar a v2 reabre o app com os mesmos argumentos e, se a conexão veio de MYGUI_DSN ou da
+    // entrada padrão, com a mesma URL (entregue pela entrada padrão do processo novo).
+    let relaunch = mygui_update::Relaunch {
+        args: std::env::args_os().skip(1).collect(),
+        dsn: explicit_dsn.as_ref().map(|(_, dsn)| dsn.clone()),
+    };
+
     // DSN explícita (--dsn-stdin / MYGUI_DSN) manda; sem ela, a primeira conexão salva do ~/.myclirc;
     // sem nenhuma, o MySQL local.
     let saved = saved::myclirc_path().map(|p| saved::load(&p)).unwrap_or_default();
@@ -65,7 +72,7 @@ fn main() {
             ..TitleBar::window_options()
         };
         let opened = gpui_kit::open_window(options, cx, move |window, cx| {
-            let main = cx.new(|cx| MainWindow::new(connection, window, cx));
+            let main = cx.new(|cx| MainWindow::new(connection, relaunch, window, cx));
             probe.attach(&main, window, cx);
             if let Some(steps) = script {
                 script::run(steps, main.clone(), window, cx);
