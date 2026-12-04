@@ -3,13 +3,17 @@ mod header;
 mod sidebar;
 mod tab_bar;
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
+use std::path::PathBuf;
+use std::time::Duration;
 
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::{
     App, AppContext as _, Context, Entity, Focusable as _, InteractiveElement, IntoElement, KeyBinding, ParentElement,
-    Render, Styled, Subscription, Window, actions, div, px,
+    Render, Styled, Subscription, Task, Window, actions, div, px,
 };
+use mygui_core::session::{Session, TabState};
+use mygui_db::state_file;
 
 use gpui_kit::component::WindowExt as _;
 
@@ -39,8 +43,15 @@ pub struct MainWindow {
     sidebar: bool,
     open_tables: HashSet<String>,
     updater: Entity<Updater>,
+    /// `state.json` da sessão; `None` sem `HOME`.
+    state_path: Option<PathBuf>,
+    /// Gravação pendente: cada mudança substitui a anterior (debounce).
+    _save: Task<()>,
     _subs: Vec<Subscription>,
 }
+
+/// Quanto esperar depois da última mudança antes de gravar a sessão.
+const SAVE_DELAY: Duration = Duration::from_millis(300);
 
 impl MainWindow {
     /// `relaunch` diz como reabrir o app depois de uma atualização (argumentos e DSN).
@@ -62,6 +73,8 @@ impl MainWindow {
                 }
             }),
         ];
+        let state_path = state_file::path();
+        let saved = state_path.as_deref().map(state_file::load_session).unwrap_or_default();
         let mut this = MainWindow {
             connection,
             tabs: vec![],
@@ -70,9 +83,38 @@ impl MainWindow {
             sidebar: true,
             open_tables: HashSet::new(),
             updater,
+            state_path,
+            _save: Task::ready(()),
             _subs: subs,
         };
-        this.new_tab("", window, cx);
+        // conexão e banco da última sessão, como na v1; não se aplica a conexão vinda de MYGUI_DSN
+        if this.connection.read(cx).alias.is_some() && !saved.alias.is_empty() {
+            let want = saved.alias.clone();
+            let db = saved.dbs.get(&want).filter(|d| !d.is_empty()).cloned();
+            this.connection.update(cx, |c, cx| {
+                if c.alias.as_deref() != Some(want.as_str()) {
+                    c.switch_to(&want, cx);
+                }
+                if let (Some(db), true) = (db, c.alias.as_deref() == Some(want.as_str())) {
+                    c.use_db(&db, cx);
+                }
+            });
+        }
+        // a sessão anterior volta: as abas com o SQL e a aba ativa
+        if saved.tabs.is_empty() {
+            this.new_tab("", window, cx);
+        } else {
+            for t in &saved.tabs {
+                this.new_tab(&t.sql, window, cx);
+            }
+            this.activate(saved.act, window, cx);
+        }
+        // Cmd/Ctrl+Q ou fechar a janela grava na hora, sem esperar o debounce
+        let weak = cx.entity().downgrade();
+        window.on_window_should_close(cx, move |_, cx| {
+            _ = weak.update(cx, |w, cx| w.save_now(cx));
+            true
+        });
         this
     }
 
@@ -100,6 +142,7 @@ impl MainWindow {
                 let tab = this.new_tab(sql, window, cx);
                 tab.update(cx, |t, cx| t.run(false, window, cx));
             }
+            TabEvent::Changed => this.schedule_save(cx),
         }));
         self.tabs.push(tab.clone());
         self.activate(self.tabs.len() - 1, window, cx);
@@ -110,7 +153,45 @@ impl MainWindow {
         self.active = i.min(self.tabs.len().saturating_sub(1));
         let editor = self.tabs[self.active].read(cx).editor.clone();
         window.focus(&editor.focus_handle(cx), cx);
+        self.schedule_save(cx);
         cx.notify();
+    }
+
+    /// Agenda a gravação da sessão em `SAVE_DELAY`; uma nova chamada antes disso cancela a anterior.
+    fn schedule_save(&mut self, cx: &mut Context<Self>) {
+        self._save = cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(SAVE_DELAY).await;
+            _ = this.update(cx, |w, cx| w.save_now(cx));
+        });
+    }
+
+    /// Grava abas, SQL, aba ativa e a conexão/banco em uso. Sem alias (conexão vinda de
+    /// `MYGUI_DSN`), não grava: uma URL de teste não deve trocar a sessão salva do dia a dia.
+    fn save_now(&self, cx: &App) {
+        let Some(path) = &self.state_path else { return };
+        let conn = self.connection.read(cx);
+        let Some(alias) = conn.alias.clone() else { return };
+        let db = conn.info.db.clone().unwrap_or_default();
+        let tabs = self
+            .tabs
+            .iter()
+            .map(|t| TabState {
+                title: t.read(cx).title.to_string(),
+                sql: t.read(cx).editor.read(cx).value().to_string(),
+                // a v2 ainda não tem abas fixadas; o flag da v1 não é mexido aqui
+                pinned: false,
+                alias: alias.clone(),
+                db: db.clone(),
+            })
+            .collect();
+        let mut dbs = BTreeMap::new();
+        if !db.is_empty() {
+            dbs.insert(alias.clone(), db);
+        }
+        let session = Session { alias, dbs, act: self.active, tabs };
+        if let Err(e) = state_file::save_session(path, &session) {
+            eprintln!("não foi possível gravar a sessão: {e}");
+        }
     }
 
     /// Fechar a última aba abre uma vazia: a janela nunca fica sem editor.
@@ -129,6 +210,7 @@ impl MainWindow {
             };
             self.activate(next, window, cx);
         }
+        self.schedule_save(cx);
     }
 
     /// Clique na versão do cabeçalho: checagem manual.

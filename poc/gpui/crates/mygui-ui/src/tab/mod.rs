@@ -35,6 +35,8 @@ actions!(tab, [RunStatement, ExplainStatement, CancelRun, GoBack, AddRow, SaveEd
 pub enum TabEvent {
     /// Ctrl+clique no ↗ de uma FK: abrir e executar numa aba nova.
     Open { sql: String },
+    /// O SQL mudou: a janela agenda a gravação da sessão.
+    Changed,
 }
 
 /// Quantas navegações por FK o "← Voltar" lembra (como a v1).
@@ -105,6 +107,7 @@ impl Tab {
             InputEvent::Change => {
                 this.apply_folds(cx);
                 this.update_title(cx);
+                cx.emit(TabEvent::Changed);
             }
             InputEvent::PressEnter { secondary: true, .. } => this.run(false, window, cx),
             _ => {}
