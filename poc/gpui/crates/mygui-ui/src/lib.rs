@@ -5,6 +5,7 @@ pub mod grid;
 pub mod plan_view;
 pub mod tab;
 pub mod theme;
+pub mod update;
 pub mod widgets;
 pub mod window;
 

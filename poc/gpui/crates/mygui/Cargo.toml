@@ -19,6 +19,7 @@ harness = false
 gpui-kit.workspace = true
 mygui-db.workspace = true
 mygui-ui.workspace = true
+mygui-update.workspace = true
 serde_json.workspace = true
 
 [lints.rust]
