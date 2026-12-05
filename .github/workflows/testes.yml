@@ -63,7 +63,10 @@ jobs:
         run: cargo fmt --all --check
       - name: Lint (cargo clippy)
         working-directory: poc/gpui
-        run: cargo clippy --locked --workspace --all-targets -- -D warnings
+        run: |
+          cargo clippy --locked --workspace --all-targets -- -D warnings
+          # inclui os harnesses MYGUI_SCRIPT/MYGUI_MEASURE (feature `harness`, fora do binário dist)
+          cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
 
   rust-testes:
     name: Rust v2 (testes)

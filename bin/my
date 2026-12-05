@@ -59,7 +59,7 @@ if [ $# -eq 0 ] || [ "$1" = "-g" ] || [ "$1" = "--v1" ]; then
   if [ "$1" = "--v1" ]; then force_v1=true; shift; elif [ "$1" = "-g" ]; then shift; fi
   mkdir -p "$HOME/.cache/my-gui"
   if [ "$force_v1" = false ] && [ -f "$HOME/.config/my-gui/use-v2" ] && [ -x "$HOME/.local/bin/my-gui-v2" ]; then
-    setsid -f "$HOME/.local/bin/my-gui-v2" >>"$HOME/.cache/my-gui/log" 2>&1
+    setsid -f "$HOME/.local/bin/my-gui-v2" "$@" >>"$HOME/.cache/my-gui/log" 2>&1
     exit
   fi
   setsid -f python3 -I "$HOME/.local/share/my-gui/server.py" "$@" >>"$HOME/.cache/my-gui/log" 2>&1
