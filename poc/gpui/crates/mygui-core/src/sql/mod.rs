@@ -12,6 +12,7 @@ mod editable;
 mod explain;
 mod format;
 mod lexer;
+mod readonly;
 mod simple_select;
 mod statements;
 
@@ -24,6 +25,7 @@ pub use editable::{ColumnOrigin, select_source, select_target, select_target_par
 pub use explain::{explain_target, explain_target_with_mode};
 pub use format::{Token, TokenKind, format_sql, lex};
 pub use lexer::{is_js_space, trim_js};
+pub use readonly::{is_read_only, is_read_only_command};
 pub use simple_select::{SimpleSelect, simple_select};
 pub use statements::{Statement, statements};
 
