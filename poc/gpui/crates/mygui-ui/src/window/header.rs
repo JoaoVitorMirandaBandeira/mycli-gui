@@ -39,6 +39,8 @@ pub(super) fn render(this: &MainWindow, p: &Palette, width: f32, cx: &mut Contex
         Status::Connecting => (p.mut_, "conectando…".into(), p.mut_),
         Status::Connected { .. } => (p.ok, "conectado".into(), p.mut_),
         Status::Failed(e) => (p.err, e.clone(), p.err),
+        Status::NeedsPassword => (p.err, "senha necessária: clique para informar".into(), p.err),
+        Status::Denied(_) => (p.err, "acesso negado: clique para informar a senha".into(), p.err),
     };
     let server = match &connection.status {
         Status::Connected { version } => format!(" · {version}"),
@@ -47,6 +49,11 @@ pub(super) fn render(this: &MainWindow, p: &Palette, width: f32, cx: &mut Contex
     let label = connection.label();
     let db = connection.info.db.clone().unwrap_or_else(|| "(sem banco)".into());
     let failed = matches!(connection.status, Status::Failed(_));
+    let ask_password = connection.status.needs_password();
+    let denied_detail = match &connection.status {
+        Status::Denied(e) => Some(e.clone()),
+        _ => None,
+    };
     let warning = connection.warning.clone();
     let database_hint = database_hint(connection);
     let limit = this.active_tab().read(cx).limit;
@@ -58,11 +65,17 @@ pub(super) fn render(this: &MainWindow, p: &Palette, width: f32, cx: &mut Contex
     // schema/bancos que falharam aparece no tooltip do ponto.
     let hint: Option<SharedString> = if failed {
         Some(format!("{status}\n\nClique para tentar de novo.").into())
+    } else if let Some(detail) = denied_detail {
+        Some(format!("{detail}\n\nClique para informar a senha de novo (ela fica só na memória).").into())
+    } else if ask_password {
+        Some("Esta conexão não guarda a senha. Clique para informar (ela fica só na memória).".into())
     } else {
         warning.map(|w| format!("Conectado, mas faltou ler {w}").into())
     };
     let status_chip = |id: &'static str| {
         let conn = conn_entity.clone();
+        let ask_conn = conn_entity.clone();
+        let ask_win = win.clone();
         let hint = hint.clone();
         div()
             .id(id)
@@ -75,6 +88,12 @@ pub(super) fn render(this: &MainWindow, p: &Palette, width: f32, cx: &mut Contex
             .when(failed, |d| {
                 d.cursor_pointer()
                     .on_click(move |_, _: &mut Window, cx: &mut App| conn.update(cx, |c, cx| c.reload(cx)))
+            })
+            .when(ask_password, |d| {
+                d.cursor_pointer().on_click(move |_, _: &mut Window, cx: &mut App| {
+                    let conn = ask_conn.clone();
+                    ask_win.update(cx, |w, cx| w.ask_password(conn, true, cx));
+                })
             })
             .when_some(hint, |d, hint| d.tooltip(move |window, cx| Tooltip::new(hint.clone()).build(window, cx)))
             .child(div().size(px(8.)).rounded_full().bg(dot).flex_none())
@@ -166,6 +185,9 @@ fn database_hint(c: &crate::connection::Connection) -> SharedString {
     match (&c.status, &c.warning) {
         (Status::Connecting, _) => "carregando bancos…".into(),
         (Status::Failed(_), _) => "sem conexão: clique no estado para tentar de novo".into(),
+        (Status::NeedsPassword | Status::Denied(_), _) => {
+            "informe a senha (clique no estado) para listar os bancos".into()
+        }
         (_, Some(w)) => format!("não foi possível ler: {w}").into(),
         _ => "nenhum banco visível para este usuário".into(),
     }
