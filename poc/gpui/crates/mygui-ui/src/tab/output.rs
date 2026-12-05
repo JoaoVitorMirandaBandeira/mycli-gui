@@ -65,7 +65,7 @@ pub fn result_bar(sql: &SharedString, p: &Palette, cx: &App) -> Div {
 
 impl Output {
     pub fn render(&self, extras: Extras, p: &Palette, cx: &App) -> AnyElement {
-        let message = |text: SharedString| div().p(px(28.)).flex().justify_center().text_color(p.mut_).child(text);
+        let message = |text: SharedString| div().p(px(28.)).text_center().text_color(p.mut_).child(text);
         match self {
             Output::Empty => message(
                 "Ctrl+Enter executa a instrução sob o cursor (ou a seleção) · Ctrl+E mostra o plano de execução".into(),
