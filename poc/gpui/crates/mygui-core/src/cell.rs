@@ -1,4 +1,5 @@
 //! Regras para detecção, formatação e resumo de células longas ou JSON.
+use crate::num::{pt_br_text, to_fixed};
 
 /// Limite acima do qual evitamos formatar/destacar automaticamente (512 KB).
 pub const PRETTY_LIMIT: usize = 512 * 1024;
@@ -11,7 +12,8 @@ pub fn looks_like_json(text: &str) -> bool {
 }
 
 pub fn is_long_or_json(text: &str) -> bool {
-    text.contains('\n') || text.chars().count() > LONG_THRESHOLD || looks_like_json(text)
+    // mais de LONG_THRESHOLD caracteres: basta achar o de número LONG_THRESHOLD, sem contar tudo
+    text.contains('\n') || text.chars().nth(LONG_THRESHOLD).is_some() || looks_like_json(text)
 }
 
 pub fn pretty_json(text: &str) -> Option<String> {
@@ -35,12 +37,18 @@ pub fn format_bytes(bytes: usize) -> String {
     if bytes < 1024 {
         return format!("{bytes} B");
     }
-    if bytes < 1024 * 1024 {
-        let kb = bytes as f64 / 1024.0;
-        return format!("{kb:.1} KB").replace('.', ",");
+    // o arredondamento que sobe para 1024,0 KB vira MB (1048575 bytes é 1,0 MB)
+    let kb = to_fixed(bytes as f64 / 1024.0, 1);
+    if kb.parse::<f64>().is_ok_and(|v| v < 1024.0) {
+        return format!("{} KB", one_decimal(&kb));
     }
-    let mb = bytes as f64 / (1024.0 * 1024.0);
-    format!("{mb:.1} MB").replace('.', ",")
+    format!("{} MB", one_decimal(&to_fixed(bytes as f64 / (1024.0 * 1024.0), 1)))
+}
+
+/// `1.0` → `1,0`, sempre com uma casa (o `pt_br_text` cortaria o zero).
+fn one_decimal(text: &str) -> String {
+    let (int, frac) = text.split_once('.').unwrap_or((text, "0"));
+    format!("{},{frac}", pt_br_text(int))
 }
 
 #[cfg(test)]
@@ -80,5 +88,13 @@ mod tests {
         assert_eq!(format_bytes(42), "42 B");
         assert_eq!(format_bytes(14_540), "14,2 KB");
         assert_eq!(format_bytes(1_887_437), "1,8 MB");
+        assert_eq!(format_bytes(1_048_575), "1,0 MB");
+        assert_eq!(format_bytes(1024), "1,0 KB");
+    }
+
+    #[test]
+    fn texto_longo_sem_contar_tudo() {
+        assert!(!is_long_or_json(&"x".repeat(LONG_THRESHOLD)));
+        assert!(is_long_or_json(&"é".repeat(LONG_THRESHOLD + 1)));
     }
 }

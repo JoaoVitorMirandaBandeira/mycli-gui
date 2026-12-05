@@ -189,7 +189,7 @@ pub fn candidates(schema: &Schema, before: &str, force: bool) -> (usize, Vec<Com
 
 fn completions_for(schema: &Schema, text: &Rope, offset: usize, context: CompletionContext) -> Vec<CompletionItem> {
     // Acima de 300 mil caracteres o autocomplete desliga, como na v1.
-    if text.len() > MAX_AUTO_SQL {
+    if text.len_utf16() > MAX_AUTO_SQL {
         return vec![];
     }
     // Basta o texto da instrução até o cursor; 64 KiB para trás cobre qualquer FROM razoável.

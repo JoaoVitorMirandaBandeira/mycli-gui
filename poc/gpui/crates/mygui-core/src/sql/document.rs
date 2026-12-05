@@ -11,27 +11,39 @@ type Parsed<'a> = Result<(Vec<Statement<'a>>, Folds), SqlParseError>;
 pub struct Document<'a> {
     pub text: &'a str,
     pub line_starts: Vec<usize>,
+    /// Até `MAX_AUTO_SQL` (em unidades UTF-16, como o `length` da v1): só então há recolhimento.
+    auto: bool,
     parsed: OnceLock<Parsed<'a>>,
+}
+
+/// Tamanho do texto como o JavaScript da v1 conta (`doc.length`: unidades UTF-16).
+pub fn js_len(text: &str) -> usize {
+    text.encode_utf16().count()
 }
 
 impl<'a> Document<'a> {
     pub fn new(text: &'a str) -> Self {
         let line_starts = std::iter::once(0).chain(text.match_indices('\n').map(|(k, _)| k + 1)).collect();
-        Self { text, line_starts, parsed: OnceLock::new() }
+        let auto = js_len(text) <= MAX_AUTO_SQL;
+        Self { text, line_starts, auto, parsed: OnceLock::new() }
     }
 
-    /// (início, fim) da linha que contém `pos`, sem o `\n`.
+    /// (início, fim) da linha que contém `pos`, sem o `\n` e sem o `\r` de um CRLF.
     pub fn line_at(&self, pos: usize) -> (usize, usize) {
         let k = self.line_starts.partition_point(|&s| s <= pos) - 1;
-        let end = self.line_starts.get(k + 1).map_or(self.text.len(), |&s| s - 1);
-        (self.line_starts[k], end)
+        let start = self.line_starts[k];
+        let mut end = self.line_starts.get(k + 1).map_or(self.text.len(), |&s| s - 1);
+        if end > start && self.text.as_bytes()[end - 1] == b'\r' {
+            end -= 1;
+        }
+        (start, end)
     }
 
     fn parsed(&self) -> &Parsed<'a> {
         self.parsed.get_or_init(|| {
             let ranges = statements(self.text)?;
             let mut folds = HashMap::new();
-            if self.text.len() <= MAX_AUTO_SQL {
+            if self.auto {
                 for r in &ranges {
                     let (first_from, first_to) = self.line_at(r.from);
                     if r.to > first_to {
@@ -65,7 +77,7 @@ impl<'a> Document<'a> {
     /// Setas de recolher: início da linha → (fim da linha, fim da instrução).
     /// Acima de `MAX_AUTO_SQL` não há nenhuma.
     pub fn folds(&self) -> Option<&Folds> {
-        if self.text.len() > MAX_AUTO_SQL {
+        if !self.auto {
             return None;
         }
         self.parsed().as_ref().ok().map(|(_, folds)| folds)
@@ -73,5 +85,26 @@ impl<'a> Document<'a> {
 
     pub fn fold_at(&self, line_start: usize) -> Option<(usize, usize)> {
         self.folds().and_then(|f| f.get(&line_start).copied())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn linha_crlf_nao_inclui_o_retorno() {
+        let doc = Document::new("SELECT 1;\r\nSELECT 2;");
+        assert_eq!(doc.line_at(0), (0, 9));
+        assert_eq!(doc.line_at(12), (11, 20));
+    }
+
+    #[test]
+    fn limite_de_recolhimento_conta_como_a_v1() {
+        // 160 mil "é": 320 mil bytes de UTF-8, mas 160 mil unidades UTF-16 (o `length` da v1)
+        let text = "é".repeat(160_000);
+        assert!(Document::new(&text).folds().is_some());
+        let longo = "é".repeat(MAX_AUTO_SQL + 1);
+        assert!(Document::new(&longo).folds().is_none());
     }
 }
