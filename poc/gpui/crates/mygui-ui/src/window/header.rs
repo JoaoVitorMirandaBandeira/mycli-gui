@@ -108,6 +108,14 @@ pub(super) fn render(this: &MainWindow, p: &Palette, width: f32, cx: &mut Contex
                     .on_click(cx.listener(|this, _, window, cx| this.open_history(window, cx)))
                     .child("Histórico"),
             )
+            .child(
+                button("shortcuts", p)
+                    .on_click(cx.listener(|this, _, window, cx| this.open_shortcuts(window, cx)))
+                    .child("⌨"),
+            )
+            .child(
+                button("about", p).on_click(cx.listener(|this, _, window, cx| this.open_about(window, cx))).child("ⓘ"),
+            )
             .child(settings_menu(&win, limit, p))
             .children(one_row.then(|| run_button(p, true, running, cx))),
     );

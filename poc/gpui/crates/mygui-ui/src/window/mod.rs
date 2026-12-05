@@ -5,6 +5,7 @@
 //! conexão ou o banco na aba ativa troca só o destino dela.
 mod connections;
 mod header;
+mod help;
 mod history;
 mod sidebar;
 mod tab_bar;
@@ -31,7 +32,7 @@ use crate::tab::{Tab, TabEvent};
 use crate::theme::Palette;
 use crate::update::Updater;
 
-actions!(window, [NewTab, CloseTab, NextTab, PrevTab, OpenHistory]);
+actions!(window, [NewTab, CloseTab, NextTab, PrevTab, OpenHistory, OpenShortcuts]);
 
 /// A lateral de tabelas está aberta? (a grade de cada aba precisa saber a própria largura)
 #[derive(Clone, Copy)]
@@ -52,6 +53,7 @@ pub(crate) fn bind_keys(cx: &mut App) {
         KeyBinding::new("ctrl-tab", NextTab, None),
         KeyBinding::new("ctrl-shift-tab", PrevTab, None),
         KeyBinding::new("alt-h", OpenHistory, None),
+        KeyBinding::new("f1", OpenShortcuts, None),
     ]);
 }
 
@@ -545,6 +547,7 @@ impl Render for MainWindow {
             .on_action(cx.listener(|this, _: &NextTab, window, cx| this.cycle(1, window, cx)))
             .on_action(cx.listener(|this, _: &PrevTab, window, cx| this.cycle(-1, window, cx)))
             .on_action(cx.listener(|this, _: &OpenHistory, window, cx| this.open_history(window, cx)))
+            .on_action(cx.listener(|this, _: &OpenShortcuts, window, cx| this.open_shortcuts(window, cx)))
             .size_full()
             .flex()
             .flex_col()
