@@ -325,6 +325,7 @@ fn database_menu(
     Popover::new("db-picker")
         .anchor(Anchor::TopLeft)
         .appearance(true)
+        // ao abrir, o foco vai para o campo de filtro
         .on_open_change(move |open, window, cx| {
             if *open {
                 let handle = focus_filter.read(cx).focus_handle(cx);
@@ -342,49 +343,37 @@ fn database_menu(
             let query = filter.read(cx).value().to_string();
             let shown = matching_databases(&databases, &query);
             let popover = cx.entity();
-            let list = if databases.is_empty() {
-                div()
-                    .px(px(8.))
-                    .py(px(6.))
-                    .text_size(px(13.))
-                    .text_color(p.mut_)
-                    .child(empty.clone())
-                    .into_any_element()
+            // a lista tem sempre a mesma forma (a mensagem de vazio entra como filho): trocar a
+            // estrutura da lista enquanto se digita tirava o foco do campo de filtro
+            let message = if databases.is_empty() {
+                Some(empty.clone())
             } else if shown.is_empty() {
-                div()
-                    .px(px(8.))
-                    .py(px(6.))
-                    .text_size(px(13.))
-                    .text_color(p.mut_)
-                    .child("nenhum banco com esse nome")
-                    .into_any_element()
+                Some(SharedString::from("nenhum banco com esse nome"))
             } else {
-                div()
-                    .id("db-list")
-                    .max_h(px(320.))
-                    .overflow_y_scroll()
-                    .flex()
-                    .flex_col()
-                    .children(shown.into_iter().enumerate().map(|(i, name)| {
-                        let (win, filter, popover, pick) = (win.clone(), filter.clone(), popover.clone(), name.clone());
-                        let checked = current.as_deref() == Some(name.as_str());
-                        div()
-                            .id(("db-item", i))
-                            .px(px(8.))
-                            .py(px(5.))
-                            .rounded(px(4.))
-                            .cursor_pointer()
-                            .text_size(px(13.))
-                            .when(checked, |d| d.font_weight(FontWeight::BOLD))
-                            .hover(|d| d.bg(p.bg3))
-                            .child(format!("{}{name}", if checked { "✓ " } else { "" }))
-                            .on_click(move |_, window: &mut Window, cx: &mut App| {
-                                win.update(cx, |w, cx| w.choose_db(&pick, cx));
-                                filter.update(cx, |f, cx| f.set_value("", window, cx));
-                                popover.update(cx, |s, cx| s.dismiss(window, cx));
-                            })
-                    }))
-                    .into_any_element()
+                None
+            };
+            let list = div().id("db-list").max_h(px(320.)).overflow_y_scroll().flex().flex_col();
+            let list = match message {
+                Some(text) => list.child(div().px(px(8.)).py(px(6.)).text_size(px(13.)).text_color(p.mut_).child(text)),
+                None => list.children(shown.into_iter().enumerate().map(|(i, name)| {
+                    let (win, filter, popover, pick) = (win.clone(), filter.clone(), popover.clone(), name.clone());
+                    let checked = current.as_deref() == Some(name.as_str());
+                    div()
+                        .id(("db-item", i))
+                        .px(px(8.))
+                        .py(px(5.))
+                        .rounded(px(4.))
+                        .cursor_pointer()
+                        .text_size(px(13.))
+                        .when(checked, |d| d.font_weight(FontWeight::BOLD))
+                        .hover(|d| d.bg(p.bg3))
+                        .child(format!("{}{name}", if checked { "✓ " } else { "" }))
+                        .on_click(move |_, window: &mut Window, cx: &mut App| {
+                            win.update(cx, |w, cx| w.choose_db(&pick, cx));
+                            filter.update(cx, |f, cx| f.set_value("", window, cx));
+                            popover.update(cx, |s, cx| s.dismiss(window, cx));
+                        })
+                })),
             };
             let _ = state;
             div().w(px(260.)).flex().flex_col().gap(px(6.)).child(Input::new(&filter).xsmall()).child(list)
