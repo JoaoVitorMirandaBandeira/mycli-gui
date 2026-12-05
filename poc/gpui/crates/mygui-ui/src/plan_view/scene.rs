@@ -20,17 +20,17 @@ pub(super) struct Colors {
 }
 
 #[derive(Clone, Copy, PartialEq)]
-enum Dir {
+pub(super) enum Dir {
     Up,
     Right,
 }
 
-struct Arrow {
-    points: Vec<Point<f32>>,
-    dir: Dir,
-    width: f32,
-    hot: bool,
-    dashed: bool,
+pub(super) struct Arrow {
+    pub points: Vec<Point<f32>>,
+    pub dir: Dir,
+    pub width: f32,
+    pub hot: bool,
+    pub dashed: bool,
 }
 
 /// Rótulo sobre uma seta: centro, texto e se é de alerta (subquery dependente).
@@ -54,7 +54,7 @@ pub(super) struct Frame {
 }
 
 pub(super) struct Scene {
-    arrows: Vec<Arrow>,
+    pub arrows: Vec<Arrow>,
     pub pills: Vec<Pill>,
     pub diamonds: Vec<Diamond>,
     pub frames: Vec<Frame>,

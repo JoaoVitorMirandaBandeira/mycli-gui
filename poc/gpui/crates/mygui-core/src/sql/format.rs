@@ -128,6 +128,11 @@ const MODS: &[&str] =
     &["distinct", "all", "sql_calc_found_rows", "sql_no_cache", "high_priority", "straight_join", "distinctrow"];
 const CMP: &[&str] = &["=", "<>", "!=", "<=", ">=", "<", ">", ":=", "<=>"];
 
+/// Palavra reservada do SQL (para colorir o texto), sem diferença de caixa.
+pub fn is_keyword(word: &str) -> bool {
+    keywords().contains(word.to_lowercase().as_str())
+}
+
 fn keywords() -> &'static HashSet<&'static str> {
     static SET: OnceLock<HashSet<&str>> = OnceLock::new();
     SET.get_or_init(|| KW.split(' ').collect())

@@ -125,15 +125,16 @@ pub fn select_box(id: impl Into<ElementId>, text: impl Into<SharedString>, p: &P
 }
 
 /// Grupo segmentado (`.pv-seg`): o item ativo fica azul.
-pub fn segmented<T: Copy + PartialEq + 'static>(
+pub fn segmented<T: Copy + PartialEq + 'static, L: Clone + Into<SharedString>>(
     id: &'static str,
-    items: &[(T, &'static str)],
+    items: &[(T, L)],
     active: T,
     p: &Palette,
     on_pick: impl Fn(T, &mut Window, &mut App) + Clone + 'static,
 ) -> Div {
     div().flex().flex_none().border_1().border_color(p.line).rounded(px(7.)).overflow_hidden().children(
-        items.iter().enumerate().map(|(i, &(value, label))| {
+        items.iter().enumerate().map(|(i, (value, label))| {
+            let (value, label): (T, SharedString) = (*value, label.clone().into());
             let on = value == active;
             let pick = on_pick.clone();
             div()

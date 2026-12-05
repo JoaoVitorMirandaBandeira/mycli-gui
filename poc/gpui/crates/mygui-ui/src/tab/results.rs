@@ -12,14 +12,13 @@ use gpui_kit::{
 };
 use mygui_core::plan;
 use mygui_core::sql::simple_select;
-use mygui_db::{DbError, DbResult, ForeignKey, ResultSet};
+use mygui_db::{DbError, DbResult, ForeignKey, PlanReport, ResultSet};
 
 use super::output::{GridOutput, Output};
 use super::runner::{Answer, Editable, Request};
-use super::{Tab, grid_width};
-use crate::connection::Status;
+use super::{Tab, TabEvent, grid_width};
 use crate::grid::{FollowFk, InspectCell, ResultGrid, Source, Toast};
-use crate::plan_view::PlanView;
+use crate::plan_view::{PlanEvent, PlanInit, PlanView};
 use crate::theme::Palette;
 use crate::widgets::button;
 
@@ -86,6 +85,48 @@ fn label(n: usize, sql: &str) -> SharedString {
 }
 
 impl Tab {
+    /// O que o plano pede à aba: mensagem, abrir aba nova, achar a tabela no editor.
+    pub(super) fn on_plan_event(&mut self, e: &PlanEvent, window: &mut Window, cx: &mut Context<Self>) {
+        match e {
+            PlanEvent::Toast(text) => self.toast(text.clone(), window, cx),
+            PlanEvent::OpenTab { sql, report } => {
+                cx.emit(TabEvent::OpenPlan { sql: sql.clone(), report: report.clone() });
+            }
+            PlanEvent::FindTable { table, alias } => self.find_table(table, alias.as_deref(), window, cx),
+        }
+    }
+
+    /// Duplo clique num nó de tabela: seleciona a tabela (e o apelido) na consulta, dentro do
+    /// texto do editor.
+    fn find_table(&mut self, table: &str, alias: Option<&str>, window: &mut Window, cx: &mut Context<Self>) {
+        let text = self.editor.read(cx).value().to_string();
+        let Some(base) = text.find(&self.last_raw).filter(|_| !self.last_raw.is_empty()) else {
+            self.toast("A consulta mudou no editor", window, cx);
+            return;
+        };
+        let Some(found) = plan::locate_table(&self.last_raw, table, alias) else {
+            self.toast("Tabela não encontrada no texto da consulta", window, cx);
+            return;
+        };
+        let range = base + found.start..base + found.end;
+        self.editor.update(cx, |state, cx| {
+            state.set_selected_range(range, cx);
+            state.focus(window, cx);
+        });
+    }
+
+    /// Mostra um plano que já se tem (o de uma reescrita), sem ir de novo ao servidor.
+    pub fn show_plan(
+        &mut self,
+        report: Arc<PlanReport>,
+        shown_sql: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.begin_execution(&shown_sql, cx);
+        self.show_with(Ok(Answer::Plan(Box::new((*report).clone()))), 0.0, window, cx);
+    }
+
     /// Mostra a resposta da última instrução enviada (`last_sql`), que levou `ms`.
     pub(super) fn show_with(&mut self, answer: DbResult<Answer>, ms: f64, window: &mut Window, cx: &mut Context<Self>) {
         let mut built = Built::default();
@@ -113,19 +154,29 @@ impl Tab {
                 Output::Cancelled { sql: sql.clone(), meta: format!("Consulta cancelada · {ms:.0} ms").into() },
             ),
             Err(e) => add(Health::Error, Output::Error(e.to_string().into())),
-            Ok(Answer::Plan(json)) => match plan::parse(&json) {
+            Ok(Answer::Plan(report)) => match plan::parse(&report.plan) {
                 Ok(p) => {
-                    let server = match &self.connection.read(cx).status {
-                        Status::Connected { version } => version.to_string(),
-                        _ => "MySQL".into(),
+                    let server = format!("{} {}", report.server.flavor, report.server.version);
+                    let meta = format!("Plano estimado · {server} · {} ms", report.ms).into();
+                    let init = PlanInit {
+                        plan: p,
+                        aliases: crate::editor::table_aliases(sql),
+                        report: Arc::new(*report),
+                        sql: sql.clone(),
+                        meta,
+                        runner: self.runner.clone(),
+                        db: self.runner_db(),
                     };
-                    let meta = format!("Plano estimado · {server} · {ms:.0} ms").into();
-                    let aliases = crate::editor::table_aliases(sql);
-                    let view = cx.new(|cx| PlanView::new(p, json, aliases, sql.clone(), meta, cx));
+                    let view = cx.new(|cx| PlanView::new(init, cx));
+                    let sub = cx.subscribe_in(&view, window, |tab, _, e: &PlanEvent, window, cx| {
+                        tab.on_plan_event(e, window, cx);
+                    });
                     add(Health::Ok, Output::Plan(view));
+                    built.subs.push(sub);
                 }
                 Err(e) => add(Health::Error, Output::Error(e.0.into())),
             },
+            Ok(Answer::Measure(_)) => add(Health::Error, Output::Error("Resposta inesperada do servidor.".into())),
             Ok(Answer::ForeignKeys(_)) => add(Health::Error, Output::Error("Resposta inesperada do servidor.".into())),
             Ok(Answer::Sets(sets, editable)) => {
                 let affected: u64 = sets.iter().map(|s| s.affected).sum();

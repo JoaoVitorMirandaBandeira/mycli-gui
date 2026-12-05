@@ -2,7 +2,9 @@
 use std::sync::{Arc, Mutex, PoisonError};
 
 use mygui_core::sql::{ColumnOrigin, select_source, select_target_parts, statements};
-use mygui_db::{ConnInfo, DbError, DbResult, ForeignKey, ResultSet, Session, TableEdit, kill_query};
+use mygui_db::{
+    ConnInfo, DbError, DbResult, ForeignKey, Measure, PlanReport, ResultSet, Session, TableEdit, kill_query,
+};
 
 /// O que dá para fazer pela grade com o resultado (como o `edit`, `insert_target` e
 /// `edit_reason` da v1).
@@ -19,15 +21,28 @@ pub struct Editable {
 pub enum Answer {
     /// Os resultados e, para o último com colunas, o que dá para editar.
     Sets(Vec<ResultSet>, Editable),
-    Plan(serde_json::Value),
+    Plan(Box<PlanReport>),
+    Measure(Measure),
     ForeignKeys(Vec<ForeignKey>),
 }
 
 #[derive(Clone)]
 pub enum Request {
-    Query { sql: String, limit: usize },
-    Explain { sql: String },
-    ForeignKeys { db: String, table: String },
+    Query {
+        sql: String,
+        limit: usize,
+    },
+    Explain {
+        sql: String,
+    },
+    /// "Medir de verdade": executa a consulta de leitura com `EXPLAIN ANALYZE`.
+    Measure {
+        sql: String,
+    },
+    ForeignKeys {
+        db: String,
+        table: String,
+    },
 }
 
 impl Request {
@@ -251,7 +266,19 @@ impl Runner {
                 let explain_res = self.ensure_connected(guard, run_id)?.explain(&sql);
                 match explain_res {
                     Ok(_) if self.is_cancelled(run_id) => Err(DbError::Cancelled),
-                    Ok(plan) => Ok(Answer::Plan(plan)),
+                    Ok(report) => Ok(Answer::Plan(Box::new(report))),
+                    Err(e) => {
+                        transport_err = e.is_connectivity_error();
+                        Err(if self.is_cancelled(run_id) { DbError::Cancelled } else { e })
+                    }
+                }
+            }
+            Request::Measure { sql } => {
+                let measure_res =
+                    self.ensure_connected(&mut guard, run_id)?.measure_query(&sql, &|| self.is_cancelled(run_id));
+                match measure_res {
+                    Ok(_) if self.is_cancelled(run_id) => Err(DbError::Cancelled),
+                    Ok(m) => Ok(Answer::Measure(m)),
                     Err(e) => {
                         *transport_err = e.is_connectivity_error();
                         Err(if self.is_cancelled(run_id) { DbError::Cancelled } else { e })
