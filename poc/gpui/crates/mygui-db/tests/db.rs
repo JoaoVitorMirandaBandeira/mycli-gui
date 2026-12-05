@@ -443,7 +443,12 @@ fn schema_e_fks_separam_nomes_so_de_caixa_e_rotulo_real() {
         s.query(sql, 10).unwrap();
     }
 
-    let schema = s.schema().unwrap();
+    let mut schema = s.schema().unwrap();
+    let wanted: Vec<String> =
+        schema.tables.iter().filter(|t| t.name.starts_with("mygui_it_")).map(|t| t.name.clone()).collect();
+    assert!(schema.tables.iter().all(|t| !t.loaded), "a lista não traz colunas");
+    let db = s.info().db.clone().unwrap();
+    schema.set_columns(&wanted, s.columns(&db, &wanted).unwrap());
     let cols = |name: &str| -> Vec<String> {
         schema.tables.iter().filter(|t| t.name == name).flat_map(|t| t.columns.iter().map(|c| c.name.clone())).collect()
     };
@@ -453,7 +458,6 @@ fn schema_e_fks_separam_nomes_so_de_caixa_e_rotulo_real() {
     assert_eq!(cols("mygui_it_Filho"), ["pai"]);
     assert_eq!(schema.tables.iter().filter(|t| t.name.starts_with("mygui_it_")).count(), 4);
 
-    let db = s.info().db.clone().unwrap();
     let fks = s.foreign_keys(&db, "mygui_it_filho").unwrap();
     assert_eq!(fks.len(), 1, "{fks:?}");
     assert_eq!(fks[0].name, "fk_it_a");

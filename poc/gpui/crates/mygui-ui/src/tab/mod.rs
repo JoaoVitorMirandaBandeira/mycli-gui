@@ -728,11 +728,11 @@ impl Render for Tab {
     }
 }
 
-/// Largura da área da grade: a janela menos a sombra da borda (Linux), a lateral (250 px) e a
+/// Largura da área da grade: a janela menos a sombra da borda (Linux), a lateral e a
 /// barra de rolagem.
 fn grid_width(window: &Window, cx: &App, inspector: bool) -> f32 {
     let shadow = window.client_inset().map_or(0.0, f32::from) * 2.0;
-    let sidebar = if crate::window::sidebar_open(cx) { 250.0 } else { 0.0 };
+    let sidebar = crate::window::sidebar_extent(cx);
     let panel = if inspector { 460.0 } else { 0.0 };
     f32::from(window.viewport_size().width) - shadow - sidebar - panel - 14.0
 }

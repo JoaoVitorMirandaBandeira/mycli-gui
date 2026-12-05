@@ -5,7 +5,7 @@ use mysql::consts::ColumnType;
 use mysql::prelude::Queryable;
 
 use crate::value::row_cells;
-use crate::{ConnInfo, DbError, DbResult, ForeignKey, Schema};
+use crate::{ColumnInfo, ConnInfo, DbError, DbResult, ForeignKey, Schema};
 
 /// Uma linha: células formatadas como texto (`None` = NULL).
 pub type Row = Box<[Option<Box<str>>]>;
@@ -188,26 +188,45 @@ impl Session {
         Ok(serde_json::from_str(&json.ok_or(DbError::EmptyPlan)?)?)
     }
 
-    /// Tabelas do banco atual e colunas de cada uma.
+    /// Tabelas do banco atual (nome e tipo), sem colunas: ver [`Session::columns`].
     pub fn schema(&mut self) -> DbResult<Schema> {
         // conexão sem banco (o formulário de conexões não pede um): não há tabelas a listar, e
         // `SHOW FULL TABLES` falharia com o erro 1046
         let db: Option<Option<String>> = self.conn()?.query_first("SELECT DATABASE()")?;
         let Some(db) = db.flatten().filter(|d| !d.is_empty()) else { return Ok(Schema::default()) };
-        // NULL nessas colunas (views quebradas, MariaDB) não pode derrubar a lista de tabelas:
-        // sem nome de tabela a linha não tem onde entrar; o resto vira texto vazio.
-        let rows: Vec<SchemaRow> = self.conn()?.query(
-            "SELECT c.table_name, c.column_name, c.column_type, c.column_key FROM information_schema.columns c \
-             WHERE c.table_schema = DATABASE() ORDER BY c.table_name, c.ordinal_position",
-        )?;
-        let rows = rows.into_iter().filter_map(|(table, column, ty, key)| {
-            Some((table?, column.unwrap_or_default(), ty.unwrap_or_default(), key.unwrap_or_default()))
-        });
-        let schema = Schema::from_rows(rows);
         let listed: Vec<(String, String)> = self.conn()?.query("SHOW FULL TABLES")?;
-        Ok(schema.with_tables(db, listed))
+        Ok(Schema::from_listed(db, listed))
+    }
+
+    /// Colunas das tabelas pedidas (no máximo `COLUMNS_BATCH` por consulta), com o filtro por
+    /// constantes para o MySQL usar os índices do `information_schema`, como a v1.
+    /// Devolve (tabela, coluna) na ordem da tabela; o chamador guarda em `Schema::set_columns`.
+    pub fn columns(&mut self, db: &str, tables: &[String]) -> DbResult<Vec<(String, ColumnInfo)>> {
+        let mut out = vec![];
+        for chunk in tables.chunks(COLUMNS_BATCH) {
+            let marks = vec!["?"; chunk.len()].join(",");
+            let sql = format!(
+                "SELECT table_name, column_name, column_type, column_key FROM information_schema.columns \
+                 WHERE table_schema = ? AND table_name IN ({marks}) ORDER BY table_name, ordinal_position"
+            );
+            let mut params: Vec<mysql::Value> = vec![db.into()];
+            params.extend(chunk.iter().map(|t| mysql::Value::from(t.as_str())));
+            let rows: Vec<SchemaRow> = self.conn()?.exec(sql, params)?;
+            // NULL nessas colunas (views quebradas, MariaDB) não derruba a lista: sem nome de
+            // tabela a linha não tem onde entrar; o resto vira texto vazio
+            out.extend(rows.into_iter().filter_map(|(table, column, ty, key)| {
+                Some((
+                    table?,
+                    ColumnInfo::from_row(column.unwrap_or_default(), ty.unwrap_or_default(), key.unwrap_or_default()),
+                ))
+            }));
+        }
+        Ok(out)
     }
 }
+
+/// Tabelas por consulta em `columns` (o mesmo teto da v1).
+const COLUMNS_BATCH: usize = 60;
 
 impl Session {
     /// Bancos que o usuário enxerga, para o seletor do cabeçalho.

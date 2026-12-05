@@ -18,7 +18,8 @@ use std::time::Duration;
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::{
     App, AppContext as _, Context, Entity, EntityId, Focusable as _, Global, InteractiveElement, IntoElement,
-    KeyBinding, ParentElement, Render, Styled, Subscription, Task, Window, actions, div, px,
+    KeyBinding, MouseButton, MouseMoveEvent, ParentElement, Render, Styled, Subscription, Task, Window, actions, div,
+    px,
 };
 use mygui_core::history::HistEntry;
 use mygui_core::session::{Session, TabState};
@@ -42,8 +43,23 @@ pub(crate) struct SidebarOpen(pub bool);
 
 impl Global for SidebarOpen {}
 
-pub(crate) fn sidebar_open(cx: &App) -> bool {
-    cx.try_global::<SidebarOpen>().is_none_or(|s| s.0)
+/// Largura da lateral, arrastável na borda direita.
+#[derive(Clone, Copy)]
+pub(crate) struct SidebarWidth(pub f32);
+
+impl Global for SidebarWidth {}
+
+pub(crate) const SIDEBAR_DEFAULT: f32 = 250.;
+const SIDEBAR_MIN: f32 = 160.;
+const SIDEBAR_MAX: f32 = 640.;
+
+/// Quanto a lateral ocupa na janela: 0 quando escondida.
+pub(crate) fn sidebar_extent(cx: &App) -> f32 {
+    if cx.try_global::<SidebarOpen>().is_none_or(|s| s.0) {
+        cx.try_global::<SidebarWidth>().map_or(SIDEBAR_DEFAULT, |w| w.0)
+    } else {
+        0.
+    }
 }
 
 pub(crate) fn bind_keys(cx: &mut App) {
@@ -98,6 +114,9 @@ pub struct MainWindow {
     closed: Fechadas<TabState>,
     filter: Entity<InputState>,
     sidebar: bool,
+    sidebar_width: f32,
+    /// Arrastando a borda da lateral.
+    resizing_sidebar: bool,
     open_tables: HashSet<String>,
     /// Destino da aba ativa quando a lateral foi montada: mudou, as tabelas abertas não valem.
     sidebar_target: Option<EntityId>,
@@ -136,6 +155,9 @@ impl MainWindow {
         let state_path = state_file::path();
         let session = state_path.as_deref().map(state_file::load_session).unwrap_or_default();
         cx.set_global(SidebarOpen(!session.sidebar_hidden));
+        let sidebar_width =
+            session.sidebar_width.map_or(SIDEBAR_DEFAULT, |w| (w as f32).clamp(SIDEBAR_MIN, SIDEBAR_MAX));
+        cx.set_global(SidebarWidth(sidebar_width));
         let mut this = MainWindow {
             home,
             saved,
@@ -146,6 +168,8 @@ impl MainWindow {
             closed: Fechadas::default(),
             filter,
             sidebar: !session.sidebar_hidden,
+            sidebar_width,
+            resizing_sidebar: false,
             open_tables: HashSet::new(),
             sidebar_target: None,
             tab_subs: HashMap::new(),
@@ -450,6 +474,7 @@ impl MainWindow {
             tabs,
             sidebar_hidden: !self.sidebar,
             hist: self.hist.clone(),
+            sidebar_width: Some(self.sidebar_width.round() as u32),
         };
         if let Err(e) = state_file::save_session(path, &session) {
             eprintln!("não foi possível gravar a sessão: {e}");
@@ -463,10 +488,28 @@ impl MainWindow {
         cx.notify();
     }
 
+    /// Arrasto da borda da lateral: `x` é a posição do mouse na janela.
+    fn drag_sidebar(&mut self, x: f32, cx: &mut Context<Self>) {
+        let w = x.clamp(SIDEBAR_MIN, SIDEBAR_MAX);
+        if (w - self.sidebar_width).abs() >= 0.5 {
+            self.sidebar_width = w;
+            cx.set_global(SidebarWidth(w));
+            cx.notify();
+        }
+    }
+
+    fn end_sidebar_drag(&mut self, cx: &mut Context<Self>) {
+        if std::mem::take(&mut self.resizing_sidebar) {
+            self.schedule_save(cx);
+        }
+    }
+
     /// ≡ na lateral: mostra ou esconde as colunas da tabela.
     pub fn toggle_columns(&mut self, table: &str, cx: &mut Context<Self>) {
         if !self.open_tables.remove(table) {
             self.open_tables.insert(table.to_string());
+            let conn = self.active_connection(cx);
+            conn.update(cx, |c, cx| c.ensure_columns([table], cx));
         }
         cx.notify();
     }
@@ -637,8 +680,10 @@ impl Render for MainWindow {
         let width = f32::from(window.viewport_size().width);
         let header = header::render(self, &p, width, cx);
         let schema = self.active_connection(cx).read(cx).schema.clone();
-        let sidebar =
-            self.sidebar.then(|| sidebar::render(&self.filter.clone(), &schema, &self.open_tables.clone(), &p, cx));
+        let sidebar = self.sidebar.then(|| {
+            sidebar::render(&self.filter.clone(), &schema, &self.open_tables.clone(), self.sidebar_width, &p, cx)
+        });
+        let inset = window.client_inset().map_or(0.0, f32::from);
         let tab_bar = tab_bar::render(self.tabs.itens(), self.tabs.ativa(), &p, cx);
         div()
             .key_context("MainWindow")
@@ -658,6 +703,16 @@ impl Render for MainWindow {
             .on_action(cx.listener(|this, _: &GoTab8, window, cx| this.go_to_tab(8, window, cx)))
             .on_action(cx.listener(|this, _: &GoTab9, window, cx| this.go_to_tab(9, window, cx)))
             .on_action(cx.listener(|this, _: &OpenShortcuts, window, cx| this.open_shortcuts(window, cx)))
+            .on_mouse_move(cx.listener(move |this, e: &MouseMoveEvent, _, cx| {
+                if this.resizing_sidebar {
+                    if e.pressed_button == Some(MouseButton::Left) {
+                        this.drag_sidebar(f32::from(e.position.x) - inset, cx);
+                    } else {
+                        this.end_sidebar_drag(cx);
+                    }
+                }
+            }))
+            .on_mouse_up(MouseButton::Left, cx.listener(|this, _, _, cx| this.end_sidebar_drag(cx)))
             .size_full()
             .flex()
             .flex_col()

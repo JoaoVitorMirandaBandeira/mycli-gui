@@ -5,7 +5,7 @@ use std::collections::HashSet;
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, Context, Entity, InteractiveElement, IntoElement, ParentElement, SharedString,
+    AnyElement, Context, Entity, InteractiveElement, IntoElement, MouseButton, ParentElement, SharedString,
     StatefulInteractiveElement, Styled, div, px, uniform_list,
 };
 use mygui_db::Schema;
@@ -17,8 +17,17 @@ use crate::widgets::button;
 /// Uma linha da lista: tabela ou coluna de uma tabela aberta (todas com a mesma altura).
 #[derive(Clone)]
 enum Row {
-    Table { name: SharedString, open: bool },
-    Column { name: SharedString, ty: SharedString, primary: bool },
+    Table {
+        name: SharedString,
+        open: bool,
+    },
+    Column {
+        name: SharedString,
+        ty: SharedString,
+        primary: bool,
+    },
+    /// Colunas da tabela aberta ainda sendo lidas (sob demanda).
+    Loading,
 }
 
 fn rows(schema: &Schema, needle: &str, open: &HashSet<String>) -> (Vec<Row>, usize) {
@@ -28,7 +37,9 @@ fn rows(schema: &Schema, needle: &str, open: &HashSet<String>) -> (Vec<Row>, usi
         shown += 1;
         let is_open = open.contains(&t.name);
         out.push(Row::Table { name: t.name.clone().into(), open: is_open });
-        if is_open {
+        if is_open && !t.loaded {
+            out.push(Row::Loading);
+        } else if is_open {
             out.extend(t.columns.iter().map(|c| Row::Column {
                 name: c.name.clone().into(),
                 ty: c.ty.clone().into(),
@@ -43,6 +54,7 @@ pub(super) fn render(
     filter: &Entity<InputState>,
     schema: &Schema,
     open: &HashSet<String>,
+    width: f32,
     p: &Palette,
     cx: &mut Context<MainWindow>,
 ) -> AnyElement {
@@ -103,15 +115,25 @@ pub(super) fn render(
                         .child(div().truncate().when(primary, |d| d.underline()).child(name))
                         .child(div().flex_1())
                         .child(div().text_color(mut_).truncate().child(ty)),
+                    Row::Loading => div()
+                        .id(i)
+                        .w_full()
+                        .pl(px(24.))
+                        .py(px(3.))
+                        .text_size(px(12.))
+                        .text_color(mut_)
+                        .child("carregando colunas…"),
                 })
                 .collect()
         }),
     )
     .flex_1();
+    let accent = p.acc;
     div()
+        .relative()
         .flex()
         .flex_col()
-        .w(px(250.))
+        .w(px(width))
         .flex_none()
         .min_h_0()
         .bg(p.bg2)
@@ -129,6 +151,25 @@ pub(super) fn render(
         .child(list)
         .child(
             div().px(px(10.)).py_1().text_size(px(12.)).text_color(mut_).border_t_1().border_color(p.line).child(count),
+        )
+        // alça de arrasto na borda direita
+        .child(
+            div()
+                .id("sidebar-resize")
+                .absolute()
+                .top_0()
+                .bottom_0()
+                .right(px(-3.))
+                .w(px(6.))
+                .cursor_col_resize()
+                .hover(|s| s.bg(accent.opacity(0.35)))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| {
+                        this.resizing_sidebar = true;
+                        cx.stop_propagation();
+                    }),
+                ),
         )
         .into_any_element()
 }
