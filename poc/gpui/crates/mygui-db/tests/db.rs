@@ -378,3 +378,47 @@ fn lookup_and_edit_preview_work_under_no_backslash_escapes() {
 
     s.query("DROP TABLE _mygui_esc", 0).unwrap();
 }
+
+#[test]
+fn edit_revalida_a_tabela_e_deixa_bit_de_fora_da_inclusao() {
+    use db::edit::{self, Change, ChangeKind};
+    let Some(mut s) = session() else { return };
+    let Some(dbname) = s.current_db().unwrap() else { return };
+    let info = s.info().clone();
+    s.query("DROP TABLE IF EXISTS _mygui_ed2", 0).unwrap();
+    s.query(
+        "CREATE TABLE _mygui_ed2 (id INT PRIMARY KEY, nome VARCHAR(20) NOT NULL, flag BIT(8) NULL, \
+         obs VARCHAR(20) NULL) ENGINE=InnoDB",
+        0,
+    )
+    .unwrap();
+    s.query("INSERT INTO _mygui_ed2 (id, nome, flag, obs) VALUES (1, 'a', b'00000001', 'x')", 0).unwrap();
+
+    let r = s.query("SELECT * FROM _mygui_ed2 ORDER BY id", 100).unwrap().pop().unwrap();
+    let ed = s.table_edit(&dbname, "_mygui_ed2", &r.columns).unwrap();
+    assert_eq!(ed.editable, [1, 3], "BIT não é editável pela grade");
+    assert_eq!(ed.not_null, [0, 1], "id e nome são NOT NULL; flag e obs aceitam NULL");
+
+    // a inclusão não oferece o BIT (fica com o DEFAULT) e recusa coluna repetida
+    let names: Vec<_> =
+        edit::insert_fields(&info, &dbname, "_mygui_ed2").unwrap().into_iter().map(|f| f.name).collect();
+    assert_eq!(names, ["id", "nome", "obs"]);
+    let repetida = [("id".into(), Some("2".into())), ("id".into(), Some("3".into()))];
+    let e = edit::insert_row(&info, &dbname, "_mygui_ed2", &repetida).unwrap_err().to_string();
+    assert!(e.contains("mais de uma vez"), "{e}");
+    edit::insert_row(
+        &info,
+        &dbname,
+        "_mygui_ed2",
+        &[("id".into(), Some("2".into())), ("nome".into(), Some("b".into()))],
+    )
+    .unwrap();
+
+    // obs deixa de ser editável (vira BLOB): a gravação é recusada, sem mexer nas linhas
+    s.query("ALTER TABLE _mygui_ed2 MODIFY obs BLOB NULL", 0).unwrap();
+    let change = [Change { row: r.rows[0].clone(), kind: ChangeKind::Update(vec![(3, Some("novo".into()))]) }];
+    let e = edit::apply_changes(&info, &ed, &r.columns, &change).unwrap_err().to_string();
+    assert!(e.contains("A tabela mudou"), "{e}");
+
+    s.query("DROP TABLE _mygui_ed2", 0).unwrap();
+}

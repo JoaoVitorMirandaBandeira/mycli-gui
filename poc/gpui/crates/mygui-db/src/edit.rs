@@ -5,7 +5,7 @@
 //! de alterar ou excluir, a linha é relida com `FOR UPDATE` e comparada com a que a grade mostra;
 //! se mudou, nada é gravado (o papel da "versão" da v1). Os comandos vão como texto, com os
 //! valores escapados aqui: é o mesmo SQL que o "Copiar SQL" mostra.
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use mysql::Conn;
 use mysql::prelude::Queryable;
@@ -28,7 +28,7 @@ pub enum KeyKind {
 }
 
 /// Tabela de um resultado que aceita edição de células.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TableEdit {
     pub db: String,
     pub table: String,
@@ -36,6 +36,19 @@ pub struct TableEdit {
     pub keys: Vec<(usize, KeyKind)>,
     /// Posições das colunas que podem ser alteradas.
     pub editable: Vec<usize>,
+    /// Posições das colunas `NOT NULL` (sem NULL na grade).
+    pub not_null: Vec<usize>,
+}
+
+/// Colunas geradas: o banco calcula o valor, a grade não grava.
+const GENERATED: [&str; 3] = ["VIRTUAL GENERATED", "STORED GENERATED", "PERSISTENT GENERATED"];
+
+/// Tipos que a grade edita (chave, texto, número e JSON). BIT e binários ficam de fora: o texto
+/// da grade não se converte para eles (`BIT(8)` gravaria ASCII em vez de bits).
+fn editable_type(data_type: &str) -> bool {
+    let ty = data_type.to_lowercase();
+    let ty = ty.as_str();
+    INTEGER_TYPES.contains(&ty) || KEY_TYPES.contains(&ty) || EDIT_TYPES.contains(&ty)
 }
 
 /// Uma coluna para a linha nova.
@@ -187,16 +200,15 @@ impl TableEdit {
     }
 }
 
-/// Lê as colunas da tabela: chave primária (nome → tipo) e posições editáveis no resultado.
-/// Chave vazia quando a tabela não é InnoDB ou a chave não aparece toda no resultado.
-fn edit_columns(
-    conn: &mut Conn,
-    db: &str,
-    table: &str,
-    columns: &[String],
-) -> DbResult<(HashMap<String, String>, Vec<usize>)> {
-    let rows: Vec<(String, String, Option<String>, String)> = conn.exec(
-        "SELECT c.column_name, c.data_type, k.column_name, c.extra \
+/// Chave primária (nome → tipo), posições editáveis e posições `NOT NULL` no resultado.
+type EditColumns = (HashMap<String, String>, Vec<usize>, Vec<usize>);
+
+/// Lê as colunas da tabela: chave primária (nome → tipo), posições editáveis no resultado e
+/// posições `NOT NULL`. Chave vazia quando a tabela não é InnoDB ou a chave não aparece toda no
+/// resultado.
+fn edit_columns(conn: &mut Conn, db: &str, table: &str, columns: &[String]) -> DbResult<EditColumns> {
+    let rows: Vec<(String, String, Option<String>, String, String)> = conn.exec(
+        "SELECT c.column_name, c.data_type, k.column_name, c.extra, c.is_nullable \
          FROM information_schema.columns c JOIN information_schema.tables t \
          ON BINARY c.table_schema = BINARY t.table_schema AND BINARY c.table_name = BINARY t.table_name \
          LEFT JOIN information_schema.key_column_usage k \
@@ -210,23 +222,56 @@ fn edit_columns(
         rows.iter().filter(|r| r.2.is_some()).map(|r| (r.0.clone(), r.1.to_lowercase())).collect();
     let key_ok = |ty: &str| INTEGER_TYPES.contains(&ty) || KEY_TYPES.contains(&ty);
     if keys.is_empty() || keys.iter().any(|(name, ty)| !columns.contains(name) || !key_ok(ty)) {
-        return Ok((HashMap::new(), vec![]));
+        return Ok((HashMap::new(), vec![], vec![]));
     }
     let editable: Vec<&str> = rows
         .iter()
-        .filter(|(name, ty, _, extra)| {
-            let ty = ty.to_lowercase();
+        .filter(|(name, ty, _, extra, _)| {
             let extra = extra.to_uppercase();
-            !keys.contains_key(name)
-                && (key_ok(&ty) || EDIT_TYPES.contains(&ty.as_str()))
-                && !extra.contains("VIRTUAL GENERATED")
-                && !extra.contains("STORED GENERATED")
+            !keys.contains_key(name) && editable_type(ty) && !GENERATED.iter().any(|g| extra.contains(g))
         })
         .map(|r| r.0.as_str())
         .collect();
     let positions =
         columns.iter().enumerate().filter(|(_, c)| editable.contains(&c.as_str())).map(|(i, _)| i).collect();
-    Ok((keys, positions))
+    let not_null = columns
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| rows.iter().any(|r| r.0 == **c && r.4 == "NO"))
+        .map(|(i, _)| i)
+        .collect();
+    Ok((keys, positions, not_null))
+}
+
+/// A chave, as colunas editáveis e as `NOT NULL` de `db.table` para as colunas do resultado.
+/// Lê o que a grade precisa para gravar; qualquer falha de leitura vira erro legível.
+fn read_table_edit(conn: &mut Conn, db: &str, table: &str, columns: &[String]) -> DbResult<TableEdit> {
+    let (keys, editable, not_null) = edit_columns(conn, db, table, columns).map_err(|e| match e {
+        DbError::Cancelled => DbError::Cancelled,
+        _ => err("Os metadados da tabela estão indisponíveis."),
+    })?;
+    if keys.is_empty() {
+        return Err(err("A edição exige uma tabela InnoDB com chave primária visível e compatível."));
+    }
+    if editable.is_empty() {
+        return Err(err("A tabela não tem colunas compatíveis para edição."));
+    }
+    let keys = columns
+        .iter()
+        .enumerate()
+        .filter_map(|(j, c)| {
+            let ty = keys.get(c)?;
+            let kind = if INTEGER_TYPES.contains(&ty.as_str()) {
+                KeyKind::Integer
+            } else if ty == "decimal" {
+                KeyKind::Decimal
+            } else {
+                KeyKind::Text
+            };
+            Some((j, kind))
+        })
+        .collect();
+    Ok(TableEdit { db: db.into(), table: table.into(), keys, editable, not_null })
 }
 
 impl Session {
@@ -242,7 +287,8 @@ impl Session {
             _ => err("A definição da tabela está indisponível."),
         })?;
         // Transação aberta na aba: a gravação, por outra conexão, esperaria os locks dela.
-        // Sem permissão de ler `innodb_trx`, segue (o tempo de espera da gravação é curto).
+        // Sem `PROCESS`, o servidor recusa `innodb_trx` (1227) até para a própria sessão: aí
+        // segue, e a espera por lock aparece na gravação como erro 1205 (`explain_lock`).
         match conn.query_first::<u8, _>(
             "SELECT 1 FROM information_schema.innodb_trx WHERE trx_mysql_thread_id = CONNECTION_ID()",
         ) {
@@ -276,32 +322,24 @@ impl Session {
             DbError::Cancelled => DbError::Cancelled,
             _ => err("Os metadados da tabela estão indisponíveis."),
         })?;
-        let (keys, editable) = edit_columns(conn, db, table, columns).map_err(|e| match e {
-            DbError::Cancelled => DbError::Cancelled,
-            _ => err("Os metadados da tabela estão indisponíveis."),
-        })?;
-        if keys.is_empty() {
-            return Err(err("A edição exige uma tabela InnoDB com chave primária visível e compatível."));
-        }
-        if editable.is_empty() {
-            return Err(err("A tabela não tem colunas compatíveis para edição."));
-        }
-        let keys = columns
-            .iter()
-            .enumerate()
-            .filter_map(|(j, c)| {
-                let ty = keys.get(c)?;
-                let kind = if INTEGER_TYPES.contains(&ty.as_str()) {
-                    KeyKind::Integer
-                } else if ty == "decimal" {
-                    KeyKind::Decimal
-                } else {
-                    KeyKind::Text
-                };
-                Some((j, kind))
-            })
-            .collect();
-        Ok(TableEdit { db: db.into(), table: table.into(), keys, editable })
+        read_table_edit(conn, db, table, columns)
+    }
+}
+
+/// Traduz a espera por lock e o deadlock para o usuário: quem segura a linha é outra transação
+/// (em geral a da aba do editor). A gravação não aconteceu.
+fn explain_lock(e: DbError) -> DbError {
+    let code = match &e {
+        DbError::Mysql(mysql::Error::MySqlError(m)) => m.code,
+        _ => return e,
+    };
+    match code {
+        // ER_LOCK_WAIT_TIMEOUT
+        1205 => err("Outra transação está segurando linhas desta tabela (tempo de espera esgotado). \
+             Finalize a transação do editor ou de outra aba e tente de novo."),
+        // ER_LOCK_DEADLOCK
+        1213 => err("Conflito com outra transação (deadlock). Nada foi gravado; tente de novo."),
+        _ => e,
     }
 }
 
@@ -328,11 +366,12 @@ fn rows(conn: &mut Conn, sql: &str) -> DbResult<(Vec<String>, Vec<Row>)> {
     Ok(out)
 }
 
-/// Primeiro aviso do servidor depois de um comando: com `sql_mode` permissivo, o MySQL troca
-/// valor inválido por outro em silêncio; aqui isso desfaz a gravação, como na v1.
+/// Primeiro aviso (que não seja `Note`) do servidor depois de um comando: com `sql_mode`
+/// permissivo, o MySQL troca valor inválido por outro em silêncio; aqui isso desfaz a gravação,
+/// como na v1. `Note` é informativo e não desfaz nada.
 fn check_warnings(conn: &mut Conn) -> DbResult<()> {
-    let warning: Option<(String, u32, String)> = conn.query_first("SHOW WARNINGS")?;
-    match warning {
+    let warnings = conn.query::<(String, u32, String), _>("SHOW WARNINGS")?;
+    match warnings.into_iter().find(|(level, _, _)| !level.eq_ignore_ascii_case("Note")) {
         Some((level, code, message)) => Err(err(format!("{level} {code}: {message}"))),
         None => Ok(()),
     }
@@ -354,6 +393,15 @@ pub fn apply_changes(
         let (current, _) = rows(&mut conn, &format!("SELECT * FROM {target} LIMIT 0"))?;
         if current != columns {
             return Err(err("As colunas da tabela mudaram. Execute a consulta de novo antes de editar."));
+        }
+        // a chave, a engine e as colunas editáveis também podem ter mudado desde a consulta
+        let mudou = || err("A tabela mudou desde a consulta. Execute a consulta de novo antes de editar.");
+        let now = read_table_edit(&mut conn, &edit.db, &edit.table, columns).map_err(|e| match e {
+            DbError::Cancelled => e,
+            _ => mudou(),
+        })?;
+        if now != *edit {
+            return Err(mudou());
         }
         let mut saved = Vec::with_capacity(changes.len());
         for change in changes {
@@ -381,22 +429,27 @@ pub fn apply_changes(
         Ok(saved)
     })();
     match r {
-        Ok(saved) => {
-            conn.query_drop("COMMIT")?;
-            Ok(saved)
-        }
+        Ok(saved) => conn
+            .query_drop("COMMIT")
+            .map(|()| saved)
+            .map_err(|e| err(format!("Conexão perdida ao confirmar ({e}). Confira a tabela antes de tentar de novo."))),
         Err(e) => {
             _ = conn.query_drop("ROLLBACK");
-            Err(e)
+            Err(explain_lock(e))
         }
     }
 }
 
-/// Colunas para a linha nova (sem as geradas), na ordem da tabela.
+/// Colunas para a linha nova: as que a grade edita (sem as geradas nem BIT e binários), na ordem
+/// da tabela.
 pub fn insert_fields(info: &ConnInfo, db: &str, table: &str) -> DbResult<Vec<InsertField>> {
     let mut conn = Conn::new(info.opts())?;
-    let rows: Vec<(String, String, String, Option<String>, String)> = conn.exec(
-        "SELECT c.column_name, c.column_type, c.is_nullable, c.column_default, c.extra \
+    read_insert_fields(&mut conn, db, table)
+}
+
+fn read_insert_fields(conn: &mut Conn, db: &str, table: &str) -> DbResult<Vec<InsertField>> {
+    let rows: Vec<(String, String, String, String, Option<String>, String)> = conn.exec(
+        "SELECT c.column_name, c.column_type, c.data_type, c.is_nullable, c.column_default, c.extra \
          FROM information_schema.columns c JOIN information_schema.tables t \
          ON BINARY c.table_schema = BINARY t.table_schema AND BINARY c.table_name = BINARY t.table_name \
          JOIN information_schema.engines e ON t.engine = e.engine \
@@ -410,17 +463,38 @@ pub fn insert_fields(info: &ConnInfo, db: &str, table: &str) -> DbResult<Vec<Ins
     }
     Ok(rows
         .into_iter()
-        .filter(|r| {
-            let extra = r.4.to_uppercase();
-            !["VIRTUAL GENERATED", "STORED GENERATED", "PERSISTENT GENERATED"].iter().any(|g| extra.contains(g))
+        .filter(|(_, _, data_type, _, _, extra)| {
+            let extra = extra.to_uppercase();
+            !GENERATED.iter().any(|g| extra.contains(g)) && editable_type(data_type)
         })
-        .map(|(name, ty, nullable, default, extra)| InsertField {
+        .map(|(name, ty, _, nullable, default, extra)| InsertField {
             required: nullable == "NO" && default.is_none() && !extra.to_lowercase().contains("auto_increment"),
             nullable: nullable == "YES",
             name,
             ty,
         })
         .collect())
+}
+
+/// Confere os valores da linha nova antes do `INSERT`: colunas da tabela e sem repetição, NULL
+/// só onde cabe, e as obrigatórias preenchidas.
+fn check_insert(fields: &[InsertField], values: &[(String, Option<String>)]) -> DbResult<()> {
+    let mut seen = HashSet::new();
+    for (name, v) in values {
+        if !seen.insert(name.as_str()) {
+            return Err(err(format!("A coluna {name} aparece mais de uma vez.")));
+        }
+        let Some(f) = fields.iter().find(|f| &f.name == name) else {
+            return Err(err("Há colunas indisponíveis para inclusão. Execute a consulta de novo."));
+        };
+        if v.is_none() && !f.nullable {
+            return Err(err(format!("A coluna {name} não aceita NULL.")));
+        }
+    }
+    if let Some(f) = fields.iter().find(|f| f.required && !values.iter().any(|(n, _)| n == &f.name)) {
+        return Err(err(format!("Informe um valor para {}.", f.name)));
+    }
+    Ok(())
 }
 
 /// `INSERT` da linha nova; coluna fora de `values` fica com o `DEFAULT`.
@@ -434,31 +508,26 @@ pub fn insert_sql(db: &str, table: &str, values: &[(String, Option<String>)]) ->
     format!("INSERT INTO {target} ({}) VALUES ({})", names.join(", "), literals.join(", "))
 }
 
-/// Inclui a linha, conferindo antes as colunas obrigatórias e as que não aceitam NULL.
+/// Inclui a linha. Tudo (o lock de metadados, a leitura das colunas e o `INSERT`) acontece numa
+/// conexão e numa transação só, então a tabela não muda entre a conferência e a gravação.
 pub fn insert_row(info: &ConnInfo, db: &str, table: &str, values: &[(String, Option<String>)]) -> DbResult<()> {
-    let fields = insert_fields(info, db, table)?;
-    for (name, v) in values {
-        let Some(f) = fields.iter().find(|f| &f.name == name) else {
-            return Err(err("Há colunas indisponíveis para inclusão. Execute a consulta de novo."));
-        };
-        if v.is_none() && !f.nullable {
-            return Err(err(format!("A coluna {name} não aceita NULL.")));
-        }
-    }
-    if let Some(f) = fields.iter().find(|f| f.required && !values.iter().any(|(n, _)| n == &f.name)) {
-        return Err(err(format!("Informe um valor para {}.", f.name)));
-    }
     let mut conn = writer(info)?;
     conn.query_drop("START TRANSACTION")?;
-    let r =
-        conn.query_drop(insert_sql(db, table, values)).map_err(DbError::from).and_then(|()| check_warnings(&mut conn));
+    let r = (|| {
+        // o LIMIT 0 segura o lock de metadados até o COMMIT
+        conn.query_drop(format!("SELECT * FROM {}.{} LIMIT 0", ident(db), ident(table)))?;
+        let fields = read_insert_fields(&mut conn, db, table)?;
+        check_insert(&fields, values)?;
+        conn.query_drop(insert_sql(db, table, values))?;
+        check_warnings(&mut conn)
+    })();
     match r {
         Ok(()) => conn
             .query_drop("COMMIT")
             .map_err(|e| err(format!("Conexão perdida ao confirmar ({e}). Confira a tabela antes de tentar de novo."))),
         Err(e) => {
             _ = conn.query_drop("ROLLBACK");
-            Err(e)
+            Err(explain_lock(e))
         }
     }
 }
@@ -468,7 +537,13 @@ mod tests {
     use super::*;
 
     fn edit() -> TableEdit {
-        TableEdit { db: "app".into(), table: "t`x".into(), keys: vec![(0, KeyKind::Integer)], editable: vec![1, 2] }
+        TableEdit {
+            db: "app".into(),
+            table: "t`x".into(),
+            keys: vec![(0, KeyKind::Integer)],
+            editable: vec![1, 2],
+            not_null: vec![],
+        }
     }
 
     fn row(cells: &[Option<&str>]) -> Row {
@@ -541,19 +616,80 @@ mod tests {
     #[test]
     fn recusa_indices_fora_dos_limites() {
         let columns = vec!["id".to_string(), "nome".into()];
-        let bad_key_index =
-            TableEdit { db: "app".into(), table: "t".into(), keys: vec![(5, KeyKind::Integer)], editable: vec![1] };
+        let bad_key_index = TableEdit {
+            db: "app".into(),
+            table: "t".into(),
+            keys: vec![(5, KeyKind::Integer)],
+            editable: vec![1],
+            not_null: vec![],
+        };
         let wide_row = row(&[Some("1"), Some("a"), None, None, None, Some("9")]);
         let del = Change { row: wide_row.clone(), kind: ChangeKind::Delete };
         assert!(bad_key_index.change_sql(&columns, &del).is_err());
 
-        let bad_edit_index =
-            TableEdit { db: "app".into(), table: "t".into(), keys: vec![(0, KeyKind::Integer)], editable: vec![5] };
+        let bad_edit_index = TableEdit {
+            db: "app".into(),
+            table: "t".into(),
+            keys: vec![(0, KeyKind::Integer)],
+            editable: vec![5],
+            not_null: vec![],
+        };
         let upd = Change { row: wide_row, kind: ChangeKind::Update(vec![(5, Some("x".into()))]) };
         assert!(bad_edit_index.change_sql(&columns, &upd).is_err());
 
-        let empty_keys = TableEdit { db: "app".into(), table: "t".into(), keys: vec![], editable: vec![1] };
+        let empty_keys =
+            TableEdit { db: "app".into(), table: "t".into(), keys: vec![], editable: vec![1], not_null: vec![] };
         let del_empty = Change { row: row(&[Some("1"), Some("a")]), kind: ChangeKind::Delete };
         assert!(empty_keys.change_sql(&columns, &del_empty).is_err());
+    }
+
+    #[test]
+    fn espera_de_lock_vira_mensagem_para_o_usuario() {
+        let lock = DbError::from(mysql::Error::MySqlError(mysql::MySqlError {
+            state: "HY000".into(),
+            code: 1205,
+            message: "Lock wait timeout exceeded".into(),
+        }));
+        assert!(explain_lock(lock).to_string().contains("Outra transação"));
+
+        let syntax = DbError::from(mysql::Error::MySqlError(mysql::MySqlError {
+            state: "42000".into(),
+            code: 1064,
+            message: "syntax".into(),
+        }));
+        assert!(matches!(explain_lock(syntax), DbError::Mysql(_)), "outros erros passam como estão");
+    }
+
+    #[test]
+    fn grade_nao_edita_bit_nem_binario() {
+        for ty in ["bit", "binary", "varbinary", "blob", "longblob", "geometry", "point"] {
+            assert!(!editable_type(ty), "{ty} não deve ser editável pela grade");
+        }
+        for ty in ["int", "bigint", "decimal", "varchar", "date", "datetime", "json", "enum", "time"] {
+            assert!(editable_type(ty), "{ty} deve ser editável");
+        }
+    }
+
+    fn field(name: &str, nullable: bool, required: bool) -> InsertField {
+        InsertField { name: name.into(), ty: "varchar(10)".into(), nullable, required }
+    }
+
+    #[test]
+    fn insert_recusa_coluna_repetida_null_e_obrigatoria_faltando() {
+        let fields = [field("id", false, true), field("obs", true, false)];
+        let ok = [("id".to_string(), Some("1".to_string()))];
+        assert!(check_insert(&fields, &ok).is_ok());
+
+        let repetida = [("id".into(), Some("1".into())), ("id".into(), Some("2".into()))];
+        assert!(check_insert(&fields, &repetida).unwrap_err().to_string().contains("mais de uma vez"));
+
+        let nulo = [("id".into(), None)];
+        assert!(check_insert(&fields, &nulo).unwrap_err().to_string().contains("não aceita NULL"));
+
+        let so_obs = [("obs".into(), Some("x".into()))];
+        assert!(check_insert(&fields, &so_obs).unwrap_err().to_string().contains("Informe um valor para id"));
+
+        let desconhecida = [("nada".into(), Some("x".into()))];
+        assert!(check_insert(&fields, &desconhecida).is_err());
     }
 }
