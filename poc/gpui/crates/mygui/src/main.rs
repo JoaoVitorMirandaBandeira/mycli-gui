@@ -196,49 +196,54 @@ fn main() {
     let script = script::from_env();
     let opened_ok = Rc::new(Cell::new(true));
     let opened_flag = opened_ok.clone();
-    gpui_kit::application().with_assets(gpui_kit::assets::Assets).run(move |cx| {
-        gpui_kit::init(cx);
-        mygui_ui::init(cx);
-        let options = WindowOptions {
-            app_id: Some("my-gui".into()),
-            window_bounds: Some(WindowBounds::Windowed(Bounds::centered(None, size(px(1280.), px(800.)), cx))),
-            window_min_size: Some(size(px(640.), px(400.))),
-            // o cabeçalho da v1 é a barra de título (com os botões do sistema) em todo lugar
-            window_decorations: Some(WindowDecorations::Client),
-            ..TitleBar::window_options()
-        };
-        let opened = gpui_kit::open_window(options, cx, move |window, cx| {
-            let main = cx.new(|cx| MainWindow::new(Home { alias, info }, saved, relaunch, window, cx));
-            probe.attach(&main, window, cx);
-            if let Some(steps) = script {
-                script::run(steps, main.clone(), window, cx);
-            }
-            main
-        });
-        match opened {
-            Ok((handle, main)) => {
-                #[cfg(unix)]
-                if let Some(requests) = requests {
-                    cx.spawn(async move |cx| {
-                        while let Ok(request) = requests.recv().await {
-                            cx.update(|cx| {
-                                _ = handle.update(cx, |_, window, cx| apply_request(request, &main, window, cx));
-                            });
-                        }
-                    })
-                    .detach();
+    gpui_kit::application()
+        .with_assets(gpui_kit::assets::Assets)
+        // no macOS o padrão do GPUI é não encerrar ao fechar a última janela (o app ficaria no
+        // Dock sem janela); aqui fechar a janela encerra o processo em todo sistema (#76)
+        .with_quit_mode(gpui_kit::QuitMode::LastWindowClosed)
+        .run(move |cx| {
+            gpui_kit::init(cx);
+            mygui_ui::init(cx);
+            let options = WindowOptions {
+                app_id: Some("my-gui".into()),
+                window_bounds: Some(WindowBounds::Windowed(Bounds::centered(None, size(px(1280.), px(800.)), cx))),
+                window_min_size: Some(size(px(640.), px(400.))),
+                // o cabeçalho da v1 é a barra de título (com os botões do sistema) em todo lugar
+                window_decorations: Some(WindowDecorations::Client),
+                ..TitleBar::window_options()
+            };
+            let opened = gpui_kit::open_window(options, cx, move |window, cx| {
+                let main = cx.new(|cx| MainWindow::new(Home { alias, info }, saved, relaunch, window, cx));
+                probe.attach(&main, window, cx);
+                if let Some(steps) = script {
+                    script::run(steps, main.clone(), window, cx);
                 }
-                #[cfg(not(unix))]
-                let _ = (handle, main);
+                main
+            });
+            match opened {
+                Ok((handle, main)) => {
+                    #[cfg(unix)]
+                    if let Some(requests) = requests {
+                        cx.spawn(async move |cx| {
+                            while let Ok(request) = requests.recv().await {
+                                cx.update(|cx| {
+                                    _ = handle.update(cx, |_, window, cx| apply_request(request, &main, window, cx));
+                                });
+                            }
+                        })
+                        .detach();
+                    }
+                    #[cfg(not(unix))]
+                    let _ = (handle, main);
+                }
+                Err(e) => {
+                    eprintln!("não foi possível abrir a janela: {e}");
+                    logfile::error(&format!("não foi possível abrir a janela: {e}"));
+                    opened_flag.set(false);
+                    cx.quit();
+                }
             }
-            Err(e) => {
-                eprintln!("não foi possível abrir a janela: {e}");
-                logfile::error(&format!("não foi possível abrir a janela: {e}"));
-                opened_flag.set(false);
-                cx.quit();
-            }
-        }
-    });
+        });
     let code = cli::exit_code(opened_ok.get());
     logfile::info(&format!("encerrando (código {code})"));
     if code != 0 {
