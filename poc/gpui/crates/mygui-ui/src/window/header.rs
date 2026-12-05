@@ -32,9 +32,14 @@ pub struct Fit {
     pub run_hint: bool,
 }
 
-/// Regras de largura da barra (em px). Janela mínima do app: 640.
+/// Espaço reservado à direita para os botões do sistema (minimizar, maximizar, fechar).
+pub const CONTROLS_WIDTH: f32 = 120.;
+
+/// Regras de largura da barra, pelo espaço que sobra depois dos botões do sistema. Com a janela
+/// mínima de 640, só o essencial fica.
 pub fn fit(width: f32) -> Fit {
-    Fit { limit_label: width >= 1120., status_text: width >= 960., version: width >= 820., run_hint: width >= 760. }
+    let avail = width - CONTROLS_WIDTH;
+    Fit { limit_label: avail >= 1100., status_text: avail >= 960., version: avail >= 820., run_hint: avail >= 760. }
 }
 
 pub(super) fn render(this: &MainWindow, p: &Palette, width: f32, cx: &mut Context<MainWindow>) -> AnyElement {
@@ -61,13 +66,15 @@ pub(super) fn render(this: &MainWindow, p: &Palette, width: f32, cx: &mut Contex
         .bg(p.bg2)
         .border_color(p.line)
         .child(
-            // largura zero: o conteúdo não empurra os botões do sistema para fora; o que
-            // não cabe é cortado (e os itens de menor prioridade já saem em `fit`)
+            // fora do fluxo e parado antes dos botões do sistema: o conteúdo não tem como
+            // empurrar os botões para fora da janela, e o excesso é cortado
             div()
+                .absolute()
+                .top_0()
+                .bottom_0()
+                .left_0()
+                .right(px(CONTROLS_WIDTH))
                 .flex()
-                .flex_1()
-                .w_0()
-                .min_w_0()
                 .overflow_hidden()
                 .items_center()
                 .gap_2()
@@ -230,7 +237,7 @@ fn limit_menu(win: &Entity<MainWindow>, limit: usize, mono: SharedString, p: &Pa
 
 #[cfg(test)]
 mod tests {
-    use super::fit;
+    use super::{CONTROLS_WIDTH, fit};
 
     #[test]
     fn largura_minima_do_app_mantem_o_essencial() {
@@ -240,10 +247,11 @@ mod tests {
 
     #[test]
     fn cada_item_some_em_ordem_ao_estreitar() {
-        assert!(fit(1280.).limit_label && fit(1280.).status_text && fit(1280.).version && fit(1280.).run_hint);
-        assert!(!fit(1000.).limit_label && fit(1000.).status_text);
-        assert!(!fit(900.).status_text && fit(900.).version);
-        assert!(!fit(800.).version && fit(800.).run_hint);
-        assert!(!fit(700.).run_hint);
+        let full = 1100. + CONTROLS_WIDTH;
+        assert!(fit(full).limit_label && fit(full).status_text && fit(full).version && fit(full).run_hint);
+        assert!(!fit(full - 1.).limit_label && fit(full - 1.).status_text);
+        assert!(!fit(960. + CONTROLS_WIDTH - 1.).status_text && fit(960. + CONTROLS_WIDTH).status_text);
+        assert!(!fit(820. + CONTROLS_WIDTH - 1.).version && fit(820. + CONTROLS_WIDTH).version);
+        assert!(!fit(760. + CONTROLS_WIDTH - 1.).run_hint && fit(760. + CONTROLS_WIDTH).run_hint);
     }
 }
