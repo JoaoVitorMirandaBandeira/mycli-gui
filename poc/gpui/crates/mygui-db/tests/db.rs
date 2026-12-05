@@ -318,7 +318,7 @@ fn lookup_and_edit_preview_work_under_no_backslash_escapes() {
         let insert = db::edit::insert_sql(
             &dbname,
             "_mygui_esc",
-            &[("k".into(), Some(tricky.into())), ("v".into(), Some("ok".into()))],
+            &[("k".into(), db::edit::quote(tricky)), ("v".into(), db::edit::quote("ok"))],
         );
         s.query(&insert, 0).unwrap();
 
@@ -330,4 +330,58 @@ fn lookup_and_edit_preview_work_under_no_backslash_escapes() {
     }
 
     s.query("DROP TABLE _mygui_esc", 0).unwrap();
+}
+
+#[test]
+fn edit_respeita_not_null_geradas_bit_e_mudanca_de_engine() {
+    use db::edit::{self, Change, ChangeKind};
+    let Some(mut s) = session() else { return };
+    let Some(dbname) = s.current_db().unwrap() else { return };
+    let info = s.info().clone();
+    s.query("DROP TABLE IF EXISTS _mygui_gap", 0).unwrap();
+    s.query(
+        "CREATE TABLE _mygui_gap (id INT PRIMARY KEY, nome VARCHAR(20) NOT NULL, obs TEXT NULL, \
+         flag BIT(3) NULL, hash BINARY(4) NOT NULL, dobro INT AS (id * 2) STORED) ENGINE=InnoDB",
+        0,
+    )
+    .unwrap();
+    s.query("INSERT INTO _mygui_gap (id, nome, obs, flag, hash) VALUES (1, 'a', 'x', b'1', 'abcd')", 0).unwrap();
+    let r = s.query("SELECT * FROM _mygui_gap ORDER BY id", 100).unwrap().pop().unwrap();
+
+    // NOT NULL vira posição; a gerada (STORED, no MySQL e no MariaDB) não é editável
+    let ed = s.table_edit(&dbname, "_mygui_gap", &r.columns).unwrap();
+    assert_eq!(ed.not_null, [0, 1, 4]); // id é PK (NOT NULL implícito)
+    assert_eq!(ed.editable, [1, 2]); // BIT e BINARY não entram na alteração de células
+
+    // NULL numa NOT NULL é recusado pelo servidor (ou pela conferência), e nada é gravado
+    let bad = [Change { row: r.rows[0].clone(), kind: ChangeKind::Update(vec![(1, None)]) }];
+    assert!(edit::apply_changes(&info, &ed, &r.columns, &bad).is_err());
+
+    // BIT: 101 vira b'101', e não o texto ASCII
+    let flag =
+        [("id".into(), Some("2".into())), ("nome".into(), Some("b".into())), ("flag".into(), Some("101".into()))];
+    let e = edit::insert_row(&info, &dbname, "_mygui_gap", &flag).unwrap_err().to_string();
+    assert!(e.contains("não a preenche"), "BINARY(4) obrigatória não editável: {e}");
+    let no_hash =
+        [("id".into(), Some("2".into())), ("nome".into(), Some("b".into())), ("hash".into(), Some("x".into()))];
+    let e = edit::insert_row(&info, &dbname, "_mygui_gap", &no_hash).unwrap_err().to_string();
+    assert!(e.contains("não pode ser preenchida"), "{e}");
+    let bit_ok = edit::insert_fields(&info, &dbname, "_mygui_gap").unwrap();
+    assert!(bit_ok.iter().any(|f| f.name == "flag" && f.editable));
+    assert!(bit_ok.iter().any(|f| f.name == "hash" && !f.editable && f.required));
+    s.query("DROP TABLE _mygui_gap", 0).unwrap();
+
+    // a tabela mudou de engine depois da consulta: a grade está velha e nada é gravado
+    s.query("DROP TABLE IF EXISTS _mygui_eng", 0).unwrap();
+    s.query("CREATE TABLE _mygui_eng (id INT PRIMARY KEY, nome VARCHAR(20)) ENGINE=InnoDB", 0).unwrap();
+    s.query("INSERT INTO _mygui_eng VALUES (1, 'a')", 0).unwrap();
+    let r = s.query("SELECT * FROM _mygui_eng", 10).unwrap().pop().unwrap();
+    let ed = s.table_edit(&dbname, "_mygui_eng", &r.columns).unwrap();
+    s.query("ALTER TABLE _mygui_eng ENGINE=MyISAM", 0).unwrap();
+    let change = [Change { row: r.rows[0].clone(), kind: ChangeKind::Update(vec![(1, Some("z".into()))]) }];
+    let e = edit::apply_changes(&info, &ed, &r.columns, &change).unwrap_err().to_string();
+    assert!(e.contains("mudou desde a consulta"), "{e}");
+    let after = s.query("SELECT nome FROM _mygui_eng", 10).unwrap().pop().unwrap();
+    assert_eq!(after.rows[0][0].as_deref(), Some("a"));
+    s.query("DROP TABLE _mygui_eng", 0).unwrap();
 }

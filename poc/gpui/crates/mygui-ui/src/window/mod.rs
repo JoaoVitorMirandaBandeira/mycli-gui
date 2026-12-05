@@ -7,8 +7,8 @@ use std::collections::HashSet;
 
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::{
-    App, AppContext as _, Context, Entity, Focusable as _, InteractiveElement, IntoElement, KeyBinding, ParentElement,
-    Render, Styled, Subscription, Window, actions, div, px,
+    App, AppContext as _, Context, Entity, Focusable as _, Global, InteractiveElement, IntoElement, KeyBinding,
+    ParentElement, Render, Styled, Subscription, Window, actions, div, px,
 };
 
 use gpui_kit::component::WindowExt as _;
@@ -19,6 +19,16 @@ use crate::theme::Palette;
 use crate::update::Updater;
 
 actions!(window, [NewTab, CloseTab, NextTab, PrevTab]);
+
+/// A lateral de tabelas está aberta? (a grade de cada aba precisa saber a própria largura)
+#[derive(Clone, Copy)]
+pub(crate) struct SidebarOpen(pub bool);
+
+impl Global for SidebarOpen {}
+
+pub(crate) fn sidebar_open(cx: &App) -> bool {
+    cx.try_global::<SidebarOpen>().is_none_or(|s| s.0)
+}
 
 pub(crate) fn bind_keys(cx: &mut App) {
     cx.bind_keys([
@@ -51,6 +61,7 @@ impl MainWindow {
         cx: &mut Context<Self>,
     ) -> Self {
         crate::theme::follow_system(window, cx);
+        cx.set_global(SidebarOpen(true));
         let filter = cx.new(|cx| InputState::new(window, cx).placeholder("filtrar tabelas…"));
         let updater = cx.new(|cx| Updater::new(relaunch, cx));
         let subs = vec![
@@ -170,6 +181,7 @@ impl MainWindow {
 
     pub fn toggle_sidebar(&mut self, cx: &mut Context<Self>) {
         self.sidebar = !self.sidebar;
+        cx.set_global(SidebarOpen(self.sidebar));
         cx.notify();
     }
 
@@ -193,9 +205,9 @@ impl MainWindow {
 }
 
 impl Render for MainWindow {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = Palette::of(cx);
-        let header = header::render(self, &p, cx);
+        let header = header::render(self, &p, window, cx);
         let schema = self.connection.read(cx).schema.clone();
         let sidebar =
             self.sidebar.then(|| sidebar::render(&self.filter.clone(), &schema, &self.open_tables.clone(), &p, cx));

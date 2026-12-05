@@ -5,12 +5,13 @@
 //! Passos: `{"wait": ms}`, `{"focus": "editor"}`, `{"text": "…"}` (no editor SQL), `{"type": "…"}`
 //! (no que tiver o foco), `{"key": "ctrl-enter"}`,
 //! `{"click": [x, y]}` (com `"count": 2` para duplo clique, `"mods": "ctrl"` e
-//! `"button": "right"`), `{"move": [x, y]}` (passa o mouse por cima).
+//! `"button": "right"`), `{"move": [x, y]}` (passa o mouse por cima), `{"resize": [w, h]}`
+//! (muda o tamanho da janela, para ver o layout em telas estreitas).
 use std::time::Duration;
 
 use gpui_kit::{
     Entity, Focusable as _, Keystroke, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
-    PlatformInput, Window, point, px,
+    PlatformInput, Window, point, px, size,
 };
 use mygui_ui::window::MainWindow;
 use serde_json::Value;
@@ -61,6 +62,8 @@ fn apply(step: &Value, main: &Entity<MainWindow>, window: &mut Window, cx: &mut 
     let editor = main.read(cx).active_tab().read(cx).editor.clone();
     if step.get("focus").is_some() {
         window.focus(&editor.focus_handle(cx), cx);
+    } else if let Some((w, h)) = coords(step, "resize") {
+        window.resize(size(px(w), px(h)));
     } else if let Some(text) = step.get("text").and_then(Value::as_str) {
         editor.update(cx, |e, cx| e.insert(text.to_string(), window, cx));
     } else if let Some(text) = step.get("type").and_then(Value::as_str) {

@@ -24,6 +24,7 @@ pub(super) fn render(
         div()
             .id(("tab", i))
             .flex()
+            .flex_none()
             .items_center()
             .gap_2()
             .px(px(10.))
@@ -65,18 +66,22 @@ pub(super) fn render(
                     .child("×"),
             )
     });
+    // Muitas abas: a faixa rola na horizontal; o ＋ fica sempre à vista.
     div()
         .flex()
         .items_end()
-        .gap(px(2.))
         .px_2()
         .pt(px(6.))
         .bg(p.bg2)
         .flex_none()
-        .children(items)
+        .min_w_0()
+        .child(
+            div().id("tab-strip").flex().items_end().gap(px(2.)).flex_1().min_w_0().overflow_x_scroll().children(items),
+        )
         .child(
             div()
                 .id("new-tab")
+                .flex_none()
                 .px(px(10.))
                 .py(px(5.))
                 .mb(px(4.))

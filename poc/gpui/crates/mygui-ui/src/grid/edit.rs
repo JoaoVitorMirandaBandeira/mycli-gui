@@ -90,15 +90,24 @@ impl ResultGrid {
         self.edit.editable.table.as_ref().is_some_and(|t| t.editable.contains(&col))
     }
 
+    /// Coluna `NOT NULL` da fonte: a grade não oferece NULL nela.
+    pub fn is_not_null(&self, col: usize) -> bool {
+        self.edit.editable.table.as_ref().is_some_and(|t| t.not_null.contains(&col))
+    }
+
     /// "Editar dados".
     pub fn begin_edits(&mut self) {
-        if self.edit.editable.table.is_some() && self.edit.new_row.is_none() {
+        if self.edit.editable.table.is_some() && self.edit.new_row.is_none() && !self.edit.saving {
             self.edit.drafts.get_or_insert_default();
         }
     }
 
-    /// "Descartar" / "Sair da edição".
+    /// "Descartar" / "Sair da edição". Durante a gravação não faz nada: a gravação ainda vai
+    /// aplicar o que foi enviado.
     pub fn discard(&mut self) {
+        if self.edit.saving {
+            return;
+        }
         self.edit.drafts = None;
         self.edit.deleted.clear();
         self.edit.editor = None;
@@ -106,7 +115,16 @@ impl ResultGrid {
         self.close_new_row();
     }
 
+    /// Fecha o editor da célula, mantendo o valor digitado (o Ctrl+S e o "Salvar" usam isso
+    /// antes de gravar, para não ficar um campo aberto sobre a grade já salva).
+    pub fn close_editor(&mut self) {
+        self.edit.editor = None;
+    }
+
     fn close_new_row(&mut self) {
+        if matches!(self.edit.editor.as_ref().map(|e| e.target), Some(Target::New(_))) {
+            self.edit.editor = None;
+        }
         self.edit.new_row = None;
         self.columns.truncate(self.result_columns() + 1);
         self.names.truncate(self.result_columns());
@@ -135,13 +153,14 @@ impl ResultGrid {
         self.edit.drafts.as_ref().and_then(|d| d.get(&row)).is_some_and(|r| r.contains_key(&col))
     }
 
-    /// Campo da linha nova na coluna `col` (só a primeira coluna com o nome, como a v1).
+    /// Campo da linha nova na coluna `col` (só a primeira coluna com o nome, como a v1). Colunas
+    /// que a grade não grava (binário, geometria) não têm campo.
     pub(super) fn new_field(&self, col: usize) -> Option<&InsertField> {
         let name = self.names.get(col)?;
         if self.names.iter().position(|n| n == name) != Some(col) {
             return None;
         }
-        self.edit.new_row.as_ref()?.fields.as_ref()?.iter().find(|f| &f.name == name)
+        self.edit.new_row.as_ref()?.fields.as_ref()?.iter().find(|f| &f.name == name && f.editable)
     }
 
     pub(super) fn new_value(&self, col: usize) -> NewValue {
@@ -221,7 +240,11 @@ impl ResultGrid {
 
     /// "＋ Linha": abre a linha nova no fim da grade; as colunas chegam depois.
     pub fn open_new_row(&mut self) -> bool {
-        if self.edit.editable.insert.is_none() || self.edit.new_row.is_some() || self.edit.drafts.is_some() {
+        if self.edit.editable.insert.is_none()
+            || self.edit.new_row.is_some()
+            || self.edit.drafts.is_some()
+            || self.edit.saving
+        {
             return false;
         }
         self.edit.error = None;
@@ -267,6 +290,10 @@ impl ResultGrid {
     }
 
     fn set_value(&mut self, target: Target, value: NewValue) {
+        // gravando, o que a grade mostra é o que está sendo enviado: nada muda por baixo
+        if self.edit.saving {
+            return;
+        }
         match target {
             Target::Row(row, col) => {
                 if row >= self.total() {

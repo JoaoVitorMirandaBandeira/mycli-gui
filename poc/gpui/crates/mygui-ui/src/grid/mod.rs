@@ -79,11 +79,15 @@ pub struct ResultGrid {
     current: Option<Target>,
     /// "Vertical" (o `\G` do mycli): um registro por bloco.
     pub vertical: bool,
+    /// Largura natural de cada coluna do resultado (sem a `#`), antes de crescer para a janela.
+    base_widths: Vec<f32>,
+    index_w: f32,
+    /// Largura da área com que as colunas foram dimensionadas por último.
+    fitted: f32,
 }
 
 impl ResultGrid {
-    /// `available`: largura da área da grade. Como a `<table>` da v1, as colunas crescem na mesma
-    /// proporção quando somadas não a preenchem.
+    /// `available`: largura da área da grade (ver `fit`).
     pub fn new(source: Source, available: f32) -> Self {
         let (names, numeric): (Vec<String>, Vec<bool>) = match &source {
             Source::Result(r) => (r.columns.clone(), r.numeric.clone()),
@@ -105,10 +109,12 @@ impl ResultGrid {
             edit: EditState::default(),
             current: None,
             vertical: false,
+            base_widths: vec![],
+            index_w: 0.0,
+            fitted: 0.0,
         };
         let digits = grid.rows().max(1).to_string().len() as f32;
         let index_w = digits * CHAR_W + 26.;
-        let mut columns = vec![Column::new("#", "#").width(px(index_w)).fixed_left().resizable(false).p_0()];
         let mut widths = Vec::with_capacity(grid.names.len());
         for (i, name) in grid.names.iter().enumerate() {
             // largura pelo maior texto entre o nome e as primeiras 200 linhas, como a tabela da v1
@@ -119,16 +125,33 @@ impl ResultGrid {
                 .unwrap_or(4) as f32;
             widths.push((longest * CHAR_W + 26.).clamp(48., 460.));
         }
-        let used: f32 = widths.iter().sum();
-        let grow = if used > 0.0 { ((available - index_w) / used).max(1.0) } else { 1.0 };
-        for (i, (name, w)) in grid.names.iter().zip(widths).enumerate() {
-            let col = Column::new(SharedString::from(format!("c{i}")), SharedString::from(name.clone()))
-                .width(px((w * grow).floor()))
-                .p_0();
-            columns.push(col);
-        }
-        grid.columns = columns;
+        grid.index_w = index_w;
+        grid.base_widths = widths;
+        grid.columns = std::iter::once(Column::new("#", "#").width(px(index_w)).fixed_left().resizable(false).p_0())
+            .chain(grid.names.iter().enumerate().map(|(i, name)| {
+                Column::new(SharedString::from(format!("c{i}")), SharedString::from(name.clone())).p_0()
+            }))
+            .collect();
+        grid.fit(available);
         grid
+    }
+
+    /// As colunas do resultado crescem na mesma proporção quando somadas não preenchem a área
+    /// (como a `<table>` da v1) e voltam ao tamanho natural quando a janela é menor. Devolve
+    /// `true` se a largura mudou: quem mostra a grade atualiza a tabela.
+    pub fn fit(&mut self, available: f32) -> bool {
+        if (available - self.fitted).abs() < 0.5 {
+            return false;
+        }
+        self.fitted = available;
+        let used: f32 = self.base_widths.iter().sum();
+        let grow = if used > 0.0 { ((available - self.index_w) / used).max(1.0) } else { 1.0 };
+        for (i, w) in self.base_widths.iter().enumerate() {
+            if let Some(col) = self.columns.get_mut(i + 1) {
+                col.width = px((w * grow).floor());
+            }
+        }
+        true
     }
 
     pub fn set_toast(&mut self, toast: Toast) {
@@ -159,7 +182,7 @@ impl ResultGrid {
                     row_label: format!("Linha {}", row + 1),
                     value,
                     editable,
-                    nullable: true,
+                    nullable: !self.is_not_null(col),
                 })
             }
             Target::New(col) => {
@@ -573,7 +596,7 @@ impl TableDelegate for ResultGrid {
         }
         let target = Target::Row(row, col);
         if self.is_editing(target) {
-            return cell.px_0().child(self.render_editor(true, false, &p, cx)).into_any_element();
+            return cell.px_0().child(self.render_editor(!self.is_not_null(col), false, &p, cx)).into_any_element();
         }
         let numeric = self.numeric[col];
         let changed = self.is_changed(row, col);
@@ -732,6 +755,7 @@ mod tests {
                 table: "clientes".into(),
                 keys: vec![(0, KeyKind::Integer)],
                 editable: vec![1],
+                not_null: vec![],
             }),
             insert: None,
             reason: None,

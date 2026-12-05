@@ -105,6 +105,7 @@ impl Output {
                     div()
                         .flex()
                         .flex_none()
+                        .flex_wrap()
                         .items_center()
                         .gap_2()
                         .px_3()

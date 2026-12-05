@@ -34,6 +34,11 @@ impl Tab {
         self.grid().is_some_and(|t| t.read(cx).delegate().edit().pending())
     }
 
+    /// Uma gravação está em curso nesta aba.
+    pub fn is_saving(&self, cx: &App) -> bool {
+        self.grid().is_some_and(|t| t.read(cx).delegate().edit().saving)
+    }
+
     pub fn toast(&mut self, text: impl Into<SharedString>, window: &mut Window, cx: &mut Context<Self>) {
         self.toast = Some(text.into());
         cx.notify();
@@ -53,6 +58,10 @@ impl Tab {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.is_saving(cx) {
+            self.toast("Aguarde a gravação terminar.", window, cx);
+            return;
+        }
         let tab = cx.entity().downgrade();
         let then = std::rc::Rc::new(then);
         window.open_alert_dialog(cx, move |alert, _, _| {
@@ -104,7 +113,7 @@ impl Tab {
         let Some((db, name)) = target else { return };
         let info = self.runner.info().clone();
         let work = cx.background_spawn(async move { edit::insert_fields(&info, &db, &name) });
-        self._edit_task = cx.spawn_in(window, async move |_, cx| {
+        self._fields_task = cx.spawn_in(window, async move |_, cx| {
             let fields = work.await;
             _ = table.update_in(cx, |t, window, cx| {
                 match fields {
@@ -127,18 +136,23 @@ impl Tab {
     /// "Salvar" (Ctrl+S): a linha nova, ou as alterações e exclusões numa transação.
     pub fn save_edits(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(table) = self.grid().cloned() else { return };
+        if table.read(cx).delegate().edit().saving {
+            return;
+        }
+        // o que foi digitado já está no rascunho: o campo aberto fecha antes de gravar
+        table.update(cx, |t, cx| {
+            t.delegate_mut().close_editor();
+            t.refresh(cx);
+        });
         let info = self.runner.info().clone();
         let grid = table.read(cx).delegate();
         let state = grid.edit();
-        if state.saving {
-            return;
-        }
         if let Some(new_row) = &state.new_row {
             let (Some(_), Some((db, name))) = (&new_row.fields, state.editable.insert.clone()) else { return };
             let values = grid.new_values();
             self.set_saving(&table, true, cx);
             let work = cx.background_spawn(async move { edit::insert_row(&info, &db, &name, &values) });
-            self._edit_task = cx.spawn_in(window, async move |this, cx| {
+            self._save_task = cx.spawn_in(window, async move |this, cx| {
                 let r = work.await;
                 _ = this.update_in(cx, |this, window, cx| {
                     this.set_saving(&table, false, cx);
@@ -164,7 +178,7 @@ impl Tab {
         let (rows, changes): (Vec<usize>, Vec<_>) = changes.into_iter().unzip();
         self.set_saving(&table, true, cx);
         let work = cx.background_spawn(async move { edit::apply_changes(&info, &edit_table, &columns, &changes) });
-        self._edit_task = cx.spawn_in(window, async move |this, cx| {
+        self._save_task = cx.spawn_in(window, async move |this, cx| {
             let r = work.await;
             _ = this.update_in(cx, |this, window, cx| {
                 this.set_saving(&table, false, cx);
@@ -250,7 +264,7 @@ impl Tab {
         let text = table.read(cx).delegate().csv();
         let dir = downloads_dir();
         let path = cx.prompt_for_new_path(&dir, Some("resultado.csv"));
-        self._edit_task = cx.spawn_in(window, async move |this, cx| {
+        self._csv_task = cx.spawn_in(window, async move |this, cx| {
             let Ok(Ok(Some(path))) = path.await else { return };
             let r = cx.background_spawn({
                 let path = path.clone();
