@@ -24,7 +24,7 @@ use mygui_core::target::use_database;
 use mygui_db::DbResult;
 
 use crate::connection::Connection;
-use crate::editor::{SqlCompletion, fold_ranges};
+use crate::editor::{SqlCompletion, analyze};
 use crate::grid::{ResultGrid, Source};
 use crate::theme::Palette;
 use output::{Extras, GridOutput, Output};
@@ -122,6 +122,9 @@ pub struct Tab {
     results: Vec<results::ResultTab>,
     /// Qual das sub-abas está em `output`.
     active: usize,
+    /// Por que o texto do editor não divide em instruções (rotina sem `DELIMITER`): o editor
+    /// mostra em vermelho. `None` quando o script divide.
+    syntax_error: Option<SharedString>,
     /// O script em execução (Ctrl+Shift+Enter): as instruções que já voltaram.
     script: Option<script::ScriptRun>,
     _subs: Vec<Subscription>,
@@ -177,6 +180,7 @@ impl Tab {
             task: Task::ready(()),
             results: Vec::new(),
             active: 0,
+            syntax_error: None,
             script: None,
             _subs: subs,
             _grid_subs: Vec::new(),
@@ -200,12 +204,20 @@ impl Tab {
         });
     }
 
-    /// O tree-sitter também propõe recolhimentos; os da especificação valem por cima.
+    /// O tree-sitter também propõe recolhimentos; os da especificação valem por cima. O mesmo
+    /// parse diz se o script tem erro de delimitador (o editor avisa).
     fn apply_folds(&mut self, cx: &mut Context<Self>) {
+        let mut error = None;
         self.editor.update(cx, |state, cx| {
-            let folds = fold_ranges(&state.value());
-            state.apply_highlighter_fold_candidates(folds, cx);
+            let analysis = analyze(&state.value());
+            error = analysis.error;
+            state.apply_highlighter_fold_candidates(analysis.folds, cx);
         });
+        let error = error.map(SharedString::from);
+        if error != self.syntax_error {
+            self.syntax_error = error;
+            cx.notify();
+        }
     }
 
     /// Como a v1: o SQL com os espaços colapsados, até 28 caracteres; vazio vira "consulta".
@@ -600,7 +612,13 @@ impl Render for Tab {
         });
         let result_tabs = self.render_result_tabs(&p, cx);
         let body = self.output.render(extras, &p, cx);
-        let ring = if focused { p.acc } else { transparent_black() };
+        let ring = if self.syntax_error.is_some() {
+            p.err
+        } else if focused {
+            p.acc
+        } else {
+            transparent_black()
+        };
         div()
             .key_context("Tab")
             .on_action(cx.listener(|this, _: &RunStatement, window, cx| this.run(false, window, cx)))
@@ -647,7 +665,24 @@ impl Render for Tab {
                                 .font_family(Palette::mono(cx))
                                 .text_size(px(13.))
                                 .line_height(px(19.5))
-                                .child(Editor::new(&self.editor).h(relative(1.)).bordered(false)),
+                                .relative()
+                                .child(Editor::new(&self.editor).h(relative(1.)).bordered(false))
+                                .children(self.syntax_error.clone().map(|e| {
+                                    div()
+                                        .absolute()
+                                        .bottom_0()
+                                        .left_0()
+                                        .right_0()
+                                        .px(px(10.))
+                                        .py(px(3.))
+                                        .bg(p.bg2)
+                                        .border_t_1()
+                                        .border_color(p.err)
+                                        .text_color(p.err)
+                                        .text_size(px(12.5))
+                                        .font_family(Palette::ui(cx))
+                                        .child(format!("⚠ {e}"))
+                                })),
                         ),
                     )
                     .child(
