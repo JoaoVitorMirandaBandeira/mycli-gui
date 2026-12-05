@@ -236,6 +236,21 @@ impl Tab {
         self.grid().is_some_and(|t| t.focus_handle(cx).is_focused(window))
     }
 
+    /// Ao fechar a janela: marca a execução como cancelada e devolve a sessão e o id a matar com
+    /// `KILL QUERY`. `None` se a aba não executa ou ainda está conectando (nada foi enviado).
+    pub fn kill_on_close(&self) -> Option<(Runner, u32)> {
+        if !self.is_running() {
+            return None;
+        }
+        if let Some(script) = &self.script {
+            script.cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+        match self.runner.request_cancel() {
+            CancelAction::Kill(id) => Some((self.runner.clone(), id)),
+            CancelAction::AbortConnect | CancelAction::None => None,
+        }
+    }
+
     pub fn is_running(&self) -> bool {
         matches!(self.output, Output::Running { .. })
     }
