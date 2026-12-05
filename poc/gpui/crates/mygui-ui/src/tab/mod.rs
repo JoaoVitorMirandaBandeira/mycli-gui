@@ -309,7 +309,7 @@ impl Tab {
         let inspect: crate::grid::InspectCell = Rc::new(move |target, edit, window, cx| {
             _ = tab_inspect.update(cx, |t, cx| t.inspect_cell(target, edit, window, cx));
         });
-        let mut grid = ResultGrid::new(Source::Result(set), grid_width(window));
+        let mut grid = ResultGrid::new(Source::Result(set), grid_width(window, cx, false));
         grid.set_editable(editable);
         grid.set_toast(toast);
         grid.set_inspect(inspect);
@@ -435,7 +435,11 @@ impl Tab {
         cx: &mut Context<Self>,
     ) -> Entity<TableState<ResultGrid>> {
         let table = cx.new(|cx| {
-            TableState::new(ResultGrid::new(Source::Synthetic { rows, cols }, grid_width(window)), window, cx)
+            TableState::new(
+                ResultGrid::new(Source::Synthetic { rows, cols }, grid_width(window, cx, false)),
+                window,
+                cx,
+            )
         });
         let filter = cx.new(|cx| InputState::new(window, cx).placeholder("filtrar resultado…"));
         self.output = Output::Grid(GridOutput {
@@ -478,6 +482,16 @@ impl Render for Tab {
             window.request_animation_frame(); // o contador de segundos anda
         }
         self.sync_inspector(window, cx);
+        // a largura muda com a janela, a lateral e o painel: a grade se redimensiona
+        if let Output::Grid(g) = &self.output {
+            let width = grid_width(window, cx, self.inspector.is_some());
+            let table = g.table.clone();
+            table.update(cx, |t, cx| {
+                if t.delegate_mut().fit(width) {
+                    t.refresh(cx);
+                }
+            });
+        }
         // `#ed:focus-within` da v1: contorno azul de 2 px por dentro
         let focused = self.editor.focus_handle(cx).contains_focused(window, cx);
         let mut extras = Extras::default();
@@ -544,9 +558,11 @@ impl Render for Tab {
 
 /// Largura da área da grade: a janela menos a sombra da borda (Linux), a lateral (250 px) e a
 /// barra de rolagem.
-fn grid_width(window: &Window) -> f32 {
+fn grid_width(window: &Window, cx: &App, inspector: bool) -> f32 {
     let shadow = window.client_inset().map_or(0.0, f32::from) * 2.0;
-    f32::from(window.viewport_size().width) - shadow - 250.0 - 14.0
+    let sidebar = if crate::window::sidebar_open(cx) { 250.0 } else { 0.0 };
+    let panel = if inspector { 460.0 } else { 0.0 };
+    f32::from(window.viewport_size().width) - shadow - sidebar - panel - 14.0
 }
 
 impl EventEmitter<TabEvent> for Tab {}
