@@ -53,6 +53,10 @@ impl Tab {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.grid().is_some_and(|t| t.read(cx).delegate().edit().saving) {
+            self.toast("Aguarde a gravação terminar", window, cx);
+            return;
+        }
         let tab = cx.entity().downgrade();
         let then = std::rc::Rc::new(then);
         window.open_alert_dialog(cx, move |alert, _, _| {
@@ -198,6 +202,8 @@ impl Tab {
             let state = &mut t.delegate_mut().edit_mut();
             state.saving = saving;
             if saving {
+                // o editor fecha antes: o texto digitado já está no rascunho
+                state.close_editor();
                 state.error = None;
             }
             cx.notify();
@@ -250,7 +256,8 @@ impl Tab {
         let text = table.read(cx).delegate().csv();
         let dir = downloads_dir();
         let path = cx.prompt_for_new_path(&dir, Some("resultado.csv"));
-        self._edit_task = cx.spawn_in(window, async move |this, cx| {
+        // tarefa própria: não cancela a gravação das edições em voo (ver `save_edits`)
+        self._csv_task = cx.spawn_in(window, async move |this, cx| {
             let Ok(Ok(Some(path))) = path.await else { return };
             let r = cx.background_spawn({
                 let path = path.clone();

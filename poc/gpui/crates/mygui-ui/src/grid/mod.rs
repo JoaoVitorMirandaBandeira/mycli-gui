@@ -159,7 +159,7 @@ impl ResultGrid {
                     row_label: format!("Linha {}", row + 1),
                     value,
                     editable,
-                    nullable: true,
+                    nullable: !self.edit.editable.table.as_ref().is_some_and(|t| t.not_null.contains(&col)),
                 })
             }
             Target::New(col) => {
@@ -732,6 +732,7 @@ mod tests {
                 table: "clientes".into(),
                 keys: vec![(0, KeyKind::Integer)],
                 editable: vec![1],
+                not_null: vec![0],
             }),
             insert: None,
             reason: None,

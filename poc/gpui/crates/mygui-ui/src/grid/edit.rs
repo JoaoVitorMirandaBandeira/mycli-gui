@@ -63,6 +63,11 @@ pub struct EditState {
 }
 
 impl EditState {
+    /// Fecha o editor da célula (ao gravar, ou quando a linha nova sai).
+    pub fn close_editor(&mut self) {
+        self.editor = None;
+    }
+
     pub fn pending(&self) -> bool {
         self.new_row.is_some() || self.drafts.as_ref().is_some_and(|d| !d.is_empty()) || !self.deleted.is_empty()
     }
@@ -97,8 +102,12 @@ impl ResultGrid {
         }
     }
 
-    /// "Descartar" / "Sair da edição".
+    /// "Descartar" / "Sair da edição". Durante a gravação não faz nada: a gravação segue e as
+    /// alterações são consumidas por ela.
     pub fn discard(&mut self) {
+        if self.edit.saving {
+            return;
+        }
         self.edit.drafts = None;
         self.edit.deleted.clear();
         self.edit.editor = None;
@@ -107,6 +116,8 @@ impl ResultGrid {
     }
 
     fn close_new_row(&mut self) {
+        // o editor, se aberto, era de uma célula da linha nova
+        self.edit.editor = None;
         self.edit.new_row = None;
         self.columns.truncate(self.result_columns() + 1);
         self.names.truncate(self.result_columns());
@@ -221,7 +232,11 @@ impl ResultGrid {
 
     /// "＋ Linha": abre a linha nova no fim da grade; as colunas chegam depois.
     pub fn open_new_row(&mut self) -> bool {
-        if self.edit.editable.insert.is_none() || self.edit.new_row.is_some() || self.edit.drafts.is_some() {
+        if self.edit.editable.insert.is_none()
+            || self.edit.new_row.is_some()
+            || self.edit.drafts.is_some()
+            || self.edit.saving
+        {
             return false;
         }
         self.edit.error = None;
@@ -380,6 +395,9 @@ impl ResultGrid {
 
     /// Aplica valor vindo do painel lateral no rascunho da grade (ou na linha nova).
     pub fn apply_panel_value(&mut self, target: Target, value: Option<String>) {
+        if self.edit.saving {
+            return;
+        }
         if let Target::Row(row, col) = target {
             if row >= self.total()
                 || !self.can_edit_column(col)
