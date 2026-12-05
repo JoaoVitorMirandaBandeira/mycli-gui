@@ -3,6 +3,8 @@
 //! do sistema (minimizar, maximizar, fechar) ficam na ponta, como o sistema mandar.
 use gpui_kit::component::TitleBar;
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
+use gpui_kit::component::tooltip::Tooltip;
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, App, Context, Entity, FontWeight, InteractiveElement as _, IntoElement, ParentElement, SharedString,
     StatefulInteractiveElement, Styled, Window, div, px,
@@ -10,7 +12,6 @@ use gpui_kit::{
 
 use super::MainWindow;
 use crate::connection::{LIMITS, Status};
-use crate::tab::RunStatement;
 use crate::theme::Palette;
 use crate::update::Phase;
 use crate::widgets::{MenuTrigger, button, kbd, primary, select_box};
@@ -45,18 +46,37 @@ pub(super) fn render(this: &MainWindow, p: &Palette, width: f32, cx: &mut Contex
     };
     let label = connection.label();
     let db = connection.info.db.clone().unwrap_or_else(|| "(sem banco)".into());
+    let failed = matches!(connection.status, Status::Failed(_));
+    let warning = connection.warning.clone();
+    let database_hint = database_hint(connection);
     let limit = this.active_tab().read(cx).limit;
+    let running = this.active_tab().read(cx).is_running();
     let mono = Palette::mono(cx);
     let win = cx.entity();
 
-    let status_chip = || {
+    // Falha de conexão: o texto inteiro vai no tooltip e o clique tenta de novo. Aviso de
+    // schema/bancos que falharam aparece no tooltip do ponto.
+    let hint: Option<SharedString> = if failed {
+        Some(format!("{status}\n\nClique para tentar de novo.").into())
+    } else {
+        warning.map(|w| format!("Conectado, mas faltou ler {w}").into())
+    };
+    let status_chip = |id: &'static str| {
+        let conn = conn_entity.clone();
+        let hint = hint.clone();
         div()
+            .id(id)
             .flex()
             .items_center()
             .gap(px(6.))
             .min_w_0()
             .text_size(px(12.5))
             .text_color(color)
+            .when(failed, |d| {
+                d.cursor_pointer()
+                    .on_click(move |_, _: &mut Window, cx: &mut App| conn.update(cx, |c, cx| c.reload(cx)))
+            })
+            .when_some(hint, |d, hint| d.tooltip(move |window, cx| Tooltip::new(hint.clone()).build(window, cx)))
             .child(div().size(px(8.)).rounded_full().bg(dot).flex_none())
     };
 
@@ -78,13 +98,13 @@ pub(super) fn render(this: &MainWindow, p: &Palette, width: f32, cx: &mut Contex
             .child(button("toggle-side", p).on_click(cx.listener(|this, _, _, cx| this.toggle_sidebar(cx))).child("☰"))
             .child(div().text_size(px(15.)).font_weight(FontWeight::BOLD).mr_1().child("my"))
             .child(connection_menu(&win, label, p))
-            .child(database_menu(&win, db, p))
-            .children(one_row.then(|| status_chip().child(div().truncate().child(status.clone()))))
-            .children((!one_row).then(status_chip))
+            .child(database_menu(&win, db, database_hint, p))
+            .children(one_row.then(|| status_chip("status").child(div().truncate().child(status.clone()))))
+            .children((!one_row).then(|| status_chip("status")))
             .child(div().flex_1())
             .child(version_and_update(this, mono.clone(), &server, true, p, cx))
             .child(settings_menu(&win, limit, p))
-            .children(one_row.then(|| run_button(p, true, cx))),
+            .children(one_row.then(|| run_button(p, true, running, cx))),
     );
 
     if one_row {
@@ -107,18 +127,35 @@ pub(super) fn render(this: &MainWindow, p: &Palette, width: f32, cx: &mut Contex
                 .bg(p.bg2)
                 .border_b_1()
                 .border_color(p.line)
-                .child(status_chip().child(div().child(status)))
-                .child(run_button(p, false, cx)),
+                .child(status_chip("status-2").child(div().child(status)))
+                .child(run_button(p, false, running, cx)),
         )
         .into_any_element()
 }
 
-/// "▶ Executar"; a dica "Ctrl+↵" só quando a linha tem espaço.
-fn run_button(p: &Palette, hint: bool, cx: &App) -> impl IntoElement {
+/// "▶ Executar" (vira "■ Cancelar" durante a execução) na aba ativa, de qualquer foco; a dica
+/// "Ctrl+↵" só quando a linha tem espaço.
+fn run_button(p: &Palette, hint: bool, running: bool, cx: &mut Context<MainWindow>) -> impl IntoElement {
     primary("run", p)
-        .on_click(|_, window, cx| window.dispatch_action(Box::new(RunStatement), cx))
-        .child("▶ Executar")
-        .children(hint.then(|| kbd("Ctrl+↵", true, p, cx)))
+        .on_click(cx.listener(move |this, _, window, cx| {
+            if running {
+                this.cancel_active(window, cx);
+            } else {
+                this.run_active(window, cx);
+            }
+        }))
+        .child(if running { "■ Cancelar" } else { "▶ Executar" })
+        .children((hint && !running).then(|| kbd("Ctrl+↵", true, p, cx)))
+}
+
+/// O que o menu de bancos mostra quando não há bancos para listar.
+fn database_hint(c: &crate::connection::Connection) -> SharedString {
+    match (&c.status, &c.warning) {
+        (Status::Connecting, _) => "carregando bancos…".into(),
+        (Status::Failed(_), _) => "sem conexão: clique no estado para tentar de novo".into(),
+        (_, Some(w)) => format!("não foi possível ler: {w}").into(),
+        _ => "nenhum banco visível para este usuário".into(),
+    }
 }
 
 /// Versão (clique = checar atualização), recado da checagem e o botão de atualizar quando há
@@ -227,7 +264,7 @@ fn connection_menu(win: &Entity<MainWindow>, label: String, p: &Palette) -> impl
 }
 
 /// Bancos do servidor (`SHOW DATABASES`) da conexão da aba ativa.
-fn database_menu(win: &Entity<MainWindow>, db: String, p: &Palette) -> impl IntoElement {
+fn database_menu(win: &Entity<MainWindow>, db: String, empty: SharedString, p: &Palette) -> impl IntoElement {
     let win = win.clone();
     MenuTrigger::new(select_box("db", db, p).w(px(200.)).min_w(px(90.)).flex_shrink(1.)).dropdown_menu(
         move |menu, _, cx| {
@@ -236,7 +273,7 @@ fn database_menu(win: &Entity<MainWindow>, db: String, p: &Palette) -> impl Into
             let current = c.info.db.clone();
             let databases = c.databases.clone();
             if databases.is_empty() {
-                return menu.item(PopupMenuItem::label("carregando bancos…"));
+                return menu.item(PopupMenuItem::label(empty.clone()));
             }
             databases.iter().fold(menu.max_h(px(420.)).scrollable(true), |menu, db| {
                 let (win, name) = (win.clone(), db.clone());

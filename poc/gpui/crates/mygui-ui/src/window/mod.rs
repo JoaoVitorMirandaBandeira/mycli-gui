@@ -14,8 +14,8 @@ use std::time::Duration;
 
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::{
-    App, AppContext as _, Context, Entity, Focusable as _, Global, InteractiveElement, IntoElement, KeyBinding,
-    ParentElement, Render, Styled, Subscription, Task, Window, actions, div, px,
+    App, AppContext as _, Context, Entity, EntityId, Focusable as _, Global, InteractiveElement, IntoElement,
+    KeyBinding, ParentElement, Render, Styled, Subscription, Task, Window, actions, div, px,
 };
 use mygui_core::session::{Session, TabState};
 use mygui_core::tabs::Abas;
@@ -43,9 +43,9 @@ pub(crate) fn sidebar_open(cx: &App) -> bool {
 
 pub(crate) fn bind_keys(cx: &mut App) {
     cx.bind_keys([
-        KeyBinding::new("ctrl-t", NewTab, None),
+        KeyBinding::new(secondary!("t"), NewTab, None),
         KeyBinding::new("alt-n", NewTab, None),
-        KeyBinding::new("ctrl-w", CloseTab, None),
+        KeyBinding::new(secondary!("w"), CloseTab, None),
         KeyBinding::new("alt-w", CloseTab, None),
         KeyBinding::new("ctrl-tab", NextTab, None),
         KeyBinding::new("ctrl-shift-tab", PrevTab, None),
@@ -78,6 +78,10 @@ pub struct MainWindow {
     filter: Entity<InputState>,
     sidebar: bool,
     open_tables: HashSet<String>,
+    /// Destino da aba ativa quando a lateral foi montada: mudou, as tabelas abertas não valem.
+    sidebar_target: Option<EntityId>,
+    /// Assinaturas de cada aba, soltas quando ela fecha.
+    tab_subs: HashMap<EntityId, Vec<Subscription>>,
     updater: Entity<Updater>,
     /// `state.json` da sessão; `None` sem `HOME`.
     state_path: Option<PathBuf>,
@@ -118,6 +122,8 @@ impl MainWindow {
             filter,
             sidebar: !session.sidebar_hidden,
             open_tables: HashSet::new(),
+            sidebar_target: None,
+            tab_subs: HashMap::new(),
             updater,
             state_path,
             _save: Task::ready(()),
@@ -218,7 +224,9 @@ impl MainWindow {
         cx: &mut Context<Self>,
     ) -> Entity<Tab> {
         let tab = cx.new(|cx| Tab::new(sql, &conn, window, cx));
-        self._subs.push(cx.subscribe_in(&tab, window, |this, emitter, e: &TabEvent, window, cx| match e {
+        // o título da aba muda ao digitar: a janela redesenha a barra de abas
+        let observe = cx.observe(&tab, |_, _, cx| cx.notify());
+        let subscription = cx.subscribe_in(&tab, window, |this, emitter, e: &TabEvent, window, cx| match e {
             // Ctrl+clique no ↗ de uma FK: o registro abre numa aba nova, no mesmo destino
             TabEvent::Open { sql } => {
                 let conn = emitter.read(cx).connection().clone();
@@ -231,7 +239,8 @@ impl MainWindow {
                 let alias = emitter.read(cx).connection().read(cx).alias.clone();
                 this.retarget(emitter, alias, Some(db.clone()), cx);
             }
-        }));
+        });
+        self.tab_subs.insert(tab.entity_id(), vec![observe, subscription]);
         let i = self.tabs.push(tab.clone());
         self.activate(i, window, cx);
         tab
@@ -244,6 +253,7 @@ impl MainWindow {
         }
         let conn = self.target(alias, db, cx);
         tab.update(cx, |t, cx| t.set_connection(conn, cx));
+        self.sync_sidebar_target(cx);
         self.schedule_save(cx);
         cx.notify();
     }
@@ -316,10 +326,20 @@ impl MainWindow {
 
     pub fn activate(&mut self, i: usize, window: &mut Window, cx: &mut Context<Self>) {
         self.tabs.ativar(i);
+        self.sync_sidebar_target(cx);
         let editor = self.tabs.ativo().read(cx).editor.clone();
         window.focus(&editor.focus_handle(cx), cx);
         self.schedule_save(cx);
         cx.notify();
+    }
+
+    /// Trocou o destino da aba ativa (outra aba, conexão ou banco): fecha as colunas abertas.
+    fn sync_sidebar_target(&mut self, cx: &App) {
+        let id = self.tabs.get(self.tabs.ativa()).map(|t| t.read(cx).connection().entity_id());
+        if id != self.sidebar_target {
+            self.sidebar_target = id;
+            self.open_tables.clear();
+        }
     }
 
     /// Agenda a gravação da sessão em `SAVE_DELAY`; uma nova chamada antes disso cancela a anterior.
@@ -389,10 +409,62 @@ impl MainWindow {
         self.updater.update(cx, |u, cx| u.check(true, cx));
     }
 
-    /// Fechar a última aba abre uma vazia: a janela nunca fica sem editor.
+    /// Abre `SELECT` da tabela numa aba nova e executa (clique na lateral). O nome vai entre
+    /// crases (palavra reservada, hífen) e o `LIMIT` mantém a edição pela grade disponível.
+    pub fn open_table(&mut self, table: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let sql = format!("SELECT * FROM `{}` LIMIT 200;", table.replace('`', "``"));
+        let tab = self.new_tab(&sql, window, cx);
+        tab.update(cx, |t, cx| t.run(false, window, cx));
+    }
+
+    /// ▶ Executar do cabeçalho: roda na aba ativa, onde quer que esteja o foco.
+    pub fn run_active(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.active_tab().clone().update(cx, |t, cx| t.run(false, window, cx));
+    }
+
+    /// ■ Cancelar do cabeçalho: cancela a consulta da aba ativa.
+    pub fn cancel_active(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.active_tab().clone().update(cx, |t, cx| t.cancel(window, cx));
+    }
+
+    /// Fecha a aba `i`; com alterações pendentes na grade, pergunta antes.
     pub fn close(&mut self, i: usize, window: &mut Window, cx: &mut Context<Self>) {
-        if self.tabs.remover(i).is_none() {
+        let Some(tab) = self.tabs.get(i) else { return };
+        if !tab.read(cx).has_pending_edits(cx) {
+            self.close_now(i, window, cx);
             return;
+        }
+        let (this, tab) = (cx.entity().downgrade(), tab.downgrade());
+        window.open_alert_dialog(cx, move |alert, _, _| {
+            let (this, tab) = (this.clone(), tab.clone());
+            alert
+                .title("Fechar a aba e descartar as alterações pendentes?")
+                .description(
+                    "As células alteradas, as linhas marcadas para excluir e a linha nova ainda não foram gravadas.",
+                )
+                .ok_text("Descartar e fechar")
+                .cancel_text("Voltar")
+                .show_cancel(true)
+                .on_ok(move |_, window, cx| {
+                    _ = this.update(cx, |w, cx| {
+                        // a posição pode ter mudado com o diálogo aberto: procura a aba de novo
+                        let found = tab.upgrade().and_then(|t| w.tabs.itens().iter().position(|x| *x == t));
+                        if let Some(i) = found {
+                            w.close_now(i, window, cx);
+                        }
+                    });
+                    true
+                })
+        });
+    }
+
+    /// Fechar a última aba abre uma vazia: a janela nunca fica sem editor. Uma consulta em
+    /// andamento é cancelada no servidor (`KILL QUERY`) e as assinaturas da aba são soltas.
+    fn close_now(&mut self, i: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(tab) = self.tabs.remover(i) else { return };
+        self.tab_subs.remove(&tab.entity_id());
+        if tab.read(cx).is_running() {
+            tab.update(cx, |t, cx| t.cancel(window, cx));
         }
         if self.tabs.is_empty() {
             self.new_tab("", window, cx);

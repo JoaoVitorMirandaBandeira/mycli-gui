@@ -219,7 +219,8 @@ impl Tab {
 
     /// A contagem da barra depois de excluir linhas.
     fn update_count(&mut self, table: &Entity<TableState<ResultGrid>>, cx: &mut Context<Self>) {
-        let rows = table.read(cx).delegate().rows();
+        // o total do resultado, não só as linhas que passam no filtro
+        let rows = table.read(cx).delegate().total_rows();
         if let Output::Grid(g) = &mut self.output {
             let rest = g.count.split_once(" linha(s)").map_or("", |(_, r)| r).to_string();
             g.count = format!("{rows} linha(s){rest}").into();

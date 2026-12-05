@@ -52,6 +52,8 @@ pub struct CellInfo {
     pub value: Option<String>,
     pub editable: bool,
     pub nullable: bool,
+    /// A coluna é do tipo `JSON` do servidor (e não texto que parece JSON).
+    pub json: bool,
 }
 
 /// Uma FK ligada às colunas do resultado: `columns[i]` é a posição da coluna `fk.columns[i]`.
@@ -166,6 +168,18 @@ impl ResultGrid {
         self.inspect = Some(inspect);
     }
 
+    fn is_json_column(&self, col: usize) -> bool {
+        match &self.source {
+            Source::Result(r) => r.json.get(col).copied().unwrap_or(false),
+            Source::Synthetic { .. } => false,
+        }
+    }
+
+    /// Move o cursor da grade para `target` (o ⤢ inspeciona uma célula que não tinha o cursor).
+    pub fn set_current(&mut self, target: Target) {
+        self.current = Some(target);
+    }
+
     pub fn current_target(&self) -> Option<Target> {
         self.current
     }
@@ -187,6 +201,7 @@ impl ResultGrid {
                     value,
                     editable,
                     nullable: !self.edit.editable.table.as_ref().is_some_and(|t| t.not_null.contains(&col)),
+                    json: self.is_json_column(col),
                 })
             }
             Target::New(col) => {
@@ -197,6 +212,7 @@ impl ResultGrid {
                     value: self.new_value(col).flatten(),
                     editable: !self.edit.saving,
                     nullable: field.nullable,
+                    json: self.is_json_column(col),
                 })
             }
             Target::Row(..) => None,
@@ -324,7 +340,7 @@ impl ResultGrid {
         }
     }
 
-    /// Registros para o modo Vertical: até `limit`, na ordem da grade.
+    /// Registros para o modo Vertical: até `limit`, na ordem da grade, com os rascunhos.
     pub fn records(&self, limit: usize) -> Vec<Vec<(SharedString, Option<SharedString>)>> {
         (0..self.rows().min(limit))
             .map(|i| {
@@ -332,7 +348,7 @@ impl ResultGrid {
                 self.column_names()
                     .iter()
                     .enumerate()
-                    .map(|(c, name)| (SharedString::from(name.clone()), self.raw_cell(row, c)))
+                    .map(|(c, name)| (SharedString::from(name.clone()), self.shown(row, c).map(SharedString::from)))
                     .collect()
             })
             .collect()
@@ -435,6 +451,8 @@ impl ResultGrid {
             .items_center()
             .gap_1()
             .px(px(2.))
+            // em coluna estreita o campo encolhe em vez de vazar para a vizinha
+            .overflow_hidden()
             // clique dentro do editor (mover o cursor, o 2º clique do duplo) não chega à grade,
             // que tomaria o foco e fecharia o editor
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -446,7 +464,7 @@ impl ResultGrid {
                     cx.notify();
                 }
             }))
-            .child(div().flex_1().min_w(px(60.)).child(Input::new(input).xsmall()))
+            .child(div().flex_1().min_w(px(16.)).child(Input::new(input).xsmall()))
             .when(null, |d| {
                 d.child(small("NULL").on_mouse_down(
                     MouseButton::Left,
@@ -454,6 +472,8 @@ impl ResultGrid {
                         window.prevent_default();
                         cx.stop_propagation();
                         state.delegate_mut().set_from_editor(Some(None));
+                        // o editor fechou: sem isto o foco some e Ctrl+C, Delete e as setas morrem
+                        window.focus(&gpui_kit::Focusable::focus_handle(state, cx), cx);
                         cx.notify();
                     }),
                 ))
@@ -465,6 +485,7 @@ impl ResultGrid {
                         window.prevent_default();
                         cx.stop_propagation();
                         state.delegate_mut().set_from_editor(None);
+                        window.focus(&gpui_kit::Focusable::focus_handle(state, cx), cx);
                         cx.notify();
                     }),
                 ))
@@ -628,7 +649,7 @@ impl TableDelegate for ResultGrid {
         let cell = cell.when(deleted, |d| d.bg(p.err.opacity(0.14)).text_color(p.err).line_through());
         if col_ix == 0 {
             return cell
-                .bg(p.bg2)
+                .bg(if deleted { p.err.opacity(0.14) } else { p.bg2 })
                 .justify_end()
                 .text_color(if deleted { p.err } else { p.mut_ })
                 .child(SharedString::from((row_ix + 1).to_string()))
@@ -684,15 +705,34 @@ impl TableDelegate for ResultGrid {
                 let cell = cell.child(div().min_w_0().truncate().child(text));
                 match (self.fk_target(row, col), self.follow.clone()) {
                     // ↗ aparece com o mouse sobre a célula (`.fkgo` da v1); Ctrl+clique abre noutra aba
-                    (Some((sql, title)), Some(follow)) if !changed => cell
-                        .group("fk-cell")
-                        .child(hover_chip(("fk", row_ix * 4096 + col), "fk-cell", "↗", &p).on_click(
-                            move |e: &ClickEvent, window, cx| {
-                                cx.stop_propagation();
-                                follow(sql.clone(), title.clone(), e.modifiers().control, window, cx);
-                            },
-                        ))
-                        .into_any_element(),
+                    (Some((sql, title)), Some(follow)) if !changed => {
+                        let cell = cell.group("fk-cell").child(
+                            hover_chip(("fk", row_ix * 4096 + col), "fk-cell", "↗", &p).on_click(
+                                move |e: &ClickEvent, window, cx| {
+                                    cx.stop_propagation();
+                                    follow(
+                                        sql.clone(),
+                                        title.clone(),
+                                        e.modifiers().control || e.modifiers().platform,
+                                        window,
+                                        cx,
+                                    );
+                                },
+                            ),
+                        );
+                        // valor longo ou JSON numa coluna de FK: o ⤢ fica ao lado do ↗
+                        match (is_long, self.inspect.clone()) {
+                            (true, Some(inspect)) => cell
+                                .child(hover_chip(("inspect", row_ix * 4096 + col), "fk-cell", "⤢", &p).on_click(
+                                    move |_, window, cx| {
+                                        cx.stop_propagation();
+                                        inspect(target, false, window, cx);
+                                    },
+                                ))
+                                .into_any_element(),
+                            _ => cell.into_any_element(),
+                        }
+                    }
                     _ if is_long => match self.inspect.clone() {
                         Some(inspect) => cell
                             .group("inspect-cell")
@@ -746,11 +786,17 @@ impl TableDelegate for ResultGrid {
         let free = edit.new_row.is_none() && !edit.saving;
         if self.can_edit_column(col) && free && !edit.deleted.contains(&row) {
             let view = view.clone();
+            let inspect = self.inspect.clone();
             menu = menu.item(PopupMenuItem::new("Editar célula").on_click(move |_, window, cx| {
-                view.update(cx, |s, cx| {
-                    s.delegate_mut().start_editor(target, window, cx);
+                let started = view.update(cx, |s, cx| {
+                    let started = s.delegate_mut().start_editor(target, window, cx);
                     cx.notify();
+                    started
                 });
+                // texto com quebra de linha não cabe no editor da célula: edita pelo painel
+                if !started && let Some(inspect) = &inspect {
+                    inspect(target, true, window, cx);
+                }
             }));
         }
         if edit.editable.table.is_some() && free {

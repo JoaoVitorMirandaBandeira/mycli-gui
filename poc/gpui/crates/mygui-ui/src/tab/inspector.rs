@@ -24,6 +24,8 @@ pub(super) struct CellInspector {
     force_format: bool,
     editable: bool,
     nullable: bool,
+    /// Tipo `JSON` no servidor: só então o valor editado precisa ser JSON válido.
+    json_column: bool,
     editing: bool,
     error: Option<SharedString>,
     editor: Entity<EditorState>,
@@ -75,6 +77,7 @@ fn inspector_from_info(
         force_format,
         editable: info.editable,
         nullable: info.nullable,
+        json_column: info.json,
         editing,
         error: None,
         editor,
@@ -83,7 +86,11 @@ fn inspector_from_info(
 
 impl Tab {
     pub fn inspect_cell(&mut self, target: Target, edit: bool, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(info) = self.grid().and_then(|t| t.read(cx).delegate().cell_info(target)) else { return };
+        let Some(table) = self.grid().cloned() else { return };
+        let Some(info) = table.read(cx).delegate().cell_info(target) else { return };
+        // O painel segue o cursor da grade (`sync_inspector`): sem mover o cursor, o quadro
+        // seguinte devolveria o painel à célula antiga.
+        table.update(cx, |t, _| t.delegate_mut().set_current(target));
         self.inspector = Some(inspector_from_info(target, info, edit, false, window, cx));
         cx.notify();
     }
@@ -181,12 +188,17 @@ impl Tab {
             return;
         }
         let raw_text = ins.raw.as_deref().unwrap_or("");
-        let next_pretty = !ins.pretty;
-        let display = if next_pretty {
-            pretty_json(raw_text).unwrap_or_else(|| raw_text.to_string())
-        } else {
-            raw_text.to_string()
-        };
+        let mut next_pretty = !ins.pretty;
+        let mut display = raw_text.to_string();
+        if next_pretty {
+            // acima do limite só formata se a pessoa pediu ("Formatar mesmo assim"); JSON
+            // inválido continua como veio e o botão não vira "Formatado"
+            let allowed = raw_text.len() <= PRETTY_LIMIT || ins.force_format;
+            match pretty_json(raw_text).filter(|_| allowed) {
+                Some(text) => display = text,
+                None => next_pretty = false,
+            }
+        }
         let highlight = next_pretty && (!ins.too_large || ins.force_format);
         ins.pretty = next_pretty;
         ins.wrap = !next_pretty;
@@ -255,7 +267,7 @@ impl Tab {
         let next = match value {
             Some(_) => {
                 let text = ins.editor.read(cx).value().to_string();
-                if ins.is_json
+                if ins.json_column
                     && let Err(e) = validate_json(&text)
                 {
                     ins.error = Some(format!("JSON inválido: {e}").into());
@@ -267,13 +279,18 @@ impl Tab {
             None => None,
         };
         let Some(table) = self.grid().cloned() else { return };
-        table.update(cx, |t, cx| {
-            t.delegate_mut().apply_panel_value(target, next.clone());
+        let applied = table.update(cx, |t, cx| {
+            let applied = t.delegate_mut().apply_panel_value(target, next.clone());
             t.refresh(cx);
             cx.notify();
+            applied
         });
-        self.inspect_cell(target, false, window, cx);
-        self.toast("Alteração aplicada ao rascunho", window, cx);
+        if applied {
+            self.inspect_cell(target, false, window, cx);
+            self.toast("Alteração aplicada ao rascunho", window, cx);
+        } else {
+            self.toast("Não foi possível aplicar: a célula não aceita edição agora", window, cx);
+        }
     }
 
     pub(super) fn render_inspector(&self, p: &Palette, cx: &mut Context<Self>) -> Option<AnyElement> {

@@ -1,5 +1,5 @@
 //! Lateral da v1: filtro, ⟳ (relê o schema), tabelas em mono com ≡ para ver as colunas e a
-//! contagem no rodapé. Clique no nome abre `SELECT` numa aba nova.
+//! contagem no rodapé. Clique no nome abre `SELECT` numa aba nova e executa.
 use std::collections::HashSet;
 
 use gpui_kit::component::input::{Input, InputState};
@@ -46,7 +46,7 @@ pub(super) fn render(
     p: &Palette,
     cx: &mut Context<MainWindow>,
 ) -> AnyElement {
-    let needle = filter.read(cx).value().to_lowercase();
+    let needle = filter.read(cx).value().trim().to_lowercase();
     let (list, shown) = rows(schema, &needle, open);
     let count = format!("{shown}/{} tabelas", schema.tables.len());
     let (hover, mut_, line, fg) = (p.bg3, p.mut_, p.line, p.fg);
@@ -69,7 +69,7 @@ pub(super) fn render(
                         .on_click(cx.listener({
                             let name = name.clone();
                             move |this, _, window, cx| {
-                                _ = this.new_tab(&format!("SELECT * FROM {name};"), window, cx);
+                                this.open_table(&name, window, cx);
                             }
                         }))
                         .child(
