@@ -83,6 +83,26 @@ pub struct Item {
     pub detail: String,
 }
 
+impl Item {
+    /// O que entra no editor no lugar do prefixo digitado: palavras-chave em maiúsculas se o
+    /// prefixo estava em maiúsculas, funções com `(`, e nomes com crase quando o prefixo abriu
+    /// uma ou quando o nome não é um identificador simples.
+    pub fn insert_text(&self, prefix: &str) -> String {
+        let upper = prefix.chars().any(|c| c.is_ascii_uppercase()) && prefix == prefix.to_uppercase();
+        let cased = |s: &str| if upper { s.to_uppercase() } else { s.to_string() };
+        match self.kind {
+            ItemKind::Kw => cased(&self.label),
+            ItemKind::Fn => cased(&self.label) + "(",
+            _ => {
+                let mut chars = self.label.chars();
+                let simple = chars.next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+                    && chars.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$');
+                if prefix.starts_with('`') || !simple { format!("`{}`", self.label) } else { self.label.clone() }
+            }
+        }
+    }
+}
+
 /// Lista a mostrar: `start` é o byte onde começa o trecho que a escolha substitui (o prefixo).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Completion {
@@ -459,4 +479,28 @@ pub fn complete(catalog: &Catalog, text: &str, pos: usize, force: bool) -> Optio
 fn unique_words(list: &'static str) -> impl Iterator<Item = &'static str> {
     let mut seen = HashSet::new();
     list.split(' ').filter(move |w| seen.insert(*w))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn item(kind: ItemKind, label: &str) -> Item {
+        Item { kind, label: label.into(), detail: String::new() }
+    }
+
+    #[test]
+    fn texto_inserido_segue_a_v1() {
+        assert_eq!(item(ItemKind::Kw, "select").insert_text("SEL"), "SELECT");
+        assert_eq!(item(ItemKind::Kw, "select").insert_text("sel"), "select");
+        assert_eq!(item(ItemKind::Kw, "select").insert_text(""), "select");
+        assert_eq!(item(ItemKind::Fn, "count").insert_text("CO"), "COUNT(");
+        assert_eq!(item(ItemKind::Fn, "count").insert_text("co"), "count(");
+        assert_eq!(item(ItemKind::Table, "users").insert_text("us"), "users");
+        assert_eq!(item(ItemKind::Table, "my table").insert_text("my"), "`my table`");
+        assert_eq!(item(ItemKind::Table, "users").insert_text("`us"), "`users`");
+        assert_eq!(item(ItemKind::Col, "1abc").insert_text(""), "`1abc`");
+        // "1" não tem maiúscula: não conta como prefixo em maiúsculas
+        assert_eq!(item(ItemKind::Kw, "end").insert_text("1"), "end");
+    }
 }

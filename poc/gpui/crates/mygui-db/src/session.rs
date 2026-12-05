@@ -186,7 +186,10 @@ impl Session {
         let rows = rows.into_iter().filter_map(|(table, column, ty, key)| {
             Some((table?, column.unwrap_or_default(), ty.unwrap_or_default(), key.unwrap_or_default()))
         });
-        Ok(Schema::from_rows(rows))
+        let schema = Schema::from_rows(rows);
+        let db: Option<Option<String>> = self.conn()?.query_first("SELECT DATABASE()")?;
+        let listed: Vec<(String, String)> = self.conn()?.query("SHOW FULL TABLES")?;
+        Ok(schema.with_tables(db.flatten().unwrap_or_default(), listed))
     }
 }
 
