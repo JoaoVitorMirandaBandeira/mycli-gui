@@ -17,7 +17,7 @@ use gpui_kit::{
     transparent_black,
 };
 use mygui_core::plan;
-use mygui_core::sql::{Document, simple_select};
+use mygui_core::sql::{Document, format_sql, simple_select};
 use mygui_core::target::use_database;
 use mygui_db::{DbError, DbResult};
 
@@ -30,7 +30,7 @@ use output::{Extras, GridOutput, Output};
 pub use runner::Editable;
 use runner::{Answer, CancelAction, Request, Runner};
 
-actions!(tab, [RunStatement, ExplainStatement, CancelRun, GoBack, AddRow, SaveEdits, CopyCell, DeleteRow]);
+actions!(tab, [RunStatement, ExplainStatement, FormatSql, CancelRun, GoBack, AddRow, SaveEdits, CopyCell, DeleteRow]);
 
 /// Pedidos da aba à janela.
 pub enum TabEvent {
@@ -53,7 +53,9 @@ fn key_bindings() -> Vec<KeyBinding> {
         KeyBinding::new("ctrl-space", ShowCompletions, Some("Input && mode == editor")),
         KeyBinding::new("f5", RunStatement, Some("Input")),
         KeyBinding::new(secondary!("e"), ExplainStatement, Some("Input")),
+        KeyBinding::new(secondary!("shift-f"), FormatSql, Some("Input")),
         KeyBinding::new("f5", RunStatement, Some("Tab")),
+        KeyBinding::new(secondary!("shift-f"), FormatSql, Some("Tab")),
         KeyBinding::new(secondary!("e"), ExplainStatement, Some("Tab")),
         KeyBinding::new("escape", CancelRun, Some("Tab")),
         KeyBinding::new("alt-left", GoBack, Some("Tab")),
@@ -207,6 +209,24 @@ impl Tab {
         }
         let statement = Document::new(&text).statement_at(state.cursor()).map_err(|e| e.0)?;
         Ok(statement.map(|s| text[s.from..s.body_end].trim().to_string()).filter(|s| !s.is_empty()))
+    }
+
+    /// Ctrl+Shift+F: formata a seleção ou, sem seleção, o documento. A troca entra no histórico
+    /// do editor (Ctrl+Z desfaz).
+    pub fn format_sql(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (text, selection) = {
+            let state = self.editor.read(cx);
+            (state.value().to_string(), state.selected_range())
+        };
+        let Some((range, formatted)) = format_edit(&text, selection) else { return };
+        self.editor.update(cx, |state, cx| {
+            if range.len() == text.len() {
+                state.replace_all(formatted, window, cx);
+            } else {
+                state.set_selected_range(range, cx);
+                state.replace(formatted, window, cx);
+            }
+        });
     }
 
     pub fn run(&mut self, explain: bool, window: &mut Window, cx: &mut Context<Self>) {
@@ -533,6 +553,13 @@ fn begin_cancel(output: &mut Output, runner: &Runner) -> Option<(Instant, Cancel
     Some((*started, runner.request_cancel()))
 }
 
+/// O trecho a formatar (a seleção ou o documento) e o texto novo; `None` se nada muda.
+fn format_edit(text: &str, selection: std::ops::Range<usize>) -> Option<(std::ops::Range<usize>, String)> {
+    let range = if selection.is_empty() { 0..text.len() } else { selection };
+    let formatted = format_sql(&text[range.clone()]);
+    (formatted != text[range.clone()]).then_some((range, formatted))
+}
+
 /// Título da aba como na v1.
 fn title_of(sql: &str) -> SharedString {
     let flat = sql.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -575,6 +602,7 @@ impl Render for Tab {
             .key_context("Tab")
             .on_action(cx.listener(|this, _: &RunStatement, window, cx| this.run(false, window, cx)))
             .on_action(cx.listener(|this, _: &ExplainStatement, window, cx| this.run(true, window, cx)))
+            .on_action(cx.listener(|this, _: &FormatSql, window, cx| this.format_sql(window, cx)))
             .on_action(cx.listener(|this, _: &CancelRun, window, cx| this.cancel(window, cx)))
             .on_action(cx.listener(|this, _: &GoBack, window, cx| this.go_back(window, cx)))
             .on_action(cx.listener(|this, _: &AddRow, window, cx| this.add_row(window, cx)))
@@ -655,6 +683,32 @@ mod tests {
         let plain_input_ctx = [KeyContext::parse("Input").expect("contexto de input simples")];
         let (matched, _) = keymap.bindings_for_input(&stroke, &plain_input_ctx);
         assert!(matched.is_empty());
+    }
+
+    #[test]
+    fn ctrl_shift_f_formata_no_editor_e_na_aba() {
+        let keymap = Keymap::new(key_bindings());
+        let stroke = [Keystroke::parse("ctrl-shift-f").expect("ctrl-shift-f válido")];
+        for ctx in ["Input mode=editor", "Tab"] {
+            let ctx = [KeyContext::parse(ctx).expect("contexto")];
+            let (matched, _) = keymap.bindings_for_input(&stroke, &ctx);
+            assert!(matched.iter().any(|b| b.action().partial_eq(&FormatSql)), "{ctx:?}");
+        }
+    }
+
+    #[test]
+    fn formata_selecao_ou_documento() {
+        let text = "select a,b from t;\nselect 1";
+        // sem seleção: o documento inteiro
+        let (range, out) = format_edit(text, 3..3).expect("muda");
+        assert_eq!(range, 0..text.len());
+        assert_eq!(out, format_sql(text));
+        // com seleção: só ela (a segunda instrução fica como está)
+        let (range, out) = format_edit(text, 0..18).expect("muda");
+        assert_eq!(range, 0..18);
+        assert_eq!(out, format_sql(&text[..18]));
+        // já formatado: nada a fazer
+        assert!(format_edit(&format_sql(text), 0..0).is_none());
     }
 
     #[test]
