@@ -18,8 +18,9 @@ use crate::widgets::{MenuTrigger, button, kbd, primary, select_box};
 /// Altura do cabeçalho da v1 (botões de 30 px + 8 de cada lado).
 const HEIGHT: f32 = 46.;
 
-/// Espaço reservado à direita para os botões do sistema (minimizar, maximizar, fechar).
-pub const CONTROLS_WIDTH: f32 = 96.;
+/// Largura aproximada dos botões do sistema (minimizar, maximizar, fechar). A barra já termina
+/// onde eles começam; esta largura só entra nas regras de `one_row`.
+pub const CONTROLS_WIDTH: f32 = 100.;
 
 /// Largura útil (sem os botões do sistema) a partir da qual tudo cabe numa linha. Abaixo disso,
 /// o estado, o limite e o "Executar" vão para uma segunda linha, como na v1.
@@ -61,14 +62,14 @@ pub(super) fn render(this: &MainWindow, p: &Palette, width: f32, cx: &mut Contex
 
     // primeira linha: a barra de título (arrasta, e os botões do sistema à direita)
     let bar = TitleBar::new().h(px(HEIGHT)).pl(px(12.)).bg(p.bg2).border_color(p.line).child(
-        // fora do fluxo e parado antes dos botões do sistema: o conteúdo não empurra os
+        // fora do fluxo, até a borda da barra (onde começam os botões do sistema): o conteúdo não empurra os
         // botões para fora da janela
         div()
             .absolute()
             .top_0()
             .bottom_0()
             .left_0()
-            .right(px(CONTROLS_WIDTH))
+            .right(px(0.))
             .flex()
             .overflow_hidden()
             .items_center()
