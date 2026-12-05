@@ -286,6 +286,8 @@ impl Tab {
 
     /// Botões à direita na barra do resultado, como o `editActions` da v1, mais Vertical e CSV.
     pub(super) fn edit_actions(&self, g: &GridOutput, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
+        // os botões de índice usam `cx.listener`: montam-se antes de emprestar a grade
+        let index_buttons = self.active_index_target().cloned().map(|t| self.index_buttons(&t, p, cx));
         let grid = g.table.read(cx).delegate();
         let state = grid.edit();
         let compact = |b: gpui_kit::Stateful<gpui_kit::Div>| b.py(px(3.)).px(px(10.)).text_size(px(13.));
@@ -350,6 +352,8 @@ impl Tab {
                         })
                         .child(if has_changes { "Descartar" } else { "Sair da edição" }),
                 );
+        } else if let Some(buttons) = index_buttons {
+            row = row.children(buttons);
         } else {
             if state.editable.insert.is_some() {
                 row = row.child(

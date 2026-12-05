@@ -184,6 +184,14 @@ impl ResultGrid {
         self.current
     }
 
+    /// Valor da coluna `name` na linha com o cursor (`None` se não há cursor, a coluna não existe
+    /// ou é NULL).
+    pub fn current_row_value(&self, name: &str) -> Option<String> {
+        let Some(Target::Row(row, _)) = self.current else { return None };
+        let col = self.column_names().iter().position(|n| n == name)?;
+        self.shown(row, col)
+    }
+
     pub fn cell_info(&self, target: Target) -> Option<CellInfo> {
         match target {
             Target::Row(row, col) if row < self.total() && col < self.numeric.len() => {

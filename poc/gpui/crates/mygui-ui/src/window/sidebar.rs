@@ -3,6 +3,7 @@
 use std::collections::HashSet;
 
 use gpui_kit::component::input::{Input, InputState};
+use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, Context, Entity, InteractiveElement, IntoElement, MouseButton, ParentElement, SharedString,
@@ -20,6 +21,7 @@ enum Row {
     Table {
         name: SharedString,
         open: bool,
+        view: bool,
     },
     Column {
         name: SharedString,
@@ -36,7 +38,7 @@ fn rows(schema: &Schema, needle: &str, open: &HashSet<String>) -> (Vec<Row>, usi
     for t in schema.tables.iter().filter(|t| t.name.to_lowercase().contains(needle)) {
         shown += 1;
         let is_open = open.contains(&t.name);
-        out.push(Row::Table { name: t.name.clone().into(), open: is_open });
+        out.push(Row::Table { name: t.name.clone().into(), open: is_open, view: t.view });
         if is_open && !t.loaded {
             out.push(Row::Loading);
         } else if is_open {
@@ -69,7 +71,7 @@ pub(super) fn render(
         cx.processor(move |_, range: std::ops::Range<usize>, _, cx| {
             range
                 .map(|i| match list[i].clone() {
-                    Row::Table { name, open } => div()
+                    Row::Table { name, open, view } => div()
                         .id(i)
                         .w_full()
                         .flex()
@@ -89,12 +91,49 @@ pub(super) fn render(
                         )
                         .child(
                             div()
+                                .id(("info", i))
+                                .px(px(4.))
+                                .rounded(px(4.))
+                                .text_color(mut_)
+                                .hover(|s| s.bg(line).text_color(fg))
+                                .tooltip(|window, cx| Tooltip::new("Estrutura (DESCRIBE)").build(window, cx))
+                                .on_click(cx.listener({
+                                    let name = name.clone();
+                                    move |this, _, window, cx| {
+                                        cx.stop_propagation();
+                                        this.open_structure(&name, window, cx);
+                                    }
+                                }))
+                                .child("ⓘ"),
+                        )
+                        .when(!view, |d| {
+                            d.child(
+                                div()
+                                    .id(("idx", i))
+                                    .px(px(4.))
+                                    .rounded(px(4.))
+                                    .text_color(mut_)
+                                    .hover(|s| s.bg(line).text_color(fg))
+                                    .tooltip(|window, cx| Tooltip::new("Índices (SHOW INDEX)").build(window, cx))
+                                    .on_click(cx.listener({
+                                        let name = name.clone();
+                                        move |this, _, window, cx| {
+                                            cx.stop_propagation();
+                                            this.open_indexes(&name, window, cx);
+                                        }
+                                    }))
+                                    .child("⌗"),
+                            )
+                        })
+                        .child(
+                            div()
                                 .id(("cols", i))
                                 .px(px(4.))
                                 .rounded(px(4.))
                                 .text_color(mut_)
                                 .when(open, |d| d.text_color(fg))
                                 .hover(|s| s.bg(line).text_color(fg))
+                                .tooltip(|window, cx| Tooltip::new("Colunas").build(window, cx))
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     cx.stop_propagation();
                                     this.toggle_columns(&name, cx);

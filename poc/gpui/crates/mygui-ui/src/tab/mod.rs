@@ -1,6 +1,7 @@
 //! Uma aba: editor SQL, a sessão própria da aba e o resultado.
 mod confirm;
 mod edit;
+mod index;
 mod inspector;
 pub mod output;
 mod results;
@@ -27,6 +28,7 @@ use crate::connection::Connection;
 use crate::editor::{SqlCompletion, analyze};
 use crate::grid::{ResultGrid, Source};
 use crate::theme::Palette;
+pub use index::show_index_sql;
 use output::{Extras, GridOutput, Output};
 pub use runner::Editable;
 use runner::{Answer, CancelAction, Request, Runner};
@@ -111,6 +113,9 @@ pub struct Tab {
     /// Aviso rápido no rodapé ("Copiado", "Alterações salvas").
     toast: Option<SharedString>,
     inspector: Option<inspector::CellInspector>,
+    /// Aba de índices (`SHOW INDEX`): a tabela, para o "＋ Novo índice" e o "Excluir índice".
+    index_target: Option<index::IndexTarget>,
+    _index_task: Task<()>,
     _toast_task: Task<()>,
     _edit_task: Task<()>,
     _csv_task: Task<()>,
@@ -173,6 +178,8 @@ impl Tab {
             back: Vec::new(),
             toast: None,
             inspector: None,
+            index_target: None,
+            _index_task: Task::ready(()),
             _toast_task: Task::ready(()),
             _edit_task: Task::ready(()),
             _csv_task: Task::ready(()),

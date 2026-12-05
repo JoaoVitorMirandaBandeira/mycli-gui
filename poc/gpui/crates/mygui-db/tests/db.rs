@@ -482,6 +482,38 @@ fn test_connection_reports_server_and_latency() {
 }
 
 #[test]
+fn creates_and_drops_an_index_on_a_separate_connection() {
+    let Some(mut s) = session() else { return };
+    let Some(db_name) = s.current_db().unwrap() else { return };
+    for sql in ["DROP TABLE IF EXISTS _mygui_ix_t", "CREATE TABLE _mygui_ix_t (id INT PRIMARY KEY, a INT, b INT)"] {
+        s.query(sql, 10).unwrap();
+    }
+    let info = s.info().clone();
+    let new = db::NewIndex {
+        db: db_name.clone(),
+        table: "_mygui_ix_t".into(),
+        name: "ix_b_a".into(),
+        columns: vec!["b".into(), "a".into()],
+        unique: false,
+    };
+    db::create_index(&info, &new).expect("criar índice");
+    let keys = |s: &mut db::Session| -> Vec<(String, String)> {
+        let r = s.query(&format!("SHOW INDEX FROM `_mygui_ix_t` FROM `{db_name}`"), 100).unwrap();
+        let col = |n: &str| r[0].columns.iter().position(|c| c == n).unwrap();
+        let (k, c) = (col("Key_name"), col("Column_name"));
+        r[0].rows.iter().map(|row| (row[k].as_deref().unwrap().into(), row[c].as_deref().unwrap().into())).collect()
+    };
+    let after_create = keys(&mut s);
+    assert!(after_create.contains(&("ix_b_a".into(), "b".into())), "{after_create:?}");
+    // duplicado: o servidor recusa
+    assert!(db::create_index(&info, &new).is_err());
+    db::drop_index(&info, &db_name, "_mygui_ix_t", "ix_b_a").expect("excluir índice");
+    db::drop_index(&info, &db_name, "_mygui_ix_t", "PRIMARY").expect("excluir chave primária");
+    assert!(keys(&mut s).is_empty());
+    s.query("DROP TABLE IF EXISTS _mygui_ix_t", 10).unwrap();
+}
+
+#[test]
 fn schema_without_database_is_empty_not_an_error() {
     let Ok(url) = std::env::var("MYGUI_TEST_DSN") else { return };
     let info = db::ConnInfo { db: None, ..db::ConnInfo::from_url(&url).unwrap() };

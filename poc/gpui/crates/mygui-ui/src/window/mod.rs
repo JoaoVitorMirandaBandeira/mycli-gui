@@ -533,6 +533,23 @@ impl MainWindow {
         tab.update(cx, |t, cx| t.run(false, window, cx));
     }
 
+    /// ⓘ na lateral: `DESCRIBE` da tabela numa aba nova.
+    pub fn open_structure(&mut self, table: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let sql = format!("DESCRIBE `{}`;", table.replace('`', "``"));
+        let tab = self.new_tab(&sql, window, cx);
+        tab.update(cx, |t, cx| t.run(false, window, cx));
+    }
+
+    /// Índices na lateral: `SHOW INDEX` da tabela numa aba nova, com criar e excluir índice.
+    pub fn open_indexes(&mut self, table: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(db) = self.active_connection(cx).read(cx).info.db.clone() else { return };
+        let tab = self.new_tab(&crate::tab::show_index_sql(&db, table), window, cx);
+        tab.update(cx, |t, cx| {
+            t.set_index_target(db, table.to_string());
+            t.run(false, window, cx);
+        });
+    }
+
     /// ▶ Executar do cabeçalho: roda na aba ativa, onde quer que esteja o foco.
     pub fn run_active(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.active_tab().clone().update(cx, |t, cx| t.run(false, window, cx));
