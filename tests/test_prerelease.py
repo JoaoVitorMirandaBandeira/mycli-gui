@@ -195,5 +195,59 @@ class PrereleaseTest(unittest.TestCase):
         self.assertFalse(self.srv.update_status()['v2_default'])
 
 
+class BridgeReleaseTest(unittest.TestCase):
+    """A release 2.0.0 (versão ponte) para quem está na v1: é uma atualização comum (#47)."""
+
+    def setUp(self):
+        self.srv = load_server()
+        self.tmp = tempfile.TemporaryDirectory()
+        self.srv.SHARE_DIR = self.tmp.name
+        self.srv.UPDATE_CACHE = os.path.join(self.tmp.name, 'update.json')
+        (Path(self.tmp.name) / 'VERSION').write_text('1.7.5\n')
+        self.srv.UPD.update(latest=None, checked=0, error=None, etag=None, prerelease=None)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def release(self, **kw):
+        names = ['my-gui-2.0.0.tar.gz', 'my-gui-2.0.0.tar.gz.sha256',
+                 'my-gui-v2.0.0-linux-x86_64.tar.xz', 'my-gui-v2.0.0-linux-x86_64.tar.xz.sha256']
+        rel = {'tag_name': 'v2.0.0', 'draft': False, 'prerelease': False, 'body': 'v2',
+               'assets': [{'name': n} for n in names]}
+        rel.update(kw)
+        return rel
+
+    def check(self, rel):
+        with mock.patch.object(self.srv, 'fetch', return_value=(json.dumps(rel).encode(), None)):
+            self.srv.update_check()
+
+    def test_v1_oferece_a_2_0_0_como_atualizacao_comum(self):
+        self.check(self.release())
+        st = self.srv.update_status()
+        self.assertEqual(st['latest'], '2.0.0')
+        self.assertTrue(st['available'])
+        self.assertIsNone(st['prerelease'], 'a ponte não é prévia: nada de v2 antes da hora')
+
+    def test_v1_ignora_prerelease_da_v2_no_clique(self):
+        with self.assertRaises(self.srv.ApiError):
+            self.check(self.release(tag_name='v2.0.0-alpha.22', prerelease=True))
+        self.assertIsNone(self.srv.UPD['latest'])
+
+    def test_release_sem_o_pacote_da_ponte_nao_e_oferecida(self):
+        rel = self.release()
+        rel['assets'] = [a for a in rel['assets'] if not a['name'].startswith('my-gui-2.0.0')]
+        with self.assertRaises(self.srv.ApiError):
+            self.check(rel)
+
+    def test_a_prerelease_da_v2_continua_valendo_depois_da_ponte(self):
+        # a escolha opcional "Prévia da v2" da v1 não depende da ponte
+        rels = [self.release(tag_name='v2.0.1-beta.1', prerelease=True, assets=[
+            {'name': 'my-gui-v2.0.1-beta.1-linux-x86_64.tar.xz'},
+            {'name': 'my-gui-v2.0.1-beta.1-linux-x86_64.tar.xz.sha256'}])]
+        with mock.patch.object(self.srv, 'fetch', return_value=(json.dumps(rels).encode(), None)):
+            self.srv.prerelease_check()
+        self.assertEqual(self.srv.UPD['prerelease']['tag'], 'v2.0.1-beta.1')
+
+
 if __name__ == '__main__':
     unittest.main()
