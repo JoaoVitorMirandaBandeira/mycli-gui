@@ -1,4 +1,5 @@
 //! Uma aba: editor SQL, a sessão própria da aba e o resultado.
+mod confirm;
 mod edit;
 mod inspector;
 pub mod output;
@@ -17,7 +18,7 @@ use gpui_kit::{
     transparent_black,
 };
 use mygui_core::plan;
-use mygui_core::sql::{Document, format_sql, simple_select, toggle_line_comment};
+use mygui_core::sql::{Document, danger_reason, format_sql, simple_select, toggle_line_comment};
 use mygui_core::target::use_database;
 use mygui_db::{DbError, DbResult};
 
@@ -282,6 +283,27 @@ impl Tab {
         }
         if self.has_pending_edits(cx) {
             self.confirm_discard(move |t, window, cx| t.execute(sql.clone(), explain, window, cx), window, cx);
+            return;
+        }
+        // `sql` é uma instrução só (já escolhida pelo cursor ou pela seleção): o texto inteiro vale,
+        // sem dividir de novo (o corpo de uma rotina não se divide sem o `DELIMITER` dela)
+        if !explain && let Some(reason) = danger_reason(&sql) {
+            let to_run = sql.clone();
+            self.confirm_danger(
+                reason,
+                &sql,
+                move |t, window, cx| t.start(to_run.clone(), false, window, cx),
+                window,
+                cx,
+            );
+            return;
+        }
+        self.start(sql, explain, window, cx);
+    }
+
+    /// Manda `sql` ao servidor: tudo já foi perguntado (alterações pendentes, comando perigoso).
+    fn start(&mut self, sql: String, explain: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_running() {
             return;
         }
         self.last_sql = sql.split_whitespace().collect::<Vec<_>>().join(" ").into();
