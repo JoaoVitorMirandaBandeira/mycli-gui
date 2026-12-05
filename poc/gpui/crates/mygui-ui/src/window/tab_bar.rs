@@ -1,9 +1,10 @@
 //! Barra de abas da v1: título (começo do SQL) com a conexão embaixo; a ativa tem o fundo do
 //! editor e um traço azul em cima. ＋ abre uma aba nova.
+use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, Context, Entity, InteractiveElement, IntoElement, ParentElement, StatefulInteractiveElement, Styled,
-    div, px,
+    AnyElement, Context, Entity, Hsla, InteractiveElement, IntoElement, ParentElement, StatefulInteractiveElement,
+    Styled, div, px,
 };
 
 use super::MainWindow;
@@ -16,6 +17,8 @@ pub(super) fn render(tabs: &[Entity<Tab>], active: usize, p: &Palette, cx: &mut 
         let on = i == active;
         let title = tab.read(cx).title.clone();
         let subtitle = tab.read(cx).subtitle(cx);
+        let running = tab.read(cx).is_running();
+        let pending = tab.read(cx).has_pending_edits(cx);
         div()
             .id(("tab", i))
             .flex()
@@ -32,6 +35,8 @@ pub(super) fn render(tabs: &[Entity<Tab>], active: usize, p: &Palette, cx: &mut 
             .when(on, |d| d.bg(p.bg).border_t_2().border_color(p.acc))
             .when(!on, |d| d.hover(move |s| s.bg(bg3)))
             .on_click(cx.listener(move |this, _, window, cx| this.activate(i, window, cx)))
+            .children(running.then(|| indicator(("running", i), p.acc, "Executando…")))
+            .children(pending.then(|| indicator(("pending", i), p.warn, "Alterações na grade ainda não gravadas")))
             .child(
                 div()
                     .flex()
@@ -88,4 +93,15 @@ pub(super) fn render(tabs: &[Entity<Tab>], active: usize, p: &Palette, cx: &mut 
                 .child("＋"),
         )
         .into_any_element()
+}
+
+/// Bolinha colorida antes do título: azul = consulta rodando, âmbar = edição pendente na grade.
+fn indicator(id: (&'static str, usize), color: Hsla, hint: &'static str) -> impl IntoElement {
+    div()
+        .id(id)
+        .size(px(8.))
+        .flex_none()
+        .rounded_full()
+        .bg(color)
+        .tooltip(move |window, cx| Tooltip::new(hint).build(window, cx))
 }
