@@ -1,5 +1,6 @@
 """Roda o my-gui nativo por X11 (XWayland) com cada cena de scenes.json em MYGUI_SCRIPT (o app
 executa os passos e imprime "pronto") e salva um PNG por cena (XGetImage). Só precisa do Pillow.
+O binário precisa ter sido compilado com `--features harness` (o `dist` ignora MYGUI_SCRIPT).
 
     python3 native.py BINÁRIO SAÍDA [light|dark]      (MYGUI_DSN vem do ambiente)
 """

@@ -46,6 +46,12 @@ cargo build --release                      # ~6 min do zero; incremental em segu
 MYGUI_DSN='mysql://root:demo@127.0.0.1:3398/demo' ./target/release/my-gui
 ```
 
+Linha de comando (`my-gui --help`): `my-gui [ALIAS]` abre a conexão salva no `~/.myclirc`; `--version`; `--dsn-stdin` lê a URL da entrada padrão. Saída: 0 ok, 1 a janela não abriu, 2 argumento ou conexão inválidos. `my -g ALIAS` (o `bin/my` da v1) repassa o alias à v2.
+
+**Instância única.** Rodar de novo com a janela aberta traz a janela para frente e, com ALIAS, abre uma aba nessa conexão (socket Unix em `$XDG_RUNTIME_DIR/my-gui.sock`, ou `~/.cache/my-gui/v2.sock`; sem dependências). Quem abriu com `MYGUI_DSN`/`--dsn-stdin` não participa (a senha não trafega); `--new-instance` assume o lugar em vez de entregar (é o que o atualizador usa ao reabrir). No Wayland o compositor pode só piscar o ícone em vez de focar.
+
+**Log.** `~/.cache/my-gui/v2.log` (rotaciona em 1 MiB para `v2.log.1`), sem senhas: toda linha passa por `logfile::redact`.
+
 A conexão vem de `MYGUI_DSN`, nunca de um argumento, porque o `ps` mostraria a senha (#21).
 
 **Atalhos**
@@ -77,6 +83,8 @@ cargo clippy --workspace --all-targets
 
 `--release` fica para usar o app, medir desempenho (`MYGUI_MEASURE`) e para o pacote. O app em `dev` roda, mas devagar.
 
+**Harnesses de teste.** `MYGUI_SCRIPT` e `MYGUI_MEASURE` só existem no binário compilado com a feature `harness` (`cargo build --release --features harness`). O binário `dist` dos usuários não os inclui; lá as duas variáveis são ignoradas com um aviso. Para o clippy cobrir o código dos harnesses, use `--all-features`.
+
 **Um só `target/` para todas as worktrees.** Cada worktree com `target/` próprio recompila as ~550 dependências do GPUI (~5 min, ~9 GB). Crie `~/Documentos/mycli-gui/.cargo/config.toml` (e o mesmo em outras pastas de worktrees) com:
 
 ```toml
@@ -94,7 +102,7 @@ cargo clippy --workspace --all-targets && cargo fmt --all --check
 
 ## Medir
 
-`MYGUI_MEASURE=<medida>` faz o app imprimir uma linha JSON e sair.
+`MYGUI_MEASURE=<medida>` faz o app imprimir uma linha JSON e sair. Compile antes com `cargo build --release --features harness` (o binário `dist` não tem os harnesses).
 
 | Medida | O que mede |
 |---|---|
@@ -132,7 +140,7 @@ A abertura a frio foi medida com `posix_fadvise(DONTNEED)` no binário e nas 73 
 
 ```sh
 export MYGUI_DSN='mysql://root:demo@127.0.0.1:3398/demo'
-python3 tools/ui-compare/native.py ./target/release/my-gui /tmp/v2 dark    # v2: MYGUI_SCRIPT + captura X11
+python3 tools/ui-compare/native.py ./target/release/my-gui /tmp/v2 dark    # v2 (build com --features harness): MYGUI_SCRIPT + captura X11
 node tools/ui-compare/v1.mjs /tmp/v1 dark                                 # v1: server.py + Chrome headless
 python3 tools/ui-compare/side_by_side.py /tmp/v1 /tmp/v2 /tmp/lado-a-lado
 ```
@@ -165,6 +173,7 @@ Faça o teste em cada máquina da matriz, com o mesmo binário. Leva uns 10 minu
    ```sh
    for m in startup idle grid editor; do MYGUI_MEASURE=$m ./my-gui; done
    ```
+   (precisa de um binário compilado com `--features harness`; o do pacote de usuários não mede)
 7. **Fechar.** Feche a janela e confirme que não sobrou processo: `pgrep my-gui` não deve mostrar nada.
 
 **Anote também:** sistema e versão, GPU, se é VM ou acesso remoto (RDP/VNC/X11) e Wayland ou X11 (`echo $XDG_SESSION_TYPE`).

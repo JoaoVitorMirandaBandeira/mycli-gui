@@ -1,1 +1,5 @@
+pub mod cli;
 pub mod dsn;
+#[cfg(unix)]
+pub mod instance;
+pub mod logfile;

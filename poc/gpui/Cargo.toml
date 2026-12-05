@@ -18,6 +18,7 @@ mygui-ui = { path = "crates/mygui-ui" }
 mygui-update = { path = "crates/mygui-update" }
 # externas: versão fixada num lugar só
 anyhow = "1"
+async-channel = "2"
 gpui-kit = { version = "=0.12.0", features = ["tree-sitter-sql"] }
 liblzma = { version = "0.4", features = ["static"] }
 lsp-types = { version = "0.97.0", features = ["proposed"] }
