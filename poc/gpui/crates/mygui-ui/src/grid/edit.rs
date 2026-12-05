@@ -311,6 +311,13 @@ impl ResultGrid {
         }
     }
 
+    /// Coluna do resultado com o editor aberto.
+    pub(super) fn editing_col(&self) -> Option<usize> {
+        self.edit.editor.as_ref().map(|e| match e.target {
+            Target::Row(_, col) | Target::New(col) => col,
+        })
+    }
+
     pub(super) fn is_editing(&self, target: Target) -> bool {
         self.edit.editor.as_ref().is_some_and(|e| e.target == target)
     }
