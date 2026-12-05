@@ -26,7 +26,7 @@ pub(super) fn render(this: &MainWindow, p: &Palette, cx: &mut Context<MainWindow
         Status::Failed(e) => (p.err, e.clone(), p.err),
     };
     let server = match &connection.status {
-        Status::Connected { version } => format!(" · MySQL {version}"),
+        Status::Connected { version } => format!(" · {version}"),
         _ => String::new(),
     };
     let label = connection.label();

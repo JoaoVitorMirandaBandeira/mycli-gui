@@ -7,6 +7,7 @@ mod error;
 mod fk;
 pub mod saved;
 mod schema;
+mod server;
 mod session;
 mod value;
 
@@ -16,4 +17,5 @@ pub use error::{DbError, DbResult};
 pub use fk::ForeignKey;
 pub use saved::SavedConnection;
 pub use schema::{ColumnInfo, Schema, TableInfo};
+pub use server::{Flavor, ServerInfo};
 pub use session::{Origin, ResultSet, Row, Session, kill_query};

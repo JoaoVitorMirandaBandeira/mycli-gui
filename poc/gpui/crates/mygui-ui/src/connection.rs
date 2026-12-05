@@ -59,7 +59,8 @@ impl Connection {
         let info = self.info.clone();
         let work = cx.background_spawn(async move {
             let mut s = Session::connect(&info)?;
-            Ok::<_, DbError>((s.server_version(), s.schema()?, s.databases()?))
+            let server = s.detect_server().label();
+            Ok::<_, DbError>((server, s.schema()?, s.databases()?))
         });
         self._load = cx.spawn(async move |this, cx| {
             let r = work.await;

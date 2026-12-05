@@ -5,7 +5,7 @@ use mysql::consts::ColumnType;
 use mysql::prelude::Queryable;
 
 use crate::value::row_cells;
-use crate::{ConnInfo, DbError, DbResult, ForeignKey, Schema};
+use crate::{ConnInfo, DbError, DbResult, ForeignKey, Schema, ServerInfo};
 
 /// Uma linha: células formatadas como texto (`None` = NULL).
 pub type Row = Box<[Option<Box<str>>]>;
@@ -49,18 +49,28 @@ fn is_numeric(t: ColumnType) -> bool {
     )
 }
 
+/// Versão do handshake, sem consulta. `Conn::server_version` do crate `mysql` dá `unwrap` quando o
+/// banner é ilegível, por isso o `catch_unwind`. Num MariaDB isso dá `5.5.5` e sabor desconhecido;
+/// `Session::detect_server` corrige com `VERSION()`.
+fn handshake_server(conn: &Conn) -> ServerInfo {
+    let version = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| conn.server_version())).unwrap_or_default();
+    ServerInfo { version, ..ServerInfo::default() }
+}
+
 /// Uma sessão por aba: a conexão e o id dela, para cancelar por outra conexão.
 pub struct Session {
     info: ConnInfo,
     conn: Option<Conn>,
-    server_version: (u16, u16, u16),
+    server: ServerInfo,
+    /// `server` já veio do `VERSION()` (e não só do handshake)?
+    server_detected: bool,
 }
 
 impl Session {
     pub fn connect(info: &ConnInfo) -> DbResult<Self> {
         let conn = info.connect()?;
-        let server_version = conn.server_version();
-        Ok(Session { info: info.clone(), conn: Some(conn), server_version })
+        let server = handshake_server(&conn);
+        Ok(Session { info: info.clone(), conn: Some(conn), server, server_detected: false })
     }
 
     pub(crate) fn conn(&mut self) -> DbResult<&mut Conn> {
@@ -68,7 +78,8 @@ impl Session {
             Some(ref mut conn) => Ok(conn),
             None => {
                 let conn = self.info.connect()?;
-                self.server_version = conn.server_version();
+                self.server = handshake_server(&conn);
+                self.server_detected = false;
                 Ok(self.conn.insert(conn))
             }
         }
@@ -92,9 +103,32 @@ impl Session {
         self.conn.as_ref().map_or(0, Conn::connection_id)
     }
 
+    /// Versão real do servidor (`8.4.0`, `10.11.6`), sem o `5.5.5-` do banner do MariaDB.
     pub fn server_version(&self) -> String {
-        let (a, b, c) = self.server_version;
-        format!("{a}.{b}.{c}")
+        self.server.version_string()
+    }
+
+    /// Sabor e versão do servidor (do `VERSION()` depois de `detect_server`; antes, do handshake).
+    pub fn server(&self) -> ServerInfo {
+        self.server
+    }
+
+    /// Lê `VERSION()` uma vez por conexão para separar MySQL de MariaDB e tirar o `5.5.5-` do
+    /// banner. Se o servidor não responder algo legível, mantém a versão do handshake.
+    pub fn detect_server(&mut self) -> ServerInfo {
+        if !self.server_detected {
+            let raw = self.conn().ok().and_then(|c| c.query_first::<Option<String>, _>("SELECT VERSION()").ok());
+            if let Some(info) = raw.flatten().flatten().as_deref().and_then(ServerInfo::parse) {
+                self.server = info;
+                self.server_detected = true;
+            }
+        }
+        self.server
+    }
+
+    /// `MySQL 8.4.0` ou `MariaDB 10.11.6`.
+    pub fn server_label(&self) -> String {
+        self.server.label()
     }
 
     pub fn current_db(&mut self) -> DbResult<Option<String>> {
@@ -166,7 +200,7 @@ impl Session {
 
     /// Tabelas do banco atual e colunas de cada uma.
     pub fn schema(&mut self) -> DbResult<Schema> {
-        let rows: Vec<(String, String, String, String)> = self.conn()?.query(
+        let rows: Vec<(String, String, Option<String>, Option<String>)> = self.conn()?.query(
             "SELECT c.table_name, c.column_name, c.column_type, c.column_key FROM information_schema.columns c \
              WHERE c.table_schema = DATABASE() ORDER BY c.table_name, c.ordinal_position",
         )?;
@@ -183,14 +217,25 @@ impl Session {
     /// FKs que saem de `db.table`, numa consulta só. O filtro é por constantes para o MySQL
     /// usar os índices do `information_schema` (como a v1).
     pub fn foreign_keys(&mut self, db: &str, table: &str) -> DbResult<Vec<ForeignKey>> {
-        let rows = self.conn()?.exec(
+        let mut rows: Vec<(String, String, String, String, String, String)> = self.conn()?.exec(
             "SELECT k.constraint_name, k.column_name, k.referenced_table_schema, k.referenced_table_name, \
-             k.referenced_column_name FROM information_schema.key_column_usage k \
+             k.referenced_column_name, k.table_name FROM information_schema.key_column_usage k \
              WHERE k.table_schema = ? AND k.table_name = ? AND k.referenced_table_name IS NOT NULL \
              ORDER BY k.constraint_name, k.ordinal_position",
             (db, table),
         )?;
-        Ok(ForeignKey::group(rows))
+        // A colação do `information_schema` ignora a caixa: no Linux `Users` e `users` são tabelas
+        // distintas e a consulta devolve as duas. Mantém só o nome exato; se nenhuma linha bate,
+        // o servidor guarda os nomes em minúsculas (`lower_case_table_names` ≠ 0) e vale tudo.
+        if rows.iter().any(|r| r.5 == table) {
+            rows.retain(|r| r.5 == table);
+        } else if !rows.is_empty() {
+            let lctn: Option<u8> = self.conn()?.query_first("SELECT @@lower_case_table_names")?;
+            if lctn.unwrap_or(0) == 0 {
+                rows.clear();
+            }
+        }
+        Ok(ForeignKey::group(rows.into_iter().map(|(n, c, d, t, rc, _)| (n, c, d, t, rc)).collect()))
     }
 }
 
@@ -499,14 +544,14 @@ mod tests {
         let info = mock_info(port, None);
         let short = info.opts().read_timeout(Some(Duration::from_millis(150)));
         let conn = Conn::new(short.clone()).unwrap();
-        let mut s_query = Session { info: info.clone(), server_version: conn.server_version(), conn: Some(conn) };
+        let mut s_query = Session { info: info.clone(), server: ServerInfo::default(), server_detected: false, conn: Some(conn) };
         let t0 = Instant::now();
         let err = s_query.query("SELECT 1", 10).unwrap_err();
         assert!(err.is_connectivity_error(), "{err:?}");
         assert!(t0.elapsed() < Duration::from_secs(2));
 
         let conn2 = Conn::new(short).unwrap();
-        let mut s_ping = Session { info: info.clone(), server_version: conn2.server_version(), conn: Some(conn2) };
+        let mut s_ping = Session { info: info.clone(), server: ServerInfo::default(), server_detected: false, conn: Some(conn2) };
         let t1 = Instant::now();
         assert!(!s_ping.ping());
         assert!(t1.elapsed() < Duration::from_secs(2));

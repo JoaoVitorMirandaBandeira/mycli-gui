@@ -223,7 +223,7 @@ impl Tab {
             Ok(Answer::Plan(json)) => match plan::parse(&json) {
                 Ok(p) => {
                     let server = match &self.connection.read(cx).status {
-                        Status::Connected { version } => format!("MySQL {version}"),
+                        Status::Connected { version } => version.to_string(),
                         _ => "MySQL".into(),
                     };
                     let meta = format!("Plano estimado · {server} · {ms:.0} ms").into();
