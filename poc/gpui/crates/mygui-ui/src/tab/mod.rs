@@ -17,7 +17,7 @@ use gpui_kit::{
     transparent_black,
 };
 use mygui_core::plan;
-use mygui_core::sql::{Document, format_sql, simple_select};
+use mygui_core::sql::{Document, format_sql, simple_select, toggle_line_comment};
 use mygui_core::target::use_database;
 use mygui_db::{DbError, DbResult};
 
@@ -30,7 +30,21 @@ use output::{Extras, GridOutput, Output};
 pub use runner::Editable;
 use runner::{Answer, CancelAction, Request, Runner};
 
-actions!(tab, [RunStatement, ExplainStatement, FormatSql, CancelRun, GoBack, AddRow, SaveEdits, CopyCell, DeleteRow]);
+actions!(
+    tab,
+    [
+        RunStatement,
+        ExplainStatement,
+        FormatSql,
+        ToggleComment,
+        CancelRun,
+        GoBack,
+        AddRow,
+        SaveEdits,
+        CopyCell,
+        DeleteRow
+    ]
+);
 
 /// Pedidos da aba à janela.
 pub enum TabEvent {
@@ -54,6 +68,7 @@ fn key_bindings() -> Vec<KeyBinding> {
         KeyBinding::new("f5", RunStatement, Some("Input")),
         KeyBinding::new(secondary!("e"), ExplainStatement, Some("Input")),
         KeyBinding::new(secondary!("shift-f"), FormatSql, Some("Input")),
+        KeyBinding::new(secondary!("/"), ToggleComment, Some("Input && mode == editor")),
         KeyBinding::new("f5", RunStatement, Some("Tab")),
         KeyBinding::new(secondary!("shift-f"), FormatSql, Some("Tab")),
         KeyBinding::new(secondary!("e"), ExplainStatement, Some("Tab")),
@@ -226,6 +241,21 @@ impl Tab {
                 state.set_selected_range(range, cx);
                 state.replace(formatted, window, cx);
             }
+        });
+    }
+
+    /// Ctrl+/: comenta ou descomenta as linhas da seleção (ou a do cursor), numa edição só no
+    /// histórico do editor.
+    pub fn toggle_comment(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (text, selection) = {
+            let state = self.editor.read(cx);
+            (state.value().to_string(), state.selected_range())
+        };
+        let Some(edit) = toggle_line_comment(&text, selection) else { return };
+        self.editor.update(cx, |state, cx| {
+            state.set_selected_range(edit.range, cx);
+            state.replace(edit.text, window, cx);
+            state.set_selected_range(edit.selection, cx);
         });
     }
 
@@ -603,6 +633,7 @@ impl Render for Tab {
             .on_action(cx.listener(|this, _: &RunStatement, window, cx| this.run(false, window, cx)))
             .on_action(cx.listener(|this, _: &ExplainStatement, window, cx| this.run(true, window, cx)))
             .on_action(cx.listener(|this, _: &FormatSql, window, cx| this.format_sql(window, cx)))
+            .on_action(cx.listener(|this, _: &ToggleComment, window, cx| this.toggle_comment(window, cx)))
             .on_action(cx.listener(|this, _: &CancelRun, window, cx| this.cancel(window, cx)))
             .on_action(cx.listener(|this, _: &GoBack, window, cx| this.go_back(window, cx)))
             .on_action(cx.listener(|this, _: &AddRow, window, cx| this.add_row(window, cx)))
@@ -694,6 +725,17 @@ mod tests {
             let (matched, _) = keymap.bindings_for_input(&stroke, &ctx);
             assert!(matched.iter().any(|b| b.action().partial_eq(&FormatSql)), "{ctx:?}");
         }
+    }
+
+    #[test]
+    fn ctrl_barra_comenta_so_no_editor() {
+        let keymap = Keymap::new(key_bindings());
+        let stroke = [Keystroke::parse("ctrl-/").expect("ctrl-/ válido")];
+        let editor = [KeyContext::parse("Input mode=editor").expect("contexto do editor")];
+        let (matched, _) = keymap.bindings_for_input(&stroke, &editor);
+        assert!(matched.iter().any(|b| b.action().partial_eq(&ToggleComment)));
+        let input = [KeyContext::parse("Input").expect("contexto de input simples")];
+        assert!(keymap.bindings_for_input(&stroke, &input).0.is_empty());
     }
 
     #[test]
