@@ -5,12 +5,13 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
-use gpui_kit::{Context, Task, Window};
+use gpui_kit::{Context, Window};
 use mygui_core::sql::{danger_reason, statements};
 use mygui_core::target::use_database;
 use mygui_db::DbResult;
 
 use super::output::Output;
+use super::results::{Built, Executed, Health};
 use super::runner::{Answer, Request, Runner};
 use super::{Tab, TabEvent};
 
@@ -132,34 +133,34 @@ impl Tab {
 
     /// Mostra como terminou: o último resultado, o erro que parou o script ou o cancelamento.
     pub(super) fn finish_script(&mut self, started: Instant, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(ScriptRun { total, mut steps, .. }) = self.script.take() else { return };
+        let Some(ScriptRun { total, steps, .. }) = self.script.take() else { return };
         let total_ms = started.elapsed().as_secs_f64() * 1000.0;
         let done = steps.len();
         // um `USE` no meio do script vale para a aba, como numa sessão do cliente
         if let Some(db) = steps.iter().rev().filter(|s| s.answer.is_ok()).find_map(|s| use_database(&s.sql)) {
             cx.emit(TabEvent::UseDb { db });
         }
-        match steps.pop() {
-            // parou entre duas instruções (Esc): o laço só sai assim ou por erro
-            Some(last) if last.answer.is_err() || done == total => {
-                self.last_raw = last.sql.clone();
-                self.last_sql = last.sql.split_whitespace().collect::<Vec<_>>().join(" ").into();
-                self.show_with(last.answer, last.ms, window, cx);
-                if let Output::Error(e) = &self.output {
-                    self.output = Output::Error(format!("Comando {done} de {total}: {e}").into());
-                }
+        // cada instrução vira um ou mais resultados (sub-abas), na ordem em que rodaram
+        let mut built = Built::default();
+        let mut failed = false;
+        for (i, step) in steps.into_iter().enumerate() {
+            failed = step.answer.is_err();
+            self.push_answer(&mut built, step.answer, Executed::new(step.sql, step.ms), window, cx);
+            if failed && let Some(e) = built.last_error_mut() {
+                *e = format!("Comando {} de {total}: {e}", i + 1).into();
             }
-            _ => self.finish_cancelled(done, total, total_ms, cx),
         }
-        cx.notify();
-    }
-
-    fn finish_cancelled(&mut self, done: usize, total: usize, ms: f64, cx: &mut Context<Self>) {
-        self._tick_task = Task::ready(());
-        self.output = Output::Cancelled {
-            sql: self.last_sql.clone(),
-            meta: format!("Script cancelado após {done} de {total} comando(s) · {ms:.0} ms").into(),
-        };
+        // o laço só sai antes do fim por erro ou por Esc entre duas instruções
+        if !failed && done < total {
+            let meta = format!("Script cancelado após {done} de {total} comando(s) · {total_ms:.0} ms");
+            built.push_output(
+                String::new(),
+                "script".into(),
+                Health::Cancelled,
+                Output::Cancelled { sql: "script".into(), meta: meta.into() },
+            );
+        }
+        self.set_results(built, cx);
         cx.notify();
     }
 }

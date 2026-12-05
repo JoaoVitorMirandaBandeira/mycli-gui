@@ -3,6 +3,7 @@ mod confirm;
 mod edit;
 mod inspector;
 pub mod output;
+mod results;
 mod runner;
 mod script;
 
@@ -18,15 +19,13 @@ use gpui_kit::{
     KeyDownEvent, ParentElement, Render, SharedString, Styled, Subscription, Task, Window, actions, div, px, relative,
     transparent_black,
 };
-use mygui_core::plan;
-use mygui_core::sql::{Document, danger_reason, format_sql, simple_select, toggle_line_comment};
+use mygui_core::sql::{Document, danger_reason, format_sql, toggle_line_comment};
 use mygui_core::target::use_database;
-use mygui_db::{DbError, DbResult};
+use mygui_db::DbResult;
 
-use crate::connection::{Connection, Status};
+use crate::connection::Connection;
 use crate::editor::{SqlCompletion, fold_ranges};
-use crate::grid::{FollowFk, ResultGrid, Source, Toast};
-use crate::plan_view::PlanView;
+use crate::grid::{ResultGrid, Source};
 use crate::theme::Palette;
 use output::{Extras, GridOutput, Output};
 pub use runner::Editable;
@@ -113,12 +112,16 @@ pub struct Tab {
     _toast_task: Task<()>,
     _edit_task: Task<()>,
     _csv_task: Task<()>,
-    _fk_task: Task<()>,
+    _fk_tasks: Vec<Task<()>>,
     /// Redesenha o cronômetro a cada 0,1 s enquanto a consulta roda (sem animar a 60+ FPS).
     _tick_task: Task<()>,
     /// Reaplica os recolhimentos da especificação depois que o tree-sitter termina de reler o texto.
     _fold_task: Task<()>,
     task: Task<()>,
+    /// Os outros resultados da execução (sub-abas); o mostrado fica em `output`. Vazio com um só.
+    results: Vec<results::ResultTab>,
+    /// Qual das sub-abas está em `output`.
+    active: usize,
     /// O script em execução (Ctrl+Shift+Enter): as instruções que já voltaram.
     script: Option<script::ScriptRun>,
     _subs: Vec<Subscription>,
@@ -168,10 +171,12 @@ impl Tab {
             _toast_task: Task::ready(()),
             _edit_task: Task::ready(()),
             _csv_task: Task::ready(()),
-            _fk_task: Task::ready(()),
+            _fk_tasks: Vec::new(),
             _tick_task: Task::ready(()),
             _fold_task: Task::ready(()),
             task: Task::ready(()),
+            results: Vec::new(),
+            active: 0,
             script: None,
             _subs: subs,
             _grid_subs: Vec::new(),
@@ -351,6 +356,8 @@ impl Tab {
         self.last_sql = sql.split_whitespace().collect::<Vec<_>>().join(" ").into();
         self.last_raw = sql.to_string();
         self.inspector = None;
+        self.results.clear();
+        self.active = 0;
         let info = self.connection.read(cx).info.clone();
         if !self.runner.uses(&info) {
             self.runner = Runner::new(info); // trocou a conexão ou o banco
@@ -402,111 +409,6 @@ impl Tab {
         }
         let ms = started.elapsed().as_secs_f64() * 1000.0;
         self.show_with(answer, ms, window, cx);
-    }
-
-    /// Mostra a resposta da última instrução enviada (`last_sql`), que levou `ms`.
-    fn show_with(&mut self, answer: DbResult<Answer>, ms: f64, window: &mut Window, cx: &mut Context<Self>) {
-        self.inspector = None;
-        self._grid_subs.clear();
-        self._tick_task = Task::ready(());
-        let sql = self.last_sql.clone();
-        self.output = match answer {
-            Err(DbError::Cancelled) => {
-                Output::Cancelled { sql, meta: format!("Consulta cancelada · {ms:.0} ms").into() }
-            }
-            Err(e) => Output::Error(e.to_string().into()),
-            Ok(Answer::Plan(json)) => match plan::parse(&json) {
-                Ok(p) => {
-                    let server = match &self.connection.read(cx).status {
-                        Status::Connected { version } => version.to_string(),
-                        _ => "MySQL".into(),
-                    };
-                    let meta = format!("Plano estimado · {server} · {ms:.0} ms").into();
-                    let aliases = crate::editor::table_aliases(&sql);
-                    Output::Plan(cx.new(|cx| PlanView::new(p, json, aliases, sql, meta, cx)))
-                }
-                Err(e) => Output::Error(e.0.into()),
-            },
-            Ok(Answer::ForeignKeys(_)) => return,
-            Ok(Answer::Sets(sets, editable)) => {
-                let affected: u64 = sets.iter().map(|s| s.affected).sum();
-                match sets.into_iter().rfind(|s| !s.columns.is_empty()) {
-                    Some(set) => self.grid_output(set, editable, sql, ms, window, cx),
-                    None => Output::Done { sql, meta: format!("{affected} linha(s) afetada(s) · {ms:.0} ms").into() },
-                }
-            }
-        };
-        cx.notify();
-    }
-
-    fn grid_output(
-        &mut self,
-        set: mygui_db::ResultSet,
-        editable: Editable,
-        sql: SharedString,
-        ms: f64,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Output {
-        let (n, truncated) = (set.rows.len(), set.truncated);
-        let count = format!("{n}{} linha(s) · {ms:.0} ms", if truncated { "+" } else { "" }).into();
-        let warn = truncated.then(|| "cortado no máximo de linhas".into());
-        let tab = cx.entity().downgrade();
-        let toast: Toast = Rc::new(move |text, window, cx| {
-            _ = tab.update(cx, |t, cx| t.toast(text, window, cx));
-        });
-        let tab_inspect = cx.entity().downgrade();
-        let inspect: crate::grid::InspectCell = Rc::new(move |target, edit, window, cx| {
-            _ = tab_inspect.update(cx, |t, cx| t.inspect_cell(target, edit, window, cx));
-        });
-        let mut grid = ResultGrid::new(Source::Result(set), grid_width(window, cx, false));
-        grid.set_editable(editable);
-        grid.set_toast(toast);
-        grid.set_inspect(inspect);
-        let table = cx.new(|cx| TableState::new(grid, window, cx));
-        // a barra (Salvar, contagem) acompanha o que muda na grade
-        // e o painel da célula segue o cursor da grade (fora do `render`, que não cria entidades)
-        let mut subs = vec![cx.observe_in(&table, window, |this, _, window, cx| {
-            this.sync_inspector(window, cx);
-            cx.notify();
-        })];
-        self.load_foreign_keys(&table, cx);
-        let filter = cx.new(|cx| InputState::new(window, cx).placeholder("filtrar resultado…"));
-        let t = table.clone();
-        subs.push(cx.subscribe(&filter, move |_, filter, e: &InputEvent, cx| {
-            if matches!(e, InputEvent::Change) {
-                let text = filter.read(cx).value();
-                t.update(cx, |t, cx| {
-                    t.delegate_mut().set_filter(&text);
-                    t.refresh(cx);
-                });
-            }
-        }));
-        self._grid_subs = subs;
-        Output::Grid(GridOutput { table, filter, sql, count, warn })
-    }
-
-    /// Resultado de `SELECT` simples de uma tabela: busca as FKs dela e liga o ↗ nas células.
-    fn load_foreign_keys(&mut self, table: &Entity<TableState<ResultGrid>>, cx: &mut Context<Self>) {
-        let Some(source) = simple_select(&self.last_raw) else { return };
-        let Some(db) = source.db.or_else(|| self.runner_db()) else { return };
-        let runner = self.runner.clone();
-        let work =
-            cx.background_spawn(async move { runner.execute(None, Request::ForeignKeys { db, table: source.table }) });
-        let (table, tab) = (table.downgrade(), cx.entity().downgrade());
-        self._fk_task = cx.spawn(async move |_, cx| {
-            let Ok(Answer::ForeignKeys(fks)) = work.await else { return };
-            if fks.is_empty() {
-                return;
-            }
-            let follow: FollowFk = Rc::new(move |sql, _title, new_tab, window, cx| {
-                _ = tab.update(cx, |t, cx| t.follow(sql, new_tab, window, cx));
-            });
-            _ = table.update(cx, |t, cx| {
-                t.delegate_mut().set_foreign_keys(fks, follow);
-                t.refresh(cx);
-            });
-        });
     }
 
     fn runner_db(&self) -> Option<String> {
@@ -696,6 +598,8 @@ impl Render for Tab {
                 .child("← Voltar")
                 .into_any_element()
         });
+        let result_tabs = self.render_result_tabs(&p, cx);
+        let body = self.output.render(extras, &p, cx);
         let ring = if focused { p.acc } else { transparent_black() };
         div()
             .key_context("Tab")
@@ -747,9 +651,17 @@ impl Render for Tab {
                         ),
                     )
                     .child(
-                        resizable_panel().child(
-                            div().size_full().bg(p.bg).text_color(p.fg).child(self.output.render(extras, &p, cx)),
-                        ),
+                        resizable_panel().child(match result_tabs {
+                            None => div().size_full().bg(p.bg).text_color(p.fg).child(body),
+                            Some(bar) => div()
+                                .size_full()
+                                .flex()
+                                .flex_col()
+                                .bg(p.bg)
+                                .text_color(p.fg)
+                                .child(bar)
+                                .child(div().flex_1().min_h_0().child(body)),
+                        }),
                     ),
             )
             .children(self.render_toast(&p))
