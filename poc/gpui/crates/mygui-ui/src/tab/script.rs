@@ -100,6 +100,9 @@ impl Tab {
             return;
         }
         self.begin_execution(items.last().map_or("", String::as_str), cx);
+        for sql in &items {
+            cx.emit(TabEvent::Ran { sql: sql.clone() });
+        }
         let cancel = Arc::new(AtomicBool::new(false));
         self.script = Some(ScriptRun { total: items.len(), steps: Vec::new(), cancel: cancel.clone() });
         let runner = self.runner.clone();

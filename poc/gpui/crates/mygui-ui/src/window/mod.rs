@@ -5,6 +5,7 @@
 //! conexão ou o banco na aba ativa troca só o destino dela.
 mod connections;
 mod header;
+mod history;
 mod sidebar;
 mod tab_bar;
 
@@ -17,6 +18,7 @@ use gpui_kit::{
     App, AppContext as _, Context, Entity, EntityId, Focusable as _, Global, InteractiveElement, IntoElement,
     KeyBinding, ParentElement, Render, Styled, Subscription, Task, Window, actions, div, px,
 };
+use mygui_core::history::HistEntry;
 use mygui_core::session::{Session, TabState};
 use mygui_core::tabs::Abas;
 use mygui_core::target::resolve_alias;
@@ -29,7 +31,7 @@ use crate::tab::{Tab, TabEvent};
 use crate::theme::Palette;
 use crate::update::Updater;
 
-actions!(window, [NewTab, CloseTab, NextTab, PrevTab]);
+actions!(window, [NewTab, CloseTab, NextTab, PrevTab, OpenHistory]);
 
 /// A lateral de tabelas está aberta? (a grade de cada aba precisa saber a própria largura)
 #[derive(Clone, Copy)]
@@ -49,6 +51,7 @@ pub(crate) fn bind_keys(cx: &mut App) {
         KeyBinding::new("alt-w", CloseTab, None),
         KeyBinding::new("ctrl-tab", NextTab, None),
         KeyBinding::new("ctrl-shift-tab", PrevTab, None),
+        KeyBinding::new("alt-h", OpenHistory, None),
     ]);
 }
 
@@ -72,6 +75,8 @@ pub struct MainWindow {
     saved: Vec<SavedConnection>,
     /// Último banco escolhido em cada conexão salva (ao trocar de conexão, volta a ele).
     last_db: BTreeMap<String, String>,
+    /// Histórico de consultas (chave `hist` do `state.json`), da mais nova para a mais antiga.
+    hist: Vec<HistEntry>,
     /// Destinos abertos, por (alias, banco); "" quando não há alias ou banco.
     targets: HashMap<(String, String), Target>,
     tabs: Abas<Entity<Tab>>,
@@ -117,6 +122,7 @@ impl MainWindow {
             home,
             saved,
             last_db: session.dbs.clone(),
+            hist: session.hist.clone(),
             targets: HashMap::new(),
             tabs: Abas::new(),
             filter,
@@ -234,6 +240,11 @@ impl MainWindow {
                 tab.update(cx, |t, cx| t.run(false, window, cx));
             }
             TabEvent::Changed => this.schedule_save(cx),
+            TabEvent::Ran { sql } => {
+                let c = emitter.read(cx).connection().read(cx);
+                let (alias, db) = (c.alias.clone().unwrap_or_default(), c.info.db.clone().unwrap_or_default());
+                this.record_history(sql.clone(), alias, db, cx);
+            }
             // `USE banco` deu certo: só esta aba passa a usar esse banco
             TabEvent::UseDb { db } => {
                 let alias = emitter.read(cx).connection().read(cx).alias.clone();
@@ -376,8 +387,14 @@ impl MainWindow {
             })
             .collect();
         let alias = self.active_connection(cx).read(cx).alias.clone().unwrap_or_default();
-        let session =
-            Session { alias, dbs: self.last_db.clone(), act: self.tabs.ativa(), tabs, sidebar_hidden: !self.sidebar };
+        let session = Session {
+            alias,
+            dbs: self.last_db.clone(),
+            act: self.tabs.ativa(),
+            tabs,
+            sidebar_hidden: !self.sidebar,
+            hist: self.hist.clone(),
+        };
         if let Err(e) = state_file::save_session(path, &session) {
             eprintln!("não foi possível gravar a sessão: {e}");
         }
@@ -527,6 +544,7 @@ impl Render for MainWindow {
             .on_action(cx.listener(|this, _: &CloseTab, window, cx| this.close(this.tabs.ativa(), window, cx)))
             .on_action(cx.listener(|this, _: &NextTab, window, cx| this.cycle(1, window, cx)))
             .on_action(cx.listener(|this, _: &PrevTab, window, cx| this.cycle(-1, window, cx)))
+            .on_action(cx.listener(|this, _: &OpenHistory, window, cx| this.open_history(window, cx)))
             .size_full()
             .flex()
             .flex_col()

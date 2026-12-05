@@ -103,6 +103,11 @@ pub(super) fn render(this: &MainWindow, p: &Palette, width: f32, cx: &mut Contex
             .children((!one_row).then(|| status_chip("status")))
             .child(div().flex_1())
             .child(version_and_update(this, mono.clone(), &server, true, p, cx))
+            .child(
+                button("history", p)
+                    .on_click(cx.listener(|this, _, window, cx| this.open_history(window, cx)))
+                    .child("Histórico"),
+            )
             .child(settings_menu(&win, limit, p))
             .children(one_row.then(|| run_button(p, true, running, cx))),
     );
