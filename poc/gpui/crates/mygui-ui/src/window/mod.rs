@@ -13,8 +13,8 @@ use std::time::Duration;
 
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::{
-    App, AppContext as _, Context, Entity, Focusable as _, InteractiveElement, IntoElement, KeyBinding, ParentElement,
-    Render, Styled, Subscription, Task, Window, actions, div, px,
+    App, AppContext as _, Context, Entity, Focusable as _, Global, InteractiveElement, IntoElement, KeyBinding,
+    ParentElement, Render, Styled, Subscription, Task, Window, actions, div, px,
 };
 use mygui_core::session::{Session, TabState};
 use mygui_core::tabs::Abas;
@@ -29,6 +29,16 @@ use crate::theme::Palette;
 use crate::update::Updater;
 
 actions!(window, [NewTab, CloseTab, NextTab, PrevTab]);
+
+/// A lateral de tabelas está aberta? (a grade de cada aba precisa saber a própria largura)
+#[derive(Clone, Copy)]
+pub(crate) struct SidebarOpen(pub bool);
+
+impl Global for SidebarOpen {}
+
+pub(crate) fn sidebar_open(cx: &App) -> bool {
+    cx.try_global::<SidebarOpen>().is_none_or(|s| s.0)
+}
 
 pub(crate) fn bind_keys(cx: &mut App) {
     cx.bind_keys([
@@ -97,6 +107,7 @@ impl MainWindow {
         ];
         let state_path = state_file::path();
         let session = state_path.as_deref().map(state_file::load_session).unwrap_or_default();
+        cx.set_global(SidebarOpen(!session.sidebar_hidden));
         let mut this = MainWindow {
             home,
             saved,
@@ -313,6 +324,7 @@ impl MainWindow {
 
     pub fn toggle_sidebar(&mut self, cx: &mut Context<Self>) {
         self.sidebar = !self.sidebar;
+        cx.set_global(SidebarOpen(self.sidebar));
         self.schedule_save(cx);
         cx.notify();
     }
