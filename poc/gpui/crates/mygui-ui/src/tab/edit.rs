@@ -236,7 +236,6 @@ impl Tab {
                         if !gone.is_empty() {
                             this.adjust_inspector_after_delete(&gone, &table, window, cx);
                         }
-                        this.update_count(&table, cx);
                         let text = match count {
                             (_, 0) => "Alterações salvas".to_string(),
                             (n, d) if n == d => format!("{d} linha(s) excluída(s)"),
@@ -268,16 +267,6 @@ impl Tab {
             t.delegate_mut().edit_mut().error = Some(error.into());
             cx.notify();
         });
-    }
-
-    /// A contagem da barra depois de excluir linhas.
-    fn update_count(&mut self, table: &Entity<TableState<ResultGrid>>, cx: &mut Context<Self>) {
-        // o total do resultado, não só as linhas que passam no filtro
-        let rows = table.read(cx).delegate().total_rows();
-        if let Output::Grid(g) = &mut self.output {
-            let rest = g.count.split_once(" linha(s)").map_or("", |(_, r)| r).to_string();
-            g.count = format!("{rows} linha(s){rest}").into();
-        }
     }
 
     /// "Copiar SQL": os UPDATE e DELETE que o Salvar vai rodar.
@@ -474,7 +463,7 @@ impl Tab {
         if !grid.vertical {
             return None;
         }
-        let total = grid.rows();
+        let total = grid.matching();
         let records = grid.records(100);
         let list: Vec<AnyElement> = records
             .into_iter()

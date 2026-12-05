@@ -29,6 +29,9 @@ use crate::theme::Palette;
 
 /// Altura de linha da v1: 3 + 13 × 1,4 + 3 + borda.
 pub const ROW_HEIGHT: f32 = 25.;
+/// Linhas mostradas de início; ao rolar até o fim vêm mais `MORE_ROWS` (como a v1, 300 e 600).
+const FIRST_ROWS: usize = 300;
+const MORE_ROWS: usize = 600;
 /// Altura do cabeçalho da grade.
 pub const GRID_HEADER: f32 = 30.;
 /// Largura de um caractere da fonte mono a 13 px, para estimar a largura das colunas.
@@ -87,6 +90,8 @@ pub struct ResultGrid {
     filter: String,
     /// Linhas que passam no filtro, na ordem mostrada (`None` = todas, na ordem do banco).
     visible: Option<Vec<usize>>,
+    /// Quantas das linhas que passam no filtro estão carregadas na grade (carga progressiva).
+    shown_limit: usize,
     /// Ordenação pelo cabeçalho: coluna do resultado e `true` se crescente.
     sort: Option<(usize, bool)>,
     /// Coluna do resultado → FK que passa por ela (como o `fkMap` da v1).
@@ -125,6 +130,7 @@ impl ResultGrid {
             numeric,
             filter: String::new(),
             visible: None,
+            shown_limit: FIRST_ROWS,
             sort: None,
             fks: HashMap::new(),
             follow: None,
@@ -139,7 +145,7 @@ impl ResultGrid {
             index_w: 0.0,
             fitted: 0.0,
         };
-        let digits = grid.rows().max(1).to_string().len() as f32;
+        let digits = grid.matching().max(1).to_string().len() as f32;
         let index_w = digits * CHAR_W + 26.;
         let mut widths = Vec::with_capacity(grid.names.len());
         for (i, name) in grid.names.iter().enumerate() {
@@ -299,7 +305,40 @@ impl ResultGrid {
 
     /// Linhas mostradas (depois do filtro), sem a linha nova.
     pub fn rows(&self) -> usize {
+        self.matching().min(self.shown_limit)
+    }
+
+    /// Linhas que passam no filtro, carregadas ou não na grade.
+    pub fn matching(&self) -> usize {
         self.visible.as_ref().map_or_else(|| self.total(), Vec::len)
+    }
+
+    /// Ainda há linhas do resultado para carregar ao rolar até o fim?
+    fn has_unshown(&self) -> bool {
+        self.rows() < self.matching()
+    }
+
+    /// Carrega mais uma leva de linhas na grade; `false` se já estão todas.
+    fn show_more(&mut self) -> bool {
+        let more = self.has_unshown();
+        if more {
+            self.shown_limit += MORE_ROWS;
+        }
+        more
+    }
+
+    /// Texto da contagem na barra: o total, `mostradas de total` com filtro, e quantas estão
+    /// carregadas quando a grade ainda não mostra todas. `truncated`: o resultado foi cortado.
+    pub fn count_label(&self, truncated: bool) -> String {
+        let (total, matching) = (self.total(), self.matching());
+        let plus = if truncated { "+" } else { "" };
+        let mut label =
+            if matching == total { format!("{total}{plus}") } else { format!("{matching} de {total}{plus}") };
+        label.push_str(" linha(s)");
+        if self.has_unshown() {
+            label.push_str(&format!(" · mostrando {}", self.rows()));
+        }
+        label
     }
 
     /// Colunas do resultado.
@@ -328,6 +367,8 @@ impl ResultGrid {
 
     /// Recalcula as linhas mostradas: o filtro e depois a ordenação (estável).
     fn rebuild_view(&mut self) {
+        // outro filtro ou ordem: a carga progressiva recomeça do início, como a v1
+        self.shown_limit = FIRST_ROWS;
         let needle = self.filter.trim().to_lowercase();
         if needle.is_empty() && self.sort.is_none() {
             self.visible = None;
@@ -412,7 +453,7 @@ impl ResultGrid {
 
     /// CSV das linhas mostradas (depois do filtro), como o botão da v1.
     pub fn csv(&self) -> String {
-        let rows: Vec<Vec<Option<SharedString>>> = (0..self.rows())
+        let rows: Vec<Vec<Option<SharedString>>> = (0..self.matching())
             .map(|i| {
                 let row = self.source_row(i);
                 (0..self.numeric.len()).map(|c| self.raw_cell(row, c)).collect()
@@ -654,7 +695,17 @@ impl TableDelegate for ResultGrid {
     }
 
     fn rows_count(&self, _: &App) -> usize {
-        self.rows() + usize::from(self.edit.new_row.is_some())
+        self.rows() + usize::from(self.edit.new_row.is_some()) + usize::from(self.has_unshown())
+    }
+
+    fn has_more(&self, _: &App) -> bool {
+        self.has_unshown()
+    }
+
+    fn load_more(&mut self, _: &mut Window, cx: &mut Context<TableState<Self>>) {
+        if self.show_more() {
+            cx.notify();
+        }
     }
 
     fn column(&self, col_ix: usize, _: &App) -> Column {
@@ -710,6 +761,16 @@ impl TableDelegate for ResultGrid {
     ) -> impl IntoElement {
         let p = Palette::of(cx);
         let cell = div().size_full().relative().flex().items_center().px(px(12.)).border_r_1().border_color(p.line);
+        // última linha: aviso de que há mais por carregar (a carga vem ao rolar até aqui)
+        if self.has_unshown() && row_ix == self.rows() + usize::from(self.edit.new_row.is_some()) {
+            let note = (col_ix == 1)
+                .then(|| format!("Mostrando {} de {} — role para carregar mais…", self.rows(), self.matching()));
+            return cell
+                .text_color(p.mut_)
+                .italic()
+                .children(note.map(|n| div().truncate().child(n)))
+                .into_any_element();
+        }
         // a linha nova pode estar no meio (duplo clique no número): os dados abaixo dela descem
         let Some(data_ix) = self.data_index(row_ix) else {
             return self.render_new_cell(col_ix, cell, &p, cx);
@@ -966,6 +1027,52 @@ mod tests {
         assert_eq!(order(&grid), [0, 2]);
         grid.toggle_sort(1);
         assert_eq!(order(&grid), [2, 0]);
+    }
+
+    fn big_grid(n: usize) -> ResultGrid {
+        let rows =
+            (0..n).map(|i| vec![Some(i.to_string().into()), Some(format!("n{}", i % 7).into())].into()).collect();
+        let set = ResultSet {
+            columns: vec!["id".into(), "nome".into()],
+            numeric: vec![true, false],
+            rows,
+            ..Default::default()
+        };
+        ResultGrid::new(Source::Result(set), 800.0)
+    }
+
+    #[test]
+    fn rows_load_progressively_and_the_count_says_how_many() {
+        let mut grid = big_grid(1000);
+        assert_eq!((grid.rows(), grid.matching()), (300, 1000));
+        assert_eq!(grid.count_label(false), "1000 linha(s) · mostrando 300");
+        assert_eq!(grid.count_label(true), "1000+ linha(s) · mostrando 300");
+        assert!(grid.has_unshown());
+        assert!(grid.show_more());
+        assert_eq!(grid.rows(), 900);
+        assert!(grid.show_more());
+        assert_eq!((grid.rows(), grid.has_unshown()), (1000, false));
+        assert!(!grid.show_more());
+        assert_eq!(grid.count_label(false), "1000 linha(s)");
+        // CSV leva o resultado todo, não só o que a grade carregou
+        let mut grid = big_grid(1000);
+        assert_eq!(grid.csv().lines().count(), 1001);
+        // o filtro volta ao começo e a contagem mostra quantas passam
+        grid.show_more();
+        grid.set_filter("n3");
+        assert_eq!(grid.shown_limit, 300);
+        assert_eq!(grid.matching(), 143);
+        assert_eq!(grid.rows(), 143);
+        assert_eq!(grid.count_label(false), "143 de 1000 linha(s)");
+    }
+
+    #[test]
+    fn new_row_after_an_unloaded_row_loads_up_to_it() {
+        let mut grid = big_grid(1000);
+        grid.edit.editable.insert = Some(("app".into(), "t".into()));
+        assert!(grid.open_new_row(Some(450)));
+        assert_eq!(grid.rows(), 451, "carrega até a linha de referência");
+        assert_eq!(grid.new_pos(), Some(451));
     }
 
     fn insertable_grid() -> ResultGrid {

@@ -583,7 +583,7 @@ impl Tab {
             table: table.clone(),
             filter,
             sql: "grade sintética".into(),
-            count: format!("{rows} linha(s) × {cols} colunas").into(),
+            tail: format!(" × {cols} colunas").into(),
             warn: None,
         });
         cx.notify();

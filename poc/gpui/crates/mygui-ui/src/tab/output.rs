@@ -23,7 +23,8 @@ pub struct GridOutput {
     pub table: Entity<TableState<ResultGrid>>,
     pub filter: Entity<InputState>,
     pub sql: SharedString,
-    pub count: SharedString,
+    /// O que vem depois da contagem de linhas na barra (` · 12 ms`); a contagem sai da grade.
+    pub tail: SharedString,
     /// "cortado no máximo de linhas", em destaque.
     pub warn: Option<SharedString>,
 }
@@ -159,7 +160,11 @@ impl Output {
                                 .flex_none()
                                 .text_size(px(12.5))
                                 .text_color(p.mut_)
-                                .child(g.count.clone())
+                                .child(format!(
+                                    "{}{}",
+                                    g.table.read(cx).delegate().count_label(g.warn.is_some()),
+                                    g.tail
+                                ))
                                 .when_some(g.warn.clone(), |d, w| {
                                     d.child(" · ")
                                         .child(div().font_weight(FontWeight::BOLD).text_color(p.warn).child(w))

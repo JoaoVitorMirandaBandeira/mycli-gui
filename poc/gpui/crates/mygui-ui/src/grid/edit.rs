@@ -284,6 +284,10 @@ impl ResultGrid {
         }
         self.edit.error = None;
         self.vertical = false;
+        // a linha de referência tem que estar entre as carregadas
+        if let Some(at) = after.and_then(|a| self.display_index(a)) {
+            self.shown_limit = self.shown_limit.max(at + 1);
+        }
         self.edit.new_row = Some(NewRow { fields: None, values: BTreeMap::new(), after });
         true
     }

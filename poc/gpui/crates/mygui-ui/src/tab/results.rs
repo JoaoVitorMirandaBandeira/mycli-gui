@@ -246,8 +246,8 @@ impl Tab {
         cx: &mut Context<Self>,
     ) -> Output {
         let Executed { raw, sql, ms } = done;
-        let (n, truncated) = (set.rows.len(), set.truncated);
-        let count = format!("{n}{} linha(s) · {ms:.0} ms", if truncated { "+" } else { "" }).into();
+        let truncated = set.truncated;
+        let tail = format!(" · {ms:.0} ms").into();
         let warn = truncated.then(|| "cortado no máximo de linhas".into());
         let tab = cx.entity().downgrade();
         let toast: Toast = Rc::new(move |text, window, cx| {
@@ -289,7 +289,7 @@ impl Tab {
                 });
             }
         }));
-        Output::Grid(GridOutput { table, filter, sql: sql.clone(), count, warn })
+        Output::Grid(GridOutput { table, filter, sql: sql.clone(), tail, warn })
     }
 
     /// Resultado de `SELECT` simples de uma tabela: busca as FKs dela e liga o ↗ nas células.
