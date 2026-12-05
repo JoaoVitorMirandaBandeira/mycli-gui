@@ -261,6 +261,10 @@ impl Tab {
         grid.set_editable(editable);
         grid.set_toast(toast);
         grid.set_inspect(inspect);
+        let tab_add = cx.entity().downgrade();
+        grid.set_add_row(Rc::new(move |after, window, cx| {
+            _ = tab_add.update(cx, |t, cx| t.add_row_after(after, window, cx));
+        }));
         let table = cx.new(|cx| TableState::new(grid, window, cx));
         // a barra (Salvar, contagem) acompanha o que muda na grade
         // e o painel da célula segue o cursor da grade (fora do `render`, que não cria entidades)

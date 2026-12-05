@@ -26,7 +26,7 @@ use mygui_db::DbResult;
 
 use crate::connection::Connection;
 use crate::editor::{SqlCompletion, analyze};
-use crate::grid::{ResultGrid, Source};
+use crate::grid::{ResultGrid, Source, Step};
 use crate::theme::Palette;
 pub use index::show_index_sql;
 use output::{Extras, GridOutput, Output};
@@ -116,6 +116,8 @@ pub struct Tab {
     /// Aba de índices (`SHOW INDEX`): a tabela, para o "＋ Novo índice" e o "Excluir índice".
     index_target: Option<index::IndexTarget>,
     _index_task: Task<()>,
+    /// Onde a área da grade está na janela (o duplo clique na parte vazia compara com ela).
+    grid_bounds: Rc<std::cell::Cell<gpui_kit::Bounds<gpui_kit::Pixels>>>,
     _toast_task: Task<()>,
     _edit_task: Task<()>,
     _csv_task: Task<()>,
@@ -180,6 +182,7 @@ impl Tab {
             inspector: None,
             index_target: None,
             _index_task: Task::ready(()),
+            grid_bounds: Rc::default(),
             _toast_task: Task::ready(()),
             _edit_task: Task::ready(()),
             _csv_task: Task::ready(()),
@@ -633,6 +636,13 @@ impl Render for Tab {
             extras.notice = self.edit_notice(g, &p, cx);
             extras.body = self.vertical_view(g, &p, cx);
             extras.side = self.render_inspector(&p, cx);
+            let tab = cx.entity().downgrade();
+            extras.area = Some(output::GridArea {
+                bounds: self.grid_bounds.clone(),
+                on_double_click: Rc::new(move |y, window, cx| {
+                    _ = tab.update(cx, |t, cx| t.double_click_empty_area(y, window, cx));
+                }),
+            });
         }
         extras.back = self.can_go_back().then(|| {
             crate::widgets::button("go-back", &p)
@@ -675,6 +685,21 @@ impl Render for Tab {
                     this.delete_row(cx);
                 } else {
                     cx.propagate();
+                }
+            }))
+            // setas e Tab na grade: antes das teclas da própria tabela, que só selecionam a linha
+            .capture_key_down(cx.listener(|this, e: &KeyDownEvent, window, cx| {
+                let m = e.keystroke.modifiers;
+                if m.control || m.platform || m.alt || !this.grid_focused(window, cx) {
+                    return;
+                }
+                if !m.shift
+                    && let Some(step) = Step::from_key(&e.keystroke.key)
+                {
+                    cx.stop_propagation();
+                    this.move_grid_cursor(step, cx);
+                } else if e.keystroke.key == "tab" && this.tab_in_new_row(!m.shift, window, cx) {
+                    cx.stop_propagation();
                 }
             }))
             .on_key_down(cx.listener(|this, e: &KeyDownEvent, window, cx| {

@@ -14,7 +14,7 @@ use mygui_db::edit;
 
 use super::Tab;
 use super::output::{GridOutput, Output};
-use crate::grid::{ResultGrid, Target};
+use crate::grid::{GRID_HEADER, ROW_HEIGHT, ResultGrid, Step, Target};
 use crate::theme::Palette;
 use crate::widgets::{button, primary};
 
@@ -99,9 +99,62 @@ impl Tab {
 
     /// "＋ Linha" (Alt+Insert): abre a linha nova e busca as colunas da tabela.
     pub fn add_row(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // abaixo da linha com o cursor, como o `after = r.sel` da v1
+        let after = self.grid().and_then(|t| match t.read(cx).delegate().current_target() {
+            Some(Target::Row(row, _)) => Some(row),
+            _ => None,
+        });
+        self.add_row_after(after, window, cx);
+    }
+
+    /// Setas, Home/End e PageUp/PageDown com a grade em foco: movem a célula ativa e a tabela
+    /// rola até ela (Ctrl+C, Delete e Espaço agem na célula ativa).
+    pub(super) fn move_grid_cursor(&mut self, step: Step, cx: &mut Context<Self>) {
+        let Some(table) = self.grid().cloned() else { return };
+        table.update(cx, |t, cx| {
+            if let Some((row, col)) = t.delegate_mut().move_current(step) {
+                t.set_selected_row(row, cx);
+                t.scroll_to_row(row, cx);
+                t.scroll_to_col(col + 1, cx);
+            }
+            cx.notify();
+        });
+    }
+
+    /// Tab e Shift+Tab na linha nova: próxima célula editável. `false` se a linha nova não tem o
+    /// cursor (a tecla segue o caminho normal).
+    pub(super) fn tab_in_new_row(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(table) = self.grid().cloned() else { return false };
+        if !table.read(cx).delegate().in_new_row() {
+            return false;
+        }
+        table.update(cx, |t, cx| {
+            if let Some(col) = t.delegate_mut().tab_new_row(forward, window, cx) {
+                t.scroll_to_col(col + 1, cx);
+            }
+            cx.notify();
+        });
+        true
+    }
+
+    /// Duplo clique na área vazia embaixo das linhas: linha nova no fim. `y` é a altura do clique
+    /// dentro da grade.
+    pub(super) fn double_click_empty_area(&mut self, y: f32, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(table) = self.grid().cloned() else { return };
+        let grid = table.read(cx).delegate();
+        let rows = grid.rows() + usize::from(grid.edit().new_row.is_some());
+        if !grid.can_insert_now() || y <= GRID_HEADER + rows as f32 * ROW_HEIGHT + 2. {
+            return;
+        }
+        let last = grid.last_source_row();
+        self.add_row_after(last, window, cx);
+    }
+
+    /// Abre a linha nova abaixo de `after` (linha da fonte; `None` = no fim).
+    pub fn add_row_after(&mut self, after: Option<usize>, window: &mut Window, cx: &mut Context<Self>) {
         let Some(table) = self.grid().cloned() else { return };
         let target = table.update(cx, |t, cx| {
-            let opened = t.delegate_mut().open_new_row();
+            let opened = t.delegate_mut().open_new_row(after);
             t.refresh(cx);
             opened.then(|| t.delegate().edit().editable.insert.clone()).flatten()
         });
@@ -115,8 +168,8 @@ impl Tab {
                     Ok(fields) => {
                         let first = t.delegate_mut().set_new_fields(fields);
                         t.refresh(cx);
-                        let last = t.delegate().rows();
-                        t.scroll_to_row(last, cx);
+                        let at = t.delegate().new_pos().unwrap_or_else(|| t.delegate().rows());
+                        t.scroll_to_row(at, cx);
                         if let Some(col) = first {
                             t.delegate_mut().start_editor(Target::New(col), window, cx);
                         }

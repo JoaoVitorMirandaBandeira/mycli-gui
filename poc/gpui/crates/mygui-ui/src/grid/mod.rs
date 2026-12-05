@@ -4,6 +4,7 @@
 //! Também é onde se edita (`edit.rs`): duplo clique abre o editor da célula, a linha nova fica
 //! no fim, e Ctrl+clique copia o valor, como na v1.
 mod edit;
+mod nav;
 
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -22,11 +23,14 @@ use mygui_db::{ForeignKey, ResultSet};
 
 pub(crate) use edit::remap_target;
 pub use edit::{EditState, NewRow, Target};
+pub use nav::Step;
 
 use crate::theme::Palette;
 
 /// Altura de linha da v1: 3 + 13 × 1,4 + 3 + borda.
 pub const ROW_HEIGHT: f32 = 25.;
+/// Altura do cabeçalho da grade.
+pub const GRID_HEADER: f32 = 30.;
 /// Largura de um caractere da fonte mono a 13 px, para estimar a largura das colunas.
 const CHAR_W: f32 = 7.9;
 
@@ -45,6 +49,8 @@ pub type FollowFk = Rc<dyn Fn(String, String, bool, &mut Window, &mut App)>;
 pub type Toast = Rc<dyn Fn(SharedString, &mut Window, &mut App)>;
 /// Abrir o painel lateral para inspecionar (ou editar, se `edit == true`) uma célula.
 pub type InspectCell = Rc<dyn Fn(Target, bool, &mut Window, &mut App)>;
+/// Abrir a linha nova abaixo de uma linha da fonte (`None` = no fim): duplo clique no número.
+pub type AddRowAt = Rc<dyn Fn(Option<usize>, &mut Window, &mut App)>;
 
 pub struct CellInfo {
     pub column: String,
@@ -78,6 +84,7 @@ pub struct ResultGrid {
     follow: Option<FollowFk>,
     toast: Option<Toast>,
     inspect: Option<InspectCell>,
+    add_row: Option<AddRowAt>,
     edit: EditState,
     /// Célula com o cursor (último clique): Ctrl+C copia, Delete marca a linha.
     current: Option<Target>,
@@ -112,6 +119,7 @@ impl ResultGrid {
             follow: None,
             toast: None,
             inspect: None,
+            add_row: None,
             edit: EditState::default(),
             current: None,
             vertical: false,
@@ -166,6 +174,15 @@ impl ResultGrid {
 
     pub fn set_inspect(&mut self, inspect: InspectCell) {
         self.inspect = Some(inspect);
+    }
+
+    pub fn set_add_row(&mut self, add_row: AddRowAt) {
+        self.add_row = Some(add_row);
+    }
+
+    /// Linha da fonte da última linha mostrada: onde o duplo clique na área vazia insere.
+    pub fn last_source_row(&self) -> Option<usize> {
+        self.rows().checked_sub(1).map(|i| self.source_row(i))
     }
 
     fn is_json_column(&self, col: usize) -> bool {
@@ -470,6 +487,19 @@ impl ResultGrid {
                     window.focus(&gpui_kit::Focusable::focus_handle(state, cx), cx);
                     cx.stop_propagation();
                     cx.notify();
+                } else if e.keystroke.key == "tab"
+                    && !e.keystroke.modifiers.control
+                    && !e.keystroke.modifiers.platform
+                    && !e.keystroke.modifiers.alt
+                {
+                    // linha nova: Tab e Shift+Tab andam entre as células, sem sair do teclado
+                    if state.delegate().in_new_row() {
+                        cx.stop_propagation();
+                        if let Some(col) = state.delegate_mut().tab_new_row(!e.keystroke.modifiers.shift, window, cx) {
+                            state.scroll_to_col(col + 1, cx);
+                        }
+                        cx.notify();
+                    }
                 }
             }))
             .child(div().flex_1().min_w(px(16.)).child(Input::new(input).xsmall()))
@@ -649,18 +679,32 @@ impl TableDelegate for ResultGrid {
     ) -> impl IntoElement {
         let p = Palette::of(cx);
         let cell = div().size_full().relative().flex().items_center().px(px(12.)).border_r_1().border_color(p.line);
-        if row_ix >= self.rows() {
+        // a linha nova pode estar no meio (duplo clique no número): os dados abaixo dela descem
+        let Some(data_ix) = self.data_index(row_ix) else {
             return self.render_new_cell(col_ix, cell, &p, cx);
-        }
-        let row = self.source_row(row_ix);
+        };
+        let row = self.source_row(data_ix);
         let deleted = self.edit.deleted.contains(&row);
         let cell = cell.when(deleted, |d| d.bg(p.err.opacity(0.14)).text_color(p.err).line_through());
         if col_ix == 0 {
+            let insertable = self.can_insert_now() && self.add_row.is_some();
             return cell
+                .id(("rn", row_ix))
                 .bg(if deleted { p.err.opacity(0.14) } else { p.bg2 })
                 .justify_end()
                 .text_color(if deleted { p.err } else { p.mut_ })
-                .child(SharedString::from((row_ix + 1).to_string()))
+                .when(insertable, |d| {
+                    d.on_click(cx.listener(move |state, e: &ClickEvent, window, cx| {
+                        // duplo clique no número: linha nova logo abaixo
+                        if e.click_count() >= 2
+                            && state.delegate().can_insert_now()
+                            && let Some(add) = state.delegate().add_row.clone()
+                        {
+                            add(Some(row), window, cx);
+                        }
+                    }))
+                })
+                .child(SharedString::from((data_ix + 1).to_string()))
                 .into_any_element();
         }
         let col = col_ix - 1;
@@ -821,7 +865,7 @@ impl TableDelegate for ResultGrid {
 
     fn cell_label(&self, row_ix: usize, col_ix: usize, _: &App) -> Option<SharedString> {
         if col_ix == 0 {
-            return Some((row_ix + 1).to_string().into());
+            return Some((self.data_index(row_ix).unwrap_or(row_ix) + 1).to_string().into());
         }
         let col = col_ix - 1;
         match self.source_row_at(row_ix) {
@@ -887,6 +931,67 @@ mod tests {
         assert_eq!(order(&grid), [0, 2]);
         grid.toggle_sort(1);
         assert_eq!(order(&grid), [2, 0]);
+    }
+
+    fn insertable_grid() -> ResultGrid {
+        let mut grid = editable_grid();
+        grid.edit.editable.insert = Some(("app".into(), "clientes".into()));
+        grid
+    }
+
+    #[test]
+    fn new_row_goes_below_the_chosen_row_and_pushes_the_rest_down() {
+        let mut grid = insertable_grid();
+        assert!(grid.can_insert_now());
+        assert!(grid.open_new_row(Some(0)));
+        assert!(!grid.can_insert_now(), "já há linha nova");
+        // 0 = Ana, 1 = linha nova, 2 = Bia
+        assert_eq!(grid.new_pos(), Some(1));
+        assert_eq!(grid.source_row_at(0), Some(0));
+        assert_eq!(grid.source_row_at(1), None);
+        assert_eq!(grid.source_row_at(2), Some(1));
+        assert_eq!(grid.data_index(2), Some(1));
+        assert_eq!(grid.table_row(0), 0);
+        assert_eq!(grid.table_row(1), 2);
+        assert_eq!(grid.rows(), 2);
+    }
+
+    #[test]
+    fn new_row_at_the_end_or_after_a_filtered_out_row() {
+        let mut grid = insertable_grid();
+        assert!(grid.open_new_row(None));
+        assert_eq!(grid.new_pos(), Some(2));
+        grid.discard();
+
+        assert!(grid.open_new_row(Some(1)));
+        assert_eq!(grid.new_pos(), Some(2), "abaixo da última");
+        grid.discard();
+
+        grid.set_filter("ana");
+        assert!(grid.open_new_row(Some(1)), "Bia saiu do filtro");
+        assert_eq!(grid.new_pos(), Some(1), "sem a linha de referência, vai para o fim");
+    }
+
+    #[test]
+    fn arrows_follow_the_sorted_view_and_skip_over_the_new_row() {
+        let mut grid = insertable_grid();
+        grid.toggle_sort(1);
+        grid.toggle_sort(1); // Nome decrescente: Bia (fonte 1), Ana (fonte 0)
+        assert_eq!(grid.source_row(0), 1);
+        assert_eq!(grid.move_current(Step::Down), Some((0, 0)), "sem cursor cai na primeira célula");
+        assert_eq!(grid.current_target(), Some(Target::Row(1, 0)));
+        assert_eq!(grid.move_current(Step::Down), Some((1, 0)));
+        assert_eq!(grid.current_target(), Some(Target::Row(0, 0)));
+        assert_eq!(grid.move_current(Step::Right), Some((1, 1)));
+        assert_eq!(grid.move_current(Step::Down), Some((1, 1)), "última linha: fica");
+
+        // com a linha nova no fim, a seta desce até ela
+        grid.open_new_row(None);
+        assert_eq!(grid.move_current(Step::Down), Some((2, 1)));
+        assert_eq!(grid.current_target(), Some(Target::New(1)));
+        assert!(grid.in_new_row());
+        assert_eq!(grid.move_current(Step::Up), Some((1, 1)));
+        assert!(!grid.in_new_row());
     }
 
     #[test]

@@ -40,6 +40,8 @@ pub struct NewRow {
     /// Colunas da tabela (`None` enquanto carrega).
     pub fields: Option<Vec<InsertField>>,
     pub values: BTreeMap<String, Option<String>>,
+    /// Linha da fonte abaixo da qual a linha nova aparece (como o `after` da v1); `None` = no fim.
+    pub after: Option<usize>,
 }
 
 pub(super) struct CellEditor {
@@ -172,9 +174,50 @@ impl ResultGrid {
         }
     }
 
-    /// A linha da fonte sob o índice da grade (`None` na linha nova).
+    /// A linha da fonte sob o índice da tabela (`None` na linha nova).
     pub fn source_row_at(&self, row_ix: usize) -> Option<usize> {
-        (row_ix < self.rows()).then(|| self.source_row(row_ix))
+        self.data_index(row_ix).map(|d| self.source_row(d))
+    }
+
+    /// Posição de uma linha da fonte entre as mostradas (depois do filtro e da ordenação).
+    pub(super) fn display_index(&self, source: usize) -> Option<usize> {
+        match &self.visible {
+            None => (source < self.total()).then_some(source),
+            Some(v) => v.iter().position(|&r| r == source),
+        }
+    }
+
+    /// Linha da tabela em que a linha nova aparece: logo abaixo de `after`, se ela está à mostra,
+    /// ou no fim. `None` sem linha nova.
+    pub fn new_pos(&self) -> Option<usize> {
+        let new_row = self.edit.new_row.as_ref()?;
+        let end = self.rows();
+        Some(new_row.after.and_then(|a| self.display_index(a)).map_or(end, |d| d + 1))
+    }
+
+    /// Índice entre as linhas de dados mostradas da linha `row_ix` da tabela (a linha nova, se
+    /// aberta, empurra as de baixo); `None` na própria linha nova.
+    pub(super) fn data_index(&self, row_ix: usize) -> Option<usize> {
+        let data = match self.new_pos() {
+            Some(pos) if row_ix == pos => return None,
+            Some(pos) if row_ix > pos => row_ix - 1,
+            _ => row_ix,
+        };
+        (data < self.rows()).then_some(data)
+    }
+
+    /// Linha da tabela da linha de dados mostrada `data`.
+    pub(super) fn table_row(&self, data: usize) -> usize {
+        data + usize::from(self.new_pos().is_some_and(|pos| data >= pos))
+    }
+
+    /// Dá para abrir uma linha nova agora (duplo clique no número ou na área vazia)?
+    pub fn can_insert_now(&self) -> bool {
+        self.edit.editable.insert.is_some()
+            && self.edit.new_row.is_none()
+            && self.edit.drafts.is_none()
+            && !self.edit.saving
+            && !self.vertical
     }
 
     /// Alterações pendentes, em ordem de linha: excluir vence alterar.
@@ -230,8 +273,8 @@ impl ResultGrid {
         gone
     }
 
-    /// "＋ Linha": abre a linha nova no fim da grade; as colunas chegam depois.
-    pub fn open_new_row(&mut self) -> bool {
+    /// "＋ Linha": abre a linha nova abaixo de `after` (ou no fim); as colunas chegam depois.
+    pub fn open_new_row(&mut self, after: Option<usize>) -> bool {
         if self.edit.editable.insert.is_none()
             || self.edit.new_row.is_some()
             || self.edit.drafts.is_some()
@@ -241,7 +284,7 @@ impl ResultGrid {
         }
         self.edit.error = None;
         self.vertical = false;
-        self.edit.new_row = Some(NewRow { fields: None, values: BTreeMap::new() });
+        self.edit.new_row = Some(NewRow { fields: None, values: BTreeMap::new(), after });
         true
     }
 
