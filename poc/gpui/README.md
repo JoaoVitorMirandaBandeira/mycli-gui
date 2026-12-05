@@ -28,6 +28,7 @@ poc/gpui/
     │   ├── theme/        paleta da v1, claro e escuro seguindo o sistema
     │   ├── widgets.rs    botões, kbd, select e grupo segmentado no estilo da v1
     │   ├── connection.rs servidor da janela: estado e schema, carregados em segundo plano
+    │   ├── state.rs      estado das abas em ~/.config/my-gui/state.json (formato da v1; gravação atômica)
     │   ├── editor/       recolhimento pela especificação · autocomplete
     │   ├── grid/         grade virtualizada · edit (edição na grade, linha nova, exclusão)
     │   ├── plan_view/    transform (zoom/arrastar) · scene (arestas, losangos) · node (cartões)

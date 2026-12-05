@@ -19,7 +19,8 @@ use crate::widgets::{MenuTrigger, button, kbd, primary, select_box};
 const HEIGHT: f32 = 46.;
 
 pub(super) fn render(this: &MainWindow, p: &Palette, cx: &mut Context<MainWindow>) -> AnyElement {
-    let connection = this.connection.read(cx);
+    let conn = this.active_connection(cx);
+    let connection = conn.read(cx);
     let (dot, status, color): (_, SharedString, _) = match &connection.status {
         Status::Connecting => (p.mut_, "conectando…".into(), p.mut_),
         Status::Connected { .. } => (p.ok, "conectado".into(), p.mut_),
@@ -33,7 +34,6 @@ pub(super) fn render(this: &MainWindow, p: &Palette, cx: &mut Context<MainWindow
     let db = connection.info.db.clone().unwrap_or_else(|| "(sem banco)".into());
     let limit = connection.limit;
     let mono = Palette::mono(cx);
-    let conn = this.connection.clone();
     TitleBar::new()
         .h(px(HEIGHT))
         .pl(px(12.))

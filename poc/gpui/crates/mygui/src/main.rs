@@ -57,6 +57,8 @@ fn main() {
             None => (ConnInfo::from_url("mysql://root@127.0.0.1:3306/").expect("URL fixa"), None),
         },
     };
+    // as abas da última vez (lidas antes da janela; ausente ou ilegível dá uma aba vazia)
+    let session = mygui_ui::state::load();
     let probe = measure::Probe::from_env(started);
     let script = script::from_env();
     gpui_kit::application().with_assets(gpui_kit::assets::Assets).run(move |cx| {
@@ -72,7 +74,7 @@ fn main() {
             ..TitleBar::window_options()
         };
         let opened = gpui_kit::open_window(options, cx, move |window, cx| {
-            let main = cx.new(|cx| MainWindow::new(connection, relaunch, window, cx));
+            let main = cx.new(|cx| MainWindow::new(connection, relaunch, session, window, cx));
             probe.attach(&main, window, cx);
             if let Some(steps) = script {
                 script::run(steps, main.clone(), window, cx);

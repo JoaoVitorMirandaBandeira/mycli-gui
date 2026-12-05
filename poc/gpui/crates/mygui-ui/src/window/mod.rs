@@ -4,16 +4,21 @@ mod sidebar;
 mod tab_bar;
 
 use std::collections::HashSet;
+use std::time::Duration;
 
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::{
     App, AppContext as _, Context, Entity, Focusable as _, InteractiveElement, IntoElement, KeyBinding, ParentElement,
-    Render, Styled, Subscription, Window, actions, div, px,
+    Render, Styled, Subscription, Task, Window, actions, div, px,
 };
 
 use gpui_kit::component::WindowExt as _;
 
 use crate::connection::Connection;
+use crate::state::{self, Session, TabState};
+
+/// Espera antes de gravar o estado: digitar ou trocar de aba seguidamente vira uma gravação só.
+const SAVE_DELAY: Duration = Duration::from_millis(300);
 use crate::tab::{Tab, TabEvent};
 use crate::theme::Palette;
 use crate::update::Updater;
@@ -32,21 +37,24 @@ pub(crate) fn bind_keys(cx: &mut App) {
 }
 
 pub struct MainWindow {
-    connection: Entity<Connection>,
     tabs: Vec<Entity<Tab>>,
     active: usize,
     filter: Entity<InputState>,
     sidebar: bool,
     open_tables: HashSet<String>,
     updater: Entity<Updater>,
+    /// Gravação do estado pendente (a nova cancela a anterior: é o atraso de `SAVE_DELAY`).
+    save_task: Task<()>,
     _subs: Vec<Subscription>,
 }
 
 impl MainWindow {
-    /// `relaunch` diz como reabrir o app depois de uma atualização (argumentos e DSN).
+    /// `relaunch` diz como reabrir o app depois de uma atualização (argumentos e DSN). `session`
+    /// são as abas da última vez (ver `state`).
     pub fn new(
         connection: Entity<Connection>,
         relaunch: mygui_update::Relaunch,
+        session: Session,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -54,30 +62,100 @@ impl MainWindow {
         let filter = cx.new(|cx| InputState::new(window, cx).placeholder("filtrar tabelas…"));
         let updater = cx.new(|cx| Updater::new(relaunch, cx));
         let subs = vec![
-            cx.observe(&connection, |_, _, cx| cx.notify()),
             cx.observe(&updater, |_, _, cx| cx.notify()),
             cx.subscribe(&filter, |_, _, e: &InputEvent, cx| {
                 if matches!(e, InputEvent::Change) {
                     cx.notify();
                 }
             }),
+            // ao fechar, grava já: o atraso de `schedule_save` poderia perder a última digitação
+            cx.on_app_quit(|this, cx| {
+                let session = this.snapshot(cx);
+                if let Err(e) = state::save(&session) {
+                    eprintln!("não foi possível gravar o estado: {e}");
+                }
+                async {}
+            }),
         ];
         let mut this = MainWindow {
-            connection,
             tabs: vec![],
             active: 0,
             filter,
             sidebar: true,
             open_tables: HashSet::new(),
             updater,
+            save_task: Task::ready(()),
             _subs: subs,
         };
-        this.new_tab("", window, cx);
+        this.restore(&connection, &session, window, cx);
         this
     }
 
-    pub fn connection(&self) -> &Entity<Connection> {
-        &self.connection
+    /// Reabre as abas salvas, cada uma com a sua conexão; sem nenhuma, uma aba vazia.
+    fn restore(
+        &mut self,
+        connection: &Entity<Connection>,
+        session: &Session,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        connection.update(cx, |c, _| c.restore_last_dbs(session.dbs.clone()));
+        self.sidebar = session.sidebar;
+        if session.tabs.is_empty() {
+            self.push_tab(connection.clone(), "", window, cx);
+            return;
+        }
+        for tab in &session.tabs {
+            let conn = Connection::restore(connection, tab, cx);
+            self.push_tab(conn, &tab.sql, window, cx);
+        }
+        self.activate(session.act, window, cx);
+    }
+
+    /// O que a janela guarda para a próxima abertura.
+    fn snapshot(&self, cx: &App) -> Session {
+        let tabs = self
+            .tabs
+            .iter()
+            .map(|tab| {
+                let tab = tab.read(cx);
+                let conn = tab.connection().read(cx);
+                TabState {
+                    title: tab.title.to_string(),
+                    sql: tab.editor.read(cx).value().to_string(),
+                    alias: conn.alias.clone().unwrap_or_default(),
+                    db: conn.info.db.clone().unwrap_or_default(),
+                    limit: conn.limit,
+                }
+            })
+            .collect();
+        let active = self.active_connection(cx);
+        let active = active.read(cx);
+        Session {
+            alias: active.alias.clone().unwrap_or_default(),
+            dbs: active.last_dbs(),
+            act: self.active,
+            sidebar: self.sidebar,
+            tabs,
+        }
+    }
+
+    /// Grava o estado daqui a `SAVE_DELAY`, no lugar da gravação pendente.
+    fn schedule_save(&mut self, cx: &mut Context<Self>) {
+        let this = cx.entity().downgrade();
+        self.save_task = cx.spawn(async move |_, cx| {
+            cx.background_executor().timer(SAVE_DELAY).await;
+            let Ok(session) = this.update(cx, |w, cx| w.snapshot(cx)) else { return };
+            let result = cx.background_executor().spawn(async move { state::save(&session) }).await;
+            if let Err(e) = result {
+                eprintln!("não foi possível gravar o estado: {e}");
+            }
+        });
+    }
+
+    /// Conexão da aba ativa: é ela que o cabeçalho, a lateral e o autocomplete mostram.
+    pub fn active_connection(&self, cx: &App) -> Entity<Connection> {
+        self.active_tab().read(cx).connection().clone()
     }
 
     pub fn updater(&self) -> &Entity<Updater> {
@@ -92,8 +170,26 @@ impl MainWindow {
         &self.tabs[self.active]
     }
 
+    /// Aba nova com a mesma conexão (e banco) da aba ativa; a conexão depois é só dela.
     pub fn new_tab(&mut self, sql: &str, window: &mut Window, cx: &mut Context<Self>) -> Entity<Tab> {
-        let tab = cx.new(|cx| Tab::new(sql, &self.connection, window, cx));
+        let source = self.active_connection(cx);
+        let connection = Connection::duplicate(&source, cx);
+        self.push_tab(connection, sql, window, cx)
+    }
+
+    fn push_tab(
+        &mut self,
+        connection: Entity<Connection>,
+        sql: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Entity<Tab> {
+        let tab = cx.new(|cx| Tab::new(sql, connection, window, cx));
+        // a aba mudou (conexão, banco, sessão): a janela redesenha o cabeçalho e a lateral
+        self._subs.push(cx.observe(&tab, |this, _, cx| {
+            this.schedule_save(cx);
+            cx.notify();
+        }));
         // Ctrl+clique no ↗ de uma FK: o registro abre numa aba nova, já executado
         self._subs.push(cx.subscribe_in(&tab, window, |this, _, e: &TabEvent, window, cx| match e {
             TabEvent::Open { sql } => {
@@ -110,6 +206,7 @@ impl MainWindow {
         self.active = i.min(self.tabs.len().saturating_sub(1));
         let editor = self.tabs[self.active].read(cx).editor.clone();
         window.focus(&editor.focus_handle(cx), cx);
+        self.schedule_save(cx);
         cx.notify();
     }
 
@@ -118,9 +215,11 @@ impl MainWindow {
         if i >= self.tabs.len() {
             return;
         }
-        self.tabs.remove(i);
+        let removed = self.tabs.remove(i);
         if self.tabs.is_empty() {
-            self.new_tab("", window, cx);
+            let source = removed.read(cx).connection().clone();
+            let connection = Connection::duplicate(&source, cx);
+            self.push_tab(connection, "", window, cx);
         } else {
             let next = if self.active > i || self.active == self.tabs.len() {
                 self.active.saturating_sub(1)
@@ -170,6 +269,7 @@ impl MainWindow {
 
     pub fn toggle_sidebar(&mut self, cx: &mut Context<Self>) {
         self.sidebar = !self.sidebar;
+        self.schedule_save(cx);
         cx.notify();
     }
 
@@ -183,7 +283,8 @@ impl MainWindow {
 
     /// ⟳ na lateral: relê tabelas e colunas (depois de criar ou alterar tabelas).
     pub fn reload_schema(&mut self, cx: &mut Context<Self>) {
-        self.connection.update(cx, |c, cx| c.reload(cx));
+        let connection = self.active_connection(cx);
+        connection.update(cx, |c, cx| c.reload(cx));
     }
 
     fn cycle(&mut self, step: isize, window: &mut Window, cx: &mut Context<Self>) {
@@ -196,11 +297,10 @@ impl Render for MainWindow {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = Palette::of(cx);
         let header = header::render(self, &p, cx);
-        let schema = self.connection.read(cx).schema.clone();
+        let schema = self.active_connection(cx).read(cx).schema.clone();
         let sidebar =
             self.sidebar.then(|| sidebar::render(&self.filter.clone(), &schema, &self.open_tables.clone(), &p, cx));
-        let subtitle = self.connection.read(cx).info.db.clone().unwrap_or_default().into();
-        let tab_bar = tab_bar::render(&self.tabs.clone(), self.active, subtitle, &p, cx);
+        let tab_bar = tab_bar::render(&self.tabs.clone(), self.active, &p, cx);
         div()
             .key_context("MainWindow")
             .on_action(cx.listener(|this, _: &NewTab, window, cx| _ = this.new_tab("", window, cx)))

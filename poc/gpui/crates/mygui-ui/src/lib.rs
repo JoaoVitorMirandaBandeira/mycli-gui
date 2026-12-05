@@ -3,6 +3,7 @@ pub mod connection;
 pub mod editor;
 pub mod grid;
 pub mod plan_view;
+pub mod state;
 pub mod tab;
 pub mod theme;
 pub mod update;
