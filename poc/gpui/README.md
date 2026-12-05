@@ -32,7 +32,7 @@ poc/gpui/
     │   ├── grid/         grade virtualizada · edit (edição na grade, linha nova, exclusão)
     │   ├── plan_view/    transform (zoom/arrastar) · scene (arestas, losangos) · node (cartões)
     │   ├── tab/          estado da aba · runner (sessão própria) · output · edit (ações, salvar, Vertical, CSV) · inspector (painel lateral da célula)
-    │   └── window/       janela · header · sidebar · tab_bar
+    │   └── window/       janela · header · sidebar · tab_bar · connections (nova/editar/apagar/testar conexão)
     └── mygui/            o binário `my-gui`: main.rs, medições (measure.rs) e roteiro de cenas (script.rs)
 tools/ui-compare/         capturas lado a lado da v1 e da v2
 ```

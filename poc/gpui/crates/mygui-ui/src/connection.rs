@@ -48,6 +48,15 @@ impl Connection {
         }
     }
 
+    /// Novos dados de conexão (a conexão salva foi editada): reconecta com eles.
+    pub fn set_info(&mut self, info: ConnInfo, cx: &mut Context<Self>) {
+        if *self.info == info {
+            return;
+        }
+        self.info = Arc::new(info);
+        self.reload(cx);
+    }
+
     /// Conecta e lê schema e bancos em segundo plano; a janela abre sem esperar.
     pub fn reload(&mut self, cx: &mut Context<Self>) {
         self.status = Status::Connecting;

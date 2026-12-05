@@ -6,7 +6,8 @@
 //! (no que tiver o foco), `{"key": "ctrl-enter"}`,
 //! `{"resize": [w, h]}` (tamanho da janela em px, para testar o cabeçalho estreito),
 //! `{"click": [x, y]}` (com `"count": 2` para duplo clique, `"mods": "ctrl"` e
-//! `"button": "right"`), `{"move": [x, y]}` (passa o mouse por cima).
+//! `"button": "right"`), `{"move": [x, y]}` (passa o mouse por cima),
+//! `{"connection_form": ""}` (abre "Nova conexão"; com o nome de uma conexão salva, "Editar").
 use std::time::Duration;
 
 use gpui_kit::{
@@ -65,6 +66,12 @@ fn apply(step: &Value, main: &Entity<MainWindow>, window: &mut Window, cx: &mut 
     }) {
         window.resize(gpui_kit::size(px(w), px(h)));
         window.refresh();
+        return;
+    }
+    // abre o gerenciador de conexões: `"connection_form": ""` = nova; com o nome, edita essa
+    if let Some(alias) = step.get("connection_form").and_then(Value::as_str) {
+        let alias = (!alias.is_empty()).then(|| alias.to_string());
+        main.update(cx, |w, cx| w.open_connection_form(alias, window, cx));
         return;
     }
     let editor = main.read(cx).active_tab().read(cx).editor.clone();

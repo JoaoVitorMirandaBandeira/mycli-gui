@@ -182,21 +182,46 @@ fn connection_menu(win: &Entity<MainWindow>, label: String, p: &Palette) -> impl
     MenuTrigger::new(select_box("conn", label, p).min_w(px(120.)).max_w(px(260.)).flex_shrink(1.)).dropdown_menu(
         move |menu, _, cx| {
             let w = win.read(cx);
-            if w.saved().is_empty() {
-                return menu.item(PopupMenuItem::label("nenhuma conexão em ~/.myclirc ([alias_dsn])"));
-            }
             let current = w.active_connection(cx).read(cx).alias.clone();
             let items: Vec<_> = w
                 .saved()
                 .iter()
                 .map(|s| (s.alias.clone(), format!("{} — {}:{}", s.alias, s.info.host, s.info.port)))
                 .collect();
-            items.into_iter().fold(menu.max_h(px(420.)).scrollable(true), |menu, (alias, text)| {
-                let win = win.clone();
-                menu.item(PopupMenuItem::new(text).checked(current.as_deref() == Some(&alias)).on_click(
-                    move |_, _: &mut Window, cx: &mut App| win.update(cx, |w, cx| w.choose_alias(&alias, cx)),
-                ))
-            })
+            let exists = current.as_ref().filter(|c| items.iter().any(|(a, _)| a == *c)).cloned();
+            let menu = if items.is_empty() {
+                menu.item(PopupMenuItem::label("nenhuma conexão em ~/.myclirc ([alias_dsn])"))
+            } else {
+                items.into_iter().fold(menu.max_h(px(420.)).scrollable(true), |menu, (alias, text)| {
+                    let win = win.clone();
+                    menu.item(PopupMenuItem::new(text).checked(current.as_deref() == Some(&alias)).on_click(
+                        move |_, _: &mut Window, cx: &mut App| win.update(cx, |w, cx| w.choose_alias(&alias, cx)),
+                    ))
+                })
+            };
+            let new = win.clone();
+            let menu = menu.separator().item(PopupMenuItem::new("＋ Nova conexão…").on_click(
+                move |_, window: &mut Window, cx: &mut App| {
+                    new.update(cx, |w, cx| w.open_connection_form(None, window, cx))
+                },
+            ));
+            match exists {
+                Some(alias) => {
+                    let (edit_win, del_win, edit_alias, del_alias) =
+                        (win.clone(), win.clone(), alias.clone(), alias.clone());
+                    menu.item(PopupMenuItem::new(format!("✎ Editar “{alias}”…")).on_click(
+                        move |_, window: &mut Window, cx: &mut App| {
+                            edit_win.update(cx, |w, cx| w.open_connection_form(Some(edit_alias.clone()), window, cx))
+                        },
+                    ))
+                    .item(PopupMenuItem::new(format!("🗑 Apagar “{alias}”…")).on_click(
+                        move |_, window: &mut Window, cx: &mut App| {
+                            del_win.update(cx, |w, cx| w.confirm_delete_connection(del_alias.clone(), window, cx))
+                        },
+                    ))
+                }
+                None => menu,
+            }
         },
     )
 }
