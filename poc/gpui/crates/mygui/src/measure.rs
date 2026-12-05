@@ -109,7 +109,7 @@ fn idle(main: Entity<MainWindow>, window: &mut Window, cx: &mut App) {
         m.new_tab("SELECT 1;", window, cx);
         m.new_tab("SELECT 2;", window, cx);
     });
-    let connection = main.read(cx).connection().clone();
+    let connection = main.read(cx).active_connection(cx);
     cx.spawn(async move |cx| {
         loop {
             cx.background_executor().timer(Duration::from_millis(100)).await;

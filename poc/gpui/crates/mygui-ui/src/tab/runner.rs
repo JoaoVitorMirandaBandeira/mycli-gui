@@ -1,8 +1,21 @@
 //! A sessão de uma aba e a execução em segundo plano (a interface nunca espera o banco).
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use mygui_core::sql::{ColumnOrigin, select_source, select_target_parts, statements};
 use mygui_db::{ConnInfo, DbError, DbResult, ForeignKey, ResultSet, Session, TableEdit, kill_query};
+use regex::Regex;
+
+/// A instrução pode trocar o banco da sessão (`USE`). Em caso de dúvida (SQL que não se separa),
+/// diz que sim: custa uma ida e volta a mais.
+fn may_change_db(sql: &str) -> bool {
+    static USE: OnceLock<Regex> = OnceLock::new();
+    let re = USE
+        .get_or_init(|| Regex::new(r"(?i)^(?:\s|--[^\n]*|#[^\n]*|/\*[\s\S]*?\*/)*use\b").expect("regex fixa e válida"));
+    match statements(sql) {
+        Ok(list) => list.iter().any(|s| re.is_match(&sql[s.from..s.body_end])),
+        Err(_) => true,
+    }
+}
 
 /// O que dá para fazer pela grade com o resultado (como o `edit`, `insert_target` e
 /// `edit_reason` da v1).
@@ -50,6 +63,8 @@ struct ActiveState {
     cancelled: bool,
     /// Próximo identificador de execução.
     next_run: u64,
+    /// Banco da sessão depois de uma consulta com `USE` (`Some(None)`: sem banco). A aba consome.
+    db_change: Option<Option<String>>,
 }
 
 struct RunGuard<'a> {
@@ -85,6 +100,16 @@ impl Runner {
     /// A sessão foi aberta com estes dados? (troca de conexão ou de banco cria um `Arc` novo)
     pub fn uses(&self, info: &Arc<ConnInfo>) -> bool {
         Arc::ptr_eq(&self.info, info)
+    }
+
+    /// A sessão já está nestes dados (o `USE` trocou o banco dela): não reconecta.
+    pub fn adopt_info(&mut self, info: Arc<ConnInfo>) {
+        self.info = info;
+    }
+
+    /// Banco trocado pelo `USE` da última consulta, se houve; consome o aviso.
+    pub fn take_db_change(&self) -> Option<Option<String>> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner).db_change.take()
     }
 
     /// Conexão das gravações pela grade (cada uma abre a sua).
@@ -155,6 +180,7 @@ impl Runner {
             }
         };
         let mut transport_err = false;
+        let touches_db = matches!(&request, Request::Query { sql, .. } if may_change_db(sql));
         let r = match request {
             Request::Query { sql, limit } => match session.query(&sql, limit) {
                 Ok(_) if self.is_cancelled(run_id) => Err(DbError::Cancelled),
@@ -184,6 +210,12 @@ impl Runner {
                 })
             }
         };
+        if touches_db && !transport_err && session.is_connected() {
+            // Pergunta ao servidor o banco de verdade: `USE` pode ter falhado no meio de um lote.
+            if let Ok(db) = session.current_db() {
+                self.state.lock().unwrap_or_else(PoisonError::into_inner).db_change = Some(db);
+            }
+        }
         let drop_session = !session.is_connected() || transport_err || (r.is_err() && !session.ping());
         if drop_session {
             *guard = None; // a conexão caiu ou foi descartada no truncamento: a próxima execução reconecta
@@ -496,5 +528,66 @@ mod tests {
         assert_eq!(runner.connection_id(), 0);
 
         server.join().unwrap();
+    }
+
+    #[test]
+    fn use_troca_o_banco_da_sessao_sem_reconectar() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+
+        // Só uma conexão: se a aba reconectasse, o handshake novo nunca chegaria aqui.
+        let server = thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            server_handshake(&mut s, 321).unwrap();
+            let (_, cmd) = read_packet(&mut s).unwrap();
+            assert_eq!(String::from_utf8_lossy(&cmd[1..]), "DO 1");
+            write_packet(&mut s, 1, &ok_packet()).unwrap();
+            let (_, cmd) = read_packet(&mut s).unwrap();
+            assert_eq!(String::from_utf8_lossy(&cmd[1..]), "USE demo2");
+            write_packet(&mut s, 1, &ok_packet()).unwrap();
+            // a aba pergunta o banco de verdade
+            let (_, cmd) = read_packet(&mut s).unwrap();
+            assert_eq!(String::from_utf8_lossy(&cmd[1..]), "SELECT DATABASE()");
+            write_packet(&mut s, 1, &[1]).unwrap();
+            write_packet(&mut s, 2, &col_def_packet("DATABASE()")).unwrap();
+            write_packet(&mut s, 3, &eof_packet()).unwrap();
+            let mut row = Vec::new();
+            lenenc_str(&mut row, b"demo2");
+            write_packet(&mut s, 4, &row).unwrap();
+            write_packet(&mut s, 5, &eof_packet()).unwrap();
+            let _ = read_packet(&mut s);
+        });
+
+        let mut runner = Runner::new(mock_info(port));
+        let before = runner.info().clone();
+        let r1 = runner.begin_run();
+        runner.execute(Some(r1), Request::Query { sql: "DO 1".into(), limit: 10 }).unwrap();
+        assert_eq!(runner.take_db_change(), None, "sem USE, nada muda");
+
+        let r2 = runner.begin_run();
+        runner.execute(Some(r2), Request::Query { sql: "USE demo2".into(), limit: 10 }).unwrap();
+        assert_eq!(runner.take_db_change(), Some(Some("demo2".to_string())));
+        assert_eq!(runner.take_db_change(), None, "o aviso é consumido");
+        assert_eq!(runner.connection_id(), 321, "mesma sessão");
+
+        // a aba adota os dados novos e continua usando a mesma sessão
+        let mut info = (*before).clone();
+        info.db = Some("demo2".into());
+        runner.adopt_info(Arc::new(info));
+        assert_eq!(runner.connection_id(), 321);
+
+        drop(runner);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn detecta_use_mesmo_depois_de_comentario() {
+        assert!(may_change_db("USE demo2"));
+        assert!(may_change_db("  use `minha base`;"));
+        assert!(may_change_db("/* troca */ USE demo2"));
+        assert!(may_change_db("SELECT 1; use demo2"));
+        assert!(!may_change_db("SELECT 'USE x'"));
+        assert!(!may_change_db("SELECT * FROM user_roles"));
+        assert!(!may_change_db("useful_table"));
     }
 }

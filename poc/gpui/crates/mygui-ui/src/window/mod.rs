@@ -32,7 +32,6 @@ pub(crate) fn bind_keys(cx: &mut App) {
 }
 
 pub struct MainWindow {
-    connection: Entity<Connection>,
     tabs: Vec<Entity<Tab>>,
     active: usize,
     filter: Entity<InputState>,
@@ -54,7 +53,6 @@ impl MainWindow {
         let filter = cx.new(|cx| InputState::new(window, cx).placeholder("filtrar tabelas…"));
         let updater = cx.new(|cx| Updater::new(relaunch, cx));
         let subs = vec![
-            cx.observe(&connection, |_, _, cx| cx.notify()),
             cx.observe(&updater, |_, _, cx| cx.notify()),
             cx.subscribe(&filter, |_, _, e: &InputEvent, cx| {
                 if matches!(e, InputEvent::Change) {
@@ -63,7 +61,6 @@ impl MainWindow {
             }),
         ];
         let mut this = MainWindow {
-            connection,
             tabs: vec![],
             active: 0,
             filter,
@@ -72,12 +69,13 @@ impl MainWindow {
             updater,
             _subs: subs,
         };
-        this.new_tab("", window, cx);
+        this.push_tab(connection, "", window, cx);
         this
     }
 
-    pub fn connection(&self) -> &Entity<Connection> {
-        &self.connection
+    /// Conexão da aba ativa: é ela que o cabeçalho, a lateral e o autocomplete mostram.
+    pub fn active_connection(&self, cx: &App) -> Entity<Connection> {
+        self.active_tab().read(cx).connection().clone()
     }
 
     pub fn updater(&self) -> &Entity<Updater> {
@@ -92,8 +90,23 @@ impl MainWindow {
         &self.tabs[self.active]
     }
 
+    /// Aba nova com a mesma conexão (e banco) da aba ativa; a conexão depois é só dela.
     pub fn new_tab(&mut self, sql: &str, window: &mut Window, cx: &mut Context<Self>) -> Entity<Tab> {
-        let tab = cx.new(|cx| Tab::new(sql, &self.connection, window, cx));
+        let source = self.active_connection(cx);
+        let connection = Connection::duplicate(&source, cx);
+        self.push_tab(connection, sql, window, cx)
+    }
+
+    fn push_tab(
+        &mut self,
+        connection: Entity<Connection>,
+        sql: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Entity<Tab> {
+        let tab = cx.new(|cx| Tab::new(sql, connection, window, cx));
+        // a aba mudou (conexão, banco, sessão): a janela redesenha o cabeçalho e a lateral
+        self._subs.push(cx.observe(&tab, |_, _, cx| cx.notify()));
         // Ctrl+clique no ↗ de uma FK: o registro abre numa aba nova, já executado
         self._subs.push(cx.subscribe_in(&tab, window, |this, _, e: &TabEvent, window, cx| match e {
             TabEvent::Open { sql } => {
@@ -118,9 +131,11 @@ impl MainWindow {
         if i >= self.tabs.len() {
             return;
         }
-        self.tabs.remove(i);
+        let removed = self.tabs.remove(i);
         if self.tabs.is_empty() {
-            self.new_tab("", window, cx);
+            let source = removed.read(cx).connection().clone();
+            let connection = Connection::duplicate(&source, cx);
+            self.push_tab(connection, "", window, cx);
         } else {
             let next = if self.active > i || self.active == self.tabs.len() {
                 self.active.saturating_sub(1)
@@ -183,7 +198,8 @@ impl MainWindow {
 
     /// ⟳ na lateral: relê tabelas e colunas (depois de criar ou alterar tabelas).
     pub fn reload_schema(&mut self, cx: &mut Context<Self>) {
-        self.connection.update(cx, |c, cx| c.reload(cx));
+        let connection = self.active_connection(cx);
+        connection.update(cx, |c, cx| c.reload(cx));
     }
 
     fn cycle(&mut self, step: isize, window: &mut Window, cx: &mut Context<Self>) {
@@ -196,11 +212,10 @@ impl Render for MainWindow {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = Palette::of(cx);
         let header = header::render(self, &p, cx);
-        let schema = self.connection.read(cx).schema.clone();
+        let schema = self.active_connection(cx).read(cx).schema.clone();
         let sidebar =
             self.sidebar.then(|| sidebar::render(&self.filter.clone(), &schema, &self.open_tables.clone(), &p, cx));
-        let subtitle = self.connection.read(cx).info.db.clone().unwrap_or_default().into();
-        let tab_bar = tab_bar::render(&self.tabs.clone(), self.active, subtitle, &p, cx);
+        let tab_bar = tab_bar::render(&self.tabs.clone(), self.active, &p, cx);
         div()
             .key_context("MainWindow")
             .on_action(cx.listener(|this, _: &NewTab, window, cx| _ = this.new_tab("", window, cx)))

@@ -85,7 +85,7 @@ pub struct Tab {
 }
 
 impl Tab {
-    pub fn new(sql: &str, connection: &Entity<Connection>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(sql: &str, connection: Entity<Connection>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let sql = sql.to_string();
         let sql_title = sql.clone();
         let editor = cx.new(|cx| {
@@ -101,19 +101,22 @@ impl Tab {
             state.lsp_mut().completion_provider = Some(completion);
             cx.notify();
         });
-        let subs = vec![cx.subscribe_in(&editor, window, |this: &mut Self, _, e: &InputEvent, window, cx| match e {
-            InputEvent::Change => {
-                this.apply_folds(cx);
-                this.update_title(cx);
-            }
-            InputEvent::PressEnter { secondary: true, .. } => this.run(false, window, cx),
-            _ => {}
-        })];
+        let mut subs =
+            vec![cx.subscribe_in(&editor, window, |this: &mut Self, _, e: &InputEvent, window, cx| match e {
+                InputEvent::Change => {
+                    this.apply_folds(cx);
+                    this.update_title(cx);
+                }
+                InputEvent::PressEnter { secondary: true, .. } => this.run(false, window, cx),
+                _ => {}
+            })];
+        // a conexão da aba mudou (outra conexão, outro banco, schema lido): a janela redesenha
+        subs.push(cx.observe(&connection, |_, _, cx| cx.notify()));
         let mut tab = Tab {
             title: title_of(&sql_title),
             editor,
             runner: Runner::new(connection.read(cx).info.clone()),
-            connection: connection.clone(),
+            connection,
             output: Output::Empty,
             last_sql: SharedString::default(),
             last_raw: String::new(),
@@ -149,6 +152,16 @@ impl Tab {
 
     pub fn is_running(&self) -> bool {
         matches!(self.output, Output::Running { .. })
+    }
+
+    /// A conexão desta aba (conexão, banco e schema próprios).
+    pub fn connection(&self) -> &Entity<Connection> {
+        &self.connection
+    }
+
+    /// `conexão · banco`, no subtítulo da aba.
+    pub fn subtitle(&self, cx: &App) -> SharedString {
+        self.connection.read(cx).subtitle().into()
     }
 
     /// A seleção ou, sem seleção, a instrução sob o cursor (`tests/spec/statement-at.json`).
@@ -213,6 +226,11 @@ impl Tab {
 
     fn show(&mut self, answer: DbResult<Answer>, started: Instant, window: &mut Window, cx: &mut Context<Self>) {
         self.inspector = None;
+        // um `USE` na consulta trocou o banco da sessão: a conexão da aba acompanha, sem reconectar
+        if let Some(db) = self.runner.take_db_change() {
+            let info = self.connection.update(cx, |c, cx| c.set_db(db, cx));
+            self.runner.adopt_info(info);
+        }
         let ms = started.elapsed().as_secs_f64() * 1000.0;
         let sql = self.last_sql.clone();
         self.output = match answer {
