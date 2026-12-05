@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+
 use crate::edit::{ident, quote};
 
 /// Chave estrangeira que sai de uma tabela (várias colunas quando composta).
@@ -40,19 +42,24 @@ impl ForeignKey {
     /// Agrupa as linhas do `information_schema` (já ordenadas por restrição e posição).
     pub(crate) fn group(rows: Vec<(String, String, String, String, String)>) -> Vec<ForeignKey> {
         let mut out: Vec<ForeignKey> = Vec::new();
+        // pelo nome exato, pelo mesmo motivo de `Schema::from_rows`: `FK_a` e `fk_a` podem vir intercalados
+        let mut index: HashMap<String, usize> = HashMap::new();
         for (name, column, ref_db, ref_table, ref_column) in rows {
-            match out.last_mut() {
-                Some(fk) if fk.name == name => {
-                    fk.columns.push(column);
-                    fk.ref_columns.push(ref_column);
+            match index.get(&name) {
+                Some(&i) => {
+                    out[i].columns.push(column);
+                    out[i].ref_columns.push(ref_column);
                 }
-                _ => out.push(ForeignKey {
-                    name,
-                    columns: vec![column],
-                    ref_db,
-                    ref_table,
-                    ref_columns: vec![ref_column],
-                }),
+                None => {
+                    index.insert(name.clone(), out.len());
+                    out.push(ForeignKey {
+                        name,
+                        columns: vec![column],
+                        ref_db,
+                        ref_table,
+                        ref_columns: vec![ref_column],
+                    });
+                }
             }
         }
         out
@@ -87,6 +94,16 @@ mod tests {
         assert_eq!(fks.len(), 2);
         assert_eq!(fks[1].columns, ["y1", "y2"]);
         assert_eq!(fks[1].ref_columns, ["k1", "k2"]);
+    }
+
+    #[test]
+    fn agrupa_restricoes_com_nomes_so_de_caixa_diferente() {
+        let r = |n: &str, c: &str, rc: &str| (n.into(), c.into(), "d".into(), "t".into(), rc.into());
+        let fks = ForeignKey::group(vec![r("FK_a", "x1", "k1"), r("fk_a", "y1", "j1"), r("FK_a", "x2", "k2")]);
+        assert_eq!(fks.len(), 2);
+        assert_eq!(fks[0].name, "FK_a");
+        assert_eq!(fks[0].columns, ["x1", "x2"]);
+        assert_eq!(fks[1].columns, ["y1"]);
     }
 
     #[test]

@@ -97,15 +97,24 @@ impl ConnInfo {
     /// `verify-identity`), `ssl_ca`, `ssl_cert` e `ssl_key`.
     pub fn from_url(url: &str) -> Result<Self, DbError> {
         let bad = |m: &str| DbError::InvalidUrl(m.into());
-        let rest = url.strip_prefix("mysql://").ok_or_else(|| bad("a URL precisa começar com mysql://"))?;
+        // `#` começa um fragmento (como no urlparse da v1): não faz parte da URL
+        let url = url.split_once('#').map_or(url, |(u, _)| u);
+        let rest = strip_scheme(url).ok_or_else(|| bad("a URL precisa começar com mysql:// ou mariadb://"))?;
         let (main, query) = rest.split_once('?').unwrap_or((rest, ""));
-        let (auth, location) = main.rsplit_once('@').ok_or_else(|| bad("falta usuário@host"))?;
+        // sem `@` não há usuário (a v1 lê como usuário vazio)
+        let (auth, location) = main.rsplit_once('@').unwrap_or(("", main));
         let (user, password) = auth.split_once(':').unwrap_or((auth, ""));
         let (hostport, db) = location.split_once('/').unwrap_or((location, ""));
-        let (host, port) = match hostport.rsplit_once(':') {
-            Some((h, p)) => (h, p.parse().map_err(|_| bad("porta inválida"))?),
-            None => (hostport, 3306),
+        let (host, port) = split_host_port(hostport).ok_or_else(|| bad("endereço do servidor inválido"))?;
+        if host.is_empty() {
+            return Err(bad("falta o servidor (host)"));
+        }
+        let port: u16 = match port {
+            Some(p) => p.parse().ok().filter(|&p| p > 0).ok_or_else(|| bad("porta inválida"))?,
+            None => 3306,
         };
+        // o nome do banco não tem `/`: o que vem depois (uma barra final) é ignorado
+        let db = db.split('/').next().unwrap_or("");
 
         let mut ssl_flag: Option<bool> = None;
         let mut ssl_mode: Option<SslMode> = None;
@@ -304,6 +313,34 @@ fn system_ca_bundle() -> Option<PathBuf> {
     CANDIDATES.iter().map(PathBuf::from).find(|p| p.is_file())
 }
 
+/// `mysql://` ou `mariadb://`, sem diferenciar maiúsculas (o `MYSQL://` do usuário também vale).
+fn strip_scheme(url: &str) -> Option<&str> {
+    ["mysql://", "mariadb://"].into_iter().find_map(|scheme| {
+        let head = url.get(..scheme.len())?;
+        head.eq_ignore_ascii_case(scheme).then(|| &url[scheme.len()..])
+    })
+}
+
+/// `host`, `host:porta`, `[ipv6]` ou `[ipv6]:porta`. `None` quando a sintaxe não fecha
+/// (colchete sem par, texto depois do `]` que não é `:porta`).
+fn split_host_port(hostport: &str) -> Option<(&str, Option<&str>)> {
+    if let Some(inner) = hostport.strip_prefix('[') {
+        let (host, after) = inner.split_once(']')?;
+        return match after {
+            "" => Some((host, None)),
+            _ => Some((host, Some(after.strip_prefix(':')?))),
+        };
+    }
+    // mais de um `:` sem colchetes é um IPv6 cru (`fe80::1`): não há porta para separar
+    if hostport.matches(':').count() > 1 {
+        return Some((hostport, None));
+    }
+    match hostport.split_once(':') {
+        Some((h, p)) => Some((h, Some(p))),
+        None => Some((hostport, None)),
+    }
+}
+
 fn percent_decode(s: &str) -> String {
     let b = s.as_bytes();
     let mut out = Vec::with_capacity(b.len());
@@ -442,6 +479,57 @@ mod tests {
         let dbg_saved = format!("{saved:?}");
         assert!(!dbg_saved.contains(secret), "SavedConnection Debug vazou a senha: {dbg_saved}");
         assert!(dbg_saved.contains("***"), "SavedConnection Debug deveria redigir a senha com ***: {dbg_saved}");
+    }
+
+    #[test]
+    fn aceita_mariadb_e_esquema_em_maiusculas() {
+        let c = ConnInfo::from_url("MARIADB://u:p@h:3307/db").unwrap();
+        assert_eq!((c.host.as_str(), c.port, c.db.as_deref()), ("h", 3307, Some("db")));
+        let c = ConnInfo::from_url("MySQL://u@h/").unwrap();
+        assert_eq!((c.host.as_str(), c.port), ("h", 3306));
+        assert!(ConnInfo::from_url("postgres://u@h/").is_err());
+    }
+
+    #[test]
+    fn fragmento_e_barra_final_nao_entram_no_banco() {
+        let c = ConnInfo::from_url("mysql://u:p@h/db#comentario").unwrap();
+        assert_eq!(c.db.as_deref(), Some("db"));
+        let c = ConnInfo::from_url("mysql://u:p@h/db/").unwrap();
+        assert_eq!(c.db.as_deref(), Some("db"));
+        let c = ConnInfo::from_url("mysql://u@h/?ssl=true#x").unwrap();
+        assert!(c.ssl());
+    }
+
+    #[test]
+    fn sem_arroba_nao_ha_usuario() {
+        let c = ConnInfo::from_url("mysql://servidor:3307/db").unwrap();
+        assert_eq!((c.user.as_str(), c.host.as_str(), c.port), ("", "servidor", 3307));
+    }
+
+    #[test]
+    fn ipv6_com_e_sem_colchetes() {
+        let c = ConnInfo::from_url("mysql://u@[::1]:3307/db").unwrap();
+        assert_eq!((c.host.as_str(), c.port), ("::1", 3307));
+        let c = ConnInfo::from_url("mysql://u@[::1]/").unwrap();
+        assert_eq!((c.host.as_str(), c.port), ("::1", 3306));
+        let c = ConnInfo::from_url("mysql://u@fe80::1/db").unwrap();
+        assert_eq!((c.host.as_str(), c.port), ("fe80::1", 3306));
+        assert!(ConnInfo::from_url("mysql://u@[::1/db").is_err());
+        assert!(ConnInfo::from_url("mysql://u@[::1]x/db").is_err());
+    }
+
+    #[test]
+    fn rejeita_host_vazio_e_porta_invalida() {
+        for url in [
+            "mysql://u@:3306/db",
+            "mysql:///db",
+            "mysql://u@h:0/db",
+            "mysql://u@h:70000/db",
+            "mysql://u@h:/db",
+            "mysql://u@h:abc/db",
+        ] {
+            assert!(ConnInfo::from_url(url).is_err(), "deveria rejeitar: {url}");
+        }
     }
 
     #[test]
