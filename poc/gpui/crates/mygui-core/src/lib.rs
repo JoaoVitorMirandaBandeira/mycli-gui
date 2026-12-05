@@ -1,5 +1,6 @@
-//! Regras do my-gui sem interface nem rede: divisão do SQL, recolhimento, plano de execução,
-//! edição pela grade e exportação.
+//! Regras do my-gui sem interface nem rede: divisão do SQL, recolhimento, comando perigoso,
+//! formatador, autocomplete, plano de execução (diagnósticos e reescritas), edição pela grade
+//! e exportação.
 //! Cada regra é especificada pelas fixtures de `tests/spec/` na raiz do repositório.
 pub mod cell;
 pub mod export;

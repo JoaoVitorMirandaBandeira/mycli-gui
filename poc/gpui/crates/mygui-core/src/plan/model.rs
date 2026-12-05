@@ -137,15 +137,133 @@ impl Node {
     }
 }
 
-pub fn access_color(access: Option<&str>) -> &'static str {
-    match access {
-        Some("system" | "const") => "blue",
-        Some("eq_ref" | "ref" | "ref_or_null" | "index_merge") => "green",
-        Some("fulltext") => "yellow",
-        Some("unique_subquery" | "index_subquery" | "range") => "orange",
-        Some("index" | "ALL") => "red",
-        _ => "gray",
-    }
+/// Nome e explicação de cada `access_type`, como no MySQL Workbench.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Access {
+    pub color: &'static str,
+    pub en: &'static str,
+    pub pt: &'static str,
+    pub hint: &'static str,
+}
+
+/// Todos os tipos de acesso que a v1 conhece; qualquer outro é cinza e sem texto.
+pub const ACCESS: &[(&str, Access)] = &[
+    (
+        "system",
+        Access {
+            color: "blue",
+            en: "Single Row (system constant)",
+            pt: "Linha única (system)",
+            hint: "Custo muito baixo: tabela com uma linha só.",
+        },
+    ),
+    (
+        "const",
+        Access {
+            color: "blue",
+            en: "Single Row (constant)",
+            pt: "Linha única (constante)",
+            hint: "Custo muito baixo: lida uma vez, no início.",
+        },
+    ),
+    (
+        "eq_ref",
+        Access {
+            color: "green",
+            en: "Unique Key Lookup",
+            pt: "Busca por chave única",
+            hint: "Custo baixo: no máximo uma linha para cada linha da tabela anterior.",
+        },
+    ),
+    (
+        "ref",
+        Access {
+            color: "green",
+            en: "Non-Unique Key Lookup",
+            pt: "Busca por chave não única",
+            hint: "Baixo a médio: depende de quantas linhas casam com a chave.",
+        },
+    ),
+    (
+        "ref_or_null",
+        Access {
+            color: "green",
+            en: "Key Lookup + Fetch NULL Values",
+            pt: "Busca por chave + NULL",
+            hint: "Baixo a médio: como a busca por chave, mais uma busca pelos NULL.",
+        },
+    ),
+    (
+        "fulltext",
+        Access {
+            color: "yellow",
+            en: "Fulltext Index Search",
+            pt: "Busca full-text",
+            hint: "Especializado: usa o índice FULLTEXT.",
+        },
+    ),
+    (
+        "index_merge",
+        Access {
+            color: "green",
+            en: "Index Merge",
+            pt: "Combinação de índices",
+            hint: "Médio: une o resultado de vários índices; um índice composto pode ser melhor.",
+        },
+    ),
+    (
+        "unique_subquery",
+        Access {
+            color: "orange",
+            en: "Unique Key Lookup into table of subquery",
+            pt: "Chave única na subquery",
+            hint: "Baixo: o IN (subquery) vira busca por chave primária.",
+        },
+    ),
+    (
+        "index_subquery",
+        Access {
+            color: "orange",
+            en: "Non-Unique Key Lookup into table of subquery",
+            pt: "Chave não única na subquery",
+            hint: "Baixo a médio: o IN (subquery) vira busca por índice.",
+        },
+    ),
+    (
+        "range",
+        Access {
+            color: "orange",
+            en: "Index Range Scan",
+            pt: "Faixa de índice",
+            hint: "Médio: lê só um intervalo do índice.",
+        },
+    ),
+    (
+        "index",
+        Access {
+            color: "red",
+            en: "Full Index Scan",
+            pt: "Varredura completa de índice",
+            hint: "Alto: percorre o índice inteiro (melhor que ALL quando é de cobertura).",
+        },
+    ),
+    (
+        "ALL",
+        Access {
+            color: "red",
+            en: "Full Table Scan",
+            pt: "Varredura completa da tabela",
+            hint: "Muito alto em tabelas grandes: lê todas as linhas.",
+        },
+    ),
+];
+
+pub fn access(kind: &str) -> Option<&'static Access> {
+    ACCESS.iter().find(|(k, _)| *k == kind).map(|(_, a)| a)
+}
+
+pub fn access_color(kind: Option<&str>) -> &'static str {
+    kind.and_then(access).map_or("gray", |a| a.color)
 }
 
 /// Cor no modo "% do custo".

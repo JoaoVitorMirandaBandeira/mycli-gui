@@ -24,11 +24,19 @@ pub fn fold_ranges(text: &str) -> Vec<FoldRange> {
     out
 }
 
+fn from_re() -> &'static regex::Regex {
+    static RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    RE.get_or_init(|| {
+        regex::Regex::new(r"(?i)\b(?:from|join|update|into)\s+`?(\w+)`?(?:\s+(?:as\s+)?`?(\w+)`?)?")
+            .expect("regex do FROM")
+    })
+}
+
 /// alias → tabela, tirado do SQL (`FROM clientes c`, `JOIN pedidos AS p`). O diagrama mostra o
 /// nome real da tabela e o alias ao lado, como a v1.
 pub fn table_aliases(sql: &str) -> HashMap<String, String> {
     let mut out = HashMap::new();
-    for c in completion::from_re().captures_iter(sql) {
+    for c in from_re().captures_iter(sql) {
         if let Some(alias) = c.get(2) {
             let alias = alias.as_str();
             if !matches!(

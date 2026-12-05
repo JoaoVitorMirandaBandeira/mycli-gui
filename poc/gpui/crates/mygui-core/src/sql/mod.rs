@@ -3,18 +3,24 @@
 //! Especificado por `tests/spec/sql-statements.json`, `sql-command.json`, `statement-at.json`
 //! e `fold.json`. Posições são offsets em bytes (UTF-8), como no `Rope` do editor.
 //! "Espaço" segue o `\s` do JavaScript da v1; palavras-chave comparam sem caixa, em ASCII.
+mod autocomplete;
 mod command;
+mod danger;
 mod document;
 mod editable;
 mod explain;
+mod format;
 mod lexer;
 mod simple_select;
 mod statements;
 
+pub use autocomplete::{Catalog, ColumnEntry, Completion, Item, ItemKind, TableEntry, complete};
 pub use command::sql_command;
+pub use danger::{danger, is_dangerous_command};
 pub use document::{Document, js_len};
 pub use editable::{ColumnOrigin, select_source, select_target, select_target_parts};
 pub use explain::{explain_target, explain_target_with_mode};
+pub use format::{Token, TokenKind, format_sql, lex};
 pub use lexer::{is_js_space, trim_js};
 pub use simple_select::{SimpleSelect, simple_select};
 pub use statements::{Statement, statements};
