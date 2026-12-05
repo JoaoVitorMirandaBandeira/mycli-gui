@@ -99,6 +99,8 @@ pub struct MainWindow {
     /// Conexões com o pedido de senha aberto (não abrir dois para a mesma).
     prompting: HashSet<String>,
     handle: gpui_kit::AnyWindowHandle,
+    /// Filtro do seletor de bancos do cabeçalho.
+    db_filter: Entity<InputState>,
     tabs: Abas<Entity<Tab>>,
     /// Abas fechadas com texto, para o Ctrl+Shift+T.
     closed: Fechadas<TabState>,
@@ -130,9 +132,15 @@ impl MainWindow {
     ) -> Self {
         crate::theme::follow_system(window, cx);
         let filter = cx.new(|cx| InputState::new(window, cx).placeholder("filtrar tabelas…"));
+        let db_filter = cx.new(|cx| InputState::new(window, cx).placeholder("filtrar bancos…"));
         let updater = cx.new(|cx| Updater::new(relaunch, cx));
         let subs = vec![
             cx.observe(&updater, |_, _, cx| cx.notify()),
+            cx.subscribe(&db_filter, |_, _, e: &InputEvent, cx| {
+                if matches!(e, InputEvent::Change) {
+                    cx.notify();
+                }
+            }),
             cx.subscribe(&filter, |_, _, e: &InputEvent, cx| {
                 if matches!(e, InputEvent::Change) {
                     cx.notify();
@@ -151,6 +159,7 @@ impl MainWindow {
             session_passwords: HashMap::new(),
             prompting: HashSet::new(),
             handle: window.window_handle(),
+            db_filter,
             tabs: Abas::new(),
             closed: Fechadas::default(),
             filter,

@@ -1,13 +1,16 @@
 //! Cabeçalho no visual da v1: ☰, logo, conexão, banco, estado, versão, limite e Executar. É
 //! também a barra de título da janela: arrasta a janela, duplo clique maximiza e os botões
 //! do sistema (minimizar, maximizar, fechar) ficam na ponta, como o sistema mandar.
+use gpui_kit::component::Sizable as _;
 use gpui_kit::component::TitleBar;
+use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
+use gpui_kit::component::popover::Popover;
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, App, Context, Entity, FontWeight, InteractiveElement as _, IntoElement, ParentElement, SharedString,
-    StatefulInteractiveElement, Styled, Window, div, px,
+    Anchor, AnyElement, App, Context, Entity, Focusable as _, FontWeight, InteractiveElement as _, IntoElement,
+    ParentElement, SharedString, StatefulInteractiveElement, Styled, Window, div, px,
 };
 
 use super::MainWindow;
@@ -117,7 +120,7 @@ pub(super) fn render(this: &MainWindow, p: &Palette, width: f32, cx: &mut Contex
             .child(button("toggle-side", p).on_click(cx.listener(|this, _, _, cx| this.toggle_sidebar(cx))).child("☰"))
             .child(div().text_size(px(15.)).font_weight(FontWeight::BOLD).mr_1().child("my"))
             .child(connection_menu(&win, label, p))
-            .child(database_menu(&win, db, database_hint, p))
+            .child(database_menu(&win, &this.db_filter, db, database_hint, p))
             .children(one_row.then(|| status_chip("status").child(div().truncate().child(status.clone()))))
             .children((!one_row).then(|| status_chip("status")))
             .child(div().flex_1())
@@ -298,28 +301,89 @@ fn connection_menu(win: &Entity<MainWindow>, label: String, p: &Palette) -> impl
     )
 }
 
-/// Bancos do servidor (`SHOW DATABASES`) da conexão da aba ativa.
-fn database_menu(win: &Entity<MainWindow>, db: String, empty: SharedString, p: &Palette) -> impl IntoElement {
-    let win = win.clone();
-    MenuTrigger::new(select_box("db", db, p).w(px(200.)).min_w(px(90.)).flex_shrink(1.)).dropdown_menu(
-        move |menu, _, cx| {
-            let c = win.read(cx).active_connection(cx);
-            let c = c.read(cx);
-            let current = c.info.db.clone();
-            let databases = c.databases.clone();
-            if databases.is_empty() {
-                return menu.item(PopupMenuItem::label(empty.clone()));
+/// Bancos que combinam com o texto do filtro (sem caixa, em qualquer parte do nome), na ordem do
+/// servidor.
+pub(super) fn matching_databases<'a>(databases: &'a [String], query: &str) -> Vec<&'a String> {
+    let q = query.trim().to_lowercase();
+    databases.iter().filter(|d| q.is_empty() || d.to_lowercase().contains(&q)).collect()
+}
+
+/// Bancos do servidor (`SHOW DATABASES`) da conexão da aba ativa, com filtro para quem tem muitos.
+fn database_menu(
+    win: &Entity<MainWindow>,
+    filter: &Entity<InputState>,
+    db: String,
+    empty: SharedString,
+    p: &Palette,
+) -> impl IntoElement {
+    let (win, filter, focus_filter) = (win.clone(), filter.clone(), filter.clone());
+    Popover::new("db-picker")
+        .anchor(Anchor::TopLeft)
+        .appearance(true)
+        .on_open_change(move |open, window, cx| {
+            if *open {
+                let handle = focus_filter.read(cx).focus_handle(cx);
+                window.focus(&handle, cx);
             }
-            databases.iter().fold(menu.max_h(px(420.)).scrollable(true), |menu, db| {
-                let (win, name) = (win.clone(), db.clone());
-                menu.item(
-                    PopupMenuItem::new(db.clone()).checked(current.as_deref() == Some(db)).on_click(
-                        move |_, _: &mut Window, cx: &mut App| win.update(cx, |w, cx| w.choose_db(&name, cx)),
-                    ),
-                )
-            })
-        },
-    )
+        })
+        .trigger(MenuTrigger::new(select_box("db", db, p).w(px(200.)).min_w(px(90.)).flex_shrink(1.)))
+        .content(move |state, _, cx| {
+            let p = Palette::of(cx);
+            let connection = win.read(cx).active_connection(cx);
+            let (current, databases) = {
+                let c = connection.read(cx);
+                (c.info.db.clone(), c.databases.clone())
+            };
+            let query = filter.read(cx).value().to_string();
+            let shown = matching_databases(&databases, &query);
+            let popover = cx.entity();
+            let list = if databases.is_empty() {
+                div()
+                    .px(px(8.))
+                    .py(px(6.))
+                    .text_size(px(13.))
+                    .text_color(p.mut_)
+                    .child(empty.clone())
+                    .into_any_element()
+            } else if shown.is_empty() {
+                div()
+                    .px(px(8.))
+                    .py(px(6.))
+                    .text_size(px(13.))
+                    .text_color(p.mut_)
+                    .child("nenhum banco com esse nome")
+                    .into_any_element()
+            } else {
+                div()
+                    .id("db-list")
+                    .max_h(px(320.))
+                    .overflow_y_scroll()
+                    .flex()
+                    .flex_col()
+                    .children(shown.into_iter().enumerate().map(|(i, name)| {
+                        let (win, filter, popover, pick) = (win.clone(), filter.clone(), popover.clone(), name.clone());
+                        let checked = current.as_deref() == Some(name.as_str());
+                        div()
+                            .id(("db-item", i))
+                            .px(px(8.))
+                            .py(px(5.))
+                            .rounded(px(4.))
+                            .cursor_pointer()
+                            .text_size(px(13.))
+                            .when(checked, |d| d.font_weight(FontWeight::BOLD))
+                            .hover(|d| d.bg(p.bg3))
+                            .child(format!("{}{name}", if checked { "✓ " } else { "" }))
+                            .on_click(move |_, window: &mut Window, cx: &mut App| {
+                                win.update(cx, |w, cx| w.choose_db(&pick, cx));
+                                filter.update(cx, |f, cx| f.set_value("", window, cx));
+                                popover.update(cx, |s, cx| s.dismiss(window, cx));
+                            })
+                    }))
+                    .into_any_element()
+            };
+            let _ = state;
+            div().w(px(260.)).flex().flex_col().gap(px(6.)).child(Input::new(&filter).xsmall()).child(list)
+        })
 }
 
 /// ⚙ no cabeçalho: o menu de configurações da aba. Hoje tem "linhas máx.", que sai da barra.
@@ -340,7 +404,7 @@ fn settings_menu(win: &Entity<MainWindow>, limit: usize, p: &Palette) -> impl In
 
 #[cfg(test)]
 mod tests {
-    use super::{CONTROLS_WIDTH, ONE_ROW_MIN, one_row};
+    use super::{CONTROLS_WIDTH, ONE_ROW_MIN, matching_databases, one_row};
 
     #[test]
     fn janela_minima_quebra_em_duas_linhas() {
@@ -351,5 +415,23 @@ mod tests {
     fn so_cabe_numa_linha_com_largura_suficiente() {
         assert!(one_row(ONE_ROW_MIN + CONTROLS_WIDTH));
         assert!(!one_row(ONE_ROW_MIN + CONTROLS_WIDTH - 1.));
+    }
+
+    fn names(list: &[&String]) -> Vec<String> {
+        list.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn database_filter_is_case_insensitive_and_matches_anywhere() {
+        let dbs: Vec<String> = ["information_schema", "Vendas_2024", "vendas_2023", "mysql", "sys"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        assert_eq!(matching_databases(&dbs, "").len(), 5);
+        assert_eq!(matching_databases(&dbs, "   ").len(), 5);
+        assert_eq!(names(&matching_databases(&dbs, "VENDAS")), ["Vendas_2024", "vendas_2023"]);
+        assert_eq!(names(&matching_databases(&dbs, " 2023 ")), ["vendas_2023"]);
+        assert_eq!(names(&matching_databases(&dbs, "sch")), ["information_schema"]);
+        assert!(matching_databases(&dbs, "zzz").is_empty());
     }
 }
