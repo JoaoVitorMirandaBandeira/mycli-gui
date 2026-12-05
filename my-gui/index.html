@@ -624,7 +624,7 @@ function copy(t){(navigator.clipboard?navigator.clipboard.writeText(t):Promise.r
 /* ---------- estado ---------- */
 /* estado guardado no servidor (~/.config/my-gui/state.json): sobrevive a fechar a janela */
 let histDirty=false;
-const stateDoc=()=>{const d={ui:{alias:S.alias,dbs:S.lastDb,act:S.act,tabs:S.tabs.map(t=>({title:t.title,sql:t.sql,pinned:!!t.pinned,alias:t.alias||'',db:t.db||''}))}};if(histDirty){d.hist=HIST;histDirty=false}return d};
+const stateDoc=()=>{const d={ui:{alias:S.alias,dbs:S.lastDb,act:S.act,tabs:S.tabs.map(t=>({title:t.title,sql:t.sql,pinned:!!t.pinned,alias:t.alias||'',db:t.db||'',sid:t.sid||''}))}};if(histDirty){d.hist=HIST;histDirty=false}return d};
 function save(){if(!stateReady)return;clearTimeout(saveT);saveT=setTimeout(flush,250)}
 function flush(){
   if(!stateReady)return;clearTimeout(saveT);
@@ -632,6 +632,14 @@ function flush(){
   fetch('/api/state/set',{method:'POST',keepalive:body.length<60000,headers:{'Content-Type':'application/json','X-Token':TOKEN},body}).catch(()=>{histDirty=true});
 }
 const cur=()=>S.tabs[S.act];
+// Sessão da aba no servidor (#24): cada aba tem a sua conexão, banco e transação. O id é gerado uma vez e guardado no estado.
+const sidOf=t=>t.sid||(t.sid=Math.random().toString(36).slice(2,10)+Date.now().toString(36));
+// Aba fechada: cancela a consulta dela, se houver, e libera a sessão no servidor (conexão e transação não gravada).
+function dropSession(t){
+  if(!t?.sid)return;
+  if(t.running)api('/api/cancel',{alias:t.qalias,qid:t.qid,sid:t.sid});
+  api('/api/session/close',{sid:t.sid});
+}
 function stampTabConn(tab=cur()){if(!tab)return;tab.alias=S.alias;tab.db=S.db}
 function tabConn(t){return{alias:t?.alias||S.alias||'',db:t?.db??S.db??''}}
 function newTab(sql='',title='consulta',pinned=false,conn){
@@ -655,7 +663,7 @@ async function syncTabConn(){
 const CLOSED=[];
 function closeTab(i){
   if(!replaceResults(S.tabs[i]))return;
-  const ct=S.tabs[i];if(ct.sql.trim()){CLOSED.push({sql:ct.sql,title:ct.title,pinned:ct.pinned,alias:ct.alias||'',db:ct.db||''});if(CLOSED.length>20)CLOSED.shift()}
+  const ct=S.tabs[i];dropSession(ct);if(ct.sql.trim()){CLOSED.push({sql:ct.sql,title:ct.title,pinned:ct.pinned,alias:ct.alias||'',db:ct.db||''});if(CLOSED.length>20)CLOSED.shift()}
   if(S.tabs.length===1){Object.assign(S.tabs[0],{sql:'',title:'consulta',results:[],error:null,table:null,back:[]});drawTabs();loadEditor();save();return}
   S.tabs.splice(i,1);S.act=Math.min(S.act,S.tabs.length-1);if(i<S.act)S.act--;drawTabs();loadEditor();save();syncTabConn();
 }
@@ -851,7 +859,7 @@ async function run(script=false){
   if(t===cur())renderRes();
   if(!t.pinned)t.title=sql.replace(/\s+/g,' ').trim().slice(0,28)||t.title;
   drawTabs();updateRun();startTick();
-  const request={alias:t.qalias,db:indexTarget?.db||db,sql,table,indexTable:indexTarget?.table,limit:+$('#limit').value};
+  const request={alias:t.qalias,db:indexTarget?.db||db,sql,table,indexTable:indexTarget?.table,limit:+$('#limit').value,sid:sidOf(t)};
   const r=await apiPw('/api/query',{...request,qid:t.qid});
   t.running=false;
   t.results=r.results||[];t.error=r.error||null;
@@ -872,7 +880,7 @@ async function run(script=false){
   if(!r.error&&/\b(create|drop|alter|rename)\s+(or\s+replace\s+)?(table|view)\b/i.test(sql)&&(t.db||db)){invalidate(t.db||db);if(t===cur())setDb(t.db||db)}
   pushHist(sql,t);save();
 }
-function cancelRun(){const t=cur();if(!t.running)return;api('/api/cancel',{alias:t.qalias,qid:t.qid});toast('Cancelando…')}
+function cancelRun(){const t=cur();if(!t.running)return;api('/api/cancel',{alias:t.qalias,qid:t.qid,sid:sidOf(t)});toast('Cancelando…')}
 function updateRun(){const t=cur(),b=$('#run');b.classList.toggle('stop',!!t.running);b.innerHTML=t.running?'■ Cancelar <kbd>Esc</kbd>':'▶ Executar <kbd>Ctrl+↵</kbd>'}
 let tick=null;
 function startTick(){clearInterval(tick);tick=setInterval(()=>{const t=cur();if(!t.running){clearInterval(tick);return}const e=$('#res .msg b');if(e)e.textContent=((Date.now()-t.t0)/1000).toFixed(1)+' s'},200)}
@@ -1329,7 +1337,7 @@ indexForm.addEventListener('submit',async e=>{
   }
   if(alias===S.alias)invalidate(db);
   indexMessage('Índice criado. Atualizando a lista…');
-  const refreshed=await apiPw('/api/query',{alias,db,sql,indexTable:table,limit:+$('#limit').value});
+  const refreshed=await apiPw('/api/query',{alias,db,sql,indexTable:table,limit:+$('#limit').value,sid:sidOf(t)});
   const next=refreshed.results?.[0];
   if(refreshed.error||!next?.columns.length){
     r.editError='Índice criado. Execute a consulta novamente para atualizar a lista.';
@@ -2801,7 +2809,7 @@ const refresh=r=>{if(E?.r===r){insights();if(E.st.view==='sug')other()}};
 // Quando é rápido, roda duas vezes e fica com o menor tempo, para tirar o efeito do cache frio.
 async function timeOf(r,sql,box){
   const run=async()=>{const qid=Math.random().toString(36).slice(2);box.qid=qid;
-    const a=await apiPw('/api/measure',{alias:r.alias,db:r.db,sql,qid});if(a.error)throw new Error(a.error);return a.ms};
+    const a=await apiPw('/api/measure',{alias:r.alias,db:r.db,sql,qid,sid:r.sid});if(a.error)throw new Error(a.error);return a.ms};
   const t=await run();return t<2000?Math.min(t,await run()):t;
 }
 const RUN_MSG='Isto EXECUTA a consulta atual e as alternativas no servidor, só para medir o tempo (as linhas não são trazidas).\n\nEm tabelas grandes pode demorar e pesar no banco. Continuar?';
@@ -2823,7 +2831,7 @@ const orderOf=P=>PlanRewrite.topJoin(P)?.children.map(c=>c.title);
 async function validate(r){
   const base=r._P.total;
   for(const x of r.rw){
-    const resp=await api('/api/explain',{alias:r.alias,db:r.db,sql:x.sql});
+    const resp=await api('/api/explain',{alias:r.alias,db:r.db,sql:x.sql,sid:r.sid});
     if(resp.error){x.state='err';x.err=resp.error;console.warn('reescrita inválida',x.id,resp.error,x.sql)}
     else try{
       const P2=C.analyze({root:C.parse(resp.plan),alias:refsIn(resp.sql)});
@@ -2927,7 +2935,7 @@ function mount(el,r){
     const ms=e.target.closest('.pv-measure');if(ms)return measure(E.r,[E.r.rw[+ms.dataset.k]]);
     if(e.target.closest('.pv-measureall'))return measure(E.r,E.r.rw.filter(x=>x.resp&&x.state!=='err'&&x.real?.state!=='ok'));
     const mc=e.target.closest('.pv-mcancel');if(mc){e.preventDefault();const x=E.r.rw[+mc.dataset.k],qid=E.r.base?.state==='run'?E.r.base.qid:x.real?.qid;if(qid)api('/api/cancel',{alias:E.r.alias,qid});return}
-    const ro=e.target.closest('.pv-rwopen');if(ro){const x=E.r.rw[+ro.dataset.k],a=E.r.alias,db=E.r.db;const t=newTab(SqlFormat.format(x.sql)+';\n','reescrita');t.results=[planResult(x.resp,a,db)];renderRes();editor.focus();return}
+    const ro=e.target.closest('.pv-rwopen');if(ro){const x=E.r.rw[+ro.dataset.k],a=E.r.alias,db=E.r.db;const t=newTab(SqlFormat.format(x.sql)+';\n','reescrita');t.results=[{...planResult(x.resp,a,db),sid:sidOf(t)}];renderRes();editor.focus();return}
     const ic=e.target.closest('.pv-ic');if(ic){const x=E.P.ins[+ic.dataset.k];if(E.st.view!=='diag')setView('diag');select(x.n.id);if(x.n.x!=null)center(x.n);return}
     const tr=e.target.closest('.pv-view tr[data-id]');if(tr)return select(+tr.dataset.id);
     const tt=e.target.closest('.pv-view tr[data-t]');if(tt){const n=E.P.nodes.find(n=>n.kind==='table'&&n.title===tt.dataset.t);if(n)select(n.id)}
@@ -2959,9 +2967,9 @@ async function explain(){
   t.running=true;t.error=null;t.qid=Math.random().toString(36).slice(2);t.t0=Date.now();t.qalias=alias;
   if(t===cur())renderRes();
   updateRun();startTick();
-  const r=await apiPw('/api/explain',{alias:t.qalias,db,sql,qid:t.qid});
+  const r=await apiPw('/api/explain',{alias:t.qalias,db,sql,qid:t.qid,sid:sidOf(t)});
   t.running=false;t.back=[];
-  t.results=r.error?[]:[planResult(r,t.qalias,db)];
+  t.results=r.error?[]:[{...planResult(r,t.qalias,db),sid:sidOf(t)}];
   t.error=r.error||null;
   if(t===cur()){renderRes();hideRec();updateRun()}
 }
@@ -2980,7 +2988,7 @@ async function explain(){
     saved.forEach(t=>{
       const alias=typeof t.alias==='string'&&t.alias?t.alias:fallback;
       const db=typeof t.db==='string'?t.db:(S.lastDb[alias]||'');
-      S.tabs.push({id:nextId++,title:t.title||'consulta',sql:t.sql,pinned:!!t.pinned,alias,db,results:[],error:null,running:false,back:[]});
+      S.tabs.push({id:nextId++,title:t.title||'consulta',sql:t.sql,pinned:!!t.pinned,alias,db,sid:t.sid||'',results:[],error:null,running:false,back:[]});
     });
     S.act=Math.min(Math.max(st.act||0,0),S.tabs.length-1);
   }else S.tabs.push({id:nextId++,title:'consulta',sql:'',pinned:false,alias:fallback,db:S.lastDb[fallback]||'',results:[],error:null,running:false,back:[]});

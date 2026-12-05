@@ -101,7 +101,7 @@ class IntegrationTest(unittest.TestCase):
             self.s.run_query(ALIAS, DB, 'SELECT SLEEP(20)', 10, qid='q-cancel')))
         t.start()
         deadline = time.time() + 5
-        while self.s.running.get(ALIAS, (None,))[0] != 'q-cancel' and time.time() < deadline:
+        while self.s.running.get((ALIAS, ''), (None,))[0] != 'q-cancel' and time.time() < deadline:
             time.sleep(0.05)
         t0 = time.time()
         self.s.cancel_query(ALIAS, 'q-cancel')
@@ -109,6 +109,30 @@ class IntegrationTest(unittest.TestCase):
         self.assertFalse(t.is_alive())
         self.assertLess(time.time() - t0, 5)
         self.assertEqual(out['error'], 'Consulta cancelada.')
+
+    # ------------------------------------------------------ sessão por aba (#24)
+    def test_aba_lenta_nao_bloqueia_outra_aba(self):
+        t = threading.Thread(target=lambda: self.query('SELECT SLEEP(3)', sid='aba-a'))
+        t.start()
+        time.sleep(0.5)  # a aba A já está no SLEEP
+        t0 = time.time()
+        self.query('SELECT 1', sid='aba-b')
+        self.assertLess(time.time() - t0, 2, 'a aba B esperou a aba A (sessão compartilhada)')
+        t.join(10)
+        self.assertFalse(t.is_alive())
+
+    def test_transacao_aberta_nao_aparece_na_outra_aba(self):
+        self.query('BEGIN', sid='aba-a')
+        try:
+            self.query("INSERT INTO autores VALUES (99, 'Temp')", sid='aba-a')
+            seen_b, = self.query('SELECT COUNT(*) FROM autores WHERE id = 99', sid='aba-b')
+            self.assertEqual(seen_b['rows'], [[0]])
+            seen_a, = self.query('SELECT COUNT(*) FROM autores WHERE id = 99', sid='aba-a')
+            self.assertEqual(seen_a['rows'], [[1]])
+        finally:
+            self.query('ROLLBACK', sid='aba-a')
+        self.s.pool.close_session('aba-a')
+        self.s.pool.close_session('aba-b')
 
     # ------------------------------------------------------------------- plano
     def test_explain_nao_executa_e_devolve_json(self):
