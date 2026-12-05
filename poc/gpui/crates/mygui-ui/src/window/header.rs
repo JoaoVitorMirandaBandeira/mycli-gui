@@ -19,11 +19,11 @@ use crate::widgets::{MenuTrigger, button, kbd, primary, select_box};
 const HEIGHT: f32 = 46.;
 
 /// Espaço reservado à direita para os botões do sistema (minimizar, maximizar, fechar).
-pub const CONTROLS_WIDTH: f32 = 120.;
+pub const CONTROLS_WIDTH: f32 = 96.;
 
 /// Largura útil (sem os botões do sistema) a partir da qual tudo cabe numa linha. Abaixo disso,
 /// o estado, o limite e o "Executar" vão para uma segunda linha, como na v1.
-const ONE_ROW_MIN: f32 = 1100.;
+const ONE_ROW_MIN: f32 = 1000.;
 
 pub fn one_row(width: f32) -> bool {
     width - CONTROLS_WIDTH >= ONE_ROW_MIN
@@ -58,17 +58,6 @@ pub(super) fn render(this: &MainWindow, p: &Palette, width: f32, cx: &mut Contex
             .text_color(color)
             .child(div().size(px(8.)).rounded_full().bg(dot).flex_none())
     };
-    let limit_group = |p: &Palette| {
-        div()
-            .flex()
-            .items_center()
-            .gap_2()
-            .flex_none()
-            .child(
-                div().flex_none().font_family(mono.clone()).text_size(px(12.5)).text_color(p.mut_).child("linhas máx."),
-            )
-            .child(limit_menu(&win, limit, mono.clone(), p))
-    };
 
     // primeira linha: a barra de título (arrasta, e os botões do sistema à direita)
     let bar = TitleBar::new().h(px(HEIGHT)).pl(px(12.)).bg(p.bg2).border_color(p.line).child(
@@ -93,7 +82,7 @@ pub(super) fn render(this: &MainWindow, p: &Palette, width: f32, cx: &mut Contex
             .children((!one_row).then(status_chip))
             .child(div().flex_1())
             .child(version_and_update(this, mono.clone(), &server, true, p, cx))
-            .children(one_row.then(|| limit_group(p)))
+            .child(settings_menu(&win, limit, p))
             .children(one_row.then(|| run_button(p, true, cx))),
     );
 
@@ -118,7 +107,6 @@ pub(super) fn render(this: &MainWindow, p: &Palette, width: f32, cx: &mut Contex
                 .border_b_1()
                 .border_color(p.line)
                 .child(status_chip().child(div().child(status)))
-                .child(limit_group(p))
                 .child(run_button(p, false, cx)),
         )
         .into_any_element()
@@ -236,11 +224,11 @@ fn database_menu(win: &Entity<MainWindow>, db: String, p: &Palette) -> impl Into
     )
 }
 
-/// "linhas máx.": 200, 1000, 5000 ou 20000 por resultado.
-fn limit_menu(win: &Entity<MainWindow>, limit: usize, mono: SharedString, p: &Palette) -> impl IntoElement {
+/// ⚙ no cabeçalho: o menu de configurações da aba. Hoje tem "linhas máx.", que sai da barra.
+fn settings_menu(win: &Entity<MainWindow>, limit: usize, p: &Palette) -> impl IntoElement {
     let win = win.clone();
-    let trigger = select_box("limit", limit.to_string(), p).font_family(mono).text_size(px(12.5));
-    MenuTrigger::new(trigger).dropdown_menu(move |menu, _, _| {
+    MenuTrigger::new(button("settings", p).child("⚙")).dropdown_menu(move |menu, _, _| {
+        let menu = menu.item(PopupMenuItem::label("linhas máx. por resultado"));
         LIMITS.iter().fold(menu, |menu, &n| {
             let win = win.clone();
             menu.item(
