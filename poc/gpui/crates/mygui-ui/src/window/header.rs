@@ -52,7 +52,7 @@ pub(super) fn render(this: &MainWindow, p: &Palette, window: &Window, cx: &mut C
         Status::Failed(e) => (p.err, e.clone(), p.err),
     };
     let server = match &connection.status {
-        Status::Connected { version } if !compact => format!(" · MySQL {version}"),
+        Status::Connected { version } if !compact => format!(" · {version}"),
         _ => String::new(),
     };
     // em janela estreita, só o erro de conexão vira texto; o resto é o ponto colorido
