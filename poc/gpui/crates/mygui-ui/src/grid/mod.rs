@@ -67,8 +67,10 @@ pub struct ResultGrid {
     names: Vec<String>,
     numeric: Vec<bool>,
     filter: String,
-    /// Linhas que passam no filtro (`None` = todas).
+    /// Linhas que passam no filtro, na ordem mostrada (`None` = todas, na ordem do banco).
     visible: Option<Vec<usize>>,
+    /// Ordenação pelo cabeçalho: coluna do resultado e `true` se crescente.
+    sort: Option<(usize, bool)>,
     /// Coluna do resultado → FK que passa por ela (como o `fkMap` da v1).
     fks: HashMap<usize, Rc<FkLink>>,
     follow: Option<FollowFk>,
@@ -103,6 +105,7 @@ impl ResultGrid {
             numeric,
             filter: String::new(),
             visible: None,
+            sort: None,
             fks: HashMap::new(),
             follow: None,
             toast: None,
@@ -250,14 +253,42 @@ impl ResultGrid {
     /// Filtra as linhas que contêm `text` em alguma célula, sem diferenciar maiúsculas.
     pub fn set_filter(&mut self, text: &str) {
         self.filter = text.to_string();
-        let needle = text.trim().to_lowercase();
-        self.visible = (!needle.is_empty()).then(|| {
-            (0..self.total())
-                .filter(|&r| {
-                    (0..self.numeric.len()).any(|c| self.cell(r, c).is_some_and(|s| s.to_lowercase().contains(&needle)))
-                })
-                .collect()
-        });
+        self.rebuild_view();
+    }
+
+    /// Clique no cabeçalho da coluna `col`: crescente, depois decrescente, depois sem ordem.
+    pub fn toggle_sort(&mut self, col: usize) {
+        if col >= self.numeric.len() {
+            return;
+        }
+        self.sort = match self.sort {
+            Some((c, true)) if c == col => Some((col, false)),
+            Some((c, false)) if c == col => None,
+            _ => Some((col, true)),
+        };
+        self.rebuild_view();
+    }
+
+    /// Recalcula as linhas mostradas: o filtro e depois a ordenação (estável).
+    fn rebuild_view(&mut self) {
+        let needle = self.filter.trim().to_lowercase();
+        if needle.is_empty() && self.sort.is_none() {
+            self.visible = None;
+            return;
+        }
+        let mut rows: Vec<usize> = (0..self.total())
+            .filter(|&r| {
+                needle.is_empty()
+                    || (0..self.numeric.len()).any(|c| self.cell(r, c).is_some_and(|s| s.to_lowercase().contains(&needle)))
+            })
+            .collect();
+        if let Some((col, asc)) = self.sort {
+            rows.sort_by(|&a, &b| {
+                let ord = mygui_core::sort::cmp_cells(self.raw_cell(a, col).as_deref(), self.raw_cell(b, col).as_deref());
+                if asc { ord } else { ord.reverse() }
+            });
+        }
+        self.visible = Some(rows);
     }
 
     fn source_row(&self, row: usize) -> usize {
@@ -540,7 +571,9 @@ impl TableDelegate for ResultGrid {
 
     fn render_th(&mut self, col_ix: usize, _: &mut Window, cx: &mut Context<TableState<Self>>) -> impl IntoElement {
         let p = Palette::of(cx);
+        let sorted = col_ix.checked_sub(1).and_then(|c| self.sort.filter(|&(s, _)| s == c)).map(|(_, asc)| asc);
         div()
+            .id(("th", col_ix))
             .size_full()
             .flex()
             .items_center()
@@ -549,7 +582,16 @@ impl TableDelegate for ResultGrid {
             .border_r_1()
             .border_color(p.line)
             .when(col_ix == 0, |d| d.bg(p.bg2).justify_end().text_color(p.mut_))
+            .when(col_ix > 0, |d| {
+                d.cursor_pointer().on_click(cx.listener(move |state, _: &ClickEvent, _, cx| {
+                    state.delegate_mut().toggle_sort(col_ix - 1);
+                    state.refresh(cx);
+                }))
+            })
             .child(self.columns[col_ix].name.clone())
+            .when_some(sorted, |d, asc| {
+                d.child(div().ml(px(6.)).text_color(p.acc).text_size(px(10.)).child(if asc { "▲" } else { "▼" }))
+            })
             .when(col_ix > 0 && self.fks.contains_key(&(col_ix - 1)), |d| {
                 // `.fkb` da v1
                 d.child(
@@ -762,6 +804,33 @@ mod tests {
             reason: None,
         });
         grid
+    }
+
+    #[test]
+    fn header_click_cycles_ascending_descending_off_and_keeps_the_filter() {
+        let row = |cells: &[Option<&str>]| cells.iter().map(|c| c.map(Into::into)).collect();
+        let set = ResultSet {
+            columns: vec!["id".into(), "nome".into()],
+            numeric: vec![true, false],
+            rows: vec![row(&[Some("10"), Some("Ana")]), row(&[Some("9"), None]), row(&[Some("2"), Some("Bia")])],
+            ..Default::default()
+        };
+        let mut grid = ResultGrid::new(Source::Result(set), 800.0);
+        let order = |g: &ResultGrid| (0..g.rows()).map(|i| g.source_row(i)).collect::<Vec<_>>();
+        assert_eq!(order(&grid), [0, 1, 2]);
+        grid.toggle_sort(0);
+        assert_eq!(order(&grid), [2, 1, 0]);
+        grid.toggle_sort(0);
+        assert_eq!(order(&grid), [0, 1, 2]);
+        grid.toggle_sort(0);
+        assert_eq!(grid.sort, None);
+        assert!(grid.visible.is_none());
+        grid.toggle_sort(1);
+        assert_eq!(order(&grid), [0, 2, 1], "NULL por último");
+        grid.set_filter("a");
+        assert_eq!(order(&grid), [0, 2]);
+        grid.toggle_sort(1);
+        assert_eq!(order(&grid), [2, 0]);
     }
 
     #[test]

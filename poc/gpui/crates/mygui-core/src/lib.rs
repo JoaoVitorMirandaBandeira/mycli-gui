@@ -6,6 +6,7 @@ pub mod export;
 pub mod num;
 pub mod plan;
 pub mod session;
+pub mod sort;
 pub mod sql;
 pub mod tabs;
 pub mod target;
