@@ -15,12 +15,16 @@ path = "src/main.rs"
 name = "env_cleanup"
 harness = false
 
+[features]
+# Harnesses de teste (`MYGUI_SCRIPT` e `MYGUI_MEASURE`): fora do binário `dist` dos usuários.
+harness = ["dep:serde_json"]
+
 [dependencies]
 gpui-kit.workspace = true
 mygui-db.workspace = true
 mygui-ui.workspace = true
 mygui-update.workspace = true
-serde_json.workspace = true
+serde_json = { workspace = true, optional = true }
 
 [lints.rust]
 # `deny` em vez de `forbid` apenas neste crate para permitir o único `remove_var("MYGUI_DSN")`
