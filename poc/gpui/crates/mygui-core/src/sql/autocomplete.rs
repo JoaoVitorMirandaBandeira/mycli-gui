@@ -348,7 +348,7 @@ fn db_items(catalog: &Catalog) -> impl Iterator<Item = Item> + '_ {
 pub fn complete(catalog: &Catalog, text: &str, pos: usize, force: bool) -> Option<Completion> {
     static QUALIFIER: OnceLock<Regex> = OnceLock::new();
     static TOKENS: OnceLock<Regex> = OnceLock::new();
-    if js_len(text) > MAX_AUTO_SQL {
+    if js_len(text) > MAX_AUTO_SQL || !text.is_char_boundary(pos) {
         return None;
     }
     let doc = Document::new(text);
@@ -487,6 +487,13 @@ mod tests {
 
     fn item(kind: ItemKind, label: &str) -> Item {
         Item { kind, label: label.into(), detail: String::new() }
+    }
+
+    #[test]
+    fn cursor_fora_do_texto_nao_entra_em_panico() {
+        let c = Catalog::default();
+        assert!(complete(&c, "SELECT ação", 100, true).is_none());
+        assert!(complete(&c, "SELECT ação", 9, true).is_none()); // no meio do "ç"
     }
 
     #[test]
