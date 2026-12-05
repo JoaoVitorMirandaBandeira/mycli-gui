@@ -78,6 +78,24 @@ impl ResultGrid {
         Some((row, col))
     }
 
+    /// Faz a linha da fonte aparecer na grade (carrega até ela) e devolve a linha da tabela;
+    /// `None` se ela não existe ou não passa no filtro.
+    pub fn reveal_row(&mut self, source_row: usize) -> Option<usize> {
+        let at = self.display_index(source_row)?;
+        self.shown_limit = self.shown_limit.max(at + 1);
+        Some(self.table_row(at))
+    }
+
+    /// Põe o cursor em `target` (de antes de uma navegação) se a linha ainda existe; devolve
+    /// (linha da tabela, coluna) dele.
+    pub fn restore_current(&mut self, target: Target) -> Option<(usize, usize)> {
+        let Target::Row(source, col) = target else { return None };
+        let row = self.reveal_row(source)?;
+        let col = col.min(self.numeric.len().checked_sub(1)?);
+        self.current = Some(Target::Row(source, col));
+        Some((row, col))
+    }
+
     /// A linha nova tem o cursor ou o editor?
     pub fn in_new_row(&self) -> bool {
         match &self.edit.editor {

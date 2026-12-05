@@ -138,7 +138,7 @@ fn databases_and_foreign_keys() {
     s.query("CREATE TABLE _mygui_fk_pai (a INT, b INT, PRIMARY KEY (a, b))", 0).unwrap();
     s.query(
         "CREATE TABLE _mygui_fk_filho (id INT PRIMARY KEY, x INT, y INT, \
-         CONSTRAINT fk_pai FOREIGN KEY (x, y) REFERENCES _mygui_fk_pai (a, b))",
+         CONSTRAINT fk_pai FOREIGN KEY (x, y) REFERENCES _mygui_fk_pai (a, b) ON DELETE CASCADE ON UPDATE SET NULL)",
         0,
     )
     .unwrap();
@@ -149,6 +149,8 @@ fn databases_and_foreign_keys() {
     assert_eq!(fks[0].columns, ["x", "y"]);
     assert_eq!((fks[0].ref_db.as_str(), fks[0].ref_table.as_str()), (db.as_str(), "_mygui_fk_pai"));
     assert_eq!(fks[0].ref_columns, ["a", "b"]);
+    assert_eq!((fks[0].on_delete.as_str(), fks[0].on_update.as_str()), ("CASCADE", "SET NULL"));
+    assert!(fks[0].title().contains("ON DELETE CASCADE · ON UPDATE SET NULL"));
 }
 
 #[test]
@@ -359,6 +361,8 @@ fn lookup_and_edit_preview_work_under_no_backslash_escapes() {
         ref_db: dbname.clone(),
         ref_table: "_mygui_esc".into(),
         ref_columns: vec!["k".into()],
+        on_delete: "RESTRICT".into(),
+        on_update: "RESTRICT".into(),
     };
 
     for (tricky, expected_cell) in [("O'Brien \\ x", "O'Brien \\ x"), ("a\\b\0c", "a\\b\0c")] {

@@ -14,6 +14,7 @@ use gpui_kit::component::input::Input;
 use gpui_kit::component::menu::PopupMenu;
 use gpui_kit::component::menu::PopupMenuItem;
 use gpui_kit::component::table::{Column, TableDelegate, TableState};
+use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, App, ClickEvent, ClipboardItem, Context, Div, FontWeight, InteractiveElement, IntoElement,
@@ -715,6 +716,9 @@ impl TableDelegate for ResultGrid {
     fn render_th(&mut self, col_ix: usize, _: &mut Window, cx: &mut Context<TableState<Self>>) -> impl IntoElement {
         let p = Palette::of(cx);
         let sorted = col_ix.checked_sub(1).and_then(|c| self.sort.filter(|&(s, _)| s == c)).map(|(_, asc)| asc);
+        // tooltip do selo FK: a restrição, as colunas, a tabela apontada e as regras ON DELETE/UPDATE
+        let fk_title: Option<SharedString> =
+            col_ix.checked_sub(1).and_then(|c| self.fks.get(&c)).map(|l| l.fk.title().into());
         div()
             .id(("th", col_ix))
             .size_full()
@@ -724,6 +728,7 @@ impl TableDelegate for ResultGrid {
             .font_weight(FontWeight::SEMIBOLD)
             .border_r_1()
             .border_color(p.line)
+            .when_some(fk_title, |d, title| d.tooltip(move |window, cx| Tooltip::new(title.clone()).build(window, cx)))
             .when(col_ix == 0, |d| d.bg(p.bg2).justify_end().text_color(p.mut_))
             .when(col_ix > 0, |d| {
                 d.cursor_pointer().on_click(cx.listener(move |state, _: &ClickEvent, _, cx| {
@@ -1067,6 +1072,20 @@ mod tests {
     }
 
     #[test]
+    fn restoring_the_view_loads_up_to_the_row_and_puts_the_cursor_back() {
+        let mut grid = big_grid(1000);
+        assert_eq!(grid.restore_current(Target::Row(700, 1)), Some((700, 1)));
+        assert_eq!(grid.rows(), 701, "carregou até a linha guardada");
+        assert_eq!(grid.current_target(), Some(Target::Row(700, 1)));
+        assert_eq!(grid.reveal_row(5), Some(5));
+        // linha que não existe mais ou saiu do filtro: nada muda
+        assert_eq!(grid.restore_current(Target::Row(5000, 0)), None);
+        assert_eq!(grid.restore_current(Target::New(0)), None);
+        grid.set_filter("n3");
+        assert_eq!(grid.reveal_row(0), None, "a linha 0 (n0) não passa no filtro");
+    }
+
+    #[test]
     fn new_row_after_an_unloaded_row_loads_up_to_it() {
         let mut grid = big_grid(1000);
         grid.edit.editable.insert = Some(("app".into(), "t".into()));
@@ -1090,6 +1109,8 @@ mod tests {
             ref_db: "app".into(),
             ref_table: "pessoas".into(),
             ref_columns: vec!["nome".into()],
+            on_delete: "CASCADE".into(),
+            on_update: "RESTRICT".into(),
         };
         grid.set_foreign_keys(vec![fk], Rc::new(|_, _, _, _, _| {}));
         let fields = grid.record(1).expect("linha 1 está à mostra");

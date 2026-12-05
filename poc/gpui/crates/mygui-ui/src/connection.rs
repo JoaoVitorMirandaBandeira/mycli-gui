@@ -2,11 +2,11 @@
 //! lateral), os bancos do servidor e o status. Cada aba aponta para um destino; abas no mesmo
 //! alias e banco compartilham este estado. Trocar de conexão ou de banco numa aba troca o
 //! destino só dela. As abas percebem o `info` novo na próxima execução e reconectam.
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use gpui_kit::{AppContext as _, Context, SharedString, Task};
-use mygui_db::{ConnInfo, DbError, Schema, Session};
+use mygui_db::{ConnInfo, DbError, ForeignKey, Schema, Session};
 
 pub enum Status {
     Connecting,
@@ -29,6 +29,8 @@ pub struct Connection {
     _load: Task<()>,
     /// Tabelas com a leitura de colunas em andamento (não se pede duas vezes).
     loading_columns: HashSet<String>,
+    /// FKs que saem de cada tabela (banco, tabela), lidas uma vez: só o ⟳ (`reload`) as esquece.
+    fks: HashMap<(String, String), Arc<Vec<ForeignKey>>>,
     /// Muda a cada `reload`: a leitura de colunas de um schema velho é descartada.
     generation: u64,
     _columns: Vec<Task<()>>,
@@ -45,6 +47,7 @@ impl Connection {
             warning: None,
             _load: Task::ready(()),
             loading_columns: HashSet::new(),
+            fks: HashMap::new(),
             generation: 0,
             _columns: vec![],
         };
@@ -75,6 +78,7 @@ impl Connection {
         self.warning = None;
         self.generation += 1;
         self.loading_columns.clear();
+        self.fks.clear();
         self._columns.clear();
         let info = self.info.clone();
         let work = cx.background_spawn(async move {
@@ -108,6 +112,23 @@ impl Connection {
             });
         });
         cx.notify();
+    }
+
+    /// As FKs de `db.table`, se já foram lidas desde o último ⟳.
+    pub fn cached_fks(&self, db: &str, table: &str) -> Option<Arc<Vec<ForeignKey>>> {
+        self.fks.get(&(db.to_string(), table.to_string())).cloned()
+    }
+
+    /// De qual leitura do schema vale o que está guardado (muda a cada ⟳).
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    /// Guarda as FKs lidas, se o ⟳ não passou no meio da leitura (`generation` é a de antes).
+    pub fn store_fks(&mut self, generation: u64, db: String, table: String, fks: Arc<Vec<ForeignKey>>) {
+        if generation == self.generation {
+            self.fks.insert((db, table), fks);
+        }
     }
 
     /// A leitura de colunas dessa tabela está em andamento?

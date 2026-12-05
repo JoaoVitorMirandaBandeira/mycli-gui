@@ -4,6 +4,7 @@ use mysql::Conn;
 use mysql::consts::ColumnType;
 use mysql::prelude::Queryable;
 
+use crate::fk::FkLine;
 use crate::value::row_cells;
 use crate::{ColumnInfo, ConnInfo, DbError, DbResult, ForeignKey, Schema};
 
@@ -239,7 +240,10 @@ impl Session {
     pub fn foreign_keys(&mut self, db: &str, table: &str) -> DbResult<Vec<ForeignKey>> {
         let rows: Vec<FkRow> = self.conn()?.exec(
             "SELECT k.table_schema, k.table_name, k.constraint_name, k.column_name, k.referenced_table_schema, \
-             k.referenced_table_name, k.referenced_column_name FROM information_schema.key_column_usage k \
+             k.referenced_table_name, k.referenced_column_name, r.delete_rule, r.update_rule \
+             FROM information_schema.key_column_usage k \
+             JOIN information_schema.referential_constraints r ON r.constraint_schema = k.constraint_schema \
+             AND r.constraint_name = k.constraint_name AND r.table_name = k.table_name \
              WHERE k.table_schema = ? AND k.table_name = ? AND k.referenced_table_name IS NOT NULL \
              ORDER BY k.constraint_name, k.ordinal_position",
             (db, table),
@@ -251,13 +255,14 @@ impl Session {
 /// Linha de `schema`: tabela, coluna, tipo e chave, cada uma anulável (NULL no `information_schema`).
 type SchemaRow = (Option<String>, Option<String>, Option<String>, Option<String>);
 
-/// Linha de `foreign_keys`: esquema e tabela de origem, depois restrição, coluna e referência.
-type FkRow = (String, String, String, String, String, String, String);
+/// Linha de `foreign_keys`: esquema e tabela de origem, restrição, coluna, referência (banco, tabela,
+/// coluna) e as regras de exclusão e atualização.
+type FkRow = (String, String, String, String, String, String, String, String, String);
 
 /// Fica só o que é de `db.table` pelo nome exato. O `information_schema` compara nomes sem
 /// diferença de caixa no Linux, então `Users` e `users` voltam juntos do filtro do servidor.
-fn exact_fk_rows(rows: Vec<FkRow>, db: &str, table: &str) -> Vec<(String, String, String, String, String)> {
-    rows.into_iter().filter(|r| r.0 == db && r.1 == table).map(|r| (r.2, r.3, r.4, r.5, r.6)).collect()
+fn exact_fk_rows(rows: Vec<FkRow>, db: &str, table: &str) -> Vec<FkLine> {
+    rows.into_iter().filter(|r| r.0 == db && r.1 == table).map(|r| (r.2, r.3, r.4, r.5, r.6, r.7, r.8)).collect()
 }
 
 /// `VERSION()` → `MySQL 8.4.0` ou `MariaDB 10.11.6`. O MariaDB 10.x põe `5.5.5-` na frente por
@@ -329,7 +334,17 @@ mod tests {
     #[test]
     fn fk_so_do_nome_exato_da_tabela() {
         let row = |schema: &str, table: &str, name: &str| {
-            (schema.into(), table.into(), name.into(), "col".into(), "app".into(), "ref".into(), "id".into())
+            (
+                schema.into(),
+                table.into(),
+                name.into(),
+                "col".into(),
+                "app".into(),
+                "ref".into(),
+                "id".into(),
+                "CASCADE".into(),
+                "RESTRICT".into(),
+            )
         };
         // o servidor devolve `Users` e `users` juntos (colação sem diferença de caixa)
         let rows = vec![

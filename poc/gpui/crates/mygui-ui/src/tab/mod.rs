@@ -63,6 +63,20 @@ pub enum TabEvent {
     Ran { sql: String },
 }
 
+/// Onde a grade estava ao seguir uma FK: a primeira linha à vista e a célula ativa, como linhas da
+/// fonte (a mesma consulta devolve a mesma ordem).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct GridView {
+    pub top: Option<usize>,
+    pub current: Option<crate::grid::Target>,
+}
+
+/// Uma navegação por FK que o "← Voltar" desfaz: o SQL de antes e a grade de antes.
+struct BackEntry {
+    sql: String,
+    view: Option<GridView>,
+}
+
 /// Linhas por resultado de uma aba nova (a opção "1000" da v1).
 const DEFAULT_LIMIT: usize = 1000;
 
@@ -110,7 +124,9 @@ pub struct Tab {
     last_sql: SharedString,
     last_raw: String,
     /// Texto do editor antes de cada navegação por FK, para o "← Voltar".
-    back: Vec<String>,
+    back: Vec<BackEntry>,
+    /// Rolagem e linha a devolver à grade quando o resultado do "← Voltar" chegar.
+    restore_view: Option<GridView>,
     /// Aviso rápido no rodapé ("Copiado", "Alterações salvas").
     toast: Option<SharedString>,
     inspector: Option<inspector::CellInspector>,
@@ -181,6 +197,7 @@ impl Tab {
             last_sql: SharedString::default(),
             last_raw: String::new(),
             back: Vec::new(),
+            restore_view: None,
             toast: None,
             inspector: None,
             index_target: None,
@@ -478,8 +495,9 @@ impl Tab {
     }
 
     fn navigate(&mut self, sql: String, window: &mut Window, cx: &mut Context<Self>) {
-        let before = self.editor.read(cx).value().to_string();
-        self.back.push(before);
+        let entry = BackEntry { sql: self.editor.read(cx).value().to_string(), view: self.grid_view(cx) };
+        self.back.push(entry);
+        self.restore_view = None;
         if self.back.len() > BACK_DEPTH {
             self.back.remove(0);
         }
@@ -491,19 +509,17 @@ impl Tab {
             return;
         }
         if self.has_pending_edits(cx) {
-            self.confirm_discard(
-                |t, window, cx| {
-                    if let Some(sql) = t.back.pop() {
-                        t.set_sql_and_run(&sql, window, cx);
-                    }
-                },
-                window,
-                cx,
-            );
+            self.confirm_discard(|t, window, cx| t.pop_back(window, cx), window, cx);
             return;
         }
-        if let Some(sql) = self.back.pop() {
-            self.set_sql_and_run(&sql, window, cx);
+        self.pop_back(window, cx);
+    }
+
+    /// Volta ao SQL anterior; o resultado novo recebe de volta a rolagem e a linha de antes.
+    fn pop_back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(entry) = self.back.pop() {
+            self.restore_view = entry.view;
+            self.set_sql_and_run(&entry.sql, window, cx);
         }
     }
 

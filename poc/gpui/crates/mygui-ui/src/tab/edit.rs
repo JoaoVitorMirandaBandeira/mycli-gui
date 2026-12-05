@@ -12,6 +12,7 @@ use gpui_kit::{
 };
 use mygui_db::edit;
 
+use super::GridView;
 use super::Tab;
 use super::output::{GridOutput, Output};
 use crate::grid::{GRID_HEADER, ROW_HEIGHT, ResultGrid, Step, Target};
@@ -105,6 +106,33 @@ impl Tab {
             _ => None,
         });
         self.add_row_after(after, window, cx);
+    }
+
+    /// Onde a grade está agora, para o "← Voltar" devolvê-la depois de uma navegação por FK.
+    pub(super) fn grid_view(&self, cx: &App) -> Option<GridView> {
+        let table = self.grid()?.read(cx);
+        let delegate = table.delegate();
+        let top = delegate.source_row_at(table.visible_range().rows().start);
+        Some(GridView { top, current: delegate.current_target() })
+    }
+
+    /// Devolve à grade nova a rolagem e a célula ativa guardadas (quando as linhas ainda existem).
+    pub(super) fn restore_grid_view(&mut self, view: GridView, cx: &mut Context<Self>) {
+        let Some(table) = self.grid().cloned() else { return };
+        table.update(cx, |t, cx| {
+            let grid = t.delegate_mut();
+            let current = view.current.and_then(|c| grid.restore_current(c));
+            let top = view.top.and_then(|row| grid.reveal_row(row));
+            if let Some((row, col)) = current {
+                t.set_selected_row(row, cx);
+                t.scroll_to_col(col + 1, cx);
+            }
+            // a rolagem vai para a linha do topo de antes; sem ela, para a célula ativa
+            if let Some(row) = top.or(current.map(|(row, _)| row)) {
+                t.scroll_to_row(row, cx);
+            }
+            cx.notify();
+        });
     }
 
     /// Setas, Home/End e PageUp/PageDown com a grade em foco: movem a célula ativa e a tabela
