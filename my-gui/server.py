@@ -169,28 +169,61 @@ def ssl_kwargs(on):
 
 # ------------------------------------------------------------------- pool ---
 class Pool:
-    """Conexões por alias: 'main' (consultas do usuário), 'meta' (árvore e autocomplete)
-    e 'browse' (leitura de tabelas sem o estado da sessão do editor).
+    """Conexões por (alias, kind, sid): 'main' (consultas do usuário), 'meta' (árvore e
+    autocomplete) e 'browse' (leitura de tabelas sem o estado da sessão do editor).
+    O `sid` é a sessão de cada aba: abas do mesmo alias têm conexão, transação, banco e
+    lock próprios (#24). `sid=''` é a sessão compartilhada do alias (quem não manda sid,
+    e o 'meta', que é só leitura).
     Não há ping a cada comando (custa uma ida e volta): só se a conexão ficou parada
     mais de IDLE_PING segundos; o resto é tratado reconectando quando der erro."""
     IDLE_PING = 120
+    SESSION_IDLE = 30 * 60  # sessão de aba parada há tanto tempo é fechada (sem transação aberta)
 
     def __init__(self):
         self.conns, self.pw, self.locks, self.used = {}, {}, {}, {}
         self.glock = threading.Lock()
 
-    def lock(self, alias, kind='main'):
+    def lock(self, alias, kind='main', sid=''):
         with self.glock:
-            return self.locks.setdefault((alias, kind), threading.RLock())
+            return self.locks.setdefault((alias, kind, sid), threading.RLock())
 
-    def drop(self, alias, kind=None):
-        for k in ((kind,) if kind else ('main', 'meta', 'browse')):
-            c = self.conns.pop((alias, k), None)
-            if c is not None:
-                try:
-                    c._force_close()
-                except Exception:
-                    pass
+    def drop(self, alias, kind=None, sid=None):
+        """Fecha conexões do alias. `None` em kind/sid vale para todos (troca de senha, exclusão)."""
+        for key in [k for k in self.conns
+                    if k[0] == alias and (kind is None or k[1] == kind) and (sid is None or k[2] == sid)]:
+            self._close(key)
+
+    def _close(self, key):
+        self.used.pop(key, None)
+        c = self.conns.pop(key, None)
+        if c is not None:
+            try:
+                c._force_close()
+            except Exception:
+                pass
+
+    def close_session(self, sid):
+        """Fecha tudo o que a aba `sid` abriu, em qualquer alias (a aba foi fechada)."""
+        for key in [k for k in self.conns if k[2] == sid]:
+            self._close(key)
+
+    def reap(self, now=None):
+        """Fecha sessões de aba ociosas há mais de SESSION_IDLE. Pula as que têm consulta em
+        andamento (lock ocupado) e as que estão com transação aberta: fechar derrubaria o
+        trabalho não gravado sem aviso."""
+        now = time.time() if now is None else now
+        for key in [k for k in list(self.conns) if k[2] and now - self.used.get(k, now) > self.SESSION_IDLE]:
+            lk = self.locks.get(key)
+            if lk is not None and not lk.acquire(blocking=False):
+                continue
+            try:
+                c = self.conns.get(key)
+                if c is None or c.server_status & SERVER_STATUS.SERVER_STATUS_IN_TRANS:
+                    continue
+                self._close(key)
+            finally:
+                if lk is not None:
+                    lk.release()
 
     def creds(self, alias):
         al = load_aliases().get(alias)
@@ -235,18 +268,18 @@ class Pool:
                 raise ApiError(emsg(e), need_password=True)
             raise ApiError(emsg(e))
 
-    def get(self, alias, kind='main'):
-        key = (alias, kind)
+    def get(self, alias, kind='main', sid=''):
+        key = (alias, kind, sid)
         c = self.conns.get(key)
         if c is not None and time.time() - self.used.get(key, 0) > self.IDLE_PING:
             # Ping curto: numa conexão morta ele esperaria o read_timeout inteiro
-            # segurando o lock do alias, e as outras consultas ficariam na fila.
+            # segurando o lock da sessão, e as outras consultas dela ficariam na fila.
             saved = c._read_timeout, c._write_timeout
             c._read_timeout = c._write_timeout = 5
             try:
                 c.ping(reconnect=False)
             except Exception:
-                self.drop(alias, kind)
+                self.drop(alias, kind, sid)
                 c = None
             else:
                 c._read_timeout, c._write_timeout = saved
@@ -366,18 +399,19 @@ def jv(v):
 
 
 READ_RE = re.compile(r'\s*\(*\s*(select|show|describe|desc|explain|use)\b', re.I)
-running, cancelled = {}, {}   # alias -> (qid, thread_id) ; qid -> instante do pedido de cancelamento
+running, cancelled = {}, {}   # (alias, sid) -> (qid, thread_id) ; qid -> instante do pedido de cancelamento
 
 
 def _gone(e):
     return (bool(e.args) and e.args[0] in (2006, 2013, 2055)) or isinstance(e, pymysql.InterfaceError)
 
 
-def run_query(alias, db, sql, limit, qid=None, browse=None, isolated=False):
+def run_query(alias, db, sql, limit, qid=None, browse=None, isolated=False, sid=''):
     limit = max(1, min(int(limit or 1000), 20000))
     results, err = [], None
     kind = 'browse' if browse or isolated else 'main'
-    with pool.lock(alias):
+    key = (alias, kind, sid)
+    with pool.lock(alias, kind, sid):
         cur_db = db or None
         try:
             for st in split_sql(sql):
@@ -389,12 +423,12 @@ def run_query(alias, db, sql, limit, qid=None, browse=None, isolated=False):
                 eligibility = {}
                 for attempt in (0, 1):
                     try:
-                        c = pool.get(alias, kind)
+                        c = pool.get(alias, kind, sid)
                         if cur_db is None:
                             cur_db = jv(c.db)
                         elif c.db != cur_db:
                             c.select_db(cur_db)
-                        running[alias] = (qid, c.thread_id())
+                        running[(alias, sid)] = (qid, c.thread_id())
                         # Verifica a tabela na sessão do SELECT, antes de abrir o cursor
                         # streaming, pois resultados cortados descartam a conexão.
                         eligible = bool(selection and check_editor_table(c, selection[0], eligibility))
@@ -405,7 +439,7 @@ def run_query(alias, db, sql, limit, qid=None, browse=None, isolated=False):
                         break
                     except pymysql.MySQLError as e:
                         if _gone(e):
-                            pool.drop(alias, kind)
+                            pool.drop(alias, kind, sid)
                             if attempt == 0 and READ_RE.match(st):
                                 continue  # leitura: seguro repetir numa conexão nova
                         raise
@@ -419,7 +453,7 @@ def run_query(alias, db, sql, limit, qid=None, browse=None, isolated=False):
                     if trunc:
                         # Descarta o resto sem tentar drenar o socket no destrutor.
                         cur._result.unbuffered_active = False
-                        pool.drop(alias, kind)
+                        pool.drop(alias, kind, sid)
                         cur.connection = None
                     else:
                         cur.close()
@@ -446,8 +480,8 @@ def run_query(alias, db, sql, limit, qid=None, browse=None, isolated=False):
                     res = dict(sql=st, columns=[], rows=[], affected=cur.rowcount)
                     cur.close()
                 m = re.match(r'use\s+`?([^`\s]+)`?\s*$', st, re.I)
-                if m and (alias, 'main') in pool.conns:
-                    cur_db = pool.conns[(alias, 'main')].db = m.group(1)
+                if m and key in pool.conns:
+                    cur_db = pool.conns[key].db = m.group(1)
                 res['ms'] = int((time.time() - t0) * 1000)
                 if qid and qid in cancelled:  # ex.: SLEEP interrompido devolve 1 sem erro
                     err = 'Consulta cancelada.'
@@ -459,24 +493,25 @@ def run_query(alias, db, sql, limit, qid=None, browse=None, isolated=False):
             if e.args and e.args[0] == 1317:
                 err = 'Consulta cancelada.'
             elif _gone(e):
-                pool.drop(alias, kind)
+                pool.drop(alias, kind, sid)
                 err = ('Conexão com o servidor perdida. O comando não foi repetido automaticamente; '
                        'confira o resultado antes de executar de novo.')
             else:
                 err = emsg(e)
         finally:
-            running.pop(alias, None)
+            running.pop((alias, sid), None)
             cancelled.pop(qid, None)
+            pool.used[key] = time.time()  # ociosidade conta a partir do fim da consulta
     return dict(results=results, error=err, db=cur_db)
 
 
-def cancel_query(alias, qid):
+def cancel_query(alias, qid, sid=''):
     """Cancela a consulta (KILL QUERY por outra conexão). Se ainda está na fila, ela aborta ao vez dela."""
     cancelled[qid] = time.time()
     if len(cancelled) > 200:
         for k in sorted(cancelled, key=cancelled.get)[:100]:
             cancelled.pop(k, None)
-    r = running.get(alias)
+    r = running.get((alias, sid))
     if r and r[0] == qid:
         c = pool.connect(alias, read_timeout=10)
         try:
@@ -516,19 +551,19 @@ def server_flavor(version):
     return ('MariaDB' if maria else 'MySQL'), nums
 
 
-def explain_query(alias, db, sql, qid=None):
+def explain_query(alias, db, sql, qid=None, sid=''):
     """EXPLAIN FORMAT=JSON (não executa a consulta) + consulta reescrita + EXPLAIN tradicional.
     Roda na sessão do editor para enxergar o mesmo banco, variáveis e tabelas temporárias."""
     st = explain_target(sql)
     t0 = time.time()
-    with pool.lock(alias):
+    with pool.lock(alias, 'main', sid):
         try:
             for attempt in (0, 1):
                 try:
-                    c = pool.get(alias)
+                    c = pool.get(alias, 'main', sid)
                     if db and c.db != db:
                         c.select_db(db)
-                    running[alias] = (qid, c.thread_id())
+                    running[(alias, sid)] = (qid, c.thread_id())
                     flavor, ver = server_flavor(c.get_server_info())
                     cur = c.cursor()
 
@@ -559,7 +594,7 @@ def explain_query(alias, db, sql, qid=None):
                     break
                 except pymysql.MySQLError as e:
                     if _gone(e) and attempt == 0:
-                        pool.drop(alias)
+                        pool.drop(alias, 'main', sid)
                         continue  # EXPLAIN não altera dados: seguro repetir numa conexão nova
                     raise
             if qid and qid in cancelled:
@@ -576,10 +611,10 @@ def explain_query(alias, db, sql, qid=None):
             if e.args and e.args[0] == 1317:
                 raise ApiError('Consulta cancelada.')
             if _gone(e):
-                pool.drop(alias)
+                pool.drop(alias, 'main', sid)
             raise ApiError(emsg(e))
         finally:
-            running.pop(alias, None)
+            running.pop((alias, sid), None)
             cancelled.pop(qid, None)
 
 
@@ -587,18 +622,18 @@ MEASURABLE = re.compile(r'[(\s]*(select|with|table)\b', re.I)
 ANALYZE_ROOT = re.compile(r'actual time=[\d.e+-]+\.\.([\d.e+-]+) rows=([\d.e+-]+) loops=(\d+)')
 
 
-def measure_query(alias, db, sql, qid=None):
+def measure_query(alias, db, sql, qid=None, sid=''):
     """Tempo real de uma consulta de leitura: EXPLAIN ANALYZE (MySQL 8.0.18+) ou ANALYZE FORMAT=JSON
     (MariaDB). EXECUTA a consulta, mas não devolve as linhas; só aceita SELECT/WITH/TABLE."""
     st = explain_target(sql)
     if not MEASURABLE.match(sql_command(st)):
         raise ApiError('Medir só está disponível para consultas de leitura (SELECT).')
-    with pool.lock(alias):
+    with pool.lock(alias, 'main', sid):
         try:
-            c = pool.get(alias)
+            c = pool.get(alias, 'main', sid)
             if db and c.db != db:
                 c.select_db(db)
-            running[alias] = (qid, c.thread_id())
+            running[(alias, sid)] = (qid, c.thread_id())
             flavor, ver = server_flavor(c.get_server_info())
             if flavor == 'MySQL' and ver < (8, 0, 18) or flavor == 'MariaDB' and ver < (10, 1):
                 raise ApiError('Medir exige MySQL 8.0.18+ (EXPLAIN ANALYZE) ou MariaDB 10.1+ (ANALYZE).')
@@ -627,10 +662,10 @@ def measure_query(alias, db, sql, qid=None):
             if e.args and e.args[0] == 1317:
                 raise ApiError('Medição cancelada.')
             if _gone(e):
-                pool.drop(alias)
+                pool.drop(alias, 'main', sid)
             raise ApiError(emsg(e))
         finally:
-            running.pop(alias, None)
+            running.pop((alias, sid), None)
             cancelled.pop(qid, None)
 
 
@@ -960,6 +995,11 @@ def foreign_keys(alias, db, tables):
     return out
 
 
+def session_id(v):
+    """Id da sessão de uma aba (gerado pela janela). Sem id válido, vale a sessão compartilhada do alias."""
+    return v if isinstance(v, str) and re.fullmatch(r'[A-Za-z0-9_-]{1,64}', v) else ''
+
+
 def api(path, d):
     if path == '/api/ping':
         return {}
@@ -1025,7 +1065,7 @@ def api(path, d):
     if path == '/api/databases':
         rows = simple(alias, None, 'SHOW DATABASES')
         return dict(databases=sorted((r[0] for r in rows), key=str.lower),
-                    db=jv(pool.conns[(alias, 'meta')].db) or '')
+                    db=jv(pool.conns[(alias, 'meta', '')].db) or '')
     if path == '/api/tables':
         rows = simple(alias, d.get('db'), 'SHOW FULL TABLES FROM ' + bq(d['db']))
         return dict(tables=[[r[0], r[1]] for r in rows])
@@ -1046,23 +1086,27 @@ def api(path, d):
     if path == '/api/fks':
         return dict(fks=foreign_keys(alias, d.get('db'), d.get('tables')))
     if path == '/api/cancel':
-        cancel_query(alias, d.get('qid'))
+        cancel_query(alias, d.get('qid'), session_id(d.get('sid')))
+        return {}
+    if path == '/api/session/close':
+        pool.close_session(session_id(d.get('sid')))  # a aba foi fechada: libera as conexões dela
         return {}
     if path == '/api/query':
         db, sql, limit, qid = d.get('db'), d.get('sql', ''), d.get('limit'), d.get('qid')
+        sid = session_id(d.get('sid'))
         table = d.get('table')
         index_table = d.get('indexTable')
         if isinstance(db, str) and db and isinstance(index_table, str) and index_table:
             if sql == f'SHOW INDEX FROM {bq(index_table)} FROM {bq(db)};':
-                return run_query(alias, db, sql, limit, qid, isolated=True)
+                return run_query(alias, db, sql, limit, qid, isolated=True, sid=sid)
         if db and isinstance(table, str) and sql == f'SELECT * FROM {bq(table)} LIMIT 200;':
             # A leitura usa outra sessão para ignorar tabelas temporárias do editor.
-            return run_query(alias, db, sql, limit, qid, browse=table)
-        return run_query(alias, db, sql, limit, qid)
+            return run_query(alias, db, sql, limit, qid, browse=table, sid=sid)
+        return run_query(alias, db, sql, limit, qid, sid=sid)
     if path == '/api/explain':
-        return explain_query(alias, d.get('db'), d.get('sql', ''), d.get('qid'))
+        return explain_query(alias, d.get('db'), d.get('sql', ''), d.get('qid'), session_id(d.get('sid')))
     if path == '/api/measure':
-        return measure_query(alias, d.get('db'), d.get('sql', ''), d.get('qid'))
+        return measure_query(alias, d.get('db'), d.get('sql', ''), d.get('qid'), session_id(d.get('sid')))
     if path == '/api/table/index/create':
         return create_index(alias, d.get('db'), d.get('table'), d.get('name'), d.get('columns'), d.get('unique'))
     if path in ('/api/table/insert/columns', '/api/table/insert'):
@@ -1239,6 +1283,16 @@ def prerelease_check_safe():
         prerelease_check()
     except Exception:
         pass
+
+
+def session_reaper():
+    """Fecha as sessões de aba ociosas (abas que ficaram abertas e esquecidas)."""
+    while True:
+        time.sleep(60)
+        try:
+            pool.reap()
+        except Exception:
+            pass
 
 
 def update_loop():
@@ -1754,6 +1808,7 @@ def main():
     port = PORT = srv.server_address[1]
     write_state()
     threading.Thread(target=watchdog, daemon=True).start()
+    threading.Thread(target=session_reaper, daemon=True).start()
 
     def _bye(*_):  # kill/Ctrl+C/logout: a janela não pode sobreviver ao servidor
         drop_state()
