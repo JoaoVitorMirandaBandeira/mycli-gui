@@ -1,5 +1,17 @@
 # Instruções para agentes (Claude, Antigravity/`agy`, etc.)
 
+## Antes de começar qualquer trabalho (obrigatório)
+
+1. **Atualize a `main`**: `git fetch origin main` e `git pull` (ou rebase/merge da `main` na
+   sua branch). Nunca trabalhe em cima de uma base desatualizada.
+2. **Verifique as issues**: `gh issue list --state open` (e `gh issue view <n>` nas
+   relacionadas). Confira também PRs abertos/recentes (`gh pr list --state all --limit 20`)
+   e `git log origin/main --oneline` por commits que citem a issue.
+3. **Confirme se o que vai fazer já foi feito ou ainda precisa de atenção**: procure no código
+   da `main` atual. Se já estiver resolvido, avise o usuário em vez de refazer; se estiver
+   parcialmente feito ou houver PR aberto, diga isso e continue a partir dali.
+4. Só então comece a implementar, citando a issue (`#N`) na branch, commits e PR.
+
 ## v2 em Rust (`poc/gpui`): compilar e testar rápido
 
 - **Não use `--release`** para testar ou rodar clippy. Use `cargo test --workspace` e
