@@ -242,7 +242,7 @@ fn settings_menu(win: &Entity<MainWindow>, limit: usize, p: &Palette) -> impl In
 
 #[cfg(test)]
 mod tests {
-    use super::{CONTROLS_WIDTH, one_row};
+    use super::{CONTROLS_WIDTH, ONE_ROW_MIN, one_row};
 
     #[test]
     fn janela_minima_quebra_em_duas_linhas() {
@@ -251,7 +251,7 @@ mod tests {
 
     #[test]
     fn so_cabe_numa_linha_com_largura_suficiente() {
-        assert!(one_row(1100. + CONTROLS_WIDTH));
-        assert!(!one_row(1100. + CONTROLS_WIDTH - 1.));
+        assert!(one_row(ONE_ROW_MIN + CONTROLS_WIDTH));
+        assert!(!one_row(ONE_ROW_MIN + CONTROLS_WIDTH - 1.));
     }
 }
