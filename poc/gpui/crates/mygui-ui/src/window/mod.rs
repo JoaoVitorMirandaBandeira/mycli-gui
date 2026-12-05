@@ -5,6 +5,7 @@
 //! conexão ou o banco na aba ativa troca só o destino dela.
 mod connections;
 mod header;
+mod shutdown;
 mod sidebar;
 mod tab_bar;
 
@@ -150,13 +151,31 @@ impl MainWindow {
             }
             this.activate(session.act, window, cx);
         }
-        // fechar a janela grava na hora, sem esperar o debounce
+        // fechar a janela grava na hora, sem esperar o debounce, e cancela no servidor as
+        // consultas em andamento (senão o MySQL seguiria executando depois que o app saiu)
         let weak = cx.entity().downgrade();
         window.on_window_should_close(cx, move |_, cx| {
-            _ = weak.update(cx, |w, cx| w.save_now(cx));
+            _ = weak.update(cx, |w, cx| {
+                w.save_now(cx);
+                w.kill_running_queries(cx);
+            });
             true
         });
         this
+    }
+
+    /// `KILL QUERY` de toda aba que está executando, esperando no máximo `KILL_DEADLINE`.
+    fn kill_running_queries(&self, cx: &App) {
+        let jobs: Vec<Box<dyn FnOnce() + Send>> = self
+            .tabs
+            .itens()
+            .iter()
+            .filter_map(|t| t.read(cx).kill_on_close())
+            .map(|(runner, id)| Box::new(move || runner.kill(id)) as Box<dyn FnOnce() + Send>)
+            .collect();
+        if !jobs.is_empty() {
+            shutdown::run_bounded(jobs, shutdown::KILL_DEADLINE);
+        }
     }
 
     pub fn saved(&self) -> &[SavedConnection] {
