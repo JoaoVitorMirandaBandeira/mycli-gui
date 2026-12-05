@@ -32,6 +32,7 @@ pub struct ConnectionForm {
     user: Entity<InputState>,
     password: Entity<InputState>,
     ssl: bool,
+    ask_password: bool,
     probe: Probe,
     error: Option<SharedString>,
     _probe: Task<()>,
@@ -64,6 +65,7 @@ impl ConnectionForm {
             user,
             password,
             ssl: draft.ssl,
+            ask_password: draft.ask_password,
             probe: Probe::Idle,
             error: None,
             _probe: Task::ready(()),
@@ -78,6 +80,7 @@ impl ConnectionForm {
             port: text(&self.port),
             user: text(&self.user),
             password: text(&self.password),
+            ask_password: self.ask_password,
             ssl: self.ssl,
         }
     }
@@ -157,6 +160,13 @@ impl Render for ConnectionForm {
                 this.ssl = *checked;
                 cx.notify();
             }));
+        let ask = Checkbox::new("conn-ask-password")
+            .label("Perguntar a senha ao conectar (não fica guardada)")
+            .checked(self.ask_password)
+            .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                this.ask_password = *checked;
+                cx.notify();
+            }));
         div()
             .flex()
             .flex_col()
@@ -171,6 +181,7 @@ impl Render for ConnectionForm {
             )
             .child(row("Usuário", &p, Input::new(&self.user)))
             .child(row("Senha", &p, Input::new(&self.password).mask_toggle()))
+            .child(ask)
             .child(ssl)
             .children(status.map(|(color, text)| div().text_size(px(13.)).text_color(color).child(text)))
             .children(self.error.clone().map(|e| div().text_size(px(13.)).text_color(p.err).child(e)))

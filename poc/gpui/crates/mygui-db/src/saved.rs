@@ -233,7 +233,7 @@ mod tests {
         // `#` sem escape começa fragmento na URL (como no urlparse da v1); senha com `#` vai codificada
         let codificado = parse("[alias_dsn]\nx = mysql://u:p%23q@h/db\n");
         assert_eq!(codificado.len(), 1);
-        assert_eq!(codificado[0].info.password, "p#q");
+        assert_eq!(codificado[0].info.password.as_deref(), Some("p#q"));
     }
 
     fn dir(name: &str) -> PathBuf {
