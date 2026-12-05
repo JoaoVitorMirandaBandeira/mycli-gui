@@ -16,7 +16,8 @@ static NOISE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r#"--[^\n]*|#[^\n]*|/\*[\s\S]*?\*/|'(?:[^'\\]|\\.)*'|"(?:[^"\\]|\\.)*""#).expect("regex")
 });
 static SHAPE: LazyLock<Regex> = LazyLock::new(|| {
-    let id = r"(?:`[^`]+`|[\w$]+)";
+    // Crase dobrada dentro de crases é uma crase do nome (`a``b` = a`b).
+    let id = r"(?:`(?:[^`]|``)+`|[\w$]+)";
     Regex::new(&format!(
         r"(?i)^select\s+(?:distinct\s+)?([^()]+?)\s+from\s+({id})(?:\s*\.\s*({id}))?\s*(?:(?:where|order\s+by|limit)\b[\s\S]*)?;?$"
     ))
@@ -35,7 +36,10 @@ pub fn simple_select(sql: &str) -> Option<SimpleSelect> {
     if ALIAS.is_match(&m[1]) || body.contains(';') || MULTI.is_match(clean) {
         return None;
     }
-    let unquote = |s: &str| s.replace('`', "");
+    let unquote = |s: &str| match s.strip_prefix('`').and_then(|r| r.strip_suffix('`')) {
+        Some(inner) => inner.replace("``", "`"),
+        None => s.to_string(),
+    };
     Some(match m.get(3) {
         Some(table) => SimpleSelect { db: Some(unquote(&m[2])), table: unquote(table.as_str()) },
         None => SimpleSelect { db: None, table: unquote(&m[2]) },
@@ -66,6 +70,30 @@ mod tests {
         );
         assert_eq!(t("SELECT * FROM pedidos -- comentário\n ORDER BY id"), Some((None, "pedidos".into())));
         assert_eq!(t("SELECT DISTINCT uf FROM clientes WHERE nome = 'a; b'"), Some((None, "clientes".into())));
+    }
+
+    #[test]
+    fn crase_escapada_conta_como_um_identificador() {
+        assert_eq!(t("SELECT * FROM `a``b` WHERE id = 1"), Some((None, "a`b".into())));
+        assert_eq!(t("SELECT * FROM `d``b`.`t``x`;"), Some((Some("d`b".into()), "t`x".into())));
+        assert_eq!(t("SELECT * FROM `a`"), Some((None, "a".into())));
+    }
+
+    #[test]
+    fn recusa_crase_solta() {
+        for sql in
+            ["SELECT * FROM `a`b` WHERE id = 1", "SELECT * FROM `a WHERE id = 1", "SELECT * FROM a` WHERE id = 1"]
+        {
+            assert_eq!(t(sql), None, "{sql}");
+        }
+    }
+
+    #[test]
+    fn so_um_ponto_e_virgula_final() {
+        assert_eq!(t("SELECT * FROM t WHERE id = 1;"), Some((None, "t".into())));
+        assert_eq!(t("SELECT * FROM t WHERE id = 1 ;  "), Some((None, "t".into())));
+        assert_eq!(t("SELECT * FROM t WHERE id = 1;;"), None);
+        assert_eq!(t("SELECT * FROM t;;"), None);
     }
 
     #[test]
