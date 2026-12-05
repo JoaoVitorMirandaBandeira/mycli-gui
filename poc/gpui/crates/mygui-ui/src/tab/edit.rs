@@ -476,53 +476,33 @@ impl Tab {
         }
         let total = grid.rows();
         let records = grid.records(100);
-        let mono = Palette::mono(cx);
-        let list = records.into_iter().enumerate().map(|(i, fields)| {
-            div()
-                .m_3()
-                .border_1()
-                .border_color(p.line)
-                .rounded(px(8.))
-                .overflow_hidden()
-                .child(
-                    div()
-                        .px_3()
-                        .py(px(5.))
-                        .bg(p.bg3)
-                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                        .child(format!("Linha {}", i + 1)),
-                )
-                .children(fields.into_iter().enumerate().map(|(j, (name, value))| {
-                    let text = value.clone().unwrap_or_default();
-                    div()
-                        .id(("kv", i * 4096 + j))
-                        .flex()
-                        .font_family(mono.clone())
-                        .text_size(px(13.))
-                        .hover(|s| s.bg(p.bg3))
-                        .cursor(gpui_kit::CursorStyle::DragCopy)
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            cx.write_to_clipboard(ClipboardItem::new_string(text.to_string()));
-                            this.toast("Copiado", window, cx);
-                        }))
-                        .child(
-                            div()
-                                .w(px(200.))
-                                .flex_none()
-                                .px_3()
-                                .py(px(2.))
-                                .flex()
-                                .justify_end()
-                                .text_color(p.acc)
-                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                .child(name),
-                        )
-                        .child(match value {
-                            Some(v) => div().flex_1().min_w_0().px_3().py(px(2.)).child(v),
-                            None => div().flex_1().px_3().py(px(2.)).text_color(p.nul).italic().child("NULL"),
-                        })
-                }))
-        });
+        let list: Vec<AnyElement> = records
+            .into_iter()
+            .enumerate()
+            .map(|(i, (_, fields))| {
+                let rows: Vec<AnyElement> = fields
+                    .into_iter()
+                    .enumerate()
+                    .map(|(j, field)| self.kv_row(("kv", i * 4096 + j), field, 200., p, cx))
+                    .collect();
+                div()
+                    .m_3()
+                    .border_1()
+                    .border_color(p.line)
+                    .rounded(px(8.))
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .px_3()
+                            .py(px(5.))
+                            .bg(p.bg3)
+                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                            .child(format!("Linha {}", i + 1)),
+                    )
+                    .children(rows)
+                    .into_any_element()
+            })
+            .collect();
         let more = (total > 100).then(|| {
             div()
                 .p(px(28.))

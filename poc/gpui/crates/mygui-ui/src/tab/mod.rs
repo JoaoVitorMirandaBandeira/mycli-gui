@@ -4,6 +4,7 @@ mod edit;
 mod index;
 mod inspector;
 pub mod output;
+mod record;
 mod results;
 mod runner;
 mod script;
@@ -115,6 +116,8 @@ pub struct Tab {
     inspector: Option<inspector::CellInspector>,
     /// Aba de índices (`SHOW INDEX`): a tabela, para o "＋ Novo índice" e o "Excluir índice".
     index_target: Option<index::IndexTarget>,
+    /// Painel do registro inteiro: a linha (da fonte) aberta pelo clique no número.
+    record: Option<usize>,
     _index_task: Task<()>,
     /// Onde a área da grade está na janela (o duplo clique na parte vazia compara com ela).
     grid_bounds: Rc<std::cell::Cell<gpui_kit::Bounds<gpui_kit::Pixels>>>,
@@ -181,6 +184,7 @@ impl Tab {
             toast: None,
             inspector: None,
             index_target: None,
+            record: None,
             _index_task: Task::ready(()),
             grid_bounds: Rc::default(),
             _toast_task: Task::ready(()),
@@ -620,7 +624,7 @@ impl Render for Tab {
         let p = Palette::of(cx);
         // a largura muda com a janela, a lateral e o painel: a grade se redimensiona
         if let Output::Grid(g) = &self.output {
-            let width = grid_width(window, cx, self.inspector.is_some());
+            let width = grid_width(window, cx, self.inspector.is_some() || self.record.is_some());
             let table = g.table.clone();
             table.update(cx, |t, cx| {
                 if t.delegate_mut().fit(width) {
@@ -635,7 +639,7 @@ impl Render for Tab {
             extras.actions = Some(self.edit_actions(g, &p, cx));
             extras.notice = self.edit_notice(g, &p, cx);
             extras.body = self.vertical_view(g, &p, cx);
-            extras.side = self.render_inspector(&p, cx);
+            extras.side = self.render_inspector(&p, cx).or_else(|| self.render_record(&p, cx));
             let tab = cx.entity().downgrade();
             extras.area = Some(output::GridArea {
                 bounds: self.grid_bounds.clone(),

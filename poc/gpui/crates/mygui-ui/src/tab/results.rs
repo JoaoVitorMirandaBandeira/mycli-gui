@@ -265,11 +265,16 @@ impl Tab {
         grid.set_add_row(Rc::new(move |after, window, cx| {
             _ = tab_add.update(cx, |t, cx| t.add_row_after(after, window, cx));
         }));
+        let tab_record = cx.entity().downgrade();
+        grid.set_open_record(Rc::new(move |row, _, cx| {
+            _ = tab_record.update(cx, |t, cx| t.open_record(row, cx));
+        }));
         let table = cx.new(|cx| TableState::new(grid, window, cx));
         // a barra (Salvar, contagem) acompanha o que muda na grade
         // e o painel da célula segue o cursor da grade (fora do `render`, que não cria entidades)
         built.subs.push(cx.observe_in(&table, window, |this, _, window, cx| {
             this.sync_inspector(window, cx);
+            this.sync_record(cx);
             cx.notify();
         }));
         built.fks.extend(self.load_foreign_keys(&table, raw, cx));

@@ -180,7 +180,7 @@ impl ResultGrid {
     }
 
     /// Posição de uma linha da fonte entre as mostradas (depois do filtro e da ordenação).
-    pub(super) fn display_index(&self, source: usize) -> Option<usize> {
+    pub fn display_index(&self, source: usize) -> Option<usize> {
         match &self.visible {
             None => (source < self.total()).then_some(source),
             Some(v) => v.iter().position(|&r| r == source),

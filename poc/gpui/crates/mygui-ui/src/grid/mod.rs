@@ -51,6 +51,16 @@ pub type Toast = Rc<dyn Fn(SharedString, &mut Window, &mut App)>;
 pub type InspectCell = Rc<dyn Fn(Target, bool, &mut Window, &mut App)>;
 /// Abrir a linha nova abaixo de uma linha da fonte (`None` = no fim): duplo clique no número.
 pub type AddRowAt = Rc<dyn Fn(Option<usize>, &mut Window, &mut App)>;
+/// Abrir o painel do registro de uma linha da fonte: clique no número da linha.
+pub type OpenRecord = Rc<dyn Fn(usize, &mut Window, &mut App)>;
+
+/// Um campo de um registro (Vertical e painel do registro): nome, valor (`None` = NULL) e, nas
+/// colunas de FK, o SQL do registro apontado e a tabela dele.
+pub struct RecordField {
+    pub name: SharedString,
+    pub value: Option<SharedString>,
+    pub fk: Option<(String, String)>,
+}
 
 pub struct CellInfo {
     pub column: String,
@@ -85,6 +95,7 @@ pub struct ResultGrid {
     toast: Option<Toast>,
     inspect: Option<InspectCell>,
     add_row: Option<AddRowAt>,
+    open_record: Option<OpenRecord>,
     edit: EditState,
     /// Célula com o cursor (último clique): Ctrl+C copia, Delete marca a linha.
     current: Option<Target>,
@@ -120,6 +131,7 @@ impl ResultGrid {
             toast: None,
             inspect: None,
             add_row: None,
+            open_record: None,
             edit: EditState::default(),
             current: None,
             vertical: false,
@@ -178,6 +190,10 @@ impl ResultGrid {
 
     pub fn set_add_row(&mut self, add_row: AddRowAt) {
         self.add_row = Some(add_row);
+    }
+
+    pub fn set_open_record(&mut self, open_record: OpenRecord) {
+        self.open_record = Some(open_record);
     }
 
     /// Linha da fonte da última linha mostrada: onde o duplo clique na área vazia insere.
@@ -366,15 +382,30 @@ impl ResultGrid {
     }
 
     /// Registros para o modo Vertical: até `limit`, na ordem da grade, com os rascunhos.
-    pub fn records(&self, limit: usize) -> Vec<Vec<(SharedString, Option<SharedString>)>> {
+    pub fn records(&self, limit: usize) -> Vec<(usize, Vec<RecordField>)> {
         (0..self.rows().min(limit))
             .map(|i| {
                 let row = self.source_row(i);
-                self.column_names()
-                    .iter()
-                    .enumerate()
-                    .map(|(c, name)| (SharedString::from(name.clone()), self.shown(row, c).map(SharedString::from)))
-                    .collect()
+                (row, self.record_fields(row))
+            })
+            .collect()
+    }
+
+    /// Os campos de uma linha (da fonte) com os rascunhos e o ↗ das colunas de FK; `None` se a
+    /// linha não está entre as mostradas (saiu do filtro ou foi apagada).
+    pub fn record(&self, source_row: usize) -> Option<Vec<RecordField>> {
+        self.display_index(source_row).map(|_| self.record_fields(source_row))
+    }
+
+    fn record_fields(&self, row: usize) -> Vec<RecordField> {
+        self.column_names()
+            .iter()
+            .enumerate()
+            .map(|(c, name)| RecordField {
+                name: SharedString::from(name.clone()),
+                value: self.shown(row, c).map(SharedString::from),
+                // célula alterada: o valor ainda não é o do banco, então não leva ao registro apontado
+                fk: if self.is_changed(row, c) { None } else { self.fk_target(row, c) },
             })
             .collect()
     }
@@ -592,7 +623,7 @@ fn copy(toast: Option<Toast>, text: String, window: &mut Window, cx: &mut App) {
     say(toast, "Copiado", window, cx);
 }
 
-fn hover_chip(
+pub(crate) fn hover_chip(
     id: (&'static str, usize),
     group: &'static str,
     label: &'static str,
@@ -687,23 +718,27 @@ impl TableDelegate for ResultGrid {
         let deleted = self.edit.deleted.contains(&row);
         let cell = cell.when(deleted, |d| d.bg(p.err.opacity(0.14)).text_color(p.err).line_through());
         if col_ix == 0 {
-            let insertable = self.can_insert_now() && self.add_row.is_some();
             return cell
                 .id(("rn", row_ix))
                 .bg(if deleted { p.err.opacity(0.14) } else { p.bg2 })
                 .justify_end()
                 .text_color(if deleted { p.err } else { p.mut_ })
-                .when(insertable, |d| {
-                    d.on_click(cx.listener(move |state, e: &ClickEvent, window, cx| {
-                        // duplo clique no número: linha nova logo abaixo
-                        if e.click_count() >= 2
-                            && state.delegate().can_insert_now()
-                            && let Some(add) = state.delegate().add_row.clone()
+                .cursor_pointer()
+                .on_click(cx.listener(move |state, e: &ClickEvent, window, cx| {
+                    let grid = state.delegate();
+                    // duplo clique: linha nova logo abaixo; um clique: o registro inteiro no painel
+                    if e.click_count() >= 2 {
+                        if grid.can_insert_now()
+                            && let Some(add) = grid.add_row.clone()
                         {
                             add(Some(row), window, cx);
                         }
-                    }))
-                })
+                    } else if let Some(open) = grid.open_record.clone() {
+                        state.delegate_mut().current = Some(Target::Row(row, 0));
+                        open(row, window, cx);
+                        cx.notify();
+                    }
+                }))
                 .child(SharedString::from((data_ix + 1).to_string()))
                 .into_any_element();
         }
@@ -937,6 +972,35 @@ mod tests {
         let mut grid = editable_grid();
         grid.edit.editable.insert = Some(("app".into(), "clientes".into()));
         grid
+    }
+
+    #[test]
+    fn record_carries_the_fk_link_only_while_the_cell_is_unchanged() {
+        let mut grid = editable_grid();
+        let fk = ForeignKey {
+            name: "fk_nome".into(),
+            columns: vec!["nome".into()],
+            ref_db: "app".into(),
+            ref_table: "pessoas".into(),
+            ref_columns: vec!["nome".into()],
+        };
+        grid.set_foreign_keys(vec![fk], Rc::new(|_, _, _, _, _| {}));
+        let fields = grid.record(1).expect("linha 1 está à mostra");
+        assert_eq!(fields[0].name.as_ref(), "id");
+        assert!(fields[0].fk.is_none());
+        let (sql, table) = fields[1].fk.clone().expect("coluna de FK");
+        assert_eq!(sql, "SELECT * FROM `app`.`pessoas` WHERE `nome` = 'Bia' LIMIT 200;");
+        assert_eq!(table, "pessoas");
+
+        grid.begin_edits();
+        grid.apply_panel_value(Target::Row(1, 1), Some("Beatriz".into()));
+        let changed = grid.record(1).unwrap();
+        assert_eq!(changed[1].value.as_deref(), Some("Beatriz"));
+        assert!(changed[1].fk.is_none(), "valor ainda não gravado não aponta para registro");
+
+        grid.set_filter("ana");
+        assert!(grid.record(1).is_none(), "saiu do filtro: o painel fecha");
+        assert_eq!(grid.records(10).len(), 1);
     }
 
     #[test]
