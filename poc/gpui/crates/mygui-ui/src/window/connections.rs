@@ -8,7 +8,7 @@ use gpui_kit::{
     App, AppContext as _, Context, Entity, Focusable as _, IntoElement, ParentElement, Render, SharedString,
     StatefulInteractiveElement as _, Styled, Task, WeakEntity, Window, div, px,
 };
-use mygui_db::{ConnDraft, SavedConnection, saved};
+use mygui_db::{ConnDraft, SavedConnection, dbeaver, saved};
 
 use super::MainWindow;
 use crate::theme::Palette;
@@ -234,6 +234,16 @@ impl MainWindow {
         window.focus(&first, cx);
     }
 
+    /// Importa as conexões MySQL/MariaDB do DBeaver para o `~/.myclirc`, sem sobrescrever aliases
+    /// que já existem, e mostra o resumo.
+    pub fn import_dbeaver(&mut self, cx: &mut Context<Self>) {
+        let summary = import_dbeaver_summary();
+        if summary.is_ok() {
+            self.saved_changed(None, cx);
+        }
+        self.show_connection_error(&summary.unwrap_or_else(|e| e), cx);
+    }
+
     /// Pede confirmação e apaga a conexão do `~/.myclirc`.
     pub fn confirm_delete_connection(&mut self, alias: String, window: &mut Window, cx: &mut Context<Self>) {
         let win = cx.entity().downgrade();
@@ -259,4 +269,28 @@ impl MainWindow {
                 })
         });
     }
+}
+
+/// Faz a importação e devolve o texto do resumo (ou o erro); `Ok` quando o arquivo foi tratado.
+fn import_dbeaver_summary() -> Result<String, String> {
+    let home = std::env::var_os("HOME").map(std::path::PathBuf::from).ok_or("sem HOME")?;
+    let path = saved::myclirc_path().ok_or("sem HOME")?;
+    let dirs = dbeaver::find_dirs(&home);
+    let Some(dir) = dirs.first() else {
+        return Err("Não achei o data-sources.json do DBeaver (snap, instalação comum ou flatpak).".into());
+    };
+    let found = dbeaver::read_dir(dir)?;
+    if found.is_empty() {
+        return Err("O DBeaver não tem conexões MySQL/MariaDB para importar.".into());
+    }
+    let merged = dbeaver::import_into(&path, &found).map_err(|e| format!("{}: {e}", path.display()))?;
+    let asking = found.iter().filter(|s| merged.added.contains(&s.alias) && s.info.password.is_none()).count();
+    let mut text = format!("{} conexão(ões) importada(s) do DBeaver.", merged.added.len());
+    if !merged.kept.is_empty() {
+        text.push_str(&format!(" Já existiam e foram mantidas: {}.", merged.kept.join(", ")));
+    }
+    if asking > 0 {
+        text.push_str(&format!(" {asking} sem senha salva no DBeaver: a senha é pedida ao conectar."));
+    }
+    Ok(text)
 }

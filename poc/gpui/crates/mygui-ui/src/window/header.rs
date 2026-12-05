@@ -280,6 +280,11 @@ fn connection_menu(win: &Entity<MainWindow>, label: String, p: &Palette) -> impl
                     new.update(cx, |w, cx| w.open_connection_form(None, window, cx))
                 },
             ));
+            let import = win.clone();
+            let menu = menu.item(
+                PopupMenuItem::new("⇩ Importar do DBeaver")
+                    .on_click(move |_, _: &mut Window, cx: &mut App| import.update(cx, |w, cx| w.import_dbeaver(cx))),
+            );
             match exists {
                 Some(alias) => {
                     let (edit_win, del_win, edit_alias, del_alias) =

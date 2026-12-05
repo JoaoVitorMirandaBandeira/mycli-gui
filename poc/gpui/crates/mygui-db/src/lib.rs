@@ -3,6 +3,7 @@
 //! TLS em Rust puro (rustls), para não depender da versão do OpenSSL de cada sistema.
 mod conn_form;
 mod conn_info;
+pub mod dbeaver;
 pub mod edit;
 mod error;
 mod fk;
