@@ -11,6 +11,8 @@
    da `main` atual. Se já estiver resolvido, avise o usuário em vez de refazer; se estiver
    parcialmente feito ou houver PR aberto, diga isso e continue a partir dali.
 4. Só então comece a implementar, citando a issue (`#N`) na branch, commits e PR.
+5. No PR, escreva `Closes #N` (uma linha por issue) na descrição para a issue fechar sozinha
+   ao mergear. Se o PR resolver só parte da issue, use `Refs #N` e liste o que falta.
 
 ## v2 em Rust (`poc/gpui`): compilar e testar rápido
 
