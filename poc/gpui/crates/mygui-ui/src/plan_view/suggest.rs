@@ -304,13 +304,13 @@ impl PlanView {
             .mt(px(12.))
             .text_size(px(12.5))
             .text_color(p.mut_)
-            .child(div().child(format!("{count} sugest{}", if count > 1 { "ões" } else { "ão" })).when_some(
-                match self.base {
-                    Some(Base::Done(ms)) => Some(ms),
-                    _ => None,
-                },
-                |d, ms| d.child(format!(" · consulta atual: {} de verdade", plan::fmt_ms(ms))),
-            ))
+            .child(div().whitespace_nowrap().child({
+                let mut text = format!("{count} sugest{}", if count > 1 { "ões" } else { "ão" });
+                if let Some(Base::Done(ms)) = self.base {
+                    text += &format!(" · consulta atual: {} de verdade", plan::fmt_ms(ms));
+                }
+                text
+            }))
             .child(div().flex_1())
             .child(if read_only {
                 let off = running || measurable.is_empty();

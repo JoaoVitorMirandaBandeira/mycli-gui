@@ -107,7 +107,7 @@ impl PlanView {
                 .rounded(px(8.))
                 .border_1()
                 .border_color(p.line)
-                .bg(p.bg2.opacity(0.92))
+                .bg(p.bg2)
                 .overflow_hidden()
                 .cursor_pointer()
                 .on_mouse_down(

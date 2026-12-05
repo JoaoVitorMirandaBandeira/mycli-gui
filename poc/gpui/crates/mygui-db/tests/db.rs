@@ -586,8 +586,5 @@ fn medir_de_verdade_devolve_tempo_do_servidor() {
     // consulta rápida roda duas vezes e fica com o menor tempo; cancelada entre as duas, só uma
     let m = s.measure_query("SELECT 1", &|| true).unwrap();
     assert!(m.ms < 2000.0);
-    assert!(matches!(
-        s.measure_query("UPDATE _mygui_nao_existe SET a = 1", &|| false),
-        Err(db::DbError::Explain(_))
-    ));
+    assert!(matches!(s.measure_query("UPDATE _mygui_nao_existe SET a = 1", &|| false), Err(db::DbError::Explain(_))));
 }

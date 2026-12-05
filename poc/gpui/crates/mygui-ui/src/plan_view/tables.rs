@@ -14,13 +14,31 @@ use crate::theme::Palette;
 /// Largura de cada coluna da árvore: (título, largura; 0 = ocupa o resto, alinhar à direita).
 const TREE: [(&str, f32, bool); 7] = [
     ("Nó", 0.0, false),
-    ("Acesso", 170.0, false),
-    ("Índice", 150.0, false),
+    ("Acesso", 210.0, false),
+    ("Índice", 170.0, false),
     ("Lidas", 80.0, true),
     ("Seguem", 80.0, true),
     ("filtered", 70.0, true),
     ("Custo", 150.0, false),
 ];
+
+/// Largura mínima da coluna "Nó" da árvore e da última coluna do EXPLAIN tradicional.
+const TREE_NAME_MIN: f32 = 260.0;
+const LAST_MIN: f32 = 200.0;
+
+/// A tabela com rolagem nos dois sentidos: a largura mínima evita espremer as colunas.
+fn scrollable(id: &'static str, min_width: f32, body: Div, p: &Palette) -> AnyElement {
+    div()
+        .id((id, 0usize))
+        .flex_1()
+        .min_w_0()
+        .h_full()
+        .overflow_x_scroll()
+        .bg(p.bg)
+        .text_size(px(12.5))
+        .child(div().id((id, 1usize)).min_w(px(min_width)).h_full().overflow_y_scroll().child(body))
+        .into_any_element()
+}
 
 fn cell(width: f32, right: bool, p: &Palette) -> Div {
     let d = div().px(px(8.)).py(px(5.)).min_w_0().truncate().text_color(p.fg);
@@ -138,17 +156,12 @@ impl PlanView {
                     .child(cell(TREE[6].1, false, p).child(cost)),
             );
         }
-        div()
-            .id("pv-tree")
-            .flex_1()
-            .min_w_0()
-            .h_full()
-            .overflow_y_scroll()
-            .bg(p.bg)
-            .text_size(px(12.5))
-            .child(header(&cols, p))
-            .children(rows)
-            .into_any_element()
+        scrollable(
+            "pv-tree",
+            TREE.iter().map(|c| c.1).sum::<f32>() + TREE_NAME_MIN,
+            div().child(header(&cols, p)).children(rows),
+            p,
+        )
     }
 
     pub(super) fn tabular_view(&self, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
@@ -190,24 +203,19 @@ impl PlanView {
                     .into_any_element()
             })
             .collect();
-        div()
-            .id("pv-tabular")
-            .flex_1()
-            .min_w_0()
-            .h_full()
-            .overflow_y_scroll()
-            .bg(p.bg)
-            .text_size(px(12.5))
-            .child(header(&cols, p))
-            .children(rows)
-            .child(
+        let width = cols.iter().map(|c| c.1).sum::<f32>() + LAST_MIN;
+        scrollable(
+            "pv-tabular",
+            width,
+            div().child(header(&cols, p)).children(rows).child(
                 div()
                     .px(px(12.))
                     .py(px(10.))
                     .text_size(px(12.5))
                     .text_color(p.mut_)
                     .child("EXPLAIN tradicional, o mesmo do terminal."),
-            )
-            .into_any_element()
+            ),
+            p,
+        )
     }
 }

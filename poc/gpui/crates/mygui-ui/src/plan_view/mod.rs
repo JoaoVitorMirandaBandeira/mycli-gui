@@ -42,6 +42,8 @@ const ZOOM_STEP: f32 = 1.2;
 /// Margem do ajuste à tela (`m` do `fit()` da v1).
 const FIT_MARGIN: f32 = 32.0;
 const DETAILS_W: f32 = 330.0;
+/// Largura do balão ao passar o ponteiro num nó.
+const TIP_W: f32 = 270.0;
 
 pub(crate) fn bind_keys(cx: &mut App) {
     cx.bind_keys([
@@ -66,6 +68,12 @@ impl Mode {
     /// As visões que mostram o painel de detalhes do nó à direita.
     fn has_details(self) -> bool {
         matches!(self, Mode::Diagram | Mode::Tree | Mode::Table)
+    }
+
+    /// O painel lateral aparece sempre no diagrama; nas tabelas só com um nó selecionado (elas
+    /// precisam da largura).
+    fn shows_details(self, selected: bool) -> bool {
+        self == Mode::Diagram || (self.has_details() && selected)
     }
 }
 
@@ -383,9 +391,15 @@ impl PlanView {
         let zoom_btn = |id: &'static str, label: &'static str| button(id, p).px(px(8.)).py(px(3.)).child(label);
         result_bar(&self.sql, p, cx)
             .text_size(px(13.))
-            .child(div().flex_1().min_w(px(40.)))
+            .child(div().flex_1().min_w_0())
             .child(
-                div().flex_none().text_size(px(12.5)).text_color(p.mut_).whitespace_nowrap().child(self.meta.clone()),
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .text_size(px(12.5))
+                    .text_color(p.mut_)
+                    .whitespace_nowrap()
+                    .child(self.meta.clone()),
             )
             .child(segmented("pv-mode", &modes, self.mode, p, pick_mode))
             .when(self.mode == Mode::Json, |d| {
@@ -673,7 +687,14 @@ impl PlanView {
         let nodes = self.plan.nodes();
         let (n, _) = *nodes.get(self.hover?)?;
         let t = self.transform;
-        let at = t.at((n.x + n.w / 2.0) as f32 + 10.0, n.y as f32);
+        let width = f32::from(self.bounds.get().size.width);
+        let right = t.at((n.x + n.w / 2.0) as f32 + 10.0, n.y as f32);
+        // sem espaço à direita do nó, o balão abre à esquerda dele
+        let at = if f32::from(right.x) + TIP_W + 8.0 > width {
+            t.at((n.x - n.w / 2.0) as f32 - 10.0, n.y as f32) - point(px(TIP_W), px(0.))
+        } else {
+            right
+        };
         let line = |k: &str, v: String| {
             div().flex().gap(px(10.)).justify_between().child(div().text_color(p.mut_).child(k.to_string())).child(v)
         };
@@ -694,7 +715,7 @@ impl PlanView {
             .absolute()
             .left(at.x)
             .top(at.y)
-            .w(px(270.))
+            .w(px(TIP_W))
             .p(px(8.))
             .rounded(px(8.))
             .border_1()
@@ -743,6 +764,7 @@ impl Render for PlanView {
             Mode::Json => div()
                 .id("pv-json")
                 .flex_1()
+                .min_w_0()
                 .min_h_0()
                 .h_full()
                 .bg(p.bg)
@@ -754,6 +776,7 @@ impl Render for PlanView {
             Mode::Suggestions => div()
                 .id("pv-suggestions")
                 .flex_1()
+                .min_w_0()
                 .min_h_0()
                 .h_full()
                 .overflow_y_scroll()
@@ -768,7 +791,7 @@ impl Render for PlanView {
             .flex_1()
             .min_h_0()
             .child(main)
-            .when(self.mode.has_details(), |d| d.child(self.details(&p, cx)));
+            .when(self.mode.shows_details(self.selected.is_some()), |d| d.child(self.details(&p, cx)));
         div()
             .key_context("PlanView")
             .track_focus(&self.focus)
