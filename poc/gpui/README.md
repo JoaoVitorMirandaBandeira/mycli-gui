@@ -46,6 +46,12 @@ cargo build --release                      # ~6 min do zero; incremental em segu
 MYGUI_DSN='mysql://root:demo@127.0.0.1:3398/demo' ./target/release/my-gui
 ```
 
+Linha de comando (`my-gui --help`): `my-gui [ALIAS]` abre a conexão salva no `~/.myclirc`; `--version`; `--dsn-stdin` lê a URL da entrada padrão. Saída: 0 ok, 1 a janela não abriu, 2 argumento ou conexão inválidos. `my -g ALIAS` (o `bin/my` da v1) repassa o alias à v2.
+
+**Instância única.** Rodar de novo com a janela aberta traz a janela para frente e, com ALIAS, abre uma aba nessa conexão (socket Unix em `$XDG_RUNTIME_DIR/my-gui.sock`, ou `~/.cache/my-gui/v2.sock`; sem dependências). Quem abriu com `MYGUI_DSN`/`--dsn-stdin` não participa (a senha não trafega); `--new-instance` assume o lugar em vez de entregar (é o que o atualizador usa ao reabrir). No Wayland o compositor pode só piscar o ícone em vez de focar.
+
+**Log.** `~/.cache/my-gui/v2.log` (rotaciona em 1 MiB para `v2.log.1`), sem senhas: toda linha passa por `logfile::redact`.
+
 A conexão vem de `MYGUI_DSN`, nunca de um argumento, porque o `ps` mostraria a senha (#21).
 
 **Atalhos**
