@@ -12,7 +12,7 @@ mod simple_select;
 mod statements;
 
 pub use command::sql_command;
-pub use document::Document;
+pub use document::{Document, js_len};
 pub use editable::{ColumnOrigin, select_source, select_target, select_target_parts};
 pub use explain::{explain_target, explain_target_with_mode};
 pub use lexer::{is_js_space, trim_js};

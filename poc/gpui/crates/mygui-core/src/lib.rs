@@ -3,6 +3,7 @@
 //! Cada regra é especificada pelas fixtures de `tests/spec/` na raiz do repositório.
 pub mod cell;
 pub mod export;
+pub mod num;
 pub mod plan;
 pub mod session;
 pub mod sql;

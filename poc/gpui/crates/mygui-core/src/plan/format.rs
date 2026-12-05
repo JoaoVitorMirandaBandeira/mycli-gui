@@ -1,51 +1,20 @@
-//! Números em pt-BR, como no diagrama da v1.
-
-/// Formata com até 2 casas decimais, separador de milhar `.` e decimal `,`.
-fn pt_br(x: f64) -> String {
-    if !x.is_finite() {
-        return "—".into();
-    }
-    let rounded = round_to(x, 2);
-    if !rounded.is_finite() {
-        return "—".into();
-    }
-    let neg = rounded < 0.0;
-    let text = format!("{:.2}", rounded.abs());
-    let Some((int, frac)) = text.split_once('.') else {
-        return "—".into();
-    };
-    let frac = frac.trim_end_matches('0');
-    let mut grouped = String::new();
-    for (i, c) in int.chars().enumerate() {
-        if i > 0 && (int.len() - i) % 3 == 0 {
-            grouped.push('.');
-        }
-        grouped.push(c);
-    }
-    format!("{}{grouped}{}{frac}", if neg && rounded != 0.0 { "-" } else { "" }, if frac.is_empty() { "" } else { "," })
-}
-
-fn round_to(x: f64, digits: i32) -> f64 {
-    let m = 10f64.powi(digits);
-    let scaled = x * m;
-    if scaled.is_finite() { scaled.round() / m } else { x }
-}
+//! Números em pt-BR, como no diagrama da v1 (mesmo arredondamento do JavaScript).
+use crate::num::{js_round, pt_br_text, to_fixed};
 
 /// `152340` → `152,3 mil`; `1692` → `1.692`; nada → `—`.
 pub fn fmt_n(n: Option<f64>) -> String {
     let Some(n) = n.filter(|n| n.is_finite()) else { return "—".into() };
     let a = n.abs();
-    let short = |x: f64| pt_br(round_to(x, 1));
     if a >= 1e9 {
-        format!("{} bi", short(n / 1e9))
+        format!("{} bi", pt_br_text(&to_fixed(n / 1e9, 1)))
     } else if a >= 1e6 {
-        format!("{} mi", short(n / 1e6))
+        format!("{} mi", pt_br_text(&to_fixed(n / 1e6, 1)))
     } else if a >= 1e4 {
-        format!("{} mil", short(n / 1e3))
+        format!("{} mil", pt_br_text(&to_fixed(n / 1e3, 1)))
     } else if a < 10.0 {
-        pt_br(round_to(n, 2))
+        pt_br_text(&to_fixed(n, 2))
     } else {
-        pt_br(n.round())
+        pt_br_text(&format!("{}", js_round(n)))
     }
 }
 
@@ -53,14 +22,13 @@ pub fn fmt_n(n: Option<f64>) -> String {
 pub fn pct_s(p: Option<f64>) -> String {
     let Some(p) = p.filter(|p| p.is_finite()) else { return "—".into() };
     if p > 0.0 && p < 0.001 {
-        "<0,1%".into()
-    } else {
-        let pct = p * 100.0;
-        if !pct.is_finite() {
-            return "—".into();
-        }
-        format!("{}%", pt_br(round_to(pct, 1)))
+        return "<0,1%".into();
     }
+    let pct = p * 100.0;
+    if !pct.is_finite() {
+        return "—".into();
+    }
+    format!("{}%", pt_br_text(&to_fixed(pct, 1)))
 }
 
 #[cfg(test)]
@@ -100,5 +68,31 @@ mod tests {
             let _ = fmt_n(n.est.cost);
             let _ = pct_s(Some(n.pct));
         }
+    }
+
+    /// Os mesmos números que a v1 mostra (`fmtN` e `pctS` do `index.html`, rodados em Node).
+    #[test]
+    fn iguala_a_v1() {
+        let n = |x: f64| fmt_n(Some(x));
+        let p = |x: f64| pct_s(Some(x));
+        assert_eq!(n(-12.5), "-12");
+        assert_eq!(n(12.5), "13");
+        assert_eq!(n(9.995), "9,99");
+        assert_eq!(n(-0.001), "-0");
+        assert_eq!(n(1234.5), "1.235");
+        assert_eq!(n(15000.0), "15 mil");
+        assert_eq!(n(152340.0), "152,3 mil");
+        assert_eq!(n(999950.0), "1.000 mil");
+        assert_eq!(n(1.25e9), "1,3 bi");
+        assert_eq!(n(1_000_000.0), "1 mi");
+        assert_eq!(n(0.5), "0,5");
+        assert_eq!(p(0.0115), "1,1%");
+        assert_eq!(p(0.0355), "3,5%");
+        assert_eq!(p(0.0125), "1,3%");
+        assert_eq!(p(0.469), "46,9%");
+        assert_eq!(p(0.00099), "<0,1%");
+        assert_eq!(p(0.0), "0%");
+        assert_eq!(p(-0.001), "-0,1%");
+        assert_eq!(p(1e6), "100.000.000%");
     }
 }

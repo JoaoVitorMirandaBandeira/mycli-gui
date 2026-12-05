@@ -120,8 +120,9 @@ fn op(title: &str, x: &Value) -> Node {
             }
         }
     } else {
+        // como a v1: `typeof === 'object'`, então um array vira o próprio conteúdo (sem nó extra)
         let inner = match get(x, "temporary_table") {
-            Some(t @ Value::Object(_)) => t,
+            Some(t) if is_object(Some(t)) => t,
             _ => x,
         };
         if let Some(b) = body(inner) {
@@ -330,5 +331,28 @@ fn subs(o: &Value, n: &mut Node) {
             let frame = format!("{} #{id}", if dependent { "subquery DEPENDENTE" } else { label });
             n.children.push(block(qb, Extra { frame: Some(frame), sub: true, dependent }));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+
+    /// `temporary_table` em array sai como o conteúdo direto, sem o nó "TABELA TEMPORÁRIA" (v1).
+    #[test]
+    fn temporary_table_em_array_nao_cria_no_extra() {
+        let json = serde_json::json!({
+            "query_block": {
+                "select_id": 1,
+                "ordering_operation": {
+                    "using_filesort": false,
+                    "temporary_table": [
+                        { "table": { "table_name": "t", "access_type": "ALL" } }
+                    ]
+                }
+            }
+        });
+        let p = crate::plan::parse(&json).unwrap();
+        assert!(p.nodes().iter().all(|(n, _)| n.title.as_deref() != Some("TABELA TEMPORÁRIA")));
+        assert!(p.nodes().iter().any(|(n, _)| n.title.as_deref() == Some("t")));
     }
 }

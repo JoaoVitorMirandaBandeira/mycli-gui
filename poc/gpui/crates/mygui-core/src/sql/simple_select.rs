@@ -29,7 +29,10 @@ pub fn simple_select(sql: &str) -> Option<SimpleSelect> {
     let clean = NOISE.replace_all(sql, " ");
     let clean = clean.trim();
     let m = SHAPE.captures(clean)?;
-    if ALIAS.is_match(&m[1]) || clean.trim_end_matches([';', ' ', '\n', '\t']).contains(';') || MULTI.is_match(clean) {
+    // como a v1: sai no máximo um `;` do fim (`clean.replace(/;\s*$/, '')`); outro `;` recusa
+    let body = clean.trim_end();
+    let body = body.strip_suffix(';').unwrap_or(body);
+    if ALIAS.is_match(&m[1]) || body.contains(';') || MULTI.is_match(clean) {
         return None;
     }
     let unquote = |s: &str| s.replace('`', "");
@@ -45,6 +48,13 @@ mod tests {
 
     fn t(sql: &str) -> Option<(Option<String>, String)> {
         simple_select(sql).map(|s| (s.db, s.table))
+    }
+
+    #[test]
+    fn so_sai_um_ponto_e_virgula_do_fim() {
+        assert_eq!(t("SELECT * FROM entregas;"), Some((None, "entregas".into())));
+        assert_eq!(t("SELECT * FROM entregas WHERE id = 1;;"), None, "dois `;` no fim não são um só");
+        assert_eq!(t("SELECT * FROM entregas;  "), Some((None, "entregas".into())));
     }
 
     #[test]
