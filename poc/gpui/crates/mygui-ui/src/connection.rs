@@ -54,7 +54,9 @@ impl Connection {
         let info = self.info.clone();
         let work = cx.background_spawn(async move {
             let mut s = Session::connect(&info)?;
-            Ok::<_, DbError>((s.server_version(), s.schema()?, s.databases()?))
+            // se a consulta falhar, fica o rótulo provisório do handshake; a conexão segue
+            _ = s.read_server_label();
+            Ok::<_, DbError>((s.server_label().to_string(), s.schema()?, s.databases()?))
         });
         self._load = cx.spawn(async move |this, cx| {
             let r = work.await;

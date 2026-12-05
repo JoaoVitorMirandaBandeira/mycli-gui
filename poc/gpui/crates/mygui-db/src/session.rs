@@ -53,22 +53,33 @@ fn is_numeric(t: ColumnType) -> bool {
 pub struct Session {
     info: ConnInfo,
     conn: Option<Conn>,
-    server_version: (u16, u16, u16),
+    /// Rótulo para a UI, p.ex. `MariaDB 10.11.6` (ver [`label_from_version`]).
+    server_label: String,
 }
 
 impl Session {
+    /// Abre a sessão. O rótulo inicial vem do handshake (provisório: MariaDB aparece como
+    /// `MySQL 5.5.5`); [`Session::read_server_label`] troca pelo `VERSION()`, que diz a verdade.
     pub fn connect(info: &ConnInfo) -> DbResult<Self> {
         let conn = info.connect()?;
-        let server_version = conn.server_version();
-        Ok(Session { info: info.clone(), conn: Some(conn), server_version })
+        let (a, b, c) = conn.server_version();
+        let server_label = format!("MySQL {a}.{b}.{c}");
+        Ok(Session { info: info.clone(), conn: Some(conn), server_label })
+    }
+
+    /// Lê `SELECT VERSION()` e guarda o rótulo `MySQL x.y.z` ou `MariaDB x.y.z`.
+    pub fn read_server_label(&mut self) -> DbResult<()> {
+        let raw: Option<String> = self.conn()?.query_first("SELECT VERSION()")?;
+        self.server_label = label_from_version(&raw.unwrap_or_default());
+        Ok(())
     }
 
     pub(crate) fn conn(&mut self) -> DbResult<&mut Conn> {
         match self.conn {
             Some(ref mut conn) => Ok(conn),
             None => {
+                // o servidor não muda de sabor no meio da sessão: o rótulo fica como está
                 let conn = self.info.connect()?;
-                self.server_version = conn.server_version();
                 Ok(self.conn.insert(conn))
             }
         }
@@ -92,9 +103,9 @@ impl Session {
         self.conn.as_ref().map_or(0, Conn::connection_id)
     }
 
-    pub fn server_version(&self) -> String {
-        let (a, b, c) = self.server_version;
-        format!("{a}.{b}.{c}")
+    /// `MySQL 8.4.0` ou `MariaDB 10.11.6`, o que a janela mostra no cabeçalho.
+    pub fn server_label(&self) -> &str {
+        &self.server_label
     }
 
     pub fn current_db(&mut self) -> DbResult<Option<String>> {
@@ -166,10 +177,15 @@ impl Session {
 
     /// Tabelas do banco atual e colunas de cada uma.
     pub fn schema(&mut self) -> DbResult<Schema> {
-        let rows: Vec<(String, String, String, String)> = self.conn()?.query(
+        // NULL nessas colunas (views quebradas, MariaDB) não pode derrubar a lista de tabelas:
+        // sem nome de tabela a linha não tem onde entrar; o resto vira texto vazio.
+        let rows: Vec<SchemaRow> = self.conn()?.query(
             "SELECT c.table_name, c.column_name, c.column_type, c.column_key FROM information_schema.columns c \
              WHERE c.table_schema = DATABASE() ORDER BY c.table_name, c.ordinal_position",
         )?;
+        let rows = rows.into_iter().filter_map(|(table, column, ty, key)| {
+            Some((table?, column.unwrap_or_default(), ty.unwrap_or_default(), key.unwrap_or_default()))
+        });
         Ok(Schema::from_rows(rows))
     }
 }
@@ -183,15 +199,42 @@ impl Session {
     /// FKs que saem de `db.table`, numa consulta só. O filtro é por constantes para o MySQL
     /// usar os índices do `information_schema` (como a v1).
     pub fn foreign_keys(&mut self, db: &str, table: &str) -> DbResult<Vec<ForeignKey>> {
-        let rows = self.conn()?.exec(
-            "SELECT k.constraint_name, k.column_name, k.referenced_table_schema, k.referenced_table_name, \
-             k.referenced_column_name FROM information_schema.key_column_usage k \
+        let rows: Vec<FkRow> = self.conn()?.exec(
+            "SELECT k.table_schema, k.table_name, k.constraint_name, k.column_name, k.referenced_table_schema, \
+             k.referenced_table_name, k.referenced_column_name FROM information_schema.key_column_usage k \
              WHERE k.table_schema = ? AND k.table_name = ? AND k.referenced_table_name IS NOT NULL \
              ORDER BY k.constraint_name, k.ordinal_position",
             (db, table),
         )?;
-        Ok(ForeignKey::group(rows))
+        Ok(ForeignKey::group(exact_fk_rows(rows, db, table)))
     }
+}
+
+/// Linha de `schema`: tabela, coluna, tipo e chave, cada uma anulável (NULL no `information_schema`).
+type SchemaRow = (Option<String>, Option<String>, Option<String>, Option<String>);
+
+/// Linha de `foreign_keys`: esquema e tabela de origem, depois restrição, coluna e referência.
+type FkRow = (String, String, String, String, String, String, String);
+
+/// Fica só o que é de `db.table` pelo nome exato. O `information_schema` compara nomes sem
+/// diferença de caixa no Linux, então `Users` e `users` voltam juntos do filtro do servidor.
+fn exact_fk_rows(rows: Vec<FkRow>, db: &str, table: &str) -> Vec<(String, String, String, String, String)> {
+    rows.into_iter().filter(|r| r.0 == db && r.1 == table).map(|r| (r.2, r.3, r.4, r.5, r.6)).collect()
+}
+
+/// `VERSION()` → `MySQL 8.4.0` ou `MariaDB 10.11.6`. O MariaDB 10.x põe `5.5.5-` na frente por
+/// compatibilidade com o MySQL 5.5 (`5.5.5-10.11.6-MariaDB`); esse prefixo sai antes de ler o número.
+fn label_from_version(raw: &str) -> String {
+    let raw = raw.trim();
+    let mariadb = raw.to_ascii_lowercase().contains("mariadb");
+    let flavor = if mariadb { "MariaDB" } else { "MySQL" };
+    let number = match raw.strip_prefix("5.5.5-") {
+        Some(rest) if mariadb => rest,
+        _ => raw,
+    };
+    let end = number.find(|c: char| !(c.is_ascii_digit() || c == '.')).unwrap_or(number.len());
+    let digits = number[..end].trim_end_matches('.');
+    if digits.is_empty() { flavor.to_string() } else { format!("{flavor} {digits}") }
 }
 
 /// Cancela a consulta em andamento de uma sessão, por outra conexão (`KILL QUERY`).
@@ -213,6 +256,37 @@ mod tests {
     use std::thread;
 
     use super::*;
+
+    #[test]
+    fn rotulo_do_servidor_mysql_e_mariadb() {
+        assert_eq!(label_from_version("8.4.0"), "MySQL 8.4.0");
+        assert_eq!(label_from_version("8.0.36-0ubuntu0.22.04.1"), "MySQL 8.0.36");
+        assert_eq!(label_from_version("5.5.5"), "MySQL 5.5.5");
+        assert_eq!(label_from_version("10.11.6-MariaDB"), "MariaDB 10.11.6");
+        assert_eq!(label_from_version("5.5.5-10.11.6-MariaDB"), "MariaDB 10.11.6");
+        assert_eq!(label_from_version("5.5.5-10.11.6-MariaDB-1:10.11.6+maria~ubu2204"), "MariaDB 10.11.6");
+        assert_eq!(label_from_version("11.4.2-MariaDB-log"), "MariaDB 11.4.2");
+        // sem número legível cai no nome do servidor, sem panic
+        assert_eq!(label_from_version(""), "MySQL");
+        assert_eq!(label_from_version("MariaDB"), "MariaDB");
+    }
+
+    #[test]
+    fn fk_so_do_nome_exato_da_tabela() {
+        let row = |schema: &str, table: &str, name: &str| {
+            (schema.into(), table.into(), name.into(), "col".into(), "app".into(), "ref".into(), "id".into())
+        };
+        // o servidor devolve `Users` e `users` juntos (colação sem diferença de caixa)
+        let rows = vec![
+            row("app", "Users", "fk_u"),
+            row("app", "users", "FK_users"),
+            row("app", "users", "fk_users_2"),
+            row("outra", "users", "fk_outro_banco"),
+        ];
+        let kept = exact_fk_rows(rows, "app", "users");
+        let names: Vec<&str> = kept.iter().map(|r| r.0.as_str()).collect();
+        assert_eq!(names, ["FK_users", "fk_users_2"]);
+    }
 
     fn write_packet(stream: &mut TcpStream, seq: u8, payload: &[u8]) -> std::io::Result<()> {
         let len = payload.len();
@@ -560,14 +634,14 @@ mod tests {
         let info = mock_info(port, None);
         let short = info.opts().read_timeout(Some(Duration::from_millis(150)));
         let conn = Conn::new(short.clone()).unwrap();
-        let mut s_query = Session { info: info.clone(), server_version: conn.server_version(), conn: Some(conn) };
+        let mut s_query = Session { info: info.clone(), server_label: "MySQL".into(), conn: Some(conn) };
         let t0 = Instant::now();
         let err = s_query.query("SELECT 1", 10).unwrap_err();
         assert!(err.is_connectivity_error(), "{err:?}");
         assert!(t0.elapsed() < Duration::from_secs(2));
 
         let conn2 = Conn::new(short).unwrap();
-        let mut s_ping = Session { info: info.clone(), server_version: conn2.server_version(), conn: Some(conn2) };
+        let mut s_ping = Session { info: info.clone(), server_label: "MySQL".into(), conn: Some(conn2) };
         let t1 = Instant::now();
         assert!(!s_ping.ping());
         assert!(t1.elapsed() < Duration::from_secs(2));

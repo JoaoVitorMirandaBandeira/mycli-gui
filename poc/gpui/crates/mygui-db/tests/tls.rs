@@ -347,7 +347,7 @@ fn ssl_true_connects_to_self_signed_mysql_server() {
 
     let info = ConnInfo::from_url(&format!("mysql://root:demo@127.0.0.1:{port}/demo?ssl=true")).unwrap();
     let session = Session::connect(&info).expect("?ssl=true deveria conectar em certificado autoassinado");
-    assert_eq!(session.server_version(), "8.4.0");
+    assert_eq!(session.server_label(), "MySQL 8.4.0");
     assert!(used_tls.load(Ordering::SeqCst), "?ssl=true precisa negociar TLS");
     drop(session);
     handle.join().unwrap();
@@ -379,7 +379,7 @@ fn ssl_mode_preferred_uses_tls_or_falls_back() {
     let (port, used_tls, handle) = spawn_mock_mysql(2, None);
     let info = ConnInfo::from_url(&format!("mysql://root:demo@127.0.0.1:{port}/demo?ssl_mode=preferred")).unwrap();
     let session = Session::connect(&info).expect("preferred deveria cair para conexão sem TLS");
-    assert_eq!(session.server_version(), "8.4.0");
+    assert_eq!(session.server_label(), "MySQL 8.4.0");
     assert!(!used_tls.load(Ordering::SeqCst));
     drop(session);
     handle.join().unwrap();
@@ -392,7 +392,7 @@ fn ssl_mode_disabled_skips_tls() {
     let (port, used_tls, handle) = spawn_mock_mysql(1, Some(cfg));
     let info = ConnInfo::from_url(&format!("mysql://root:demo@127.0.0.1:{port}/demo?ssl_mode=disabled")).unwrap();
     let session = Session::connect(&info).expect("disabled deveria conectar sem TLS");
-    assert_eq!(session.server_version(), "8.4.0");
+    assert_eq!(session.server_label(), "MySQL 8.4.0");
     assert!(!used_tls.load(Ordering::SeqCst), "disabled não deve negociar TLS");
     drop(session);
     handle.join().unwrap();
@@ -409,7 +409,7 @@ fn ssl_mode_verify_ca_accepts_mismatched_host_and_rejects_untrusted_cert() {
     let info =
         ConnInfo::from_url(&format!("mysql://root:demo@127.0.0.1:{port}/demo?ssl_mode=verify-ca&ssl_ca={ca}")).unwrap();
     let session = Session::connect(&info).expect("verify-ca deveria aceitar CA válida com outro hostname");
-    assert_eq!(session.server_version(), "8.4.0");
+    assert_eq!(session.server_label(), "MySQL 8.4.0");
     assert!(used_tls.load(Ordering::SeqCst));
     drop(session);
     handle.join().unwrap();
@@ -435,7 +435,7 @@ fn ssl_mode_verify_identity_checks_ca_and_hostname() {
         ConnInfo::from_url(&format!("mysql://root:demo@127.0.0.1:{port}/demo?ssl_mode=verify-identity&ssl_ca={ca}"))
             .unwrap();
     let session = Session::connect(&info).expect("verify-identity deveria aceitar CA e SAN válidos");
-    assert_eq!(session.server_version(), "8.4.0");
+    assert_eq!(session.server_label(), "MySQL 8.4.0");
     assert!(used_tls.load(Ordering::SeqCst));
     drop(session);
     handle.join().unwrap();
@@ -481,7 +481,7 @@ fn ssl_mtls_client_identity_works() {
     ))
     .unwrap();
     let session = Session::connect(&info).expect("mTLS com ssl_cert e ssl_key deveria conectar");
-    assert_eq!(session.server_version(), "8.4.0");
+    assert_eq!(session.server_label(), "MySQL 8.4.0");
     assert!(used_tls.load(Ordering::SeqCst));
     drop(session);
     handle.join().unwrap();

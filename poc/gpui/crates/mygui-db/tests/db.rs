@@ -422,3 +422,45 @@ fn edit_revalida_a_tabela_e_deixa_bit_de_fora_da_inclusao() {
 
     s.query("DROP TABLE _mygui_ed2", 0).unwrap();
 }
+
+/// Nomes que diferem só na caixa: no Linux são tabelas diferentes, e o `information_schema` não
+/// deve misturá-las em `schema()` nem em `foreign_keys()`. Também confere o rótulo do servidor.
+#[test]
+fn schema_e_fks_separam_nomes_so_de_caixa_e_rotulo_real() {
+    let Some(mut s) = session() else { return };
+    s.read_server_label().unwrap();
+    let label = s.server_label().to_string();
+    assert!(label.starts_with("MySQL ") || label.starts_with("MariaDB "), "rótulo: {label}");
+    assert!(!label.contains("5.5.5"), "rótulo não pode trazer o 5.5.5 do handshake: {label}");
+
+    for sql in [
+        "DROP TABLE IF EXISTS mygui_it_filho, mygui_it_Filho, mygui_it_pai, mygui_it_Pai",
+        "CREATE TABLE mygui_it_pai (id INT PRIMARY KEY)",
+        "CREATE TABLE mygui_it_Pai (id INT PRIMARY KEY, n INT)",
+        "CREATE TABLE mygui_it_filho (pai INT, CONSTRAINT fk_it_a FOREIGN KEY (pai) REFERENCES mygui_it_pai (id))",
+        "CREATE TABLE mygui_it_Filho (pai INT, CONSTRAINT fk_it_b FOREIGN KEY (pai) REFERENCES mygui_it_Pai (id))",
+    ] {
+        s.query(sql, 10).unwrap();
+    }
+
+    let schema = s.schema().unwrap();
+    let cols = |name: &str| -> Vec<String> {
+        schema.tables.iter().filter(|t| t.name == name).flat_map(|t| t.columns.iter().map(|c| c.name.clone())).collect()
+    };
+    assert_eq!(cols("mygui_it_pai"), ["id"]);
+    assert_eq!(cols("mygui_it_Pai"), ["id", "n"]);
+    assert_eq!(cols("mygui_it_filho"), ["pai"]);
+    assert_eq!(cols("mygui_it_Filho"), ["pai"]);
+    assert_eq!(schema.tables.iter().filter(|t| t.name.starts_with("mygui_it_")).count(), 4);
+
+    let db = s.info().db.clone().unwrap();
+    let fks = s.foreign_keys(&db, "mygui_it_filho").unwrap();
+    assert_eq!(fks.len(), 1, "{fks:?}");
+    assert_eq!(fks[0].name, "fk_it_a");
+    assert_eq!(fks[0].ref_table, "mygui_it_pai");
+    let fks = s.foreign_keys(&db, "mygui_it_Filho").unwrap();
+    assert_eq!(fks.len(), 1, "{fks:?}");
+    assert_eq!(fks[0].ref_table, "mygui_it_Pai");
+
+    s.query("DROP TABLE IF EXISTS mygui_it_filho, mygui_it_Filho, mygui_it_pai, mygui_it_Pai", 10).unwrap();
+}
