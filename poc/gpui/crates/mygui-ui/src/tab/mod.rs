@@ -1,8 +1,11 @@
 //! Uma aba: editor SQL, a sessão própria da aba e o resultado.
+mod confirm;
 mod edit;
 mod inspector;
 pub mod output;
+mod results;
 mod runner;
+mod script;
 
 use std::rc::Rc;
 use std::time::Instant;
@@ -16,21 +19,34 @@ use gpui_kit::{
     KeyDownEvent, ParentElement, Render, SharedString, Styled, Subscription, Task, Window, actions, div, px, relative,
     transparent_black,
 };
-use mygui_core::plan;
-use mygui_core::sql::{Document, simple_select};
+use mygui_core::sql::{Document, danger_reason, format_sql, toggle_line_comment};
 use mygui_core::target::use_database;
-use mygui_db::{DbError, DbResult};
+use mygui_db::DbResult;
 
-use crate::connection::{Connection, Status};
-use crate::editor::{SqlCompletion, fold_ranges};
-use crate::grid::{FollowFk, ResultGrid, Source, Toast};
-use crate::plan_view::PlanView;
+use crate::connection::Connection;
+use crate::editor::{SqlCompletion, analyze};
+use crate::grid::{ResultGrid, Source};
 use crate::theme::Palette;
 use output::{Extras, GridOutput, Output};
 pub use runner::Editable;
 use runner::{Answer, CancelAction, Request, Runner};
 
-actions!(tab, [RunStatement, ExplainStatement, CancelRun, GoBack, AddRow, SaveEdits, CopyCell, DeleteRow]);
+actions!(
+    tab,
+    [
+        RunStatement,
+        ExplainStatement,
+        RunScript,
+        FormatSql,
+        ToggleComment,
+        CancelRun,
+        GoBack,
+        AddRow,
+        SaveEdits,
+        CopyCell,
+        DeleteRow
+    ]
+);
 
 /// Pedidos da aba à janela.
 pub enum TabEvent {
@@ -53,7 +69,12 @@ fn key_bindings() -> Vec<KeyBinding> {
         KeyBinding::new("ctrl-space", ShowCompletions, Some("Input && mode == editor")),
         KeyBinding::new("f5", RunStatement, Some("Input")),
         KeyBinding::new(secondary!("e"), ExplainStatement, Some("Input")),
+        KeyBinding::new(secondary!("shift-f"), FormatSql, Some("Input")),
+        KeyBinding::new(secondary!("/"), ToggleComment, Some("Input && mode == editor")),
+        KeyBinding::new(secondary!("shift-enter"), RunScript, Some("Input")),
         KeyBinding::new("f5", RunStatement, Some("Tab")),
+        KeyBinding::new(secondary!("shift-enter"), RunScript, Some("Tab")),
+        KeyBinding::new(secondary!("shift-f"), FormatSql, Some("Tab")),
         KeyBinding::new(secondary!("e"), ExplainStatement, Some("Tab")),
         KeyBinding::new("escape", CancelRun, Some("Tab")),
         KeyBinding::new("alt-left", GoBack, Some("Tab")),
@@ -91,12 +112,21 @@ pub struct Tab {
     _toast_task: Task<()>,
     _edit_task: Task<()>,
     _csv_task: Task<()>,
-    _fk_task: Task<()>,
+    _fk_tasks: Vec<Task<()>>,
     /// Redesenha o cronômetro a cada 0,1 s enquanto a consulta roda (sem animar a 60+ FPS).
     _tick_task: Task<()>,
     /// Reaplica os recolhimentos da especificação depois que o tree-sitter termina de reler o texto.
     _fold_task: Task<()>,
     task: Task<()>,
+    /// Os outros resultados da execução (sub-abas); o mostrado fica em `output`. Vazio com um só.
+    results: Vec<results::ResultTab>,
+    /// Qual das sub-abas está em `output`.
+    active: usize,
+    /// Por que o texto do editor não divide em instruções (rotina sem `DELIMITER`): o editor
+    /// mostra em vermelho. `None` quando o script divide.
+    syntax_error: Option<SharedString>,
+    /// O script em execução (Ctrl+Shift+Enter): as instruções que já voltaram.
+    script: Option<script::ScriptRun>,
     _subs: Vec<Subscription>,
     /// Assinaturas da grade e do filtro do resultado atual: trocadas a cada consulta.
     _grid_subs: Vec<Subscription>,
@@ -144,10 +174,14 @@ impl Tab {
             _toast_task: Task::ready(()),
             _edit_task: Task::ready(()),
             _csv_task: Task::ready(()),
-            _fk_task: Task::ready(()),
+            _fk_tasks: Vec::new(),
             _tick_task: Task::ready(()),
             _fold_task: Task::ready(()),
             task: Task::ready(()),
+            results: Vec::new(),
+            active: 0,
+            syntax_error: None,
+            script: None,
             _subs: subs,
             _grid_subs: Vec::new(),
         };
@@ -170,12 +204,20 @@ impl Tab {
         });
     }
 
-    /// O tree-sitter também propõe recolhimentos; os da especificação valem por cima.
+    /// O tree-sitter também propõe recolhimentos; os da especificação valem por cima. O mesmo
+    /// parse diz se o script tem erro de delimitador (o editor avisa).
     fn apply_folds(&mut self, cx: &mut Context<Self>) {
+        let mut error = None;
         self.editor.update(cx, |state, cx| {
-            let folds = fold_ranges(&state.value());
-            state.apply_highlighter_fold_candidates(folds, cx);
+            let analysis = analyze(&state.value());
+            error = analysis.error;
+            state.apply_highlighter_fold_candidates(analysis.folds, cx);
         });
+        let error = error.map(SharedString::from);
+        if error != self.syntax_error {
+            self.syntax_error = error;
+            cx.notify();
+        }
     }
 
     /// Como a v1: o SQL com os espaços colapsados, até 28 caracteres; vazio vira "consulta".
@@ -196,6 +238,14 @@ impl Tab {
         matches!(self.output, Output::Running { .. })
     }
 
+    /// O texto selecionado, se não for só espaço.
+    fn selected_text(&self, cx: &App) -> Option<String> {
+        let state = self.editor.read(cx);
+        let selection = state.selected_range();
+        let text = state.value();
+        (!selection.is_empty()).then(|| text[selection].to_string()).filter(|s| !s.trim().is_empty())
+    }
+
     /// A seleção ou, sem seleção, a instrução sob o cursor (`tests/spec/statement-at.json`).
     fn current_sql(&self, cx: &App) -> Result<Option<String>, String> {
         let state = self.editor.read(cx);
@@ -209,8 +259,49 @@ impl Tab {
         Ok(statement.map(|s| text[s.from..s.body_end].trim().to_string()).filter(|s| !s.is_empty()))
     }
 
+    /// Ctrl+Shift+F: formata a seleção ou, sem seleção, o documento. A troca entra no histórico
+    /// do editor (Ctrl+Z desfaz).
+    pub fn format_sql(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (text, selection) = {
+            let state = self.editor.read(cx);
+            (state.value().to_string(), state.selected_range())
+        };
+        let Some((range, formatted)) = format_edit(&text, selection) else { return };
+        self.editor.update(cx, |state, cx| {
+            if range.len() == text.len() {
+                state.replace_all(formatted, window, cx);
+            } else {
+                state.set_selected_range(range, cx);
+                state.replace(formatted, window, cx);
+            }
+        });
+    }
+
+    /// Ctrl+/: comenta ou descomenta as linhas da seleção (ou a do cursor), numa edição só no
+    /// histórico do editor.
+    pub fn toggle_comment(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (text, selection) = {
+            let state = self.editor.read(cx);
+            (state.value().to_string(), state.selected_range())
+        };
+        let Some(edit) = toggle_line_comment(&text, selection) else { return };
+        self.editor.update(cx, |state, cx| {
+            state.set_selected_range(edit.range, cx);
+            state.replace(edit.text, window, cx);
+            state.set_selected_range(edit.selection, cx);
+        });
+    }
+
     pub fn run(&mut self, explain: bool, window: &mut Window, cx: &mut Context<Self>) {
         if self.is_running() {
+            return;
+        }
+        // Seleção com várias instruções (ou com `DELIMITER`, que o servidor não entende): é script.
+        if !explain
+            && let Some(selected) = self.selected_text(cx)
+            && script::is_script(&selected)
+        {
+            self.execute_script(selected, window, cx);
             return;
         }
         let sql = match self.current_sql(cx) {
@@ -234,30 +325,64 @@ impl Tab {
             self.confirm_discard(move |t, window, cx| t.execute(sql.clone(), explain, window, cx), window, cx);
             return;
         }
-        self.last_sql = sql.split_whitespace().collect::<Vec<_>>().join(" ").into();
-        self.last_raw = sql.clone();
-        self.inspector = None;
-        let info = self.connection.read(cx).info.clone();
-        let limit = self.limit;
-        if !self.runner.uses(&info) {
-            self.runner = Runner::new(info); // trocou a conexão ou o banco
+        // `sql` é uma instrução só (já escolhida pelo cursor ou pela seleção): o texto inteiro vale,
+        // sem dividir de novo (o corpo de uma rotina não se divide sem o `DELIMITER` dela)
+        if !explain && let Some(reason) = danger_reason(&sql) {
+            let to_run = sql.clone();
+            self.confirm_danger(
+                reason,
+                &sql,
+                move |t, window, cx| t.start(to_run.clone(), false, window, cx),
+                window,
+                cx,
+            );
+            return;
         }
+        self.start(sql, explain, window, cx);
+    }
+
+    /// Manda `sql` ao servidor: tudo já foi perguntado (alterações pendentes, comando perigoso).
+    fn start(&mut self, sql: String, explain: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_running() {
+            return;
+        }
+        self.begin_execution(&sql, cx);
+        let limit = self.limit;
         let request = if explain { Request::Explain { sql } } else { Request::Query { sql, limit } };
         let run_id = self.runner.begin_run();
         let runner = self.runner.clone();
         let work = cx.background_spawn(async move { runner.execute(Some(run_id), request) });
         let started = Instant::now();
-        self.output = Output::Running { started, cancelling: false };
+        self.output = Output::Running { started, cancelling: false, step: None };
         cx.notify();
+        self.spawn_tick(cx);
+        self.task = cx.spawn_in(window, async move |this, cx| {
+            let answer = work.await;
+            _ = this.update_in(cx, |this, window, cx| this.show(answer, started, window, cx));
+        });
+    }
+
+    /// O que toda execução faz antes de mandar ao servidor: guarda o SQL (para a barra do
+    /// resultado, o "Gravar" e as FKs) e confere se a sessão ainda é da conexão atual.
+    fn begin_execution(&mut self, sql: &str, cx: &mut Context<Self>) {
+        self.last_sql = sql.split_whitespace().collect::<Vec<_>>().join(" ").into();
+        self.last_raw = sql.to_string();
+        self.inspector = None;
+        self.results.clear();
+        self.active = 0;
+        let info = self.connection.read(cx).info.clone();
+        if !self.runner.uses(&info) {
+            self.runner = Runner::new(info); // trocou a conexão ou o banco
+        }
+    }
+
+    /// Redesenha o cronômetro a cada 0,1 s enquanto a consulta roda.
+    fn spawn_tick(&mut self, cx: &mut Context<Self>) {
         self._tick_task = cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor().timer(std::time::Duration::from_millis(100)).await;
                 let Ok(true) = this.update(cx, |t, cx| t.is_running().then(|| cx.notify()).is_some()) else { break };
             }
-        });
-        self.task = cx.spawn_in(window, async move |this, cx| {
-            let answer = work.await;
-            _ = this.update_in(cx, |this, window, cx| this.show(answer, started, window, cx));
         });
     }
 
@@ -289,113 +414,13 @@ impl Tab {
     }
 
     fn show(&mut self, answer: DbResult<Answer>, started: Instant, window: &mut Window, cx: &mut Context<Self>) {
-        self.inspector = None;
         if answer.is_ok()
             && let Some(db) = use_database(&self.last_raw)
         {
             cx.emit(TabEvent::UseDb { db });
         }
-        self._grid_subs.clear();
-        self._tick_task = Task::ready(());
         let ms = started.elapsed().as_secs_f64() * 1000.0;
-        let sql = self.last_sql.clone();
-        self.output = match answer {
-            Err(DbError::Cancelled) => {
-                Output::Cancelled { sql, meta: format!("Consulta cancelada · {ms:.0} ms").into() }
-            }
-            Err(e) => Output::Error(e.to_string().into()),
-            Ok(Answer::Plan(json)) => match plan::parse(&json) {
-                Ok(p) => {
-                    let server = match &self.connection.read(cx).status {
-                        Status::Connected { version } => version.to_string(),
-                        _ => "MySQL".into(),
-                    };
-                    let meta = format!("Plano estimado · {server} · {ms:.0} ms").into();
-                    let aliases = crate::editor::table_aliases(&sql);
-                    Output::Plan(cx.new(|cx| PlanView::new(p, json, aliases, sql, meta, cx)))
-                }
-                Err(e) => Output::Error(e.0.into()),
-            },
-            Ok(Answer::ForeignKeys(_)) => return,
-            Ok(Answer::Sets(sets, editable)) => {
-                let affected: u64 = sets.iter().map(|s| s.affected).sum();
-                match sets.into_iter().rfind(|s| !s.columns.is_empty()) {
-                    Some(set) => self.grid_output(set, editable, sql, ms, window, cx),
-                    None => Output::Done { sql, meta: format!("{affected} linha(s) afetada(s) · {ms:.0} ms").into() },
-                }
-            }
-        };
-        cx.notify();
-    }
-
-    fn grid_output(
-        &mut self,
-        set: mygui_db::ResultSet,
-        editable: Editable,
-        sql: SharedString,
-        ms: f64,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Output {
-        let (n, truncated) = (set.rows.len(), set.truncated);
-        let count = format!("{n}{} linha(s) · {ms:.0} ms", if truncated { "+" } else { "" }).into();
-        let warn = truncated.then(|| "cortado no máximo de linhas".into());
-        let tab = cx.entity().downgrade();
-        let toast: Toast = Rc::new(move |text, window, cx| {
-            _ = tab.update(cx, |t, cx| t.toast(text, window, cx));
-        });
-        let tab_inspect = cx.entity().downgrade();
-        let inspect: crate::grid::InspectCell = Rc::new(move |target, edit, window, cx| {
-            _ = tab_inspect.update(cx, |t, cx| t.inspect_cell(target, edit, window, cx));
-        });
-        let mut grid = ResultGrid::new(Source::Result(set), grid_width(window, cx, false));
-        grid.set_editable(editable);
-        grid.set_toast(toast);
-        grid.set_inspect(inspect);
-        let table = cx.new(|cx| TableState::new(grid, window, cx));
-        // a barra (Salvar, contagem) acompanha o que muda na grade
-        // e o painel da célula segue o cursor da grade (fora do `render`, que não cria entidades)
-        let mut subs = vec![cx.observe_in(&table, window, |this, _, window, cx| {
-            this.sync_inspector(window, cx);
-            cx.notify();
-        })];
-        self.load_foreign_keys(&table, cx);
-        let filter = cx.new(|cx| InputState::new(window, cx).placeholder("filtrar resultado…"));
-        let t = table.clone();
-        subs.push(cx.subscribe(&filter, move |_, filter, e: &InputEvent, cx| {
-            if matches!(e, InputEvent::Change) {
-                let text = filter.read(cx).value();
-                t.update(cx, |t, cx| {
-                    t.delegate_mut().set_filter(&text);
-                    t.refresh(cx);
-                });
-            }
-        }));
-        self._grid_subs = subs;
-        Output::Grid(GridOutput { table, filter, sql, count, warn })
-    }
-
-    /// Resultado de `SELECT` simples de uma tabela: busca as FKs dela e liga o ↗ nas células.
-    fn load_foreign_keys(&mut self, table: &Entity<TableState<ResultGrid>>, cx: &mut Context<Self>) {
-        let Some(source) = simple_select(&self.last_raw) else { return };
-        let Some(db) = source.db.or_else(|| self.runner_db()) else { return };
-        let runner = self.runner.clone();
-        let work =
-            cx.background_spawn(async move { runner.execute(None, Request::ForeignKeys { db, table: source.table }) });
-        let (table, tab) = (table.downgrade(), cx.entity().downgrade());
-        self._fk_task = cx.spawn(async move |_, cx| {
-            let Ok(Answer::ForeignKeys(fks)) = work.await else { return };
-            if fks.is_empty() {
-                return;
-            }
-            let follow: FollowFk = Rc::new(move |sql, _title, new_tab, window, cx| {
-                _ = tab.update(cx, |t, cx| t.follow(sql, new_tab, window, cx));
-            });
-            _ = table.update(cx, |t, cx| {
-                t.delegate_mut().set_foreign_keys(fks, follow);
-                t.refresh(cx);
-            });
-        });
+        self.show_with(answer, ms, window, cx);
     }
 
     fn runner_db(&self) -> Option<String> {
@@ -462,6 +487,10 @@ impl Tab {
     }
 
     pub fn cancel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // a marca vem antes do pedido ao servidor: ver `script::run_step`
+        if let Some(script) = &self.script {
+            script.cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
         let Some((started, action)) = begin_cancel(&mut self.output, &self.runner) else {
             if !self.is_running() {
                 self.close_inspector(window, cx);
@@ -480,6 +509,10 @@ impl Tab {
                 let info = self.runner.info().clone();
                 self.runner = Runner::new(info);
                 self.task = Task::ready(());
+                if self.script.is_some() {
+                    self.finish_script(started, window, cx);
+                    return;
+                }
                 let ms = started.elapsed().as_secs_f64() * 1000.0;
                 self.output = Output::Cancelled {
                     sql: self.last_sql.clone(),
@@ -523,7 +556,7 @@ impl Tab {
 /// Chamadas repetidas enquanto `cancelling == true` são ignoradas para evitar abrir múltiplas
 /// conexões `KILL QUERY` concorrentes ao segurar ou apertar `Esc` várias vezes.
 fn begin_cancel(output: &mut Output, runner: &Runner) -> Option<(Instant, CancelAction)> {
-    let Output::Running { started, cancelling } = output else {
+    let Output::Running { started, cancelling, .. } = output else {
         return None;
     };
     if *cancelling {
@@ -531,6 +564,13 @@ fn begin_cancel(output: &mut Output, runner: &Runner) -> Option<(Instant, Cancel
     }
     *cancelling = true;
     Some((*started, runner.request_cancel()))
+}
+
+/// O trecho a formatar (a seleção ou o documento) e o texto novo; `None` se nada muda.
+fn format_edit(text: &str, selection: std::ops::Range<usize>) -> Option<(std::ops::Range<usize>, String)> {
+    let range = if selection.is_empty() { 0..text.len() } else { selection };
+    let formatted = format_sql(&text[range.clone()]);
+    (formatted != text[range.clone()]).then_some((range, formatted))
 }
 
 /// Título da aba como na v1.
@@ -570,11 +610,22 @@ impl Render for Tab {
                 .child("← Voltar")
                 .into_any_element()
         });
-        let ring = if focused { p.acc } else { transparent_black() };
+        let result_tabs = self.render_result_tabs(&p, cx);
+        let body = self.output.render(extras, &p, cx);
+        let ring = if self.syntax_error.is_some() {
+            p.err
+        } else if focused {
+            p.acc
+        } else {
+            transparent_black()
+        };
         div()
             .key_context("Tab")
             .on_action(cx.listener(|this, _: &RunStatement, window, cx| this.run(false, window, cx)))
             .on_action(cx.listener(|this, _: &ExplainStatement, window, cx| this.run(true, window, cx)))
+            .on_action(cx.listener(|this, _: &RunScript, window, cx| this.run_script(window, cx)))
+            .on_action(cx.listener(|this, _: &FormatSql, window, cx| this.format_sql(window, cx)))
+            .on_action(cx.listener(|this, _: &ToggleComment, window, cx| this.toggle_comment(window, cx)))
             .on_action(cx.listener(|this, _: &CancelRun, window, cx| this.cancel(window, cx)))
             .on_action(cx.listener(|this, _: &GoBack, window, cx| this.go_back(window, cx)))
             .on_action(cx.listener(|this, _: &AddRow, window, cx| this.add_row(window, cx)))
@@ -614,13 +665,38 @@ impl Render for Tab {
                                 .font_family(Palette::mono(cx))
                                 .text_size(px(13.))
                                 .line_height(px(19.5))
-                                .child(Editor::new(&self.editor).h(relative(1.)).bordered(false)),
+                                .relative()
+                                .child(Editor::new(&self.editor).h(relative(1.)).bordered(false))
+                                .children(self.syntax_error.clone().map(|e| {
+                                    div()
+                                        .absolute()
+                                        .bottom_0()
+                                        .left_0()
+                                        .right_0()
+                                        .px(px(10.))
+                                        .py(px(3.))
+                                        .bg(p.bg2)
+                                        .border_t_1()
+                                        .border_color(p.err)
+                                        .text_color(p.err)
+                                        .text_size(px(12.5))
+                                        .font_family(Palette::ui(cx))
+                                        .child(format!("⚠ {e}"))
+                                })),
                         ),
                     )
                     .child(
-                        resizable_panel().child(
-                            div().size_full().bg(p.bg).text_color(p.fg).child(self.output.render(extras, &p, cx)),
-                        ),
+                        resizable_panel().child(match result_tabs {
+                            None => div().size_full().bg(p.bg).text_color(p.fg).child(body),
+                            Some(bar) => div()
+                                .size_full()
+                                .flex()
+                                .flex_col()
+                                .bg(p.bg)
+                                .text_color(p.fg)
+                                .child(bar)
+                                .child(div().flex_1().min_h_0().child(body)),
+                        }),
                     ),
             )
             .children(self.render_toast(&p))
@@ -658,13 +734,61 @@ mod tests {
     }
 
     #[test]
+    fn ctrl_shift_f_formata_no_editor_e_na_aba() {
+        let keymap = Keymap::new(key_bindings());
+        let stroke = [Keystroke::parse("ctrl-shift-f").expect("ctrl-shift-f válido")];
+        for ctx in ["Input mode=editor", "Tab"] {
+            let ctx = [KeyContext::parse(ctx).expect("contexto")];
+            let (matched, _) = keymap.bindings_for_input(&stroke, &ctx);
+            assert!(matched.iter().any(|b| b.action().partial_eq(&FormatSql)), "{ctx:?}");
+        }
+    }
+
+    #[test]
+    fn ctrl_barra_comenta_so_no_editor() {
+        let keymap = Keymap::new(key_bindings());
+        let stroke = [Keystroke::parse("ctrl-/").expect("ctrl-/ válido")];
+        let editor = [KeyContext::parse("Input mode=editor").expect("contexto do editor")];
+        let (matched, _) = keymap.bindings_for_input(&stroke, &editor);
+        assert!(matched.iter().any(|b| b.action().partial_eq(&ToggleComment)));
+        let input = [KeyContext::parse("Input").expect("contexto de input simples")];
+        assert!(keymap.bindings_for_input(&stroke, &input).0.is_empty());
+    }
+
+    #[test]
+    fn ctrl_shift_enter_executa_o_script_no_editor_e_na_aba() {
+        let keymap = Keymap::new(key_bindings());
+        let stroke = [Keystroke::parse("ctrl-shift-enter").expect("ctrl-shift-enter válido")];
+        for ctx in ["Input mode=editor", "Tab"] {
+            let ctx = [KeyContext::parse(ctx).expect("contexto")];
+            let (matched, _) = keymap.bindings_for_input(&stroke, &ctx);
+            assert!(matched.iter().any(|b| b.action().partial_eq(&RunScript)), "{ctx:?}");
+        }
+    }
+
+    #[test]
+    fn formata_selecao_ou_documento() {
+        let text = "select a,b from t;\nselect 1";
+        // sem seleção: o documento inteiro
+        let (range, out) = format_edit(text, 3..3).expect("muda");
+        assert_eq!(range, 0..text.len());
+        assert_eq!(out, format_sql(text));
+        // com seleção: só ela (a segunda instrução fica como está)
+        let (range, out) = format_edit(text, 0..18).expect("muda");
+        assert_eq!(range, 0..18);
+        assert_eq!(out, format_sql(&text[..18]));
+        // já formatado: nada a fazer
+        assert!(format_edit(&format_sql(text), 0..0).is_none());
+    }
+
+    #[test]
     fn cancel_ignora_chamadas_repetidas_enquanto_cancelling() {
         let info = std::sync::Arc::new(mygui_db::ConnInfo::from_url("mysql://root@127.0.0.1:3306/demo").unwrap());
         let runner = Runner::new(info);
         let _run_id = runner.begin_run();
         runner.set_connection_id(777);
 
-        let mut output = Output::Running { started: Instant::now(), cancelling: false };
+        let mut output = Output::Running { started: Instant::now(), cancelling: false, step: None };
         let first = begin_cancel(&mut output, &runner);
         assert!(matches!(first, Some((_, CancelAction::Kill(777)))), "primeira chamada deve disparar KILL QUERY");
         assert!(matches!(output, Output::Running { cancelling: true, .. }));

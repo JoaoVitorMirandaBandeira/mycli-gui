@@ -108,6 +108,15 @@ impl Runner {
         id
     }
 
+    /// Desfaz um `begin_run` cuja execução não chegou a começar.
+    pub fn end_run(&self, run_id: u64) {
+        let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if st.active_run == run_id {
+            st.active_run = 0;
+            st.cancelled = false;
+        }
+    }
+
     fn is_cancelled(&self, run_id: Option<u64>) -> bool {
         let Some(id) = run_id else { return false };
         let st = self.state.lock().unwrap_or_else(PoisonError::into_inner);

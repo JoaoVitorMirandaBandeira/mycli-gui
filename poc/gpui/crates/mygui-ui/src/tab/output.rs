@@ -41,10 +41,21 @@ pub struct Extras {
 
 pub enum Output {
     Empty,
-    Running { started: Instant, cancelling: bool },
-    Cancelled { sql: SharedString, meta: SharedString },
+    /// `step`: (instrução atual, total) quando é um script.
+    Running {
+        started: Instant,
+        cancelling: bool,
+        step: Option<(usize, usize)>,
+    },
+    Cancelled {
+        sql: SharedString,
+        meta: SharedString,
+    },
     Error(SharedString),
-    Done { sql: SharedString, meta: SharedString },
+    Done {
+        sql: SharedString,
+        meta: SharedString,
+    },
     Grid(GridOutput),
     Plan(Entity<PlanView>),
 }
@@ -68,14 +79,16 @@ impl Output {
         let message = |text: SharedString| div().p(px(28.)).text_center().text_color(p.mut_).child(text);
         match self {
             Output::Empty => message(
-                "Ctrl+Enter executa a instrução sob o cursor (ou a seleção) · Ctrl+E mostra o plano de execução".into(),
+                "Ctrl+Enter executa a instrução sob o cursor (ou a seleção) · Ctrl+Shift+Enter executa o script · Ctrl+E mostra o plano de execução".into(),
             )
             .into_any_element(),
-            Output::Running { started, cancelling } => {
+            Output::Running { started, cancelling, step } => {
+                let secs = started.elapsed().as_secs_f32();
+                let of = step.map(|(n, total)| format!(" comando {n} de {total}")).unwrap_or_default();
                 let text = if *cancelling {
-                    format!("Cancelando… {:.1} s", started.elapsed().as_secs_f32())
+                    format!("Cancelando{of}… {secs:.1} s")
                 } else {
-                    format!("Executando… {:.1} s (Esc cancela)", started.elapsed().as_secs_f32())
+                    format!("Executando{of}… {secs:.1} s (Esc cancela)")
                 };
                 message(text.into()).into_any_element()
             }

@@ -1,0 +1,333 @@
+//! Os resultados de uma execução: uma grade (ou aviso, erro, plano) por resultado, com sub-abas
+//! quando há mais de um (script com várias instruções, `CALL` que devolve vários conjuntos).
+//! O resultado mostrado fica em `Tab::output`; os outros esperam em `Tab::results`.
+use std::rc::Rc;
+
+use gpui_kit::component::input::{InputEvent, InputState};
+use gpui_kit::component::table::TableState;
+use gpui_kit::{
+    AnyElement, AppContext as _, Context, Entity, InteractiveElement as _, IntoElement, ParentElement, SharedString,
+    StatefulInteractiveElement as _, Styled, Subscription, Task, Window, div, px,
+};
+use mygui_core::plan;
+use mygui_core::sql::simple_select;
+use mygui_db::{DbError, DbResult, ResultSet};
+
+use super::output::{GridOutput, Output};
+use super::runner::{Answer, Editable, Request};
+use super::{Tab, grid_width};
+use crate::connection::Status;
+use crate::grid::{FollowFk, InspectCell, ResultGrid, Source, Toast};
+use crate::plan_view::PlanView;
+use crate::theme::Palette;
+use crate::widgets::button;
+
+/// Como o resultado terminou (a cor da sub-aba).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum Health {
+    Ok,
+    Error,
+    Cancelled,
+}
+
+/// Um resultado à espera na sub-aba. O que está na tela fica em `Tab::output` (aqui, `Empty`).
+pub(super) struct ResultTab {
+    label: SharedString,
+    /// O SQL como veio da instrução (alimenta o "Gravar" e as FKs ao voltar a este resultado).
+    pub raw: String,
+    pub sql: SharedString,
+    health: Health,
+    output: Output,
+}
+
+/// Tudo o que as grades novas precisam manter vivo enquanto valem.
+#[derive(Default)]
+pub(super) struct Built {
+    tabs: Vec<ResultTab>,
+    subs: Vec<Subscription>,
+    fks: Vec<Task<()>>,
+}
+
+impl Built {
+    pub fn push_output(&mut self, raw: String, sql: SharedString, health: Health, output: Output) {
+        self.tabs.push(ResultTab { label: SharedString::default(), raw, sql, health, output });
+    }
+
+    /// O texto do último resultado, se for um erro (o script põe "Comando n de m:" na frente).
+    pub fn last_error_mut(&mut self) -> Option<&mut SharedString> {
+        match self.tabs.last_mut().map(|t| &mut t.output) {
+            Some(Output::Error(e)) => Some(e),
+            _ => None,
+        }
+    }
+}
+
+/// O que uma instrução enviada ao servidor deixou para mostrar: o texto, como aparece e o tempo.
+pub(super) struct Executed {
+    pub raw: String,
+    pub sql: SharedString,
+    pub ms: f64,
+}
+
+impl Executed {
+    pub fn new(raw: String, ms: f64) -> Self {
+        let sql = raw.split_whitespace().collect::<Vec<_>>().join(" ").into();
+        Executed { raw, sql, ms }
+    }
+}
+
+/// "3 · SELECT a, b FROM t" na sub-aba (o SQL com os espaços colapsados, cortado).
+fn label(n: usize, sql: &str) -> SharedString {
+    let flat = sql.split_whitespace().collect::<Vec<_>>().join(" ");
+    let short: String = flat.chars().take(18).collect();
+    let more = if flat.chars().count() > 18 { "…" } else { "" };
+    format!("{n} · {}{more}", short.trim_end()).into()
+}
+
+impl Tab {
+    /// Mostra a resposta da última instrução enviada (`last_sql`), que levou `ms`.
+    pub(super) fn show_with(&mut self, answer: DbResult<Answer>, ms: f64, window: &mut Window, cx: &mut Context<Self>) {
+        let mut built = Built::default();
+        let done = Executed { raw: self.last_raw.clone(), sql: self.last_sql.clone(), ms };
+        self.push_answer(&mut built, answer, done, window, cx);
+        self.set_results(built, cx);
+    }
+
+    /// Acrescenta o que a instrução `raw` devolveu: um resultado por conjunto com colunas, ou um
+    /// aviso de linhas afetadas quando nenhum tem.
+    pub(super) fn push_answer(
+        &mut self,
+        built: &mut Built,
+        answer: DbResult<Answer>,
+        done: Executed,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Executed { raw, sql, ms } = &done;
+        let ms = *ms;
+        let mut add = |health, output| built.push_output(raw.clone(), sql.clone(), health, output);
+        match answer {
+            Err(DbError::Cancelled) => add(
+                Health::Cancelled,
+                Output::Cancelled { sql: sql.clone(), meta: format!("Consulta cancelada · {ms:.0} ms").into() },
+            ),
+            Err(e) => add(Health::Error, Output::Error(e.to_string().into())),
+            Ok(Answer::Plan(json)) => match plan::parse(&json) {
+                Ok(p) => {
+                    let server = match &self.connection.read(cx).status {
+                        Status::Connected { version } => version.to_string(),
+                        _ => "MySQL".into(),
+                    };
+                    let meta = format!("Plano estimado · {server} · {ms:.0} ms").into();
+                    let aliases = crate::editor::table_aliases(sql);
+                    let view = cx.new(|cx| PlanView::new(p, json, aliases, sql.clone(), meta, cx));
+                    add(Health::Ok, Output::Plan(view));
+                }
+                Err(e) => add(Health::Error, Output::Error(e.0.into())),
+            },
+            Ok(Answer::ForeignKeys(_)) => add(Health::Error, Output::Error("Resposta inesperada do servidor.".into())),
+            Ok(Answer::Sets(sets, editable)) => {
+                let affected: u64 = sets.iter().map(|s| s.affected).sum();
+                let last = sets.iter().rposition(|s| !s.columns.is_empty());
+                let Some(last) = last else {
+                    let meta = format!("{affected} linha(s) afetada(s) · {ms:.0} ms").into();
+                    add(Health::Ok, Output::Done { sql: sql.clone(), meta });
+                    return;
+                };
+                let mut editable = Some(editable);
+                for (i, set) in sets.into_iter().enumerate().filter(|(_, s)| !s.columns.is_empty()) {
+                    // só o último conjunto é o da consulta: é nele que a edição pela grade vale
+                    let editable = if i == last { editable.take().unwrap_or_default() } else { Editable::default() };
+                    let output = self.grid_output(set, editable, &done, built, window, cx);
+                    built.push_output(raw.clone(), sql.clone(), Health::Ok, output);
+                }
+            }
+        }
+    }
+
+    /// Passa os resultados para a tela: o último fica à vista, os outros viram sub-abas.
+    pub(super) fn set_results(&mut self, built: Built, cx: &mut Context<Self>) {
+        let Built { mut tabs, subs, fks } = built;
+        self._grid_subs = subs;
+        self._fk_tasks = fks;
+        self.inspector = None;
+        self._tick_task = Task::ready(());
+        let Some(last) = tabs.len().checked_sub(1) else { return };
+        self.active = last;
+        self.last_raw = tabs[last].raw.clone();
+        self.last_sql = tabs[last].sql.clone();
+        self.output = std::mem::replace(&mut tabs[last].output, Output::Empty);
+        for (i, t) in tabs.iter_mut().enumerate() {
+            t.label = label(i + 1, &t.sql);
+        }
+        // com um resultado só não há sub-abas
+        self.results = if tabs.len() > 1 { tabs } else { Vec::new() };
+        cx.notify();
+    }
+
+    /// Clique numa sub-aba. Alterações pendentes na grade que sai pedem confirmação.
+    pub(super) fn select_result(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if index == self.active || index >= self.results.len() || self.is_running() {
+            return;
+        }
+        if self.has_pending_edits(cx) {
+            self.confirm_discard(move |t, _, cx| t.switch_result(index, cx), window, cx);
+            return;
+        }
+        self.switch_result(index, cx);
+    }
+
+    fn switch_result(&mut self, index: usize, cx: &mut Context<Self>) {
+        if index == self.active || index >= self.results.len() {
+            return;
+        }
+        let leaving = std::mem::replace(&mut self.output, Output::Empty);
+        self.results[self.active].output = leaving;
+        self.output = std::mem::replace(&mut self.results[index].output, Output::Empty);
+        self.active = index;
+        self.last_raw = self.results[index].raw.clone();
+        self.last_sql = self.results[index].sql.clone();
+        self.inspector = None;
+        cx.notify();
+    }
+
+    /// A barra de sub-abas (só com mais de um resultado).
+    pub(super) fn render_result_tabs(&self, p: &Palette, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if self.results.is_empty() {
+            return None;
+        }
+        let (acc, accfg) = (p.acc, p.accfg);
+        let tabs = self.results.iter().enumerate().map(|(i, t)| {
+            let active = i == self.active;
+            let color = match t.health {
+                Health::Ok => p.fg,
+                Health::Error => p.err,
+                Health::Cancelled => p.warn,
+            };
+            let b = button(("result-tab", i), p)
+                .py(px(3.))
+                .px(px(8.))
+                .text_size(px(12.5))
+                .text_color(color)
+                .on_click(cx.listener(move |this, _, window, cx| this.select_result(i, window, cx)))
+                .child(t.label.clone());
+            if active { b.bg(acc).border_color(acc).text_color(accfg) } else { b }
+        });
+        Some(
+            div()
+                .flex()
+                .flex_none()
+                .items_center()
+                .gap_2()
+                .px_2()
+                .py(px(4.))
+                .bg(p.bg2)
+                .border_b_1()
+                .border_color(p.line)
+                .child(div().id("result-tabs").flex().flex_1().min_w_0().gap_1().overflow_x_scroll().children(tabs))
+                .child(
+                    div()
+                        .flex_none()
+                        .text_size(px(12.5))
+                        .text_color(p.mut_)
+                        .child(format!("{} resultados", self.results.len())),
+                )
+                .into_any_element(),
+        )
+    }
+
+    fn grid_output(
+        &mut self,
+        set: ResultSet,
+        editable: Editable,
+        done: &Executed,
+        built: &mut Built,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Output {
+        let Executed { raw, sql, ms } = done;
+        let (n, truncated) = (set.rows.len(), set.truncated);
+        let count = format!("{n}{} linha(s) · {ms:.0} ms", if truncated { "+" } else { "" }).into();
+        let warn = truncated.then(|| "cortado no máximo de linhas".into());
+        let tab = cx.entity().downgrade();
+        let toast: Toast = Rc::new(move |text, window, cx| {
+            _ = tab.update(cx, |t, cx| t.toast(text, window, cx));
+        });
+        let tab_inspect = cx.entity().downgrade();
+        let inspect: InspectCell = Rc::new(move |target, edit, window, cx| {
+            _ = tab_inspect.update(cx, |t, cx| t.inspect_cell(target, edit, window, cx));
+        });
+        let mut grid = ResultGrid::new(Source::Result(set), grid_width(window, cx, false));
+        grid.set_editable(editable);
+        grid.set_toast(toast);
+        grid.set_inspect(inspect);
+        let table = cx.new(|cx| TableState::new(grid, window, cx));
+        // a barra (Salvar, contagem) acompanha o que muda na grade
+        // e o painel da célula segue o cursor da grade (fora do `render`, que não cria entidades)
+        built.subs.push(cx.observe_in(&table, window, |this, _, window, cx| {
+            this.sync_inspector(window, cx);
+            cx.notify();
+        }));
+        built.fks.extend(self.load_foreign_keys(&table, raw, cx));
+        let filter = cx.new(|cx| InputState::new(window, cx).placeholder("filtrar resultado…"));
+        let t = table.clone();
+        built.subs.push(cx.subscribe(&filter, move |_, filter, e: &InputEvent, cx| {
+            if matches!(e, InputEvent::Change) {
+                let text = filter.read(cx).value();
+                t.update(cx, |t, cx| {
+                    t.delegate_mut().set_filter(&text);
+                    t.refresh(cx);
+                });
+            }
+        }));
+        Output::Grid(GridOutput { table, filter, sql: sql.clone(), count, warn })
+    }
+
+    /// Resultado de `SELECT` simples de uma tabela: busca as FKs dela e liga o ↗ nas células.
+    fn load_foreign_keys(
+        &mut self,
+        table: &Entity<TableState<ResultGrid>>,
+        raw: &str,
+        cx: &mut Context<Self>,
+    ) -> Option<Task<()>> {
+        let source = simple_select(raw)?;
+        let db = source.db.or_else(|| self.runner_db())?;
+        let runner = self.runner.clone();
+        let work =
+            cx.background_spawn(async move { runner.execute(None, Request::ForeignKeys { db, table: source.table }) });
+        let (table, tab) = (table.downgrade(), cx.entity().downgrade());
+        Some(cx.spawn(async move |_, cx| {
+            let Ok(Answer::ForeignKeys(fks)) = work.await else { return };
+            if fks.is_empty() {
+                return;
+            }
+            let follow: FollowFk = Rc::new(move |sql, _title, new_tab, window, cx| {
+                _ = tab.update(cx, |t, cx| t.follow(sql, new_tab, window, cx));
+            });
+            _ = table.update(cx, |t, cx| {
+                t.delegate_mut().set_foreign_keys(fks, follow);
+                t.refresh(cx);
+            });
+        }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn executed_acha_o_sql_para_a_barra() {
+        let e = Executed::new("SELECT\n  a\nFROM t".into(), 1.5);
+        assert_eq!(e.sql, "SELECT a FROM t");
+        assert_eq!(e.raw, "SELECT\n  a\nFROM t");
+    }
+
+    #[test]
+    fn rotulo_numera_e_corta_o_sql() {
+        assert_eq!(label(1, "select 1"), "1 · select 1");
+        assert_eq!(label(12, "SELECT\n  a,\n  b\nFROM t"), "12 · SELECT a, b FROM t");
+        assert_eq!(label(3, "SELECT a, b, c, d FROM tabela_grande"), "3 · SELECT a, b, c, d…");
+        assert_eq!(label(2, "  "), "2 · ");
+    }
+}
