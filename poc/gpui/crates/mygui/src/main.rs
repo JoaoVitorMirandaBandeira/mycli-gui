@@ -16,8 +16,71 @@ use std::time::Instant;
 use gpui_kit::component::TitleBar;
 use gpui_kit::{AppContext as _, Bounds, WindowBounds, WindowDecorations, WindowOptions, px, size};
 use mygui::cli::{self, Parsed};
+use mygui::logfile;
 use mygui_db::{ConnInfo, saved};
 use mygui_ui::window::{Home, MainWindow};
+
+/// Com os harnesses ligados por variável de ambiente, cada execução é independente (a captura de
+/// tela e as medições não podem cair numa janela que já esteja aberta).
+#[cfg(feature = "harness")]
+fn harness_active() -> bool {
+    std::env::var_os("MYGUI_SCRIPT").is_some() || std::env::var_os("MYGUI_MEASURE").is_some()
+}
+#[cfg(not(feature = "harness"))]
+fn harness_active() -> bool {
+    false
+}
+
+/// Pedido de uma segunda execução, aplicado na janela que já está aberta: traz a janela para a
+/// frente e, com alias, abre uma aba nessa conexão.
+#[cfg(unix)]
+fn apply_request(
+    request: mygui::instance::Request,
+    main: &gpui_kit::Entity<MainWindow>,
+    window: &mut gpui_kit::Window,
+    cx: &mut gpui_kit::App,
+) {
+    use mygui::instance::Request;
+    window.activate_window();
+    let Request::Open(alias) = request else { return };
+    if main.read(cx).saved().iter().any(|s| s.alias == alias) {
+        main.update(cx, |main, cx| {
+            main.new_tab("", window, cx);
+            main.choose_alias(&alias, cx);
+        });
+    } else {
+        logfile::warn(&format!("pedido para abrir a conexão '{alias}', que não está salva"));
+    }
+}
+
+/// Resultado de tentar ser a instância única.
+#[cfg(unix)]
+enum Single {
+    /// Outra janela já estava aberta e recebeu o pedido: esta execução pode sair.
+    Forwarded,
+    /// Esta é a janela principal; os pedidos das próximas execuções chegam pelo canal.
+    Primary(async_channel::Receiver<mygui::instance::Request>, mygui::instance::Guard),
+    /// Sem instância única (erro no socket): abre a janela normalmente.
+    Off,
+}
+
+#[cfg(unix)]
+fn single_instance(args: &cli::Args) -> Single {
+    use mygui::instance::{self, Claim, Request};
+    let Some(path) = instance::default_socket_path() else { return Single::Off };
+    let request = args.alias.as_deref().map_or(Request::Focus, Request::open);
+    match instance::claim(&path, &request, args.new_instance, instance::REPLY_TIMEOUT) {
+        Ok(Claim::Forwarded) => Single::Forwarded,
+        Ok(Claim::Primary(primary)) => {
+            let (tx, rx) = async_channel::unbounded();
+            Single::Primary(rx, primary.serve(tx))
+        }
+        Err(e) => {
+            logfile::warn(&format!("instância única desligada: {e}"));
+            Single::Off
+        }
+    }
+}
 
 fn usage_error(message: impl std::fmt::Display) -> ! {
     eprintln!("my-gui: {message}\nUse --help para ver as opções.");
@@ -46,6 +109,7 @@ fn main() {
         }
         Err(e) => usage_error(e),
     };
+    logfile::init();
     // Lê e limpa MYGUI_DSN imediatamente, enquanto o processo ainda tem uma única thread,
     // para que processos filhos (portais XDG / diálogos nativos de arquivo) não herdem a senha.
     #[allow(unsafe_code)]
@@ -71,9 +135,13 @@ fn main() {
     // Atualizar a v2 reabre o app com os mesmos argumentos e, se a conexão veio de MYGUI_DSN ou da
     // entrada padrão, com a mesma URL (entregue pela entrada padrão do processo novo).
     let relaunch = mygui_update::Relaunch {
-        args: std::env::args_os().skip(1).collect(),
+        // quem reabre depois de atualizar assume o lugar de instância principal em vez de
+        // entregar o pedido à janela antiga (que ainda está de pé durante a checagem)
+        args: raw.iter().map(Into::into).chain((!args.new_instance).then(|| "--new-instance".into())).collect(),
         dsn: explicit_dsn.as_ref().map(|(_, dsn)| dsn.clone()),
     };
+
+    let has_explicit_dsn = explicit_dsn.is_some();
 
     // DSN explícita (--dsn-stdin / MYGUI_DSN) manda; sem ela, a primeira conexão salva do ~/.myclirc;
     // sem nenhuma, o MySQL local.
@@ -102,6 +170,28 @@ fn main() {
             },
         },
     };
+    logfile::info(&format!(
+        "my-gui {} iniciando (conexão: {})",
+        env!("CARGO_PKG_VERSION"),
+        alias.as_deref().unwrap_or(if has_explicit_dsn { "URL explícita" } else { "padrão" })
+    ));
+
+    // Segunda execução: entrega o pedido à janela aberta e sai. Quem veio com URL explícita
+    // (a senha não pode trafegar) ou com harness ligado não participa.
+    #[cfg(unix)]
+    let (requests, _instance_guard) = if has_explicit_dsn || harness_active() {
+        (None, None)
+    } else {
+        match single_instance(&args) {
+            Single::Forwarded => {
+                logfile::info("já havia uma janela aberta: pedido entregue a ela");
+                return;
+            }
+            Single::Primary(rx, guard) => (Some(rx), Some(guard)),
+            Single::Off => (None, None),
+        }
+    };
+
     let probe = measure::Probe::from_env(started);
     let script = script::from_env();
     let opened_ok = Rc::new(Cell::new(true));
@@ -125,13 +215,32 @@ fn main() {
             }
             main
         });
-        if let Err(e) = opened {
-            eprintln!("não foi possível abrir a janela: {e}");
-            opened_flag.set(false);
-            cx.quit();
+        match opened {
+            Ok((handle, main)) => {
+                #[cfg(unix)]
+                if let Some(requests) = requests {
+                    cx.spawn(async move |cx| {
+                        while let Ok(request) = requests.recv().await {
+                            cx.update(|cx| {
+                                _ = handle.update(cx, |_, window, cx| apply_request(request, &main, window, cx));
+                            });
+                        }
+                    })
+                    .detach();
+                }
+                #[cfg(not(unix))]
+                let _ = (handle, main);
+            }
+            Err(e) => {
+                eprintln!("não foi possível abrir a janela: {e}");
+                logfile::error(&format!("não foi possível abrir a janela: {e}"));
+                opened_flag.set(false);
+                cx.quit();
+            }
         }
     });
     let code = cli::exit_code(opened_ok.get());
+    logfile::info(&format!("encerrando (código {code})"));
     if code != 0 {
         std::process::exit(code);
     }
