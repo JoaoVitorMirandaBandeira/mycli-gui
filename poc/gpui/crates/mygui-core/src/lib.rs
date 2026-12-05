@@ -7,4 +7,5 @@ pub mod num;
 pub mod plan;
 pub mod session;
 pub mod sql;
+pub mod tabs;
 pub mod target;
