@@ -171,6 +171,22 @@ fn node_spec(n: &plan::Node, depth: usize) -> Value {
     numbers_as_f64(Value::Object(o))
 }
 
+fn aliases(c: &Value) -> plan::Aliases {
+    c.get("alias")
+        .and_then(Value::as_object)
+        .map(|o| o.iter().map(|(k, v)| (k.clone(), v["table"].as_str().unwrap().to_string())).collect())
+        .unwrap_or_default()
+}
+
+/// Diagnósticos no formato da fixture; `node` é a posição do nó em pré-ordem.
+fn insight_spec(i: &plan::Insight) -> Value {
+    let mut o = serde_json::json!({"sev": i.sev.name(), "node": i.node, "t": i.title, "p": i.text});
+    if let Some(f) = &i.fix {
+        o["fix"] = serde_json::json!({"sql": f.sql, "why": f.why});
+    }
+    o
+}
+
 fn plan_json(c: &Value) -> Value {
     match &c["plan"] {
         Value::String(file) => load(&format!("plans/{file}.json"))["plan"].clone(),
@@ -192,6 +208,8 @@ fn plan_core() {
                 for ((n, depth), e) in nodes.iter().zip(expected) {
                     assert_eq!(node_spec(n, *depth), numbers_as_f64(e.clone()), "{}", name(c));
                 }
+                let got: Vec<Value> = plan::insights(&p, &aliases(c)).iter().map(insight_spec).collect();
+                assert_eq!(Value::Array(got), c["insights"], "{}: diagnósticos", name(c));
             }
             (got, _) => panic!("{}: {:?}", name(c), got.err()),
         }
@@ -199,8 +217,17 @@ fn plan_core() {
     for pair in spec["heat"].as_array().unwrap() {
         assert_eq!(plan::heat(pair[0].as_f64().unwrap()), pair[1].as_str().unwrap());
     }
-    for (access, a) in spec["access"].as_object().unwrap() {
+    let known = spec["access"].as_object().unwrap();
+    for (access, a) in known {
         assert_eq!(plan::access_color(Some(access)), a["color"].as_str().unwrap(), "{access}");
+        let m = plan::access(access).unwrap_or_else(|| panic!("{access}"));
+        assert_eq!(serde_json::json!({"color": m.color, "en": m.en, "pt": m.pt, "hint": m.hint}), *a, "{access}");
+    }
+    assert_eq!(plan::ACCESS.len(), known.len());
+    assert!(plan::access("hash_ALL").is_none());
+    for pair in spec["cleanCond"].as_array().unwrap() {
+        let got = pair[0].as_str().map(plan::clean_cond);
+        assert_eq!(serde_json::json!(got), pair[1], "{}", pair[0]);
     }
     for pair in spec["fmtN"].as_array().unwrap() {
         assert_eq!(plan::fmt_n(pair[0].as_f64()), pair[1].as_str().unwrap(), "{}", pair[0]);
@@ -249,5 +276,153 @@ fn editable_select() {
             })
             .collect();
         assert_eq!(serde_json::json!(sql::select_source(&fields)), c["source"], "{}", name(c));
+    }
+}
+
+#[test]
+fn danger() {
+    for c in load("danger.json").as_array().unwrap() {
+        let text = c["sql"].as_str().unwrap();
+        match (sql::danger(text), c.get("error")) {
+            (Err(e), Some(err)) => assert!(e.0.contains(err.as_str().unwrap()), "{}: {e}", name(c)),
+            (Ok(got), None) => assert_eq!(serde_json::json!(got), c["danger"], "{}", name(c)),
+            (got, _) => panic!("{}: {got:?}", name(c)),
+        }
+    }
+}
+
+#[test]
+fn format() {
+    // Textos, identificadores, números e comentários não mudam.
+    let keep = |s: &str| -> Vec<String> {
+        sql::lex(s).iter().filter(|t| t.kind != sql::TokenKind::Word).map(|t| t.text.to_string()).collect()
+    };
+    for c in load("format.json").as_array().unwrap() {
+        let (input, output) = (c["input"].as_str().unwrap(), c["output"].as_str().unwrap());
+        let got = sql::format_sql(input);
+        assert_eq!(got, output, "{}", name(c));
+        if c["idempotent"] != false {
+            assert_eq!(sql::format_sql(&got), got, "{}: idempotência", name(c));
+        }
+        if c["keeps_tokens"] != false {
+            assert_eq!(keep(&got), keep(input), "{}: tokens", name(c));
+        }
+    }
+}
+
+fn catalog(schema: &Value) -> sql::Catalog {
+    let s = |v: &Value| v.as_str().unwrap().to_string();
+    let tables = |v: &Value| -> Vec<sql::TableEntry> {
+        v.as_array().unwrap().iter().map(|t| sql::TableEntry { name: s(&t[0]), kind: s(&t[1]) }).collect()
+    };
+    sql::Catalog {
+        db: s(&schema["db"]),
+        dbs: schema["dbs"].as_array().unwrap().iter().map(s).collect(),
+        tables: schema["tables"].as_object().unwrap().iter().map(|(db, t)| (db.clone(), tables(t))).collect(),
+        columns: schema["columns"]
+            .as_object()
+            .unwrap()
+            .iter()
+            .map(|(db, ts)| {
+                let cols = ts.as_object().unwrap().iter().map(|(t, cs)| {
+                    let cs = cs.as_array().unwrap().iter().map(|c| sql::ColumnEntry {
+                        name: s(&c[0]),
+                        ty: s(&c[1]),
+                        key: s(&c[2]),
+                    });
+                    (t.clone(), cs.collect())
+                });
+                (db.clone(), cols.collect())
+            })
+            .collect(),
+    }
+}
+
+#[test]
+fn autocomplete() {
+    let spec = load("autocomplete.json");
+    let catalog = catalog(&spec["schema"]);
+    for c in spec["cases"].as_array().unwrap() {
+        let (text, pos) = with_cursor(&c["doc"]);
+        let got = sql::complete(&catalog, &text, pos, c["force"].as_bool().unwrap()).map(|r| {
+            let items: Vec<Value> =
+                r.items.iter().map(|i| serde_json::json!([i.kind.name(), i.label, i.detail])).collect();
+            serde_json::json!({"prefix": r.prefix, "items": items})
+        });
+        assert_eq!(got.unwrap_or(Value::Null), c["expect"], "{}", name(c));
+    }
+}
+
+fn server(c: &Value) -> Option<plan::Server> {
+    c.get("server").map(|s| plan::Server {
+        flavor: s["flavor"].as_str().unwrap().into(),
+        version: s["version"].as_str().unwrap().into(),
+    })
+}
+
+#[test]
+fn plan_rewrite() {
+    let spec = load("plan-rewrite.json");
+    for c in spec["rewrites"].as_array().unwrap() {
+        let p = plan::parse(&plan_json(c)).unwrap_or_else(|e| panic!("{}: {e}", name(c)));
+        let notes: Vec<plan::Note> = c["notes"]
+            .as_array()
+            .map(|a| {
+                a.iter()
+                    .map(|n| plan::Note {
+                        level: n[0].as_str().unwrap().into(),
+                        code: n[1].as_i64().unwrap(),
+                        message: n[2].as_str().unwrap().into(),
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let got: Vec<Value> = plan::rewrites(c["sql"].as_str().unwrap(), &p, &aliases(c), &notes, server(c).as_ref())
+            .iter()
+            .map(|r| {
+                let mut o = serde_json::json!({"id": r.id, "title": r.title, "sql": r.sql, "why": r.why});
+                if let Some(caveat) = &r.caveat {
+                    o["caveat"] = caveat.clone().into();
+                }
+                if r.hint {
+                    o["kind"] = "hint".into();
+                    o["expect"] = r.expect.clone().into();
+                }
+                o
+            })
+            .collect();
+        assert_eq!(Value::Array(got), c["expect"], "{}", name(c));
+    }
+    for c in spec["advice"].as_array().unwrap() {
+        let p = plan::parse(&plan_json(c)).unwrap_or_else(|e| panic!("{}: {e}", name(c)));
+        let got: Vec<Value> =
+            plan::advice(c["sql"].as_str().unwrap(), &p, &aliases(c)).iter().map(insight_spec).collect();
+        assert_eq!(Value::Array(got), c["expect"], "{}", name(c));
+    }
+}
+
+/// Todo plano de `tests/spec/plans/` é lido por algum caso das fixtures do plano.
+#[test]
+fn every_plan_fixture_is_used() {
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../../tests/spec/plans");
+    let mut used: Vec<String> = Vec::new();
+    let core = load("plan-core.json");
+    let rewrite = load("plan-rewrite.json");
+    let cases = core["cases"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .chain(rewrite["rewrites"].as_array().unwrap())
+        .chain(rewrite["advice"].as_array().unwrap());
+    for c in cases {
+        if let Some(file) = c["plan"].as_str() {
+            plan::parse(&plan_json(c)).unwrap_or_else(|e| panic!("{file}: {e}"));
+            used.push(file.to_string());
+        }
+    }
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let file = entry.unwrap().path();
+        let stem = file.file_stem().unwrap().to_string_lossy().into_owned();
+        assert!(used.contains(&stem), "plano sem caso nas fixtures: {stem}");
     }
 }

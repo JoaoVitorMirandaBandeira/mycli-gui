@@ -1,6 +1,7 @@
 //! Autocomplete da POC: palavras-chave, tabelas do banco atual e colunas das tabelas citadas
-//! na instrução (com alias). O port fiel do `acCandidates` da v1, testado pela fixture
-//! `tests/spec/autocomplete.json`, fica para a v2.
+//! na instrução (com alias). O port fiel do `acCandidates` da v1 já está em
+//! `mygui_core::sql::complete` (testado por `tests/spec/autocomplete.json`); ligá-lo aqui depende
+//! de a conexão carregar também os bancos, as views e as chaves das colunas.
 use std::collections::HashMap;
 #[cfg(test)]
 use std::sync::Arc;
