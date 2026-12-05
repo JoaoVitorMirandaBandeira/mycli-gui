@@ -72,12 +72,10 @@ mod tests {
 
     #[test]
     fn numbers_compare_as_numbers_even_as_text() {
-        assert_eq!(sorted(vec![Some("10"), Some("9"), Some("-1"), Some("2.5")]), [
-            Some("-1"),
-            Some("2.5"),
-            Some("9"),
-            Some("10")
-        ]);
+        assert_eq!(
+            sorted(vec![Some("10"), Some("9"), Some("-1"), Some("2.5")]),
+            [Some("-1"), Some("2.5"), Some("9"), Some("10")]
+        );
     }
 
     #[test]
@@ -87,12 +85,10 @@ mod tests {
 
     #[test]
     fn text_is_case_insensitive_and_natural() {
-        assert_eq!(sorted(vec![Some("a10"), Some("B"), Some("a2"), Some("A1")]), [
-            Some("A1"),
-            Some("a2"),
-            Some("a10"),
-            Some("B")
-        ]);
+        assert_eq!(
+            sorted(vec![Some("a10"), Some("B"), Some("a2"), Some("A1")]),
+            [Some("A1"), Some("a2"), Some("a10"), Some("B")]
+        );
     }
 
     #[test]

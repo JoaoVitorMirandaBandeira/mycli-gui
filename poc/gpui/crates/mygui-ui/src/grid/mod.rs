@@ -279,12 +279,14 @@ impl ResultGrid {
         let mut rows: Vec<usize> = (0..self.total())
             .filter(|&r| {
                 needle.is_empty()
-                    || (0..self.numeric.len()).any(|c| self.cell(r, c).is_some_and(|s| s.to_lowercase().contains(&needle)))
+                    || (0..self.numeric.len())
+                        .any(|c| self.cell(r, c).is_some_and(|s| s.to_lowercase().contains(&needle)))
             })
             .collect();
         if let Some((col, asc)) = self.sort {
             rows.sort_by(|&a, &b| {
-                let ord = mygui_core::sort::cmp_cells(self.raw_cell(a, col).as_deref(), self.raw_cell(b, col).as_deref());
+                let ord =
+                    mygui_core::sort::cmp_cells(self.raw_cell(a, col).as_deref(), self.raw_cell(b, col).as_deref());
                 if asc { ord } else { ord.reverse() }
             });
         }
