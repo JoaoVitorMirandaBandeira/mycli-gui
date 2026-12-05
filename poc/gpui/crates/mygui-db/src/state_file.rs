@@ -106,7 +106,9 @@ mod tests {
                 pinned: false,
                 alias: "local".into(),
                 db: "demo".into(),
+                limit: 1000,
             }],
+            sidebar_hidden: false,
         }
     }
 

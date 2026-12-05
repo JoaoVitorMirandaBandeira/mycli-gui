@@ -22,7 +22,7 @@ use mygui_db::{ConnInfo, SavedConnection, state_file};
 
 use gpui_kit::component::WindowExt as _;
 
-use crate::connection::Connection;
+use crate::connection::{Connection, LIMITS};
 use crate::tab::{Tab, TabEvent};
 use crate::theme::Palette;
 use crate::update::Updater;
@@ -105,7 +105,7 @@ impl MainWindow {
             tabs: vec![],
             active: 0,
             filter,
-            sidebar: true,
+            sidebar: !session.sidebar_hidden,
             open_tables: HashSet::new(),
             updater,
             state_path,
@@ -126,7 +126,10 @@ impl MainWindow {
                     Some(_) => Some(t.db.clone()),
                 };
                 let conn = this.target(alias, db, cx);
-                this.open_tab(&t.sql, conn, window, cx);
+                let tab = this.open_tab(&t.sql, conn, window, cx);
+                if LIMITS.contains(&t.limit) {
+                    tab.update(cx, |tab, _| tab.limit = t.limit);
+                }
             }
             this.activate(session.act, window, cx);
         }
@@ -257,6 +260,7 @@ impl MainWindow {
             t.limit = limit;
             cx.notify();
         });
+        self.schedule_save(cx);
     }
 
     pub fn activate(&mut self, i: usize, window: &mut Window, cx: &mut Context<Self>) {
@@ -295,11 +299,13 @@ impl MainWindow {
                     pinned: false,
                     alias: c.alias.clone().unwrap_or_default(),
                     db: c.info.db.clone().unwrap_or_default(),
+                    limit: t.limit,
                 }
             })
             .collect();
         let alias = self.active_connection(cx).read(cx).alias.clone().unwrap_or_default();
-        let session = Session { alias, dbs: self.last_db.clone(), act: self.active, tabs };
+        let session =
+            Session { alias, dbs: self.last_db.clone(), act: self.active, tabs, sidebar_hidden: !self.sidebar };
         if let Err(e) = state_file::save_session(path, &session) {
             eprintln!("não foi possível gravar a sessão: {e}");
         }
@@ -307,6 +313,7 @@ impl MainWindow {
 
     pub fn toggle_sidebar(&mut self, cx: &mut Context<Self>) {
         self.sidebar = !self.sidebar;
+        self.schedule_save(cx);
         cx.notify();
     }
 

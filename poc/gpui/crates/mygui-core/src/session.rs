@@ -11,6 +11,9 @@ pub const MAX_BYTES: usize = 8_000_000;
 /// Título usado quando a aba está vazia, como na v1.
 const DEFAULT_TITLE: &str = "consulta";
 
+/// "linhas máx." de uma aba que não tem o campo (documentos da v1 e sessões antigas).
+pub const DEFAULT_LIMIT: usize = 1000;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TabState {
     pub title: String,
@@ -19,6 +22,8 @@ pub struct TabState {
     /// Conexão e banco da aba (a v1 guarda por aba; a v2 ainda usa uma conexão por janela).
     pub alias: String,
     pub db: String,
+    /// "linhas máx." da aba (v2; a v1 não grava, então sem o campo vale `DEFAULT_LIMIT`).
+    pub limit: usize,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -30,6 +35,8 @@ pub struct Session {
     /// Índice da aba ativa.
     pub act: usize,
     pub tabs: Vec<TabState>,
+    /// Lateral escondida. Falso (padrão) quando o documento não diz nada: lateral aberta.
+    pub sidebar_hidden: bool,
 }
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
@@ -63,11 +70,13 @@ impl Session {
                     pinned: t.get("pinned").and_then(Value::as_bool).unwrap_or(false),
                     alias: text(t, "alias"),
                     db: text(t, "db"),
+                    limit: t.get("limit").and_then(Value::as_u64).map_or(DEFAULT_LIMIT, |n| n as usize),
                 })
             })
             .collect();
         let act = ui.get("act").and_then(Value::as_u64).unwrap_or(0) as usize;
-        Session { alias: text(ui, "alias"), dbs, act: act.min(tabs.len().saturating_sub(1)), tabs }
+        let sidebar_hidden = ui.get("sidebar").and_then(Value::as_bool) == Some(false);
+        Session { alias: text(ui, "alias"), dbs, act: act.min(tabs.len().saturating_sub(1)), tabs, sidebar_hidden }
     }
 
     /// Grava a seção `ui` em `doc` e mantém o resto. `dbs` de outras conexões, já salvos,
@@ -83,9 +92,12 @@ impl Session {
         let tabs: Vec<Value> = self
             .tabs
             .iter()
-            .map(|t| json!({"title": t.title, "sql": t.sql, "pinned": t.pinned, "alias": t.alias, "db": t.db}))
+            .map(|t| {
+                json!({"title": t.title, "sql": t.sql, "pinned": t.pinned, "alias": t.alias, "db": t.db, "limit": t.limit})
+            })
             .collect();
-        let ui = json!({"alias": self.alias, "dbs": dbs, "act": self.act, "tabs": tabs});
+        let ui =
+            json!({"alias": self.alias, "dbs": dbs, "act": self.act, "tabs": tabs, "sidebar": !self.sidebar_hidden});
         if let Value::Object(map) = doc {
             map.insert("ui".into(), ui);
         }
@@ -132,6 +144,34 @@ mod tests {
     }
 
     #[test]
+    fn guarda_limite_e_lateral() {
+        let mut doc = json!({});
+        let s = Session {
+            tabs: vec![TabState {
+                title: "consulta".into(),
+                sql: "select 1".into(),
+                pinned: false,
+                alias: "local".into(),
+                db: "demo".into(),
+                limit: 20000,
+            }],
+            sidebar_hidden: true,
+            ..Session::default()
+        };
+        s.write_into(&mut doc).unwrap();
+        let back = Session::from_doc(&doc);
+        assert_eq!(back.tabs[0].limit, 20000);
+        assert!(back.sidebar_hidden);
+    }
+
+    #[test]
+    fn sem_limite_nem_lateral_usa_padrao() {
+        let s = Session::from_doc(&v1_doc());
+        assert!(s.tabs.iter().all(|t| t.limit == DEFAULT_LIMIT));
+        assert!(!s.sidebar_hidden, "documento sem a chave: lateral aberta");
+    }
+
+    #[test]
     fn limita_a_aba_ativa() {
         let doc = json!({"ui": {"act": 9, "tabs": [{"sql": "a"}]}});
         assert_eq!(Session::from_doc(&doc).act, 0);
@@ -151,7 +191,9 @@ mod tests {
                 pinned: false,
                 alias: "local".into(),
                 db: "outro".into(),
+                limit: 5000,
             }],
+            sidebar_hidden: true,
         };
         s.write_into(&mut doc).unwrap();
         assert_eq!(doc["hist"], v1_doc()["hist"]);
@@ -176,6 +218,7 @@ mod tests {
                 pinned: false,
                 alias: String::new(),
                 db: String::new(),
+                limit: DEFAULT_LIMIT,
             }],
             ..Session::default()
         };
