@@ -5,6 +5,7 @@
 //! "Espaço" segue o `\s` do JavaScript da v1; palavras-chave comparam sem caixa, em ASCII.
 mod autocomplete;
 mod command;
+mod comment;
 mod danger;
 mod document;
 mod editable;
@@ -16,6 +17,7 @@ mod statements;
 
 pub use autocomplete::{Catalog, ColumnEntry, Completion, Item, ItemKind, TableEntry, complete};
 pub use command::sql_command;
+pub use comment::{CommentEdit, toggle_line_comment};
 pub use danger::{danger, is_dangerous_command};
 pub use document::{Document, js_len};
 pub use editable::{ColumnOrigin, select_source, select_target, select_target_parts};
