@@ -26,6 +26,8 @@ pub struct ResultSet {
     pub origins: Vec<Origin>,
     /// Coluna numérica (a grade alinha à direita, como a v1).
     pub numeric: Vec<bool>,
+    /// Coluna do tipo `JSON`: só ela exige JSON válido ao editar.
+    pub json: Vec<bool>,
     pub rows: Vec<Row>,
     pub truncated: bool,
     pub affected: u64,
@@ -125,6 +127,8 @@ impl Session {
             while let Some(mut set) = result.iter() {
                 let columns = set.columns().as_ref().iter().map(|c| c.name_str().into_owned()).collect();
                 let numeric = set.columns().as_ref().iter().map(|c| is_numeric(c.column_type())).collect();
+                let json =
+                    set.columns().as_ref().iter().map(|c| c.column_type() == ColumnType::MYSQL_TYPE_JSON).collect();
                 let origins = set
                     .columns()
                     .as_ref()
@@ -147,7 +151,16 @@ impl Session {
                     }
                     rows.push(row_cells(row));
                 }
-                out.push(ResultSet { columns, origins, numeric, rows, truncated, affected, elapsed: start.elapsed() });
+                out.push(ResultSet {
+                    columns,
+                    origins,
+                    numeric,
+                    json,
+                    rows,
+                    truncated,
+                    affected,
+                    elapsed: start.elapsed(),
+                });
                 if truncated {
                     // `ResultSet::drop` e `QueryResult::drop` drenam todos os pacotes restantes
                     // do socket. Esquecer ambos (contêm apenas `&mut Conn` e metadados das

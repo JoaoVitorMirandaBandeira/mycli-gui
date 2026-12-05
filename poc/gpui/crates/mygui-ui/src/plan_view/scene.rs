@@ -41,6 +41,8 @@ pub(super) struct Pill {
 }
 
 pub(super) struct Diamond {
+    /// Posição (em `Plan::nodes`) do nó de junção a que o losango pertence.
+    pub node: usize,
     pub at: Point<f32>,
     pub hash: bool,
     pub label: String,
@@ -77,8 +79,8 @@ fn pt(x: f64, y: f64) -> Point<f32> {
 impl Scene {
     pub fn build(plan: &Plan) -> Self {
         let mut s = Scene { arrows: vec![], pills: vec![], diamonds: vec![], frames: vec![] };
-        for (n, _) in plan.nodes() {
-            s.visit(n);
+        for (i, (n, _)) in plan.nodes().into_iter().enumerate() {
+            s.visit(i, n);
         }
         s.frames = plan::frames(plan)
             .into_iter()
@@ -92,7 +94,7 @@ impl Scene {
         self.arrows.push(Arrow { points, dir, width, hot: c.pct >= 0.25, dashed });
     }
 
-    fn visit(&mut self, n: &Node) {
+    fn visit(&mut self, index: usize, n: &Node) {
         let vg = VG as f32;
         if n.kind == Kind::Nl {
             let d: Vec<Point<f32>> = n.diamonds.iter().map(|&(x, y)| pt(x, y)).collect();
@@ -130,7 +132,7 @@ impl Scene {
             }
             for (i, at) in d.iter().enumerate() {
                 let label = n.joins.get(i).cloned().unwrap_or_default();
-                self.diamonds.push(Diamond { at: *at, hash: label.contains("hash"), label });
+                self.diamonds.push(Diamond { node: index, at: *at, hash: label.contains("hash"), label });
             }
             return;
         }
@@ -229,17 +231,22 @@ impl Scene {
     }
 }
 
+/// Teto de pontos por quadro: em tela grande o passo cresce em vez de pintar milhares de quads.
+const MAX_DOTS: f32 = 1500.0;
+
 fn paint_dots(b: Bounds<Pixels>, color: Hsla, window: &mut Window) {
     let (w, h) = (f32::from(b.size.width), f32::from(b.size.height));
-    let mut y = DOT_STEP / 2.0;
+    let count = (w / DOT_STEP) * (h / DOT_STEP);
+    let step = if count > MAX_DOTS { DOT_STEP * (count / MAX_DOTS).sqrt().ceil() } else { DOT_STEP };
+    let mut y = step / 2.0;
     while y < h {
-        let mut x = DOT_STEP / 2.0;
+        let mut x = step / 2.0;
         while x < w {
             window.paint_quad(
                 fill(Bounds::new(b.origin + point(px(x), px(y)), size(px(1.5), px(1.5))), color).corner_radii(px(0.75)),
             );
-            x += DOT_STEP;
+            x += step;
         }
-        y += DOT_STEP;
+        y += step;
     }
 }

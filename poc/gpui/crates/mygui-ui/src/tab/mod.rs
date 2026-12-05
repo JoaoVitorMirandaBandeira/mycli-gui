@@ -52,15 +52,15 @@ fn key_bindings() -> Vec<KeyBinding> {
     vec![
         KeyBinding::new("ctrl-space", ShowCompletions, Some("Input && mode == editor")),
         KeyBinding::new("f5", RunStatement, Some("Input")),
-        KeyBinding::new("ctrl-e", ExplainStatement, Some("Input")),
+        KeyBinding::new(secondary!("e"), ExplainStatement, Some("Input")),
         KeyBinding::new("f5", RunStatement, Some("Tab")),
-        KeyBinding::new("ctrl-e", ExplainStatement, Some("Tab")),
+        KeyBinding::new(secondary!("e"), ExplainStatement, Some("Tab")),
         KeyBinding::new("escape", CancelRun, Some("Tab")),
         KeyBinding::new("alt-left", GoBack, Some("Tab")),
         // grade (o editor SQL, mais por dentro, fica com as próprias teclas)
         KeyBinding::new("alt-insert", AddRow, Some("Tab")),
-        KeyBinding::new("ctrl-s", SaveEdits, Some("Tab")),
-        KeyBinding::new("ctrl-c", CopyCell, Some("Tab")),
+        KeyBinding::new(secondary!("s"), SaveEdits, Some("Tab")),
+        KeyBinding::new(secondary!("c"), CopyCell, Some("Tab")),
         KeyBinding::new("delete", DeleteRow, Some("Tab")),
     ]
 }
@@ -92,8 +92,14 @@ pub struct Tab {
     _edit_task: Task<()>,
     _csv_task: Task<()>,
     _fk_task: Task<()>,
+    /// Redesenha o cronômetro a cada 0,1 s enquanto a consulta roda (sem animar a 60+ FPS).
+    _tick_task: Task<()>,
+    /// Reaplica os recolhimentos da especificação depois que o tree-sitter termina de reler o texto.
+    _fold_task: Task<()>,
     task: Task<()>,
     _subs: Vec<Subscription>,
+    /// Assinaturas da grade e do filtro do resultado atual: trocadas a cada consulta.
+    _grid_subs: Vec<Subscription>,
 }
 
 impl Tab {
@@ -116,6 +122,7 @@ impl Tab {
         let subs = vec![cx.subscribe_in(&editor, window, |this: &mut Self, _, e: &InputEvent, window, cx| match e {
             InputEvent::Change => {
                 this.apply_folds(cx);
+                this.reapply_folds_later(cx);
                 this.update_title(cx);
                 cx.emit(TabEvent::Changed);
             }
@@ -138,11 +145,29 @@ impl Tab {
             _edit_task: Task::ready(()),
             _csv_task: Task::ready(()),
             _fk_task: Task::ready(()),
+            _tick_task: Task::ready(()),
+            _fold_task: Task::ready(()),
             task: Task::ready(()),
             _subs: subs,
+            _grid_subs: Vec::new(),
         };
         tab.apply_folds(cx);
+        tab.reapply_folds_later(cx);
         tab
+    }
+
+    /// O realce do tree-sitter relê o texto em segundo plano e, ao terminar, troca os
+    /// recolhimentos pelos dele (inclusive acima de 300 mil caracteres). Sem como saber quando
+    /// termina, a especificação é reaplicada pouco depois da última edição.
+    fn reapply_folds_later(&mut self, cx: &mut Context<Self>) {
+        self._fold_task = cx.spawn(async move |this, cx| {
+            for wait in [150u64, 600] {
+                cx.background_executor().timer(std::time::Duration::from_millis(wait)).await;
+                if this.update(cx, |t, cx| t.apply_folds(cx)).is_err() {
+                    return;
+                }
+            }
+        });
     }
 
     /// O tree-sitter também propõe recolhimentos; os da especificação valem por cima.
@@ -162,6 +187,11 @@ impl Tab {
         }
     }
 
+    /// A grade do resultado tem o foco (e não o editor, o filtro ou o painel).
+    fn grid_focused(&self, window: &Window, cx: &App) -> bool {
+        self.grid().is_some_and(|t| t.focus_handle(cx).is_focused(window))
+    }
+
     pub fn is_running(&self) -> bool {
         matches!(self.output, Output::Running { .. })
     }
@@ -172,7 +202,8 @@ impl Tab {
         let text = state.value();
         let selection = state.selected_range();
         if !selection.is_empty() {
-            return Ok(Some(text[selection].to_string()));
+            // seleção só de espaços não manda SQL vazio ao servidor
+            return Ok(Some(text[selection].to_string()).filter(|s| !s.trim().is_empty()));
         }
         let statement = Document::new(&text).statement_at(state.cursor()).map_err(|e| e.0)?;
         Ok(statement.map(|s| text[s.from..s.body_end].trim().to_string()).filter(|s| !s.is_empty()))
@@ -218,6 +249,12 @@ impl Tab {
         let started = Instant::now();
         self.output = Output::Running { started, cancelling: false };
         cx.notify();
+        self._tick_task = cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(std::time::Duration::from_millis(100)).await;
+                let Ok(true) = this.update(cx, |t, cx| t.is_running().then(|| cx.notify()).is_some()) else { break };
+            }
+        });
         self.task = cx.spawn_in(window, async move |this, cx| {
             let answer = work.await;
             _ = this.update_in(cx, |this, window, cx| this.show(answer, started, window, cx));
@@ -258,6 +295,8 @@ impl Tab {
         {
             cx.emit(TabEvent::UseDb { db });
         }
+        self._grid_subs.clear();
+        self._tick_task = Task::ready(());
         let ms = started.elapsed().as_secs_f64() * 1000.0;
         let sql = self.last_sql.clone();
         self.output = match answer {
@@ -315,11 +354,15 @@ impl Tab {
         grid.set_inspect(inspect);
         let table = cx.new(|cx| TableState::new(grid, window, cx));
         // a barra (Salvar, contagem) acompanha o que muda na grade
-        self._subs.push(cx.observe(&table, |_, _, cx| cx.notify()));
+        // e o painel da célula segue o cursor da grade (fora do `render`, que não cria entidades)
+        let mut subs = vec![cx.observe_in(&table, window, |this, _, window, cx| {
+            this.sync_inspector(window, cx);
+            cx.notify();
+        })];
         self.load_foreign_keys(&table, cx);
         let filter = cx.new(|cx| InputState::new(window, cx).placeholder("filtrar resultado…"));
         let t = table.clone();
-        self._subs.push(cx.subscribe(&filter, move |_, filter, e: &InputEvent, cx| {
+        subs.push(cx.subscribe(&filter, move |_, filter, e: &InputEvent, cx| {
             if matches!(e, InputEvent::Change) {
                 let text = filter.read(cx).value();
                 t.update(cx, |t, cx| {
@@ -328,13 +371,14 @@ impl Tab {
                 });
             }
         }));
+        self._grid_subs = subs;
         Output::Grid(GridOutput { table, filter, sql, count, warn })
     }
 
     /// Resultado de `SELECT` simples de uma tabela: busca as FKs dela e liga o ↗ nas células.
     fn load_foreign_keys(&mut self, table: &Entity<TableState<ResultGrid>>, cx: &mut Context<Self>) {
         let Some(source) = simple_select(&self.last_raw) else { return };
-        let Some(db) = source.db.or_else(|| self.runner_db(cx)) else { return };
+        let Some(db) = source.db.or_else(|| self.runner_db()) else { return };
         let runner = self.runner.clone();
         let work =
             cx.background_spawn(async move { runner.execute(None, Request::ForeignKeys { db, table: source.table }) });
@@ -354,8 +398,8 @@ impl Tab {
         });
     }
 
-    fn runner_db(&self, cx: &App) -> Option<String> {
-        self.connection.read(cx).info.db.clone()
+    fn runner_db(&self) -> Option<String> {
+        self.runner.info().db.clone()
     }
 
     /// ↗ numa FK: troca o SQL da aba pelo do registro apontado e executa (o texto anterior vai
@@ -368,6 +412,15 @@ impl Tab {
         if self.is_running() {
             return;
         }
+        // Com alterações pendentes, nada muda (editor e "← Voltar") antes de a pessoa confirmar.
+        if self.has_pending_edits(cx) {
+            self.confirm_discard(move |t, window, cx| t.navigate(sql.clone(), window, cx), window, cx);
+            return;
+        }
+        self.navigate(sql, window, cx);
+    }
+
+    fn navigate(&mut self, sql: String, window: &mut Window, cx: &mut Context<Self>) {
         let before = self.editor.read(cx).value().to_string();
         self.back.push(before);
         if self.back.len() > BACK_DEPTH {
@@ -377,7 +430,19 @@ impl Tab {
     }
 
     pub fn go_back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.is_running() {
+        if self.is_running() || self.back.is_empty() {
+            return;
+        }
+        if self.has_pending_edits(cx) {
+            self.confirm_discard(
+                |t, window, cx| {
+                    if let Some(sql) = t.back.pop() {
+                        t.set_sql_and_run(&sql, window, cx);
+                    }
+                },
+                window,
+                cx,
+            );
             return;
         }
         if let Some(sql) = self.back.pop() {
@@ -478,10 +543,6 @@ fn title_of(sql: &str) -> SharedString {
 impl Render for Tab {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = Palette::of(cx);
-        if self.is_running() {
-            window.request_animation_frame(); // o contador de segundos anda
-        }
-        self.sync_inspector(window, cx);
         // a largura muda com a janela, a lateral e o painel: a grade se redimensiona
         if let Output::Grid(g) = &self.output {
             let width = grid_width(window, cx, self.inspector.is_some());
@@ -518,13 +579,23 @@ impl Render for Tab {
             .on_action(cx.listener(|this, _: &GoBack, window, cx| this.go_back(window, cx)))
             .on_action(cx.listener(|this, _: &AddRow, window, cx| this.add_row(window, cx)))
             .on_action(cx.listener(|this, _: &SaveEdits, window, cx| this.save_edits(window, cx)))
-            .on_action(cx.listener(|this, _: &CopyCell, window, cx| this.copy_cell(window, cx)))
-            .on_action(cx.listener(|this, _: &DeleteRow, _, cx| this.delete_row(cx)))
+            // Ctrl+C e Delete só são da grade quando ela tem o foco; no editor valem as teclas dele
+            .on_action(cx.listener(|this, _: &CopyCell, window, cx| {
+                if this.grid_focused(window, cx) {
+                    this.copy_cell(window, cx);
+                } else {
+                    cx.propagate();
+                }
+            }))
+            .on_action(cx.listener(|this, _: &DeleteRow, window, cx| {
+                if this.grid_focused(window, cx) {
+                    this.delete_row(cx);
+                } else {
+                    cx.propagate();
+                }
+            }))
             .on_key_down(cx.listener(|this, e: &KeyDownEvent, window, cx| {
-                if e.keystroke.key == "space"
-                    && !e.keystroke.modifiers.modified()
-                    && this.grid().is_some_and(|t| t.focus_handle(cx).is_focused(window))
-                {
+                if e.keystroke.key == "space" && !e.keystroke.modifiers.modified() && this.grid_focused(window, cx) {
                     cx.stop_propagation();
                     this.toggle_inspector(window, cx);
                 }

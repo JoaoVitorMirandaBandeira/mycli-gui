@@ -394,9 +394,10 @@ impl ResultGrid {
     }
 
     /// Aplica valor vindo do painel lateral no rascunho da grade (ou na linha nova).
-    pub fn apply_panel_value(&mut self, target: Target, value: Option<String>) {
+    /// `false` quando nada foi aplicado (gravando, linha excluída, coluna não editável).
+    pub fn apply_panel_value(&mut self, target: Target, value: Option<String>) -> bool {
         if self.edit.saving {
-            return;
+            return false;
         }
         if let Target::Row(row, col) = target {
             if row >= self.total()
@@ -404,10 +405,11 @@ impl ResultGrid {
                 || self.edit.new_row.is_some()
                 || self.edit.deleted.contains(&row)
             {
-                return;
+                return false;
             }
             self.begin_edits();
         }
         self.set_value(target, Some(value));
+        true
     }
 }

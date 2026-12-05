@@ -1,4 +1,12 @@
 //! Interface nativa do my-gui (GPUI + gpui-component), no visual da v1.
+/// Tecla com o modificador "secundário" da plataforma: `Cmd` no macOS, `Ctrl` no resto (o gpui
+/// desta versão não entende `secondary-` ao montar um atalho).
+macro_rules! secondary {
+    ($key:literal) => {
+        if cfg!(target_os = "macos") { concat!("cmd-", $key) } else { concat!("ctrl-", $key) }
+    };
+}
+
 pub mod connection;
 pub mod editor;
 pub mod grid;

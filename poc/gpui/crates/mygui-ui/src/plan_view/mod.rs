@@ -9,12 +9,13 @@ use std::cell::Cell;
 use std::collections::HashMap;
 use std::rc::Rc;
 
+use gpui_kit::component::input::{Editor, EditorState};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, App, Bounds, ClickEvent, Context, Div, FocusHandle, Focusable, FontWeight, InteractiveElement,
-    IntoElement, KeyBinding, MouseButton, MouseDownEvent, MouseMoveEvent, ParentElement, Pixels, Point, Render,
-    ScrollEvent, SharedString, StatefulInteractiveElement, Styled, Window, actions, canvas, div, linear_color_stop,
-    linear_gradient, point, px,
+    AnyElement, App, AppContext as _, Bounds, ClickEvent, ClipboardItem, Context, Div, Entity, FocusHandle, Focusable,
+    FontWeight, InteractiveElement, IntoElement, KeyBinding, MouseButton, MouseDownEvent, MouseMoveEvent,
+    ParentElement, Pixels, Point, Render, ScrollEvent, SharedString, StatefulInteractiveElement, Styled, Window,
+    actions, canvas, div, linear_color_stop, linear_gradient, point, px,
 };
 use mygui_core::plan::{self, Kind, Plan};
 
@@ -60,11 +61,15 @@ pub struct PlanView {
     selected: Option<usize>,
     transform: Transform,
     drag_from: Option<Point<Pixels>>,
+    /// Onde o botão desceu: o arrasto conta pelo caminho total, não por evento (devagar são 1–2 px).
+    press_at: Point<Pixels>,
     dragged: bool,
     /// Área do diagrama, gravada a cada quadro (o ajuste e o zoom pelo teclado precisam dela).
     bounds: Rc<Cell<Bounds<Pixels>>>,
     fitted: bool,
     focus: FocusHandle,
+    /// EXPLAIN em JSON, somente leitura (selecionar e copiar); criado ao abrir o modo JSON.
+    json_editor: Option<Entity<EditorState>>,
 }
 
 impl PlanView {
@@ -88,10 +93,12 @@ impl PlanView {
             selected: None,
             transform: Transform { zoom: 1.0, offset: point(px(0.), px(0.)) },
             drag_from: None,
+            press_at: point(px(0.), px(0.)),
             dragged: false,
             bounds: Rc::default(),
             fitted: false,
             focus: cx.focus_handle(),
+            json_editor: None,
         }
     }
 
@@ -101,12 +108,18 @@ impl PlanView {
 
     /// Ajusta o diagrama à área visível como a v1: até 110%, nunca menos de 20%.
     pub fn fit(&mut self, cx: &mut Context<Self>) {
+        if self.mode != Mode::Diagram {
+            return;
+        }
         let size = self.bounds.get().size;
         let (cw, ch) = (f32::from(size.width), f32::from(size.height));
         if cw <= 0.0 || ch <= 0.0 {
             return;
         }
         let (w, h) = (self.plan.width as f32, self.plan.height as f32);
+        if w <= 0.0 || h <= 0.0 {
+            return;
+        }
         let m = FIT_MARGIN;
         let k = (1.1f32).min((cw - m * 2.0) / w).min((ch - m * 2.0 - 24.0) / h).max(0.2);
         self.transform = Transform { zoom: k, offset: point(px((cw - w * k) / 2.0), px(m.max((ch - h * k) / 2.0))) };
@@ -120,6 +133,9 @@ impl PlanView {
     }
 
     fn zoom_center(&mut self, factor: f32, cx: &mut Context<Self>) {
+        if self.mode != Mode::Diagram {
+            return;
+        }
         let s = self.bounds.get().size;
         self.zoom_at(factor, point(s.width / 2.0, s.height / 2.0), cx);
     }
@@ -136,6 +152,7 @@ impl PlanView {
 
     fn on_down(&mut self, e: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         self.drag_from = Some(e.position);
+        self.press_at = e.position;
         self.dragged = false;
         self.focus.focus(window, cx);
     }
@@ -147,7 +164,8 @@ impl PlanView {
             return;
         }
         let d = e.position - from;
-        if f32::from(d.x).abs() + f32::from(d.y).abs() > 2.0 {
+        let total = e.position - self.press_at;
+        if f32::from(total.x).abs() + f32::from(total.y).abs() > 3.0 {
             self.dragged = true;
         }
         self.transform.offset += d;
@@ -159,9 +177,21 @@ impl PlanView {
         let view = cx.entity().downgrade();
         let pick_mode = {
             let view = view.clone();
-            move |m: Mode, _: &mut Window, cx: &mut App| {
+            move |m: Mode, window: &mut Window, cx: &mut App| {
                 _ = view.update(cx, |v, cx| {
                     v.mode = m;
+                    if m == Mode::Json && v.json_editor.is_none() {
+                        let text = v.json.to_string();
+                        let editor = cx.new(|cx| {
+                            EditorState::new(window, cx)
+                                .language("json")
+                                .line_number(true)
+                                .searchable(true)
+                                .default_value(text)
+                        });
+                        editor.update(cx, |e, cx| e.set_readonly(true, cx));
+                        v.json_editor = Some(editor);
+                    }
                     cx.notify();
                 })
             }
@@ -178,6 +208,11 @@ impl PlanView {
                 div().flex_none().text_size(px(12.5)).text_color(p.mut_).whitespace_nowrap().child(self.meta.clone()),
             )
             .child(segmented("pv-mode", &[(Mode::Diagram, "Diagrama"), (Mode::Json, "JSON")], self.mode, p, pick_mode))
+            .when(self.mode == Mode::Json, |d| {
+                d.child(button("pv-copy-json", p).px(px(8.)).py(px(3.)).child("Copiar JSON").on_click(
+                    cx.listener(|v, _, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(v.json.to_string()))),
+                ))
+            })
             .when(self.mode == Mode::Diagram, |d| {
                 d.child(select_box("pv-color", color_label, p).text_size(px(12.5)).on_click(cx.listener(
                     |v, _, _, cx| {
@@ -261,7 +296,7 @@ impl PlanView {
     }
 
     /// Rótulos por cima do canvas: pílulas das setas, ⋈/# dos losangos e nomes das molduras.
-    fn labels(&self, p: &Palette) -> Vec<AnyElement> {
+    fn labels(&self, p: &Palette, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let t = self.transform;
         let mut out = Vec::new();
         for f in &self.scene.frames {
@@ -303,11 +338,22 @@ impl PlanView {
                     .into_any_element(),
             );
         }
-        for d in &self.scene.diamonds {
+        for (k, d) in self.scene.diamonds.iter().enumerate() {
             let r = scene::R;
             let at = t.at(d.at.x - r, d.at.y - r);
+            let node = d.node;
             out.push(
                 div()
+                    .id(("plan-diamond", k))
+                    .cursor_pointer()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|v, _, window, cx| {
+                            v.focus.focus(window, cx);
+                            cx.stop_propagation();
+                        }),
+                    )
+                    .on_click(cx.listener(move |v, _: &ClickEvent, _, cx| v.select(Some(node), cx)))
                     .absolute()
                     .left(at.x)
                     .top(at.y)
@@ -581,12 +627,18 @@ impl PlanView {
                 Card { node: n, selected: self.selected == Some(i), mode: self.color, aliases: &self.aliases }
                     .render(t, p, cx)
                     .id(("plan-node", i))
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|v, _, window, cx| {
+                            v.focus.focus(window, cx);
+                            cx.stop_propagation();
+                        }),
+                    )
                     .on_click(cx.listener(move |v, _: &ClickEvent, _, cx| v.select(Some(i), cx)))
                     .into_any_element()
             })
             .collect();
-        let labels = self.labels(p);
+        let labels = self.labels(p, cx);
         let legend = self.legend(p, cx);
         let (scene, bounds, needs_fit, view) =
             (self.scene.clone(), self.bounds.clone(), !self.fitted, cx.entity().downgrade());
@@ -676,13 +728,11 @@ impl Render for PlanView {
                 .id("pv-json")
                 .flex_1()
                 .min_h_0()
-                .overflow_y_scroll()
-                .p(px(14.))
                 .bg(p.bg)
                 .font_family(Palette::mono(cx))
                 .text_size(px(12.5))
                 .text_color(p.fg)
-                .child(self.json.clone())
+                .children(self.json_editor.as_ref().map(|e| Editor::new(e).h_full().bordered(false).into_any_element()))
                 .into_any_element(),
         };
         div()
@@ -691,7 +741,11 @@ impl Render for PlanView {
             .on_action(cx.listener(|v, _: &FitPlan, _, cx| v.fit(cx)))
             .on_action(cx.listener(|v, _: &ZoomIn, _, cx| v.zoom_center(ZOOM_STEP, cx)))
             .on_action(cx.listener(|v, _: &ZoomOut, _, cx| v.zoom_center(1.0 / ZOOM_STEP, cx)))
-            .on_action(cx.listener(|v, _: &ClearSelection, _, cx| v.select(None, cx)))
+            .on_action(cx.listener(|v, _: &ClearSelection, _, cx| {
+                if v.mode == Mode::Diagram {
+                    v.select(None, cx);
+                }
+            }))
             .size_full()
             .flex()
             .flex_col()

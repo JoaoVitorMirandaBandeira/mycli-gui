@@ -23,6 +23,8 @@ pub struct Connection {
     pub schema: Arc<Schema>,
     pub databases: Arc<Vec<String>>,
     pub status: Status,
+    /// Falha ao ler schema ou bancos com a conexão de pé: a conexão segue `Connected`.
+    pub warning: Option<SharedString>,
     _load: Task<()>,
 }
 
@@ -34,6 +36,7 @@ impl Connection {
             schema: Arc::default(),
             databases: Arc::default(),
             status: Status::Connecting,
+            warning: None,
             _load: Task::ready(()),
         };
         this.reload(cx);
@@ -60,12 +63,15 @@ impl Connection {
     /// Conecta e lê schema e bancos em segundo plano; a janela abre sem esperar.
     pub fn reload(&mut self, cx: &mut Context<Self>) {
         self.status = Status::Connecting;
+        self.warning = None;
         let info = self.info.clone();
         let work = cx.background_spawn(async move {
             let mut s = Session::connect(&info)?;
             // se a consulta falhar, fica o rótulo provisório do handshake; a conexão segue
             _ = s.read_server_label();
-            Ok::<_, DbError>((s.server_label().to_string(), s.schema()?, s.databases()?))
+            // só a falha ao conectar derruba a conexão; schema e bancos que falham viram aviso
+            let (schema, databases) = (s.schema(), s.databases());
+            Ok::<_, DbError>((s.server_label().to_string(), schema, databases))
         });
         self._load = cx.spawn(async move |this, cx| {
             let r = work.await;
@@ -73,8 +79,16 @@ impl Connection {
                 match r {
                     Ok((version, schema, databases)) => {
                         this.status = Status::Connected { version: version.into() };
-                        this.schema = Arc::new(schema);
-                        this.databases = Arc::new(databases);
+                        let mut errors = vec![];
+                        match schema {
+                            Ok(schema) => this.schema = Arc::new(schema),
+                            Err(e) => errors.push(format!("tabelas: {e}")),
+                        }
+                        match databases {
+                            Ok(databases) => this.databases = Arc::new(databases),
+                            Err(e) => errors.push(format!("bancos: {e}")),
+                        }
+                        this.warning = (!errors.is_empty()).then(|| errors.join(" · ").into());
                     }
                     Err(e) => this.status = Status::Failed(e.to_string().into()),
                 }
