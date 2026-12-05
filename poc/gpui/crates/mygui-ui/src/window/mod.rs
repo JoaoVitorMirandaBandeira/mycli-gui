@@ -21,7 +21,7 @@ use gpui_kit::{
 };
 use mygui_core::history::HistEntry;
 use mygui_core::session::{Session, TabState};
-use mygui_core::tabs::Abas;
+use mygui_core::tabs::{Abas, Fechadas, aba_do_atalho};
 use mygui_core::target::resolve_alias;
 use mygui_db::{ConnInfo, SavedConnection, state_file};
 
@@ -32,7 +32,8 @@ use crate::tab::{Tab, TabEvent};
 use crate::theme::Palette;
 use crate::update::Updater;
 
-actions!(window, [NewTab, CloseTab, NextTab, PrevTab, OpenHistory, OpenShortcuts]);
+actions!(window, [NewTab, CloseTab, NextTab, PrevTab, OpenHistory, OpenShortcuts, ReopenTab]);
+actions!(window, [GoTab1, GoTab2, GoTab3, GoTab4, GoTab5, GoTab6, GoTab7, GoTab8, GoTab9]);
 
 /// A lateral de tabelas está aberta? (a grade de cada aba precisa saber a própria largura)
 #[derive(Clone, Copy)]
@@ -52,6 +53,16 @@ pub(crate) fn bind_keys(cx: &mut App) {
         KeyBinding::new("alt-w", CloseTab, None),
         KeyBinding::new("ctrl-tab", NextTab, None),
         KeyBinding::new("ctrl-shift-tab", PrevTab, None),
+        KeyBinding::new(secondary!("shift-t"), ReopenTab, None),
+        KeyBinding::new(secondary!("1"), GoTab1, None),
+        KeyBinding::new(secondary!("2"), GoTab2, None),
+        KeyBinding::new(secondary!("3"), GoTab3, None),
+        KeyBinding::new(secondary!("4"), GoTab4, None),
+        KeyBinding::new(secondary!("5"), GoTab5, None),
+        KeyBinding::new(secondary!("6"), GoTab6, None),
+        KeyBinding::new(secondary!("7"), GoTab7, None),
+        KeyBinding::new(secondary!("8"), GoTab8, None),
+        KeyBinding::new(secondary!("9"), GoTab9, None),
         KeyBinding::new("alt-h", OpenHistory, None),
         KeyBinding::new("f1", OpenShortcuts, None),
     ]);
@@ -82,6 +93,8 @@ pub struct MainWindow {
     /// Destinos abertos, por (alias, banco); "" quando não há alias ou banco.
     targets: HashMap<(String, String), Target>,
     tabs: Abas<Entity<Tab>>,
+    /// Abas fechadas com texto, para o Ctrl+Shift+T.
+    closed: Fechadas<TabState>,
     filter: Entity<InputState>,
     sidebar: bool,
     open_tables: HashSet<String>,
@@ -127,6 +140,7 @@ impl MainWindow {
             hist: session.hist.clone(),
             targets: HashMap::new(),
             tabs: Abas::new(),
+            closed: Fechadas::default(),
             filter,
             sidebar: !session.sidebar_hidden,
             open_tables: HashSet::new(),
@@ -141,20 +155,8 @@ impl MainWindow {
         if session.tabs.is_empty() {
             this.new_tab("", window, cx);
         } else {
-            let aliases: Vec<String> = this.saved.iter().map(|s| s.alias.clone()).collect();
             for t in &session.tabs {
-                let alias = resolve_alias(&t.alias, &aliases, this.home.alias.as_deref());
-                // sem alias (MYGUI_DSN) o banco salvo não vale: é o da URL
-                let db = match &alias {
-                    None => None,
-                    Some(a) if t.db.is_empty() => this.last_db.get(a).cloned(),
-                    Some(_) => Some(t.db.clone()),
-                };
-                let conn = this.target(alias, db, cx);
-                let tab = this.open_tab(&t.sql, conn, window, cx);
-                if LIMITS.contains(&t.limit) {
-                    tab.update(cx, |tab, _| tab.limit = t.limit);
-                }
+                this.open_saved_tab(t, window, cx);
             }
             this.activate(session.act, window, cx);
         }
@@ -165,6 +167,42 @@ impl MainWindow {
             true
         });
         this
+    }
+
+    /// Abre uma aba guardada (sessão anterior ou aba fechada): cada uma com o próprio alias,
+    /// banco e limite.
+    fn open_saved_tab(&mut self, t: &TabState, window: &mut Window, cx: &mut Context<Self>) -> Entity<Tab> {
+        let aliases: Vec<String> = self.saved.iter().map(|s| s.alias.clone()).collect();
+        let alias = resolve_alias(&t.alias, &aliases, self.home.alias.as_deref());
+        // sem alias (MYGUI_DSN) o banco salvo não vale: é o da URL
+        let db = match &alias {
+            None => None,
+            Some(a) if t.db.is_empty() => self.last_db.get(a).cloned(),
+            Some(_) => Some(t.db.clone()),
+        };
+        let conn = self.target(alias, db, cx);
+        let tab = self.open_tab(&t.sql, conn, window, cx);
+        if LIMITS.contains(&t.limit) {
+            tab.update(cx, |tab, _| tab.limit = t.limit);
+        }
+        tab
+    }
+
+    /// Ctrl+Shift+T: reabre a última aba fechada (texto, destino e limite).
+    pub fn reopen_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(t) = self.closed.pop() {
+            let tab = self.open_saved_tab(&t, window, cx);
+            window.focus(&tab.read(cx).editor.focus_handle(cx), cx);
+        }
+    }
+
+    /// Ctrl+1…9: vai direto para a aba (9 = a última).
+    fn go_to_tab(&mut self, digit: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(i) = aba_do_atalho(digit, self.tabs.len())
+            && i != self.tabs.ativa()
+        {
+            self.activate(i, window, cx);
+        }
     }
 
     pub fn saved(&self) -> &[SavedConnection] {
@@ -363,6 +401,21 @@ impl MainWindow {
         });
     }
 
+    /// O que se guarda de uma aba: título, SQL, destino e limite.
+    fn tab_state(&self, tab: &Entity<Tab>, cx: &App) -> TabState {
+        let t = tab.read(cx);
+        let c = t.connection().read(cx);
+        TabState {
+            title: t.title.to_string(),
+            sql: t.editor.read(cx).value().to_string(),
+            // a v2 ainda não tem abas fixadas; o flag da v1 não é mexido aqui
+            pinned: false,
+            alias: c.alias.clone().unwrap_or_default(),
+            db: c.info.db.clone().unwrap_or_default(),
+            limit: t.limit,
+        }
+    }
+
     /// Grava abas, SQL, aba ativa e o alias e banco de cada uma. Sem alias (conexão vinda de
     /// `MYGUI_DSN`), não grava: uma URL de teste não deve trocar a sessão salva do dia a dia.
     fn save_now(&self, cx: &App) {
@@ -370,24 +423,7 @@ impl MainWindow {
         if self.home.alias.is_none() {
             return;
         }
-        let tabs: Vec<TabState> = self
-            .tabs
-            .itens()
-            .iter()
-            .map(|t| {
-                let t = t.read(cx);
-                let c = t.connection().read(cx);
-                TabState {
-                    title: t.title.to_string(),
-                    sql: t.editor.read(cx).value().to_string(),
-                    // a v2 ainda não tem abas fixadas; o flag da v1 não é mexido aqui
-                    pinned: false,
-                    alias: c.alias.clone().unwrap_or_default(),
-                    db: c.info.db.clone().unwrap_or_default(),
-                    limit: t.limit,
-                }
-            })
-            .collect();
+        let tabs: Vec<TabState> = self.tabs.itens().iter().map(|t| self.tab_state(t, cx)).collect();
         let alias = self.active_connection(cx).read(cx).alias.clone().unwrap_or_default();
         let session = Session {
             alias,
@@ -482,6 +518,11 @@ impl MainWindow {
     fn close_now(&mut self, i: usize, window: &mut Window, cx: &mut Context<Self>) {
         let Some(tab) = self.tabs.remover(i) else { return };
         self.tab_subs.remove(&tab.entity_id());
+        // aba sem texto não vale reabrir (como na v1)
+        if !tab.read(cx).editor.read(cx).value().trim().is_empty() {
+            let closed = self.tab_state(&tab, cx);
+            self.closed.push(closed);
+        }
         if tab.read(cx).is_running() {
             tab.update(cx, |t, cx| t.cancel(window, cx));
         }
@@ -547,6 +588,16 @@ impl Render for MainWindow {
             .on_action(cx.listener(|this, _: &NextTab, window, cx| this.cycle(1, window, cx)))
             .on_action(cx.listener(|this, _: &PrevTab, window, cx| this.cycle(-1, window, cx)))
             .on_action(cx.listener(|this, _: &OpenHistory, window, cx| this.open_history(window, cx)))
+            .on_action(cx.listener(|this, _: &ReopenTab, window, cx| this.reopen_tab(window, cx)))
+            .on_action(cx.listener(|this, _: &GoTab1, window, cx| this.go_to_tab(1, window, cx)))
+            .on_action(cx.listener(|this, _: &GoTab2, window, cx| this.go_to_tab(2, window, cx)))
+            .on_action(cx.listener(|this, _: &GoTab3, window, cx| this.go_to_tab(3, window, cx)))
+            .on_action(cx.listener(|this, _: &GoTab4, window, cx| this.go_to_tab(4, window, cx)))
+            .on_action(cx.listener(|this, _: &GoTab5, window, cx| this.go_to_tab(5, window, cx)))
+            .on_action(cx.listener(|this, _: &GoTab6, window, cx| this.go_to_tab(6, window, cx)))
+            .on_action(cx.listener(|this, _: &GoTab7, window, cx| this.go_to_tab(7, window, cx)))
+            .on_action(cx.listener(|this, _: &GoTab8, window, cx| this.go_to_tab(8, window, cx)))
+            .on_action(cx.listener(|this, _: &GoTab9, window, cx| this.go_to_tab(9, window, cx)))
             .on_action(cx.listener(|this, _: &OpenShortcuts, window, cx| this.open_shortcuts(window, cx)))
             .size_full()
             .flex()
