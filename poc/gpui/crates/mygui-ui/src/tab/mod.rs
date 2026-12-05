@@ -4,6 +4,7 @@ mod edit;
 mod inspector;
 pub mod output;
 mod runner;
+mod script;
 
 use std::rc::Rc;
 use std::time::Instant;
@@ -36,6 +37,7 @@ actions!(
     [
         RunStatement,
         ExplainStatement,
+        RunScript,
         FormatSql,
         ToggleComment,
         CancelRun,
@@ -70,7 +72,9 @@ fn key_bindings() -> Vec<KeyBinding> {
         KeyBinding::new(secondary!("e"), ExplainStatement, Some("Input")),
         KeyBinding::new(secondary!("shift-f"), FormatSql, Some("Input")),
         KeyBinding::new(secondary!("/"), ToggleComment, Some("Input && mode == editor")),
+        KeyBinding::new(secondary!("shift-enter"), RunScript, Some("Input")),
         KeyBinding::new("f5", RunStatement, Some("Tab")),
+        KeyBinding::new(secondary!("shift-enter"), RunScript, Some("Tab")),
         KeyBinding::new(secondary!("shift-f"), FormatSql, Some("Tab")),
         KeyBinding::new(secondary!("e"), ExplainStatement, Some("Tab")),
         KeyBinding::new("escape", CancelRun, Some("Tab")),
@@ -115,6 +119,8 @@ pub struct Tab {
     /// Reaplica os recolhimentos da especificação depois que o tree-sitter termina de reler o texto.
     _fold_task: Task<()>,
     task: Task<()>,
+    /// O script em execução (Ctrl+Shift+Enter): as instruções que já voltaram.
+    script: Option<script::ScriptRun>,
     _subs: Vec<Subscription>,
     /// Assinaturas da grade e do filtro do resultado atual: trocadas a cada consulta.
     _grid_subs: Vec<Subscription>,
@@ -166,6 +172,7 @@ impl Tab {
             _tick_task: Task::ready(()),
             _fold_task: Task::ready(()),
             task: Task::ready(()),
+            script: None,
             _subs: subs,
             _grid_subs: Vec::new(),
         };
@@ -212,6 +219,14 @@ impl Tab {
 
     pub fn is_running(&self) -> bool {
         matches!(self.output, Output::Running { .. })
+    }
+
+    /// O texto selecionado, se não for só espaço.
+    fn selected_text(&self, cx: &App) -> Option<String> {
+        let state = self.editor.read(cx);
+        let selection = state.selected_range();
+        let text = state.value();
+        (!selection.is_empty()).then(|| text[selection].to_string()).filter(|s| !s.trim().is_empty())
     }
 
     /// A seleção ou, sem seleção, a instrução sob o cursor (`tests/spec/statement-at.json`).
@@ -264,6 +279,14 @@ impl Tab {
         if self.is_running() {
             return;
         }
+        // Seleção com várias instruções (ou com `DELIMITER`, que o servidor não entende): é script.
+        if !explain
+            && let Some(selected) = self.selected_text(cx)
+            && script::is_script(&selected)
+        {
+            self.execute_script(selected, window, cx);
+            return;
+        }
         let sql = match self.current_sql(cx) {
             Ok(Some(sql)) => sql,
             Ok(None) => return,
@@ -306,30 +329,41 @@ impl Tab {
         if self.is_running() {
             return;
         }
-        self.last_sql = sql.split_whitespace().collect::<Vec<_>>().join(" ").into();
-        self.last_raw = sql.clone();
-        self.inspector = None;
-        let info = self.connection.read(cx).info.clone();
+        self.begin_execution(&sql, cx);
         let limit = self.limit;
-        if !self.runner.uses(&info) {
-            self.runner = Runner::new(info); // trocou a conexão ou o banco
-        }
         let request = if explain { Request::Explain { sql } } else { Request::Query { sql, limit } };
         let run_id = self.runner.begin_run();
         let runner = self.runner.clone();
         let work = cx.background_spawn(async move { runner.execute(Some(run_id), request) });
         let started = Instant::now();
-        self.output = Output::Running { started, cancelling: false };
+        self.output = Output::Running { started, cancelling: false, step: None };
         cx.notify();
+        self.spawn_tick(cx);
+        self.task = cx.spawn_in(window, async move |this, cx| {
+            let answer = work.await;
+            _ = this.update_in(cx, |this, window, cx| this.show(answer, started, window, cx));
+        });
+    }
+
+    /// O que toda execução faz antes de mandar ao servidor: guarda o SQL (para a barra do
+    /// resultado, o "Gravar" e as FKs) e confere se a sessão ainda é da conexão atual.
+    fn begin_execution(&mut self, sql: &str, cx: &mut Context<Self>) {
+        self.last_sql = sql.split_whitespace().collect::<Vec<_>>().join(" ").into();
+        self.last_raw = sql.to_string();
+        self.inspector = None;
+        let info = self.connection.read(cx).info.clone();
+        if !self.runner.uses(&info) {
+            self.runner = Runner::new(info); // trocou a conexão ou o banco
+        }
+    }
+
+    /// Redesenha o cronômetro a cada 0,1 s enquanto a consulta roda.
+    fn spawn_tick(&mut self, cx: &mut Context<Self>) {
         self._tick_task = cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor().timer(std::time::Duration::from_millis(100)).await;
                 let Ok(true) = this.update(cx, |t, cx| t.is_running().then(|| cx.notify()).is_some()) else { break };
             }
-        });
-        self.task = cx.spawn_in(window, async move |this, cx| {
-            let answer = work.await;
-            _ = this.update_in(cx, |this, window, cx| this.show(answer, started, window, cx));
         });
     }
 
@@ -361,15 +395,20 @@ impl Tab {
     }
 
     fn show(&mut self, answer: DbResult<Answer>, started: Instant, window: &mut Window, cx: &mut Context<Self>) {
-        self.inspector = None;
         if answer.is_ok()
             && let Some(db) = use_database(&self.last_raw)
         {
             cx.emit(TabEvent::UseDb { db });
         }
+        let ms = started.elapsed().as_secs_f64() * 1000.0;
+        self.show_with(answer, ms, window, cx);
+    }
+
+    /// Mostra a resposta da última instrução enviada (`last_sql`), que levou `ms`.
+    fn show_with(&mut self, answer: DbResult<Answer>, ms: f64, window: &mut Window, cx: &mut Context<Self>) {
+        self.inspector = None;
         self._grid_subs.clear();
         self._tick_task = Task::ready(());
-        let ms = started.elapsed().as_secs_f64() * 1000.0;
         let sql = self.last_sql.clone();
         self.output = match answer {
             Err(DbError::Cancelled) => {
@@ -534,6 +573,10 @@ impl Tab {
     }
 
     pub fn cancel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // a marca vem antes do pedido ao servidor: ver `script::run_step`
+        if let Some(script) = &self.script {
+            script.cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
         let Some((started, action)) = begin_cancel(&mut self.output, &self.runner) else {
             if !self.is_running() {
                 self.close_inspector(window, cx);
@@ -552,6 +595,10 @@ impl Tab {
                 let info = self.runner.info().clone();
                 self.runner = Runner::new(info);
                 self.task = Task::ready(());
+                if self.script.is_some() {
+                    self.finish_script(started, window, cx);
+                    return;
+                }
                 let ms = started.elapsed().as_secs_f64() * 1000.0;
                 self.output = Output::Cancelled {
                     sql: self.last_sql.clone(),
@@ -595,7 +642,7 @@ impl Tab {
 /// Chamadas repetidas enquanto `cancelling == true` são ignoradas para evitar abrir múltiplas
 /// conexões `KILL QUERY` concorrentes ao segurar ou apertar `Esc` várias vezes.
 fn begin_cancel(output: &mut Output, runner: &Runner) -> Option<(Instant, CancelAction)> {
-    let Output::Running { started, cancelling } = output else {
+    let Output::Running { started, cancelling, .. } = output else {
         return None;
     };
     if *cancelling {
@@ -654,6 +701,7 @@ impl Render for Tab {
             .key_context("Tab")
             .on_action(cx.listener(|this, _: &RunStatement, window, cx| this.run(false, window, cx)))
             .on_action(cx.listener(|this, _: &ExplainStatement, window, cx| this.run(true, window, cx)))
+            .on_action(cx.listener(|this, _: &RunScript, window, cx| this.run_script(window, cx)))
             .on_action(cx.listener(|this, _: &FormatSql, window, cx| this.format_sql(window, cx)))
             .on_action(cx.listener(|this, _: &ToggleComment, window, cx| this.toggle_comment(window, cx)))
             .on_action(cx.listener(|this, _: &CancelRun, window, cx| this.cancel(window, cx)))
@@ -782,7 +830,7 @@ mod tests {
         let _run_id = runner.begin_run();
         runner.set_connection_id(777);
 
-        let mut output = Output::Running { started: Instant::now(), cancelling: false };
+        let mut output = Output::Running { started: Instant::now(), cancelling: false, step: None };
         let first = begin_cancel(&mut output, &runner);
         assert!(matches!(first, Some((_, CancelAction::Kill(777)))), "primeira chamada deve disparar KILL QUERY");
         assert!(matches!(output, Output::Running { cancelling: true, .. }));
