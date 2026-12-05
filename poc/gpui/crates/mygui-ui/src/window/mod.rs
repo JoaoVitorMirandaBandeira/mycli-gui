@@ -17,6 +17,7 @@ use gpui_kit::{
     Render, Styled, Subscription, Task, Window, actions, div, px,
 };
 use mygui_core::session::{Session, TabState};
+use mygui_core::tabs::Abas;
 use mygui_core::target::resolve_alias;
 use mygui_db::{ConnInfo, SavedConnection, state_file};
 
@@ -62,8 +63,7 @@ pub struct MainWindow {
     last_db: BTreeMap<String, String>,
     /// Destinos abertos, por (alias, banco); "" quando não há alias ou banco.
     targets: HashMap<(String, String), Target>,
-    tabs: Vec<Entity<Tab>>,
-    active: usize,
+    tabs: Abas<Entity<Tab>>,
     filter: Entity<InputState>,
     sidebar: bool,
     open_tables: HashSet<String>,
@@ -102,8 +102,7 @@ impl MainWindow {
             saved,
             last_db: session.dbs.clone(),
             targets: HashMap::new(),
-            tabs: vec![],
-            active: 0,
+            tabs: Abas::new(),
             filter,
             sidebar: !session.sidebar_hidden,
             open_tables: HashSet::new(),
@@ -151,16 +150,16 @@ impl MainWindow {
     }
 
     pub fn tabs(&self) -> &[Entity<Tab>] {
-        &self.tabs
+        self.tabs.itens()
     }
 
     pub fn active_tab(&self) -> &Entity<Tab> {
-        &self.tabs[self.active]
+        self.tabs.ativo()
     }
 
     /// Destino da aba ativa: o que o cabeçalho e a lateral mostram.
     pub fn active_connection(&self, cx: &App) -> Entity<Connection> {
-        self.tabs[self.active].read(cx).connection().clone()
+        self.tabs.ativo().read(cx).connection().clone()
     }
 
     /// Destino aberto para (alias, banco), criado (e conectado em segundo plano) na primeira vez.
@@ -185,7 +184,7 @@ impl MainWindow {
 
     /// Destino para uma aba nova: o da aba ativa (como a v1), ou o da janela sem abas.
     fn current_target(&mut self, cx: &mut Context<Self>) -> Entity<Connection> {
-        match self.tabs.get(self.active) {
+        match self.tabs.get(self.tabs.ativa()) {
             Some(t) => t.read(cx).connection().clone(),
             None => {
                 let alias = self.home.alias.clone();
@@ -221,8 +220,8 @@ impl MainWindow {
                 this.retarget(emitter, alias, Some(db.clone()), cx);
             }
         }));
-        self.tabs.push(tab.clone());
-        self.activate(self.tabs.len() - 1, window, cx);
+        let i = self.tabs.push(tab.clone());
+        self.activate(i, window, cx);
         tab
     }
 
@@ -264,8 +263,8 @@ impl MainWindow {
     }
 
     pub fn activate(&mut self, i: usize, window: &mut Window, cx: &mut Context<Self>) {
-        self.active = i.min(self.tabs.len().saturating_sub(1));
-        let editor = self.tabs[self.active].read(cx).editor.clone();
+        self.tabs.ativar(i);
+        let editor = self.tabs.ativo().read(cx).editor.clone();
         window.focus(&editor.focus_handle(cx), cx);
         self.schedule_save(cx);
         cx.notify();
@@ -288,6 +287,7 @@ impl MainWindow {
         }
         let tabs: Vec<TabState> = self
             .tabs
+            .itens()
             .iter()
             .map(|t| {
                 let t = t.read(cx);
@@ -305,7 +305,7 @@ impl MainWindow {
             .collect();
         let alias = self.active_connection(cx).read(cx).alias.clone().unwrap_or_default();
         let session =
-            Session { alias, dbs: self.last_db.clone(), act: self.active, tabs, sidebar_hidden: !self.sidebar };
+            Session { alias, dbs: self.last_db.clone(), act: self.tabs.ativa(), tabs, sidebar_hidden: !self.sidebar };
         if let Err(e) = state_file::save_session(path, &session) {
             eprintln!("não foi possível gravar a sessão: {e}");
         }
@@ -338,19 +338,13 @@ impl MainWindow {
 
     /// Fechar a última aba abre uma vazia: a janela nunca fica sem editor.
     pub fn close(&mut self, i: usize, window: &mut Window, cx: &mut Context<Self>) {
-        if i >= self.tabs.len() {
+        if self.tabs.remover(i).is_none() {
             return;
         }
-        self.tabs.remove(i);
         if self.tabs.is_empty() {
             self.new_tab("", window, cx);
         } else {
-            let next = if self.active > i || self.active == self.tabs.len() {
-                self.active.saturating_sub(1)
-            } else {
-                self.active
-            };
-            self.activate(next, window, cx);
+            self.activate(self.tabs.ativa(), window, cx);
         }
         self.schedule_save(cx);
     }
@@ -362,7 +356,7 @@ impl MainWindow {
         if !matches!(self.updater.read(cx).phase, crate::update::Phase::Available(_)) {
             return;
         }
-        let pending = self.tabs.iter().filter(|t| t.read(cx).has_pending_edits(cx)).count();
+        let pending = self.tabs.itens().iter().filter(|t| t.read(cx).has_pending_edits(cx)).count();
         if pending == 0 {
             self.updater.update(cx, |u, cx| u.install(cx));
             return;
@@ -388,8 +382,8 @@ impl MainWindow {
     }
 
     fn cycle(&mut self, step: isize, window: &mut Window, cx: &mut Context<Self>) {
-        let n = self.tabs.len() as isize;
-        self.activate((self.active as isize + step).rem_euclid(n) as usize, window, cx);
+        self.tabs.ciclar(step);
+        self.activate(self.tabs.ativa(), window, cx);
     }
 }
 
@@ -401,11 +395,11 @@ impl Render for MainWindow {
         let schema = self.active_connection(cx).read(cx).schema.clone();
         let sidebar =
             self.sidebar.then(|| sidebar::render(&self.filter.clone(), &schema, &self.open_tables.clone(), &p, cx));
-        let tab_bar = tab_bar::render(&self.tabs.clone(), self.active, &p, cx);
+        let tab_bar = tab_bar::render(self.tabs.itens(), self.tabs.ativa(), &p, cx);
         div()
             .key_context("MainWindow")
             .on_action(cx.listener(|this, _: &NewTab, window, cx| _ = this.new_tab("", window, cx)))
-            .on_action(cx.listener(|this, _: &CloseTab, window, cx| this.close(this.active, window, cx)))
+            .on_action(cx.listener(|this, _: &CloseTab, window, cx| this.close(this.tabs.ativa(), window, cx)))
             .on_action(cx.listener(|this, _: &NextTab, window, cx| this.cycle(1, window, cx)))
             .on_action(cx.listener(|this, _: &PrevTab, window, cx| this.cycle(-1, window, cx)))
             .size_full()
