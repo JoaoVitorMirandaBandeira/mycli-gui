@@ -105,6 +105,8 @@ pub struct MainWindow {
     updater: Entity<Updater>,
     /// `state.json` da sessão; `None` sem `HOME`.
     state_path: Option<PathBuf>,
+    /// O aviso de fechar a janela com edições pendentes já está na tela.
+    close_prompt: bool,
     /// Gravação pendente: cada mudança substitui a anterior (debounce).
     _save: Task<()>,
     _subs: Vec<Subscription>,
@@ -148,6 +150,7 @@ impl MainWindow {
             tab_subs: HashMap::new(),
             updater,
             state_path,
+            close_prompt: false,
             _save: Task::ready(()),
             _subs: subs,
         };
@@ -162,9 +165,8 @@ impl MainWindow {
         }
         // fechar a janela grava na hora, sem esperar o debounce
         let weak = cx.entity().downgrade();
-        window.on_window_should_close(cx, move |_, cx| {
-            _ = weak.update(cx, |w, cx| w.save_now(cx));
-            true
+        window.on_window_should_close(cx, move |window, cx| {
+            weak.update(cx, |w, cx| w.should_close(window, cx)).unwrap_or(true)
         });
         this
     }
@@ -532,6 +534,43 @@ impl MainWindow {
             self.activate(self.tabs.ativa(), window, cx);
         }
         self.schedule_save(cx);
+    }
+
+    /// Fechar a janela (X, Alt+F4): grava a sessão na hora. Com edições pendentes na grade de
+    /// alguma aba, não fecha: pergunta antes. Devolve se a janela pode fechar já.
+    fn should_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        self.save_now(cx);
+        let pending = self.tabs.itens().iter().filter(|t| t.read(cx).has_pending_edits(cx)).count();
+        if pending == 0 {
+            return true;
+        }
+        if self.close_prompt {
+            return false;
+        }
+        self.close_prompt = true;
+        let this = cx.entity().downgrade();
+        let on_close = this.clone();
+        window.open_alert_dialog(cx, move |alert, _, _| {
+            let (this, on_close) = (this.clone(), on_close.clone());
+            alert
+                .title("Fechar o my-gui e descartar as alterações pendentes?")
+                .description(format!(
+                    "{pending} aba(s) têm células alteradas, linhas marcadas para excluir ou linha nova que ainda não foram gravadas. Elas se perdem ao fechar."
+                ))
+                .ok_text("Descartar e fechar")
+                .cancel_text("Voltar")
+                .show_cancel(true)
+                .on_ok(move |_, window, cx| {
+                    // a sessão (abas e SQL) já foi gravada acima; só as edições da grade se perdem
+                    _ = this.update(cx, |w, _| w.close_prompt = false);
+                    window.remove_window();
+                    true
+                })
+                .on_close(move |_, _, cx| {
+                    _ = on_close.update(cx, |w, _| w.close_prompt = false);
+                })
+        });
+        false
     }
 
     /// Botão "⬆ Atualizar": se há edições pendentes em alguma aba, pergunta antes. Não descarta
