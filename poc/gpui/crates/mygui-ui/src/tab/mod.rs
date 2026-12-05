@@ -56,6 +56,8 @@ pub enum TabEvent {
     Changed,
     /// Um `USE banco` deu certo: a aba passa a usar esse banco (e só ela).
     UseDb { db: String },
+    /// Uma instrução saiu para o servidor: a janela a põe no histórico.
+    Ran { sql: String },
 }
 
 /// Linhas por resultado de uma aba nova (a opção "1000" da v1).
@@ -362,6 +364,7 @@ impl Tab {
             return;
         }
         self.begin_execution(&sql, cx);
+        cx.emit(TabEvent::Ran { sql: sql.clone() });
         let limit = self.limit;
         let request = if explain { Request::Explain { sql } } else { Request::Query { sql, limit } };
         let run_id = self.runner.begin_run();
@@ -492,6 +495,13 @@ impl Tab {
 
     pub fn can_go_back(&self) -> bool {
         !self.back.is_empty()
+    }
+
+    /// Troca o texto do editor por `sql` (sem executar), como ao escolher um item do histórico.
+    pub fn set_sql(&mut self, sql: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.editor.update(cx, |e, cx| e.set_value(sql.to_string(), window, cx));
+        self.update_title(cx);
+        cx.emit(TabEvent::Changed);
     }
 
     /// Põe o SQL no editor (cursor no fim, dentro da instrução) e executa.

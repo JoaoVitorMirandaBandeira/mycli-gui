@@ -1,9 +1,11 @@
 //! Sessão da janela (abas, SQL, aba ativa, último banco por conexão) no formato da seção `ui` do
 //! `state.json` da v1. Só converte entre `Value` e `Session`; o arquivo fica no `mygui-db`.
-//! As demais chaves do documento (ex.: `hist`, o histórico da v1) são preservadas.
+//! O histórico (`hist`, formato da v1) vai junto; as demais chaves do documento são preservadas.
 use std::collections::BTreeMap;
 
 use serde_json::{Map, Value, json};
+
+use crate::history::{self, HistEntry};
 
 /// Limite do documento, como na v1.
 pub const MAX_BYTES: usize = 8_000_000;
@@ -37,6 +39,8 @@ pub struct Session {
     pub tabs: Vec<TabState>,
     /// Lateral escondida. Falso (padrão) quando o documento não diz nada: lateral aberta.
     pub sidebar_hidden: bool,
+    /// Histórico de consultas (chave `hist` da v1), da mais nova para a mais antiga.
+    pub hist: Vec<HistEntry>,
 }
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
@@ -76,7 +80,14 @@ impl Session {
             .collect();
         let act = ui.get("act").and_then(Value::as_u64).unwrap_or(0) as usize;
         let sidebar_hidden = ui.get("sidebar").and_then(Value::as_bool) == Some(false);
-        Session { alias: text(ui, "alias"), dbs, act: act.min(tabs.len().saturating_sub(1)), tabs, sidebar_hidden }
+        Session {
+            alias: text(ui, "alias"),
+            dbs,
+            act: act.min(tabs.len().saturating_sub(1)),
+            tabs,
+            sidebar_hidden,
+            hist: history::from_doc(doc),
+        }
     }
 
     /// Grava a seção `ui` em `doc` e mantém o resto. `dbs` de outras conexões, já salvos,
@@ -101,6 +112,7 @@ impl Session {
         if let Value::Object(map) = doc {
             map.insert("ui".into(), ui);
         }
+        history::write_into(doc, &self.hist);
         let size = serde_json::to_string(doc).map(|s| s.len()).unwrap_or(0);
         if size > MAX_BYTES {
             return Err(SessionError::TooLarge(size));
@@ -194,9 +206,10 @@ mod tests {
                 limit: 5000,
             }],
             sidebar_hidden: true,
+            hist: Session::from_doc(&doc).hist,
         };
         s.write_into(&mut doc).unwrap();
-        assert_eq!(doc["hist"], v1_doc()["hist"]);
+        assert_eq!(doc["hist"][0]["sql"], "select 0");
         assert_eq!(doc["ui"]["dbs"]["prod"], "x");
         assert_eq!(doc["ui"]["dbs"]["local"], "outro");
         assert_eq!(Session::from_doc(&doc).tabs, s.tabs);
