@@ -183,6 +183,45 @@ impl ConnInfo {
         })
     }
 
+    /// A URL do `~/.myclirc` que `from_url` lê de volta igual: usuário, senha e banco com
+    /// `%`-escape, IPv6 entre colchetes e o TLS como `?ssl=false`/`?ssl=true` (o que o `mycli`
+    /// entende) ou `ssl_mode`/`ssl_ca`/`ssl_cert`/`ssl_key` nos modos que isso não expressa.
+    /// Senha vazia sai sem os dois pontos.
+    pub fn to_url(&self) -> String {
+        let mut url = String::from("mysql://");
+        if !self.user.is_empty() || !self.password.is_empty() {
+            url.push_str(&percent_encode(&self.user));
+            if !self.password.is_empty() {
+                url.push(':');
+                url.push_str(&percent_encode(&self.password));
+            }
+            url.push('@');
+        }
+        if self.host.contains(':') {
+            url.push_str(&format!("[{}]", self.host));
+        } else {
+            url.push_str(&self.host);
+        }
+        url.push_str(&format!(":{}/", self.port));
+        if let Some(db) = &self.db {
+            url.push_str(&percent_encode(db));
+        }
+        let plain = self.ssl_ca.is_none() && self.ssl_cert.is_none() && self.ssl_key.is_none();
+        let mut params: Vec<String> = match (self.ssl_mode, plain) {
+            (SslMode::Disabled, true) => vec!["ssl=false".into()],
+            (SslMode::Required, true) => vec!["ssl=true".into()],
+            (mode, _) => vec![format!("ssl_mode={}", mode.as_str())],
+        };
+        for (key, path) in [("ssl_ca", &self.ssl_ca), ("ssl_cert", &self.ssl_cert), ("ssl_key", &self.ssl_key)] {
+            if let Some(path) = path {
+                params.push(format!("{key}={}", percent_encode(&path.to_string_lossy())));
+            }
+        }
+        url.push('?');
+        url.push_str(&params.join("&"));
+        url
+    }
+
     /// `true` quando TLS está habilitado (qualquer modo diferente de `Disabled`).
     pub fn ssl(&self) -> bool {
         self.ssl_mode != SslMode::Disabled
@@ -339,6 +378,19 @@ fn split_host_port(hostport: &str) -> Option<(&str, Option<&str>)> {
         Some((h, p)) => Some((h, Some(p))),
         None => Some((hostport, None)),
     }
+}
+
+/// `%`-escape de tudo que não é letra, dígito ou `_.-~` (o `quote(s, safe='')` da v1).
+fn percent_encode(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
 }
 
 fn percent_decode(s: &str) -> String {
@@ -547,5 +599,32 @@ mod tests {
             let dbg = format!("{err:?}");
             assert!(!dbg.contains("segredo_nao_vazar"), "Debug do erro vazou trecho da senha ({url}): {dbg}");
         }
+    }
+
+    #[test]
+    fn to_url_volta_igual() {
+        let urls = [
+            "mysql://root:demo@127.0.0.1:3398/demo?ssl=false",
+            "mysql://app:s%40nh%3Aa%2F%23%25@db.exemplo:3306/vendas?ssl=true",
+            "mysql://u@[::1]:3307/?ssl=false",
+            "mysql://u:p@h:3306/?ssl_mode=preferred",
+            "mysql://u:p@h:3306/db?ssl_mode=verify-identity&ssl_ca=%2Fetc%2Fssl%2Fca%20x.pem&ssl_cert=%2Ft%2Fc.pem&ssl_key=%2Ft%2Fk.pem",
+            "mysql://u:p@h:3306/?ssl_mode=required&ssl_ca=%2Fca.pem",
+        ];
+        for url in urls {
+            let info = ConnInfo::from_url(url).unwrap();
+            let back = ConnInfo::from_url(&info.to_url()).unwrap();
+            assert_eq!(back, info, "{url} -> {}", info.to_url());
+        }
+    }
+
+    #[test]
+    fn to_url_formato_da_v1() {
+        let info = ConnInfo::from_url("mysql://joao:s%40nha@127.0.0.1:3306/?ssl=true").unwrap();
+        assert_eq!(info.to_url(), "mysql://joao:s%40nha@127.0.0.1:3306/?ssl=true");
+        let sem_senha = ConnInfo::from_url("mysql://joao@h:3306/?ssl=false").unwrap();
+        assert_eq!(sem_senha.to_url(), "mysql://joao@h:3306/?ssl=false");
+        let sem_nada = ConnInfo::from_url("mysql://h/").unwrap();
+        assert_eq!(sem_nada.to_url(), "mysql://h:3306/?ssl=false");
     }
 }

@@ -3,6 +3,7 @@
 //! Cada aba tem o seu destino (conexão salva + banco). Os destinos são compartilhados por
 //! (alias, banco): duas abas no mesmo banco usam o mesmo schema e o mesmo status. Trocar a
 //! conexão ou o banco na aba ativa troca só o destino dela.
+mod connections;
 mod header;
 mod sidebar;
 mod tab_bar;
@@ -245,6 +246,46 @@ impl MainWindow {
         tab.update(cx, |t, cx| t.set_connection(conn, cx));
         self.schedule_save(cx);
         cx.notify();
+    }
+
+    /// O `~/.myclirc` mudou (criar, editar, apagar): relê as conexões e atualiza o seletor sem
+    /// reiniciar. Destinos abertos de uma conexão editada reconectam com os dados novos; os de
+    /// uma conexão apagada saem da lista (as abas que já os usam seguem até fechar). `select` leva a
+    /// aba ativa para a conexão (usado ao criar).
+    pub fn saved_changed(&mut self, select: Option<String>, cx: &mut Context<Self>) {
+        if let Some(path) = mygui_db::saved::myclirc_path() {
+            self.saved = mygui_db::saved::load(&path);
+        }
+        let keys: Vec<(String, String)> = self.targets.keys().cloned().collect();
+        for key in keys {
+            if key.0.is_empty() {
+                continue;
+            }
+            match self.saved.iter().find(|s| s.alias == key.0) {
+                Some(s) => {
+                    let db = (!key.1.is_empty()).then(|| key.1.clone());
+                    let info = ConnInfo { db: db.or_else(|| s.info.db.clone()), ..s.info.clone() };
+                    self.targets[&key].conn.update(cx, |c, cx| c.set_info(info, cx));
+                }
+                None => {
+                    self.targets.remove(&key);
+                }
+            }
+        }
+        match select {
+            Some(alias) => self.choose_alias(&alias, cx),
+            None => cx.notify(),
+        }
+    }
+
+    /// Falha ao mexer no `~/.myclirc` fora do formulário (apagar): o recado aparece num alerta.
+    pub(crate) fn show_connection_error(&mut self, message: &str, cx: &mut Context<Self>) {
+        let message = message.to_string();
+        if let Some(window) = cx.active_window() {
+            _ = window.update(cx, |_, window, cx| {
+                window.open_alert_dialog(cx, move |alert, _, _| alert.title("Conexões").description(message.clone()));
+            });
+        }
     }
 
     /// Seletor de conexão do cabeçalho: a aba ativa passa para a conexão, no último banco dela.

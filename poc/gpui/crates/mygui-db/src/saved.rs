@@ -1,4 +1,6 @@
 //! Conexões salvas: a seção `[alias_dsn]` do `~/.myclirc`, a mesma que o mycli e a v1 usam.
+use std::fs;
+use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 
 use crate::ConnInfo;
@@ -20,7 +22,7 @@ pub fn myclirc_path() -> Option<PathBuf> {
 
 /// Lê as conexões salvas; arquivo ausente ou ilegível dá lista vazia.
 pub fn load(path: &Path) -> Vec<SavedConnection> {
-    std::fs::read_to_string(path).map(|text| parse(&text)).unwrap_or_default()
+    fs::read_to_string(path).map(|text| parse(&text)).unwrap_or_default()
 }
 
 pub fn parse(text: &str) -> Vec<SavedConnection> {
@@ -50,6 +52,120 @@ pub fn parse(text: &str) -> Vec<SavedConnection> {
         }
     }
     out
+}
+
+/// Nome de conexão aceito pelo gerenciador: letras, números, `_`, `.` e `-` (como na v1).
+pub fn valid_alias(name: &str) -> bool {
+    !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'))
+}
+
+/// Grava (ou, com `line = None`, remove) `alias` dentro de `[alias_dsn]`, mexendo só nessa linha:
+/// comentários, outras seções, ordem e fim de linha (LF ou CRLF) ficam como estão. Alias repetido
+/// vira um só, na posição do primeiro. Um alias novo entra no fim da seção, que é criada se faltar.
+pub fn edit_text(text: &str, alias: &str, line: Option<&str>) -> String {
+    let eol = if text.contains("\r\n") { "\r\n" } else { "\n" };
+    let mut out: Vec<String> = Vec::new();
+    let (mut inside, mut done, mut insert_at, mut has_section) = (false, false, None, false);
+    let new_line = line.map(|l| format!("{alias} = {l}"));
+    for raw in text.lines() {
+        let t = raw.trim();
+        if let Some(rest) = t.strip_prefix('[') {
+            inside = rest.split_once(']').map(|(n, _)| n.trim()) == Some("alias_dsn");
+            has_section |= inside;
+        } else if inside
+            && !t.is_empty()
+            && !t.starts_with('#')
+            && !t.starts_with(';')
+            && t.split_once('=').is_some_and(|(a, _)| a.trim() == alias)
+        {
+            if let (Some(l), false) = (&new_line, done) {
+                out.push(l.clone());
+                done = true;
+                insert_at = Some(out.len());
+            }
+            continue;
+        }
+        out.push(raw.to_string());
+        if inside && !t.is_empty() {
+            insert_at = Some(out.len());
+        }
+    }
+    if let (Some(l), false) = (new_line, done) {
+        match (has_section, insert_at) {
+            (true, Some(at)) => out.insert(at, l),
+            _ => {
+                if out.last().is_some_and(|l| !l.trim().is_empty()) {
+                    out.push(String::new());
+                }
+                out.push("[alias_dsn]".into());
+                out.push(l);
+            }
+        }
+    }
+    let mut result = out.join(eol);
+    if !result.is_empty() {
+        result.push_str(eol);
+    }
+    result
+}
+
+/// Grava `alias` no arquivo (renomeando `old` quando o nome mudou) de forma atômica.
+pub fn save(path: &Path, old: Option<&str>, alias: &str, info: &ConnInfo) -> io::Result<()> {
+    if !valid_alias(alias) {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "Nome inválido: use só letras, números, _ . -"));
+    }
+    let mut text = read_for_edit(path)?;
+    if let Some(old) = old.filter(|o| *o != alias) {
+        text = edit_text(&text, old, None);
+    }
+    write_atomic(path, &edit_text(&text, alias, Some(&info.to_url())))
+}
+
+/// Apaga `alias` do arquivo; sem o alias, não mexe em nada.
+pub fn delete(path: &Path, alias: &str) -> io::Result<()> {
+    let text = read_for_edit(path)?;
+    let edited = edit_text(&text, alias, None);
+    if edited == text { Ok(()) } else { write_atomic(path, &edited) }
+}
+
+/// Texto do arquivo; ausente é vazio, mas ilegível (ou não UTF-8) é erro, para nunca sobrescrever
+/// o que não deu para ler.
+fn read_for_edit(path: &Path) -> io::Result<String> {
+    match fs::read_to_string(path) {
+        Ok(text) => Ok(text),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(String::new()),
+        Err(e) => Err(e),
+    }
+}
+
+/// Temporário 0600 ao lado + fsync + rename. Se o arquivo é um link (dotfiles), grava no destino
+/// em vez de trocar o link por um arquivo comum.
+fn write_atomic(path: &Path, text: &str) -> io::Result<()> {
+    let target = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let dir = target.parent().unwrap_or(Path::new("."));
+    let mut tmp_name = target.file_name().unwrap_or_default().to_os_string();
+    tmp_name.push(".tmp");
+    let tmp = dir.join(tmp_name);
+    {
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            opts.mode(0o600);
+        }
+        let mut f = opts.open(&tmp)?;
+        f.write_all(text.as_bytes())?;
+        f.sync_all()?;
+    }
+    if let Err(e) = fs::rename(&tmp, &target) {
+        _ = fs::remove_file(&tmp);
+        return Err(e);
+    }
+    if let Ok(d) = fs::File::open(dir) {
+        _ = d.sync_all();
+    }
+    Ok(())
 }
 
 /// Comentário depois do valor: ` # nota` (o `#` precisa vir após espaço, para não cortar uma senha
@@ -118,5 +234,109 @@ mod tests {
         let codificado = parse("[alias_dsn]\nx = mysql://u:p%23q@h/db\n");
         assert_eq!(codificado.len(), 1);
         assert_eq!(codificado[0].info.password, "p#q");
+    }
+
+    fn dir(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("mygui-saved-{name}-{}", std::process::id()));
+        _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn edit_text_troca_so_a_linha_do_alias() {
+        let text = "[main]\nx = 1\n\n[alias_dsn]\n# nota\na = mysql://u@h/um\nb = mysql://u@h/b\n\n[outra]\ny = 2\n";
+        let got = edit_text(text, "a", Some("mysql://u@h/dois"));
+        assert_eq!(
+            got,
+            "[main]\nx = 1\n\n[alias_dsn]\n# nota\na = mysql://u@h/dois\nb = mysql://u@h/b\n\n[outra]\ny = 2\n"
+        );
+    }
+
+    #[test]
+    fn edit_text_alias_novo_entra_no_fim_da_secao() {
+        let text = "[alias_dsn]\na = mysql://u@h/a\n\n[outra]\ny = 2\n";
+        assert_eq!(
+            edit_text(text, "n", Some("mysql://u@h/n")),
+            "[alias_dsn]\na = mysql://u@h/a\nn = mysql://u@h/n\n\n[outra]\ny = 2\n"
+        );
+        // a seção é a última e o arquivo não termina em quebra de linha
+        assert_eq!(edit_text("[alias_dsn]\na = x", "n", Some("m")), "[alias_dsn]\na = x\nn = m\n");
+    }
+
+    #[test]
+    fn edit_text_cria_a_secao_e_o_arquivo() {
+        assert_eq!(edit_text("", "a", Some("mysql://u@h/")), "[alias_dsn]\na = mysql://u@h/\n");
+        assert_eq!(edit_text("[main]\nx = 1\n", "a", Some("m")), "[main]\nx = 1\n\n[alias_dsn]\na = m\n");
+        assert_eq!(edit_text("[alias_dsn]\n", "a", Some("m")), "[alias_dsn]\na = m\n");
+    }
+
+    #[test]
+    fn edit_text_remove_e_junta_repetidos() {
+        let text = "[alias_dsn]\na = 1\nb = 2\na = 3\n[outra]\na = fora\n";
+        assert_eq!(edit_text(text, "a", None), "[alias_dsn]\nb = 2\n[outra]\na = fora\n");
+        assert_eq!(edit_text(text, "a", Some("9")), "[alias_dsn]\na = 9\nb = 2\n[outra]\na = fora\n");
+        assert_eq!(edit_text(text, "zz", None), text);
+    }
+
+    #[test]
+    fn edit_text_preserva_crlf() {
+        let got = edit_text("[alias_dsn]\r\na = 1\r\n", "b", Some("2"));
+        assert_eq!(got, "[alias_dsn]\r\na = 1\r\nb = 2\r\n");
+    }
+
+    #[test]
+    fn save_e_delete_em_disco() {
+        let d = dir("save");
+        let path = d.join(".myclirc");
+        fs::write(&path, "[main]\nkeyword_casing = upper\n").unwrap();
+        let info = ConnInfo::from_url("mysql://root:s%40nha@127.0.0.1:3306/?ssl=true").unwrap();
+        save(&path, None, "local", &info).unwrap();
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(text.starts_with("[main]\nkeyword_casing = upper\n"), "{text}");
+        assert_eq!(load(&path), [SavedConnection { alias: "local".into(), info: info.clone() }]);
+        assert!(!d.join(".myclirc.tmp").exists());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        }
+        // renomear
+        save(&path, Some("local"), "prod", &info).unwrap();
+        assert_eq!(load(&path).iter().map(|s| s.alias.as_str()).collect::<Vec<_>>(), ["prod"]);
+        delete(&path, "prod").unwrap();
+        assert!(load(&path).is_empty());
+        assert!(fs::read_to_string(&path).unwrap().contains("keyword_casing = upper"));
+        _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn save_recusa_nome_invalido_e_arquivo_ilegivel() {
+        let d = dir("invalido");
+        let path = d.join(".myclirc");
+        let info = ConnInfo::from_url("mysql://u@h/").unwrap();
+        for bad in ["", "a b", "a=b", "a/b", "[x]"] {
+            assert!(save(&path, None, bad, &info).is_err(), "{bad:?}");
+        }
+        assert!(!path.exists());
+        fs::write(&path, [0xff, 0xfe, b'a']).unwrap();
+        assert!(save(&path, None, "ok", &info).is_err());
+        assert_eq!(fs::read(&path).unwrap(), [0xff, 0xfe, b'a'], "não pode sobrescrever o que não leu");
+        _ = fs::remove_dir_all(&d);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn save_mantem_o_link_do_dotfile() {
+        let d = dir("link");
+        let real = d.join("dotfiles-myclirc");
+        fs::write(&real, "[alias_dsn]\n").unwrap();
+        let link = d.join(".myclirc");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let info = ConnInfo::from_url("mysql://u@h/").unwrap();
+        save(&link, None, "a", &info).unwrap();
+        assert!(fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
+        assert!(fs::read_to_string(&real).unwrap().contains("a = mysql://u@h:3306/"));
+        _ = fs::remove_dir_all(&d);
     }
 }

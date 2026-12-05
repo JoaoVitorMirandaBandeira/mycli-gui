@@ -1,0 +1,251 @@
+//! Gerenciador de conexões (#71): a janela "Nova conexão" / "Editar conexão" (nome, host, porta,
+//! usuário, senha, SSL e "Testar conexão") e a confirmação de apagar. As regras de validação e a
+//! gravação atômica do `~/.myclirc` estão em `mygui-db` (`ConnDraft`, `saved::save`).
+use gpui_kit::component::WindowExt as _;
+use gpui_kit::component::checkbox::Checkbox;
+use gpui_kit::component::input::{Input, InputState};
+use gpui_kit::{
+    App, AppContext as _, Context, Entity, Focusable as _, IntoElement, ParentElement, Render, SharedString,
+    StatefulInteractiveElement as _, Styled, Task, WeakEntity, Window, div, px,
+};
+use mygui_db::{ConnDraft, SavedConnection, saved};
+
+use super::MainWindow;
+use crate::theme::Palette;
+use crate::widgets::{button, primary};
+
+/// Resultado do "Testar conexão".
+enum Probe {
+    Idle,
+    Running,
+    Ok(String),
+    Failed(String),
+}
+
+pub struct ConnectionForm {
+    win: WeakEntity<MainWindow>,
+    /// A conexão que está sendo editada; `None` = nova.
+    editing: Option<SavedConnection>,
+    name: Entity<InputState>,
+    host: Entity<InputState>,
+    port: Entity<InputState>,
+    user: Entity<InputState>,
+    password: Entity<InputState>,
+    ssl: bool,
+    probe: Probe,
+    error: Option<SharedString>,
+    _probe: Task<()>,
+}
+
+impl ConnectionForm {
+    fn new(
+        win: WeakEntity<MainWindow>,
+        editing: Option<SavedConnection>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let draft = editing.as_ref().map_or_else(ConnDraft::new, ConnDraft::from_saved);
+        let field = |window: &mut Window, cx: &mut Context<Self>, text: &str, hint: &str| {
+            let (text, hint) = (text.to_string(), hint.to_string());
+            cx.new(|cx| InputState::new(window, cx).default_value(text).placeholder(hint))
+        };
+        let name = field(window, cx, &draft.name, "ex.: producao");
+        let host = field(window, cx, &draft.host, "ex.: 127.0.0.1");
+        let port = field(window, cx, &draft.port, "3306");
+        let user = field(window, cx, &draft.user, "usuário");
+        let hint = if editing.is_some() { "em branco mantém a atual" } else { "senha" };
+        let password = cx.new(|cx| InputState::new(window, cx).placeholder(hint).masked(true));
+        ConnectionForm {
+            win,
+            editing,
+            name,
+            host,
+            port,
+            user,
+            password,
+            ssl: draft.ssl,
+            probe: Probe::Idle,
+            error: None,
+            _probe: Task::ready(()),
+        }
+    }
+
+    fn draft(&self, cx: &App) -> ConnDraft {
+        let text = |e: &Entity<InputState>| e.read(cx).value().to_string();
+        ConnDraft {
+            name: text(&self.name),
+            host: text(&self.host),
+            port: text(&self.port),
+            user: text(&self.user),
+            password: text(&self.password),
+            ssl: self.ssl,
+        }
+    }
+
+    /// "Testar conexão": conecta em segundo plano e mostra a versão e a latência (ou o erro).
+    fn test(&mut self, cx: &mut Context<Self>) {
+        self.error = None;
+        let info = match self.draft(cx).conn_info(self.editing.as_ref().map(|s| &s.info)) {
+            Ok(info) => info,
+            Err(e) => {
+                self.error = Some(e.into());
+                cx.notify();
+                return;
+            }
+        };
+        self.probe = Probe::Running;
+        let work = cx.background_spawn(async move { mygui_db::test_connection(&info) });
+        self._probe = cx.spawn(async move |this, cx| {
+            let r = work.await;
+            _ = this.update(cx, |this, cx| {
+                this.probe = match r {
+                    Ok(t) => Probe::Ok(format!("{} · {} ms", t.server, t.latency.as_millis().max(1))),
+                    Err(e) => Probe::Failed(e.to_string()),
+                };
+                cx.notify();
+            });
+        });
+        cx.notify();
+    }
+
+    /// "Salvar": valida, grava no `~/.myclirc` e avisa a janela para recarregar o seletor.
+    fn save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let existing = self.win.read_with(cx, |w, _| w.saved().to_vec()).unwrap_or_default();
+        let old = self.editing.as_ref().map(|s| s.alias.as_str());
+        let draft = self.draft(cx);
+        let (name, info) = match draft.validate(self.editing.as_ref().map(|s| &s.info), &existing, old) {
+            Ok(ok) => ok,
+            Err(e) => {
+                self.error = Some(e.into());
+                cx.notify();
+                return;
+            }
+        };
+        let Some(path) = saved::myclirc_path() else {
+            self.error = Some("Não achei a pasta pessoal (HOME) para gravar o ~/.myclirc.".into());
+            cx.notify();
+            return;
+        };
+        if let Err(e) = saved::save(&path, old, &name, &info) {
+            self.error = Some(format!("Não deu para gravar {}: {e}", path.display()).into());
+            cx.notify();
+            return;
+        }
+        let is_new = self.editing.is_none();
+        _ = self.win.update(cx, |w, cx| w.saved_changed(is_new.then_some(name), cx));
+        window.close_dialog(cx);
+    }
+}
+
+fn row(label: &'static str, p: &Palette, input: impl IntoElement) -> impl IntoElement {
+    div().flex().flex_col().gap(px(3.)).child(div().text_size(px(12.5)).text_color(p.mut_).child(label)).child(input)
+}
+
+impl Render for ConnectionForm {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = Palette::of(cx);
+        let status = match &self.probe {
+            Probe::Idle => None,
+            Probe::Running => Some((p.mut_, "Testando…".to_string())),
+            Probe::Ok(text) => Some((p.ok, format!("✓ Conectou: {text}"))),
+            Probe::Failed(text) => Some((p.err, format!("✗ {text}"))),
+        };
+        let ssl = Checkbox::new("conn-ssl")
+            .label("Usar SSL (criptografa, sem validar o certificado)")
+            .checked(self.ssl)
+            .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                this.ssl = *checked;
+                cx.notify();
+            }));
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(10.))
+            .child(row("Nome", &p, Input::new(&self.name)))
+            .child(
+                div()
+                    .flex()
+                    .gap(px(10.))
+                    .child(div().flex_1().child(row("Host", &p, Input::new(&self.host))))
+                    .child(div().w(px(90.)).child(row("Porta", &p, Input::new(&self.port)))),
+            )
+            .child(row("Usuário", &p, Input::new(&self.user)))
+            .child(row("Senha", &p, Input::new(&self.password).mask_toggle()))
+            .child(ssl)
+            .children(status.map(|(color, text)| div().text_size(px(13.)).text_color(color).child(text)))
+            .children(self.error.clone().map(|e| div().text_size(px(13.)).text_color(p.err).child(e)))
+    }
+}
+
+impl MainWindow {
+    /// Abre "Nova conexão" (`None`) ou "Editar conexão" (o nome de uma conexão salva).
+    pub fn open_connection_form(&mut self, editing: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
+        let current = editing.and_then(|a| self.saved().iter().find(|s| s.alias == a).cloned());
+        let title = if current.is_some() { "Editar conexão" } else { "Nova conexão" };
+        let win = cx.entity().downgrade();
+        let form = cx.new(|cx| ConnectionForm::new(win, current, window, cx));
+        let first = form.read(cx).name.read(cx).focus_handle(cx);
+        window.open_dialog(cx, move |dialog, _, cx| {
+            let p = Palette::of(cx);
+            let (test, save, enter) = (form.clone(), form.clone(), form.clone());
+            // Enter salva; o formulário fecha o diálogo sozinho quando dá certo (devolver `false`
+            // evita que ele feche com erro de validação na tela)
+            dialog
+                .title(title)
+                .w(px(480.))
+                .on_ok(move |_, window, cx| {
+                    enter.update(cx, |f, cx| f.save(window, cx));
+                    false
+                })
+                .child(form.clone())
+                .footer(
+                    div()
+                        .flex()
+                        .justify_end()
+                        .gap_2()
+                        .child(
+                            button("conn-test", &p)
+                                .child("Testar conexão")
+                                .on_click(move |_, _, cx| test.update(cx, |f, cx| f.test(cx))),
+                        )
+                        .child(
+                            button("conn-cancel", &p)
+                                .child("Cancelar")
+                                .on_click(|_, window, cx| window.close_dialog(cx)),
+                        )
+                        .child(
+                            primary("conn-save", &p)
+                                .child("Salvar")
+                                .on_click(move |_, window, cx| save.update(cx, |f, cx| f.save(window, cx))),
+                        ),
+                )
+        });
+        window.focus(&first, cx);
+    }
+
+    /// Pede confirmação e apaga a conexão do `~/.myclirc`.
+    pub fn confirm_delete_connection(&mut self, alias: String, window: &mut Window, cx: &mut Context<Self>) {
+        let win = cx.entity().downgrade();
+        window.open_alert_dialog(cx, move |alert, _, _| {
+            let (win, name) = (win.clone(), alias.clone());
+            alert
+                .title(format!("Apagar a conexão “{alias}”?"))
+                .description(
+                    "A linha sai do ~/.myclirc. As abas abertas nela continuam funcionando até serem fechadas.",
+                )
+                .ok_text("Apagar")
+                .cancel_text("Voltar")
+                .show_cancel(true)
+                .on_ok(move |_, _, cx| {
+                    let result = saved::myclirc_path()
+                        .ok_or_else(|| "sem HOME".to_string())
+                        .and_then(|path| saved::delete(&path, &name).map_err(|e| format!("{}: {e}", path.display())));
+                    _ = win.update(cx, |w, cx| match result {
+                        Ok(()) => w.saved_changed(None, cx),
+                        Err(e) => w.show_connection_error(&format!("Não deu para apagar “{name}”: {e}"), cx),
+                    });
+                    true
+                })
+        });
+    }
+}

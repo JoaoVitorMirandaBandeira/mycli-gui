@@ -464,3 +464,25 @@ fn schema_e_fks_separam_nomes_so_de_caixa_e_rotulo_real() {
 
     s.query("DROP TABLE IF EXISTS mygui_it_filho, mygui_it_Filho, mygui_it_pai, mygui_it_Pai", 10).unwrap();
 }
+
+#[test]
+fn test_connection_reports_server_and_latency() {
+    let Ok(url) = std::env::var("MYGUI_TEST_DSN") else { return };
+    let info = db::ConnInfo::from_url(&url).unwrap();
+    let t = db::test_connection(&info).expect("testar");
+    assert!(t.server.starts_with("MySQL ") || t.server.starts_with("MariaDB "), "{}", t.server);
+    assert!(t.latency < std::time::Duration::from_secs(5));
+
+    let wrong = db::ConnInfo { password: "senha-errada-xyz".into(), ..info };
+    assert!(db::test_connection(&wrong).is_err());
+}
+
+#[test]
+fn schema_without_database_is_empty_not_an_error() {
+    let Ok(url) = std::env::var("MYGUI_TEST_DSN") else { return };
+    let info = db::ConnInfo { db: None, ..db::ConnInfo::from_url(&url).unwrap() };
+    let mut s = db::Session::connect(&info).expect("conectar sem banco");
+    let schema = s.schema().expect("sem banco não é erro");
+    assert!(schema.tables.is_empty());
+    assert!(!s.databases().expect("SHOW DATABASES").is_empty());
+}

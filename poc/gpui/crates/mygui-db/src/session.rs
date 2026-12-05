@@ -177,6 +177,10 @@ impl Session {
 
     /// Tabelas do banco atual e colunas de cada uma.
     pub fn schema(&mut self) -> DbResult<Schema> {
+        // conexão sem banco (o formulário de conexões não pede um): não há tabelas a listar, e
+        // `SHOW FULL TABLES` falharia com o erro 1046
+        let db: Option<Option<String>> = self.conn()?.query_first("SELECT DATABASE()")?;
+        let Some(db) = db.flatten().filter(|d| !d.is_empty()) else { return Ok(Schema::default()) };
         // NULL nessas colunas (views quebradas, MariaDB) não pode derrubar a lista de tabelas:
         // sem nome de tabela a linha não tem onde entrar; o resto vira texto vazio.
         let rows: Vec<SchemaRow> = self.conn()?.query(
@@ -187,9 +191,8 @@ impl Session {
             Some((table?, column.unwrap_or_default(), ty.unwrap_or_default(), key.unwrap_or_default()))
         });
         let schema = Schema::from_rows(rows);
-        let db: Option<Option<String>> = self.conn()?.query_first("SELECT DATABASE()")?;
         let listed: Vec<(String, String)> = self.conn()?.query("SHOW FULL TABLES")?;
-        Ok(schema.with_tables(db.flatten().unwrap_or_default(), listed))
+        Ok(schema.with_tables(db, listed))
     }
 }
 
@@ -238,6 +241,23 @@ fn label_from_version(raw: &str) -> String {
     let end = number.find(|c: char| !(c.is_ascii_digit() || c == '.')).unwrap_or(number.len());
     let digits = number[..end].trim_end_matches('.');
     if digits.is_empty() { flavor.to_string() } else { format!("{flavor} {digits}") }
+}
+
+/// Resultado de "Testar conexão": o servidor (`MariaDB 10.11.6`) e o tempo de uma ida e volta.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConnectionTest {
+    pub server: String,
+    pub latency: Duration,
+}
+
+/// Conecta, lê a versão e mede um `ping`, sem guardar nada: a prova de que os dados funcionam.
+pub fn test_connection(info: &ConnInfo) -> DbResult<ConnectionTest> {
+    let mut session = Session::connect(info)?;
+    // se a leitura falhar, fica o rótulo provisório do handshake; o teste em si passou
+    _ = session.read_server_label();
+    let start = Instant::now();
+    session.conn()?.ping()?;
+    Ok(ConnectionTest { server: session.server_label().to_string(), latency: start.elapsed() })
 }
 
 /// Cancela a consulta em andamento de uma sessão, por outra conexão (`KILL QUERY`).
