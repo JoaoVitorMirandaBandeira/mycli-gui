@@ -15,6 +15,8 @@ pub type Row = Box<[Option<Box<str>>]>;
 #[derive(Debug, Default, Clone)]
 pub struct Origin {
     pub db: String,
+    /// A tabela como a consulta a chama (o alias, se houver): separa `u1` de `u2` num auto-JOIN.
+    pub table: String,
     pub org_table: String,
     pub name: String,
     pub org_name: String,
@@ -136,6 +138,7 @@ impl Session {
                     .iter()
                     .map(|c| Origin {
                         db: c.schema_str().into_owned(),
+                        table: c.table_str().into_owned(),
                         org_table: c.org_table_str().into_owned(),
                         name: c.name_str().into_owned(),
                         org_name: c.org_name_str().into_owned(),

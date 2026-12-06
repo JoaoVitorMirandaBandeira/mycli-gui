@@ -176,6 +176,14 @@ fn edit_update_delete_insert() {
         r
     };
     let r = run(&mut s);
+    // num JOIN com alias, a origem traz o alias e a tabela/coluna reais (o ↗ das FKs usa isso)
+    let j = s
+        .query("SELECT a.id AS x, b.nome FROM _mygui_ed a JOIN _mygui_ed b ON b.id = a.id", 10)
+        .unwrap()
+        .pop()
+        .unwrap();
+    let o: Vec<_> = j.origins.iter().map(|o| (o.table.as_str(), o.org_table.as_str(), o.org_name.as_str())).collect();
+    assert_eq!(o, [("a", "_mygui_ed", "id"), ("b", "_mygui_ed", "nome")]);
     assert!(s.check_edit_table(None, "_mygui_ed").is_ok());
     assert!(s.check_edit_table(Some(&dbname), "_mygui_ed").is_ok());
     assert_eq!(
