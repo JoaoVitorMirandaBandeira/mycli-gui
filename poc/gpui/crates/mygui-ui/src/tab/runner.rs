@@ -287,11 +287,9 @@ impl Runner {
                 }
             }
             Request::ForeignKeys { db, table } => {
-                self.ensure_connected(guard, run_id)?.foreign_keys(&db, &table).map(Answer::ForeignKeys).inspect_err(
-                    |e| {
-                        *transport_err = e.is_connectivity_error();
-                    },
-                )
+                self.ensure_connected(guard, run_id)?.links(&db, &table).map(Answer::ForeignKeys).inspect_err(|e| {
+                    *transport_err = e.is_connectivity_error();
+                })
             }
         }
     }
