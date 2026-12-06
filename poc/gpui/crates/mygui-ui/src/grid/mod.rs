@@ -28,6 +28,8 @@ pub use nav::Step;
 
 use crate::theme::Palette;
 
+/// Largura do selo FK/PK no cabeçalho (margem, borda e as duas letras).
+const BADGE_W: f32 = 30.;
 /// Altura de linha da v1: 3 + 13 × 1,4 + 3 + borda.
 pub const ROW_HEIGHT: f32 = 25.;
 /// Linhas mostradas de início; ao rolar até o fim vêm mais `MORE_ROWS` (como a v1, 300 e 600).
@@ -340,6 +342,27 @@ impl ResultGrid {
             }
         }
         self.follow = Some(follow);
+        self.widen_for_badges();
+    }
+
+    /// O selo FK/PK chega depois (as FKs vêm do servidor em segundo plano): a coluna cresce para
+    /// caber o nome com o selo, sem cortar o conteúdo, e a grade se reajusta.
+    fn widen_for_badges(&mut self) {
+        let mut changed = false;
+        for &c in self.fks.keys() {
+            if let (Some(name), Some(w)) = (self.names.get(c), self.base_widths.get_mut(c)) {
+                let need = (name.chars().count() + 2) as f32 * CHAR_W + 26. + BADGE_W;
+                if *w < need {
+                    *w = need;
+                    changed = true;
+                }
+            }
+        }
+        if changed {
+            let available = self.fitted;
+            self.fitted = -1.0;
+            self.fit(available);
+        }
     }
 
     /// Liga colunas soltas a um registro (o `ON` da consulta diz para onde apontam).
@@ -348,6 +371,7 @@ impl ResultGrid {
             self.fks.entry(column).or_insert_with(|| Rc::new(FkLink { fk, columns: vec![column] }));
         }
         self.follow = Some(follow);
+        self.widen_for_badges();
     }
 
     /// SQL do registro apontado pela FK da coluna `col` na linha `row` (da fonte).
@@ -1259,6 +1283,19 @@ mod tests {
         let mut single = joined_grid(&[("jobs", "jobs", "id", "id")], &["7"]);
         single.set_foreign_keys("app", "jobs", vec![pk], follow);
         assert!(single.fk_target(0, 0).is_none(), "já é a própria tabela");
+    }
+
+    #[test]
+    fn badge_widens_the_column_so_the_values_are_not_cut() {
+        let mut grid = joined_grid(
+            &[("j", "jobs", "id", "job_id"), ("s", "sentence", "x", "cliente_nome_bem_longo")],
+            &["25913995", "mackenziehomolog3-mackenziehomolog3"],
+        );
+        let before: Vec<f32> = grid.base_widths.clone();
+        let pk = ForeignKey { kind: LinkKind::Primary, ..fk(&["id"], "jobs", &["id"]) };
+        grid.set_foreign_keys("app", "jobs", vec![pk], Rc::new(|_, _, _, _, _| {}));
+        assert!(grid.base_widths[0] >= before[0] + BADGE_W - 0.5, "a coluna com selo cresce");
+        assert_eq!(grid.base_widths[1], before[1], "as outras ficam");
     }
 
     #[test]
