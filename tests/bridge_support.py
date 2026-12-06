@@ -68,7 +68,11 @@ def sha_line(blob, name):
 
 
 class FakeV1Home(unittest.TestCase):
-    """Uma instalação da v1 num HOME temporário, com o módulo da v1 apontado para ela."""
+    """Uma instalação da v1 num HOME temporário, com o módulo da v1 apontado para ela.
+
+    `source_root` é a árvore (bin/my e my-gui/*) de onde vem a v1; por padrão, a deste repositório.
+    """
+    source_root = ROOT
 
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -81,10 +85,11 @@ class FakeV1Home(unittest.TestCase):
         for d in (self.share, self.bin, self.apps, self.icon.parent, self.home / '.config' / 'my-gui'):
             d.mkdir(parents=True, exist_ok=True)
         # os cinco arquivos que a v1 instala
-        shutil.copy(ROOT / 'bin' / 'my', self.bin / 'my')
+        src = self.source_root
+        shutil.copy(src / 'bin' / 'my', self.bin / 'my')
         for n in ('server.py', 'index.html', 'my-gui.svg', 'VERSION'):
-            shutil.copy(ROOT / 'my-gui' / n, self.share / n)
-        shutil.copy(ROOT / 'my-gui' / 'my-gui.svg', self.icon)
+            shutil.copy(src / 'my-gui' / n, self.share / n)
+        shutil.copy(src / 'my-gui' / 'my-gui.svg', self.icon)
         (self.apps / 'chrome-127.0.0.1__-Default.desktop').write_text('[Desktop Entry]\nName=v1\nStartupWMClass=chrome-127.0.0.1__-Default\n')
         (self.apps / 'my-gui.desktop').write_text('[Desktop Entry]\nName=v1-v2\nStartupWMClass=my-gui\n')
         (self.home / '.myclirc').write_text(MYCLIRC)
@@ -93,7 +98,7 @@ class FakeV1Home(unittest.TestCase):
         self.originals = {n: (self.share / n).read_bytes() for n in ('server.py', 'index.html', 'my-gui.svg', 'VERSION')}
         self.originals['bin/my'] = (self.bin / 'my').read_bytes()
 
-        self.v1 = load_module('mygui_v1_for_bridge', V1_SERVER)
+        self.v1 = load_module('mygui_v1_for_bridge', self.share / 'server.py')
         self.v1.SHARE_DIR = str(self.share)
         self.v1.BIN_PATH = str(self.bin / 'my')
         self.v1.ICON_PATH = str(self.icon)
