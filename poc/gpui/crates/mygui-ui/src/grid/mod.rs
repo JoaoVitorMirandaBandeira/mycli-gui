@@ -112,6 +112,8 @@ pub struct ResultGrid {
     index_w: f32,
     /// Largura da área com que as colunas foram dimensionadas por último.
     fitted: f32,
+    /// Coluna em edição na última vez que as larguras foram calculadas.
+    fitted_editing: Option<usize>,
 }
 
 impl ResultGrid {
@@ -145,6 +147,7 @@ impl ResultGrid {
             base_widths: vec![],
             index_w: 0.0,
             fitted: 0.0,
+            fitted_editing: None,
         };
         let digits = grid.matching().max(1).to_string().len() as f32;
         let index_w = digits * CHAR_W + 26.;
@@ -173,15 +176,17 @@ impl ResultGrid {
     /// (como a `<table>` da v1) e voltam ao tamanho natural quando a janela é menor. Devolve
     /// `true` se a largura mudou: quem mostra a grade atualiza a tabela.
     pub fn fit(&mut self, available: f32) -> bool {
-        if (available - self.fitted).abs() < 0.5 {
+        let editing = self.editing_col();
+        if (available - self.fitted).abs() < 0.5 && editing == self.fitted_editing {
             return false;
         }
         self.fitted = available;
+        self.fitted_editing = editing;
         let used: f32 = self.base_widths.iter().sum();
         let grow = if used > 0.0 { ((available - self.index_w) / used).max(1.0) } else { 1.0 };
         for (i, w) in self.base_widths.iter().enumerate() {
             if let Some(col) = self.columns.get_mut(i + 1) {
-                col.width = px((w * grow).floor());
+                col.width = px(column_width(*w, grow, editing == Some(i)));
             }
         }
         true
@@ -665,6 +670,16 @@ fn copy(toast: Option<Toast>, text: String, window: &mut Window, cx: &mut App) {
     say(toast, "Copiado", window, cx);
 }
 
+/// Largura mínima da coluna com o editor aberto: o campo, o NULL e o DEFAULT precisam caber.
+const MIN_EDIT_WIDTH: f32 = 190.;
+
+/// Largura de uma coluna: a natural vezes o crescimento da janela; a coluna em edição nunca fica
+/// mais estreita que `MIN_EDIT_WIDTH` (numa coluna de 48 px o campo sumiria entre os botões).
+fn column_width(base: f32, grow: f32, editing: bool) -> f32 {
+    let w = (base * grow).floor();
+    if editing { w.max(MIN_EDIT_WIDTH) } else { w }
+}
+
 pub(crate) fn hover_chip(
     id: (&'static str, usize),
     group: &'static str,
@@ -980,6 +995,15 @@ impl TableDelegate for ResultGrid {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn column_in_edit_never_narrower_than_the_minimum() {
+        assert_eq!(column_width(48., 1., true), MIN_EDIT_WIDTH);
+        assert_eq!(column_width(48., 1., false), 48.);
+        assert_eq!(column_width(300., 1., true), 300.);
+        assert_eq!(column_width(100., 1.5, false), 150.);
+        assert_eq!(column_width(100., 1.5, true), MIN_EDIT_WIDTH);
+    }
     use crate::tab::Editable;
     use mygui_db::TableEdit;
     use mygui_db::edit::KeyKind;
