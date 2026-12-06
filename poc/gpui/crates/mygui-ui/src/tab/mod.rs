@@ -119,6 +119,9 @@ pub struct Tab {
     connection: Entity<Connection>,
     /// "linhas máx." da aba.
     pub limit: usize,
+    /// Aba fixada na v1. A v2 ainda não fixa abas, mas guarda o flag para não apagá-lo do
+    /// `state.json` (quem volta para a v1 com `my --v1` encontra as abas fixadas como estavam).
+    pub pinned: bool,
     output: Output,
     /// SQL da última execução: achatado para a barra do resultado, e como foi escrito.
     last_sql: SharedString,
@@ -193,6 +196,7 @@ impl Tab {
             runner: Runner::new(connection.read(cx).info.clone()),
             connection: connection.clone(),
             limit: DEFAULT_LIMIT,
+            pinned: false,
             output: Output::Empty,
             last_sql: SharedString::default(),
             last_raw: String::new(),
