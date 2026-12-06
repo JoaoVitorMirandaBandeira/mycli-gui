@@ -11,7 +11,6 @@ use gpui_kit::{
     SharedString, StatefulInteractiveElement as _, Styled, Subscription, Task, Window, div, px,
 };
 use mygui_core::plan;
-use mygui_core::sql::simple_select;
 use mygui_db::{DbError, DbResult, ForeignKey, PlanReport, ResultSet};
 
 use super::output::{GridOutput, Output};
@@ -301,7 +300,7 @@ impl Tab {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Output {
-        let Executed { raw, sql, ms } = done;
+        let Executed { sql, ms, .. } = done;
         let truncated = set.truncated;
         let tail = format!(" · {ms:.0} ms").into();
         let warn = truncated.then(|| "cortado no máximo de linhas".into());
@@ -325,6 +324,7 @@ impl Tab {
         grid.set_open_record(Rc::new(move |row, _, cx| {
             _ = tab_record.update(cx, |t, cx| t.open_record(row, cx));
         }));
+        let sources = grid.source_tables();
         let table = cx.new(|cx| TableState::new(grid, window, cx));
         // a barra (Salvar, contagem) acompanha o que muda na grade
         // e o painel da célula segue o cursor da grade (fora do `render`, que não cria entidades)
@@ -333,7 +333,7 @@ impl Tab {
             this.sync_record(cx);
             cx.notify();
         }));
-        built.fks.extend(self.load_foreign_keys(&table, raw, cx));
+        built.fks.extend(self.load_foreign_keys(&table, sources, cx));
         let filter = cx.new(|cx| InputState::new(window, cx).placeholder("filtrar resultado…"));
         let t = table.clone();
         built.subs.push(cx.subscribe(&filter, move |_, filter, e: &InputEvent, cx| {
@@ -348,52 +348,57 @@ impl Tab {
         Output::Grid(GridOutput { table, filter, sql: sql.clone(), tail, warn })
     }
 
-    /// Resultado de `SELECT` simples de uma tabela: liga o ↗ nas células com as FKs dela. As FKs
-    /// ficam em cache no destino (por tabela) e só o ⟳ da lateral as esquece; a primeira vez vai ao
-    /// servidor, as seguintes não.
+    /// Liga o ↗ nas células com as FKs das tabelas de onde vêm as colunas do resultado (`SELECT *`
+    /// de uma tabela ou `JOIN` com alias). As FKs ficam em cache no destino (por tabela) e só o ⟳
+    /// da lateral as esquece; a primeira vez vai ao servidor, as seguintes não.
     fn load_foreign_keys(
         &mut self,
         table: &Entity<TableState<ResultGrid>>,
-        raw: &str,
+        sources: Vec<(String, String)>,
         cx: &mut Context<Self>,
-    ) -> Option<Task<()>> {
-        let source = simple_select(raw)?;
-        let db = source.db.or_else(|| self.runner_db())?;
-        let (connection, tab) = (self.connection.clone(), cx.entity().downgrade());
+    ) -> Vec<Task<()>> {
+        let tab = cx.entity().downgrade();
+        let follow: FollowFk = Rc::new(move |sql, _title, new_tab, window, cx| {
+            _ = tab.update(cx, |t, cx| t.follow(sql, new_tab, window, cx));
+        });
         let apply = {
-            let (table, tab) = (table.downgrade(), tab.clone());
-            move |fks: &[ForeignKey], cx: &mut App| {
+            let table = table.downgrade();
+            move |db: &str, name: &str, fks: &[ForeignKey], cx: &mut App| {
                 if fks.is_empty() {
                     return;
                 }
-                let fks = fks.to_vec();
-                let tab = tab.clone();
-                let follow: FollowFk = Rc::new(move |sql, _title, new_tab, window, cx| {
-                    _ = tab.update(cx, |t, cx| t.follow(sql, new_tab, window, cx));
-                });
                 _ = table.update(cx, |t, cx| {
-                    t.delegate_mut().set_foreign_keys(fks, follow);
+                    t.delegate_mut().set_foreign_keys(db, name, fks.to_vec(), follow.clone());
                     t.refresh(cx);
                 });
             }
         };
-        if let Some(cached) = connection.read(cx).cached_fks(&db, &source.table) {
-            apply(&cached, cx);
-            return None;
+        let mut tasks = Vec::new();
+        // um JOIN enorme não vira uma rajada de consultas ao `information_schema`
+        for (db, name) in sources.into_iter().take(MAX_FK_TABLES) {
+            let connection = self.connection.clone();
+            if let Some(cached) = connection.read(cx).cached_fks(&db, &name) {
+                apply(&db, &name, &cached, cx);
+                continue;
+            }
+            let generation = connection.read(cx).generation();
+            let runner = self.runner.clone();
+            let request = Request::ForeignKeys { db: db.clone(), table: name.clone() };
+            let work = cx.background_spawn(async move { runner.execute(None, request) });
+            let apply = apply.clone();
+            tasks.push(cx.spawn(async move |_, cx| {
+                let Ok(Answer::ForeignKeys(fks)) = work.await else { return };
+                let fks = Arc::new(fks);
+                connection.update(cx, |c, _| c.store_fks(generation, db.clone(), name.clone(), fks.clone()));
+                cx.update(|cx| apply(&db, &name, &fks, cx));
+            }));
         }
-        let generation = connection.read(cx).generation();
-        let runner = self.runner.clone();
-        let name = source.table.clone();
-        let (key_db, key_table) = (db.clone(), source.table);
-        let work = cx.background_spawn(async move { runner.execute(None, Request::ForeignKeys { db, table: name }) });
-        Some(cx.spawn(async move |_, cx| {
-            let Ok(Answer::ForeignKeys(fks)) = work.await else { return };
-            let fks = Arc::new(fks);
-            connection.update(cx, |c, _| c.store_fks(generation, key_db, key_table, fks.clone()));
-            cx.update(|cx| apply(&fks, cx));
-        }))
+        tasks
     }
 }
+
+/// Quantas tabelas de um resultado têm as FKs buscadas.
+const MAX_FK_TABLES: usize = 12;
 
 #[cfg(test)]
 mod tests {

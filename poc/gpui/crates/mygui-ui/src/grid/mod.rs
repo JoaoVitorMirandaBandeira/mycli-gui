@@ -116,6 +116,39 @@ pub struct ResultGrid {
     fitted_editing: Option<usize>,
 }
 
+/// Posições no resultado das colunas `wanted` (as de uma FK de `db.table`), uma lista para cada
+/// vez que a tabela entra na consulta: num auto-`JOIN` (`user u1 JOIN user u2`) cada alias tem a
+/// sua. FK de uma coluna liga toda coluna que vem dela (`SELECT j.a, j.a AS b`). Sem os metadados
+/// de origem, vale o nome da coluna.
+fn fk_columns(r: &ResultSet, db: &str, table: &str, wanted: &[String]) -> Vec<Vec<usize>> {
+    if r.origins.len() != r.columns.len() {
+        let found: Option<Vec<usize>> = wanted.iter().map(|c| r.columns.iter().position(|x| x == c)).collect();
+        return found.into_iter().collect();
+    }
+    let from = |j: usize| r.origins[j].db == db && r.origins[j].org_table == table;
+    if let [only] = wanted {
+        return (0..r.columns.len()).filter(|&j| from(j) && r.origins[j].org_name == *only).map(|j| vec![j]).collect();
+    }
+    let mut aliases: Vec<&str> = Vec::new();
+    for j in (0..r.columns.len()).filter(|&j| from(j)) {
+        if !aliases.contains(&r.origins[j].table.as_str()) {
+            aliases.push(&r.origins[j].table);
+        }
+    }
+    aliases
+        .into_iter()
+        .filter_map(|alias| {
+            wanted
+                .iter()
+                .map(|c| {
+                    (0..r.columns.len())
+                        .find(|&j| from(j) && r.origins[j].table == alias && r.origins[j].org_name == *c)
+                })
+                .collect()
+        })
+        .collect()
+}
+
 impl ResultGrid {
     /// `available`: largura da área da grade. Como a `<table>` da v1, as colunas crescem na mesma
     /// proporção quando somadas não a preenchem.
@@ -272,17 +305,33 @@ impl ResultGrid {
         }
     }
 
-    /// Liga as FKs da tabela às colunas do resultado pelo nome; FK com coluna fora do
-    /// resultado fica de fora (como na v1).
-    pub fn set_foreign_keys(&mut self, fks: Vec<ForeignKey>, follow: FollowFk) {
+    /// Tabelas reais (banco, tabela) de onde vêm as colunas do resultado, sem repetir e na ordem
+    /// em que aparecem: as de um `JOIN` também, com ou sem alias. Colunas calculadas não contam.
+    pub fn source_tables(&self) -> Vec<(String, String)> {
+        let Source::Result(r) = &self.source else { return vec![] };
+        let mut out: Vec<(String, String)> = Vec::new();
+        for o in &r.origins {
+            if o.db.is_empty() || o.org_table.is_empty() || o.org_name.is_empty() {
+                continue;
+            }
+            if !out.iter().any(|(d, t)| *d == o.db && *t == o.org_table) {
+                out.push((o.db.clone(), o.org_table.clone()));
+            }
+        }
+        out
+    }
+
+    /// Liga as FKs de `db.table` às colunas do resultado que vêm dessa tabela (pela origem que o
+    /// servidor informa, então vale com alias e `JOIN`); FK com coluna fora do resultado fica de
+    /// fora (como na v1). A primeira FK ligada a uma coluna é a que vale.
+    pub fn set_foreign_keys(&mut self, db: &str, table: &str, fks: Vec<ForeignKey>, follow: FollowFk) {
         let Source::Result(r) = &self.source else { return };
         for fk in fks {
-            let columns: Option<Vec<usize>> =
-                fk.columns.iter().map(|c| r.columns.iter().position(|x| x == c)).collect();
-            let Some(columns) = columns else { continue };
-            let link = Rc::new(FkLink { fk, columns });
-            for &j in &link.columns {
-                self.fks.entry(j).or_insert_with(|| link.clone());
+            for columns in fk_columns(r, db, table, &fk.columns) {
+                let link = Rc::new(FkLink { fk: fk.clone(), columns });
+                for &j in &link.columns {
+                    self.fks.entry(j).or_insert_with(|| link.clone());
+                }
             }
         }
         self.follow = Some(follow);
@@ -1124,6 +1173,87 @@ mod tests {
         grid
     }
 
+    /// Resultado com origem por coluna: (alias, tabela real, coluna real, nome no resultado).
+    fn joined_grid(cols: &[(&str, &str, &str, &str)], row: &[&str]) -> ResultGrid {
+        let origins = cols
+            .iter()
+            .map(|(alias, table, org, name)| mygui_db::Origin {
+                db: "app".into(),
+                table: (*alias).into(),
+                org_table: (*table).into(),
+                name: (*name).into(),
+                org_name: (*org).into(),
+            })
+            .collect();
+        let set = ResultSet {
+            columns: cols.iter().map(|c| c.3.to_string()).collect(),
+            origins,
+            numeric: vec![true; cols.len()],
+            rows: vec![row.iter().map(|v| Some((*v).into())).collect()],
+            ..Default::default()
+        };
+        ResultGrid::new(Source::Result(set), 800.0)
+    }
+
+    fn fk(columns: &[&str], ref_table: &str, ref_columns: &[&str]) -> ForeignKey {
+        ForeignKey {
+            name: "fk".into(),
+            columns: columns.iter().map(|c| c.to_string()).collect(),
+            ref_db: "app".into(),
+            ref_table: ref_table.into(),
+            ref_columns: ref_columns.iter().map(|c| c.to_string()).collect(),
+            on_delete: "RESTRICT".into(),
+            on_update: "RESTRICT".into(),
+        }
+    }
+
+    #[test]
+    fn fk_links_by_origin_in_a_join_with_aliases() {
+        // SELECT j.id AS job_id, j.sentence_id AS id_sentenca, s.sentence, 1+1 AS x FROM jobs j JOIN sentence s …
+        let mut grid = joined_grid(
+            &[
+                ("j", "jobs", "id", "job_id"),
+                ("j", "jobs", "sentence_id", "id_sentenca"),
+                ("s", "sentence", "sentence", "codigo"),
+                ("", "", "", "x"),
+            ],
+            &["25913995", "10498", "RB.INT.GA.001", "2"],
+        );
+        assert_eq!(grid.source_tables(), [("app".into(), "jobs".into()), ("app".into(), "sentence".into())]);
+        let follow: FollowFk = Rc::new(|_, _, _, _, _| {});
+        grid.set_foreign_keys("app", "jobs", vec![fk(&["sentence_id"], "sentence", &["id"])], follow.clone());
+        // a FK de outra tabela não pega coluna de mesmo nome que vem de `jobs`
+        grid.set_foreign_keys("app", "sentence", vec![fk(&["id"], "outra", &["id"])], follow);
+        assert!(grid.fk_target(0, 0).is_none());
+        assert_eq!(
+            grid.fk_target(0, 1),
+            Some(("SELECT * FROM `app`.`sentence` WHERE `id` = 10498 LIMIT 200;".into(), "sentence".into()))
+        );
+        assert!(grid.fk_target(0, 2).is_none());
+        assert!(grid.fk_target(0, 3).is_none());
+    }
+
+    #[test]
+    fn composite_fk_pairs_columns_of_the_same_alias_in_a_self_join() {
+        // SELECT a.pai_x, b.pai_x, a.pai_y, b.pai_y FROM t a JOIN t b …
+        let mut grid = joined_grid(
+            &[
+                ("a", "t", "pai_x", "ax"),
+                ("b", "t", "pai_x", "bx"),
+                ("a", "t", "pai_y", "ay"),
+                ("b", "t", "pai_y", "by"),
+            ],
+            &["1", "3", "2", "4"],
+        );
+        grid.set_foreign_keys("app", "t", vec![fk(&["pai_x", "pai_y"], "p", &["x", "y"])], Rc::new(|_, _, _, _, _| {}));
+        let a = "SELECT * FROM `app`.`p` WHERE `x` = 1 AND `y` = 2 LIMIT 200;";
+        let b = "SELECT * FROM `app`.`p` WHERE `x` = 3 AND `y` = 4 LIMIT 200;";
+        assert_eq!(grid.fk_target(0, 0).unwrap().0, a);
+        assert_eq!(grid.fk_target(0, 2).unwrap().0, a);
+        assert_eq!(grid.fk_target(0, 1).unwrap().0, b);
+        assert_eq!(grid.fk_target(0, 3).unwrap().0, b);
+    }
+
     #[test]
     fn record_carries_the_fk_link_only_while_the_cell_is_unchanged() {
         let mut grid = editable_grid();
@@ -1136,7 +1266,7 @@ mod tests {
             on_delete: "CASCADE".into(),
             on_update: "RESTRICT".into(),
         };
-        grid.set_foreign_keys(vec![fk], Rc::new(|_, _, _, _, _| {}));
+        grid.set_foreign_keys("app", "clientes", vec![fk], Rc::new(|_, _, _, _, _| {}));
         let fields = grid.record(1).expect("linha 1 está à mostra");
         assert_eq!(fields[0].name.as_ref(), "id");
         assert!(fields[0].fk.is_none());
