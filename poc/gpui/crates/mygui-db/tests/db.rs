@@ -536,7 +536,10 @@ fn explain_traz_aviso_tabela_e_consulta_reescrita() {
     };
     let before = var(&mut s);
     let report = s.explain("SELECT 1 AS n").unwrap();
-    assert!(report.rewritten.as_deref().is_some_and(|r| r.contains("select")), "{:?}", report.rewritten);
+    // só o MySQL manda a consulta reescrita (nota 1003) no EXPLAIN FORMAT=JSON; o MariaDB só com EXTENDED
+    if !report.server.is_mariadb() {
+        assert!(report.rewritten.as_deref().is_some_and(|r| r.contains("select")), "{:?}", report.rewritten);
+    }
     assert!(!report.tabular.columns.is_empty() && !report.tabular.rows.is_empty());
     assert!(matches!(report.server.flavor.as_str(), "MySQL" | "MariaDB"));
     // o EXPLAIN não deixa a sessão com outro formato de JSON
@@ -582,7 +585,10 @@ fn medir_de_verdade_devolve_tempo_do_servidor() {
     let heavy = "WITH RECURSIVE c(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM c WHERE n < 1000) SELECT COUNT(*) FROM c a JOIN c b";
     let m = s.measure_query(heavy, &|| false).unwrap();
     assert!(m.server_ms && m.ms > 0.0, "{m:?}");
-    assert_eq!(m.rows, Some(1.0), "{m:?}");
+    // o ANALYZE FORMAT=JSON do MariaDB não informa as linhas
+    if !info.is_mariadb() {
+        assert_eq!(m.rows, Some(1.0), "{m:?}");
+    }
     // consulta rápida roda duas vezes e fica com o menor tempo; cancelada entre as duas, só uma
     let m = s.measure_query("SELECT 1", &|| true).unwrap();
     assert!(m.ms < 2000.0);
