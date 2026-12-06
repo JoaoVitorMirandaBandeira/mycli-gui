@@ -20,7 +20,7 @@ use gpui_kit::{
     AnyElement, App, ClickEvent, ClipboardItem, Context, Div, FontWeight, InteractiveElement, IntoElement,
     KeyDownEvent, MouseButton, ParentElement, SharedString, StatefulInteractiveElement, Styled, Window, div, px,
 };
-use mygui_db::{ForeignKey, ResultSet};
+use mygui_db::{ForeignKey, LinkKind, ResultSet};
 
 pub(crate) use edit::remap_target;
 pub use edit::{EditState, NewRow, Target};
@@ -325,8 +325,13 @@ impl ResultGrid {
     /// servidor informa, então vale com alias e `JOIN`); FK com coluna fora do resultado fica de
     /// fora (como na v1). A primeira FK ligada a uma coluna é a que vale.
     pub fn set_foreign_keys(&mut self, db: &str, table: &str, fks: Vec<ForeignKey>, follow: FollowFk) {
+        // a PK só abre o próprio registro quando o resultado mistura tabelas (JOIN)
+        let mixed = self.source_tables().len() > 1;
         let Source::Result(r) = &self.source else { return };
         for fk in fks {
+            if fk.kind == LinkKind::Primary && !mixed {
+                continue;
+            }
             for columns in fk_columns(r, db, table, &fk.columns) {
                 let link = Rc::new(FkLink { fk: fk.clone(), columns });
                 for &j in &link.columns {
@@ -781,8 +786,9 @@ impl TableDelegate for ResultGrid {
         let p = Palette::of(cx);
         let sorted = col_ix.checked_sub(1).and_then(|c| self.sort.filter(|&(s, _)| s == c)).map(|(_, asc)| asc);
         // tooltip do selo FK: a restrição, as colunas, a tabela apontada e as regras ON DELETE/UPDATE
-        let fk_title: Option<SharedString> =
-            col_ix.checked_sub(1).and_then(|c| self.fks.get(&c)).map(|l| l.fk.title().into());
+        let link = col_ix.checked_sub(1).and_then(|c| self.fks.get(&c));
+        let fk_title: Option<SharedString> = link.map(|l| l.fk.title().into());
+        let badge = link.map(|l| l.fk.badge());
         div()
             .id(("th", col_ix))
             .size_full()
@@ -804,7 +810,7 @@ impl TableDelegate for ResultGrid {
             .when_some(sorted, |d, asc| {
                 d.child(div().ml(px(6.)).text_color(p.acc).text_size(px(10.)).child(if asc { "▲" } else { "▼" }))
             })
-            .when(col_ix > 0 && self.fks.contains_key(&(col_ix - 1)), |d| {
+            .when_some(badge, |d, badge| {
                 // `.fkb` da v1
                 d.child(
                     div()
@@ -816,7 +822,7 @@ impl TableDelegate for ResultGrid {
                         .text_color(p.acc)
                         .text_size(px(10.))
                         .font_weight(FontWeight::BOLD)
-                        .child("FK"),
+                        .child(badge),
                 )
             })
     }
@@ -1204,6 +1210,7 @@ mod tests {
             ref_columns: ref_columns.iter().map(|c| c.to_string()).collect(),
             on_delete: "RESTRICT".into(),
             on_update: "RESTRICT".into(),
+            kind: LinkKind::Declared,
         }
     }
 
@@ -1231,6 +1238,19 @@ mod tests {
         );
         assert!(grid.fk_target(0, 2).is_none());
         assert!(grid.fk_target(0, 3).is_none());
+    }
+
+    #[test]
+    fn primary_key_opens_its_own_record_only_when_the_result_mixes_tables() {
+        let pk = ForeignKey { kind: LinkKind::Primary, ..fk(&["id"], "jobs", &["id"]) };
+        let follow: FollowFk = Rc::new(|_, _, _, _, _| {});
+        let mut joined = joined_grid(&[("j", "jobs", "id", "job_id"), ("s", "sentence", "id", "sid")], &["7", "9"]);
+        joined.set_foreign_keys("app", "jobs", vec![pk.clone()], follow.clone());
+        assert_eq!(joined.fk_target(0, 0).unwrap().0, "SELECT * FROM `app`.`jobs` WHERE `id` = 7 LIMIT 200;");
+        assert!(joined.fk_target(0, 1).is_none());
+        let mut single = joined_grid(&[("jobs", "jobs", "id", "id")], &["7"]);
+        single.set_foreign_keys("app", "jobs", vec![pk], follow);
+        assert!(single.fk_target(0, 0).is_none(), "já é a própria tabela");
     }
 
     #[test]
@@ -1265,6 +1285,7 @@ mod tests {
             ref_columns: vec!["nome".into()],
             on_delete: "CASCADE".into(),
             on_update: "RESTRICT".into(),
+            kind: LinkKind::Declared,
         };
         grid.set_foreign_keys("app", "clientes", vec![fk], Rc::new(|_, _, _, _, _| {}));
         let fields = grid.record(1).expect("linha 1 está à mostra");

@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use mysql::Conn;
@@ -244,6 +245,44 @@ impl Session {
             (db, table),
         )?;
         Ok(ForeignKey::group(exact_fk_rows(rows, db, table)))
+    }
+
+    /// O que liga as colunas de `db.table` a um registro: as FKs declaradas, as deduzidas pelo
+    /// nome (`sentence_id` → PK de `sentence`, quando o banco não declara a FK) e a PK da própria
+    /// tabela. Três consultas ao `information_schema`, filtradas por constantes.
+    pub fn links(&mut self, db: &str, table: &str) -> DbResult<Vec<ForeignKey>> {
+        let mut out = self.foreign_keys(db, table)?;
+        let rows: Vec<(Option<String>, Option<String>)> = self.conn()?.exec(
+            "SELECT table_name, column_name FROM information_schema.columns \
+             WHERE table_schema = ? AND table_name = ? ORDER BY ordinal_position",
+            (db, table),
+        )?;
+        let columns: Vec<String> =
+            rows.into_iter().filter(|(t, _)| t.as_deref() == Some(table)).filter_map(|(_, c)| c).collect();
+        let mut wanted: Vec<String> = vec![table.to_string()];
+        wanted.extend(columns.iter().flat_map(|c| crate::fk::candidate_tables(c)));
+        wanted.sort();
+        wanted.dedup();
+        let marks = vec!["?"; wanted.len()].join(",");
+        let mut params: Vec<mysql::Value> = vec![db.into()];
+        params.extend(wanted.iter().map(|t| mysql::Value::from(t.as_str())));
+        let rows: Vec<(Option<String>, Option<String>)> = self.conn()?.exec(
+            format!(
+                "SELECT table_name, column_name FROM information_schema.key_column_usage \
+                 WHERE table_schema = ? AND constraint_name = 'PRIMARY' AND table_name IN ({marks}) \
+                 ORDER BY table_name, ordinal_position"
+            ),
+            params,
+        )?;
+        let mut pks: HashMap<String, Vec<String>> = HashMap::new();
+        for (t, c) in rows {
+            if let (Some(t), Some(c)) = (t, c) {
+                pks.entry(t).or_default().push(c);
+            }
+        }
+        let extra = crate::fk::inferred_links(db, table, &columns, &out, &pks);
+        out.extend(extra);
+        Ok(out)
     }
 }
 

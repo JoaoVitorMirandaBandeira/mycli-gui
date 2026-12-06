@@ -154,6 +154,29 @@ fn databases_and_foreign_keys() {
 }
 
 #[test]
+fn links_without_declared_fk() {
+    let Some(mut s) = session() else { return };
+    let Some(db) = s.current_db().unwrap() else { return };
+    s.query("DROP TABLE IF EXISTS _mygui_lk_jobs, _mygui_lk_sentence", 0).unwrap();
+    s.query("CREATE TABLE _mygui_lk_sentence (id INT PRIMARY KEY)", 0).unwrap();
+    s.query("CREATE TABLE _mygui_lk_jobs (id INT PRIMARY KEY, _mygui_lk_sentence_id INT, queue_id INT)", 0).unwrap();
+    let links = s.links(&db, "_mygui_lk_jobs");
+    s.query("DROP TABLE _mygui_lk_jobs, _mygui_lk_sentence", 0).unwrap();
+    let got: Vec<_> = links
+        .unwrap()
+        .into_iter()
+        .map(|l| (l.columns.join(","), l.ref_table, l.ref_columns.join(","), l.kind))
+        .collect();
+    assert_eq!(
+        got,
+        [
+            ("_mygui_lk_sentence_id".into(), "_mygui_lk_sentence".into(), "id".into(), db::LinkKind::Inferred),
+            ("id".into(), "_mygui_lk_jobs".into(), "id".into(), db::LinkKind::Primary),
+        ]
+    );
+}
+
+#[test]
 fn edit_update_delete_insert() {
     use db::edit::{self, Change, ChangeKind};
     let Some(mut s) = session() else { return };
@@ -371,6 +394,7 @@ fn lookup_and_edit_preview_work_under_no_backslash_escapes() {
         ref_columns: vec!["k".into()],
         on_delete: "RESTRICT".into(),
         on_update: "RESTRICT".into(),
+        kind: db::LinkKind::Declared,
     };
 
     for (tricky, expected_cell) in [("O'Brien \\ x", "O'Brien \\ x"), ("a\\b\0c", "a\\b\0c")] {

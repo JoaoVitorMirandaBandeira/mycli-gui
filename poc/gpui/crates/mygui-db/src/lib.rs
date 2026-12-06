@@ -20,7 +20,7 @@ pub use conn_form::ConnDraft;
 pub use conn_info::{ConnInfo, SslMode};
 pub use edit::{Change, ChangeKind, InsertField, TableEdit};
 pub use error::{DbError, DbResult};
-pub use fk::ForeignKey;
+pub use fk::{ForeignKey, LinkKind};
 pub use index::{NewIndex, create_index, drop_index, drop_index_sql};
 pub use plan::{Measure, PlanReport, ServerInfo, Tabular, Warning};
 pub use saved::SavedConnection;
