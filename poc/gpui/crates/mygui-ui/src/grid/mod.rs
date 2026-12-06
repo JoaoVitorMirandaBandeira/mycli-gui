@@ -4,6 +4,7 @@
 //! Também é onde se edita (`edit.rs`): duplo clique abre o editor da célula, a linha nova fica
 //! no fim, e Ctrl+clique copia o valor, como na v1.
 mod edit;
+mod nav;
 
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -13,6 +14,7 @@ use gpui_kit::component::input::Input;
 use gpui_kit::component::menu::PopupMenu;
 use gpui_kit::component::menu::PopupMenuItem;
 use gpui_kit::component::table::{Column, TableDelegate, TableState};
+use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, App, ClickEvent, ClipboardItem, Context, Div, FontWeight, InteractiveElement, IntoElement,
@@ -22,11 +24,17 @@ use mygui_db::{ForeignKey, ResultSet};
 
 pub(crate) use edit::remap_target;
 pub use edit::{EditState, NewRow, Target};
+pub use nav::Step;
 
 use crate::theme::Palette;
 
 /// Altura de linha da v1: 3 + 13 × 1,4 + 3 + borda.
 pub const ROW_HEIGHT: f32 = 25.;
+/// Linhas mostradas de início; ao rolar até o fim vêm mais `MORE_ROWS` (como a v1, 300 e 600).
+const FIRST_ROWS: usize = 300;
+const MORE_ROWS: usize = 600;
+/// Altura do cabeçalho da grade.
+pub const GRID_HEADER: f32 = 30.;
 /// Largura de um caractere da fonte mono a 13 px, para estimar a largura das colunas.
 const CHAR_W: f32 = 7.9;
 
@@ -45,6 +53,18 @@ pub type FollowFk = Rc<dyn Fn(String, String, bool, &mut Window, &mut App)>;
 pub type Toast = Rc<dyn Fn(SharedString, &mut Window, &mut App)>;
 /// Abrir o painel lateral para inspecionar (ou editar, se `edit == true`) uma célula.
 pub type InspectCell = Rc<dyn Fn(Target, bool, &mut Window, &mut App)>;
+/// Abrir a linha nova abaixo de uma linha da fonte (`None` = no fim): duplo clique no número.
+pub type AddRowAt = Rc<dyn Fn(Option<usize>, &mut Window, &mut App)>;
+/// Abrir o painel do registro de uma linha da fonte: clique no número da linha.
+pub type OpenRecord = Rc<dyn Fn(usize, &mut Window, &mut App)>;
+
+/// Um campo de um registro (Vertical e painel do registro): nome, valor (`None` = NULL) e, nas
+/// colunas de FK, o SQL do registro apontado e a tabela dele.
+pub struct RecordField {
+    pub name: SharedString,
+    pub value: Option<SharedString>,
+    pub fk: Option<(String, String)>,
+}
 
 pub struct CellInfo {
     pub column: String,
@@ -71,6 +91,8 @@ pub struct ResultGrid {
     filter: String,
     /// Linhas que passam no filtro, na ordem mostrada (`None` = todas, na ordem do banco).
     visible: Option<Vec<usize>>,
+    /// Quantas das linhas que passam no filtro estão carregadas na grade (carga progressiva).
+    shown_limit: usize,
     /// Ordenação pelo cabeçalho: coluna do resultado e `true` se crescente.
     sort: Option<(usize, bool)>,
     /// Coluna do resultado → FK que passa por ela (como o `fkMap` da v1).
@@ -78,6 +100,8 @@ pub struct ResultGrid {
     follow: Option<FollowFk>,
     toast: Option<Toast>,
     inspect: Option<InspectCell>,
+    add_row: Option<AddRowAt>,
+    open_record: Option<OpenRecord>,
     edit: EditState,
     /// Célula com o cursor (último clique): Ctrl+C copia, Delete marca a linha.
     current: Option<Target>,
@@ -107,11 +131,14 @@ impl ResultGrid {
             numeric,
             filter: String::new(),
             visible: None,
+            shown_limit: FIRST_ROWS,
             sort: None,
             fks: HashMap::new(),
             follow: None,
             toast: None,
             inspect: None,
+            add_row: None,
+            open_record: None,
             edit: EditState::default(),
             current: None,
             vertical: false,
@@ -119,7 +146,7 @@ impl ResultGrid {
             index_w: 0.0,
             fitted: 0.0,
         };
-        let digits = grid.rows().max(1).to_string().len() as f32;
+        let digits = grid.matching().max(1).to_string().len() as f32;
         let index_w = digits * CHAR_W + 26.;
         let mut widths = Vec::with_capacity(grid.names.len());
         for (i, name) in grid.names.iter().enumerate() {
@@ -168,6 +195,19 @@ impl ResultGrid {
         self.inspect = Some(inspect);
     }
 
+    pub fn set_add_row(&mut self, add_row: AddRowAt) {
+        self.add_row = Some(add_row);
+    }
+
+    pub fn set_open_record(&mut self, open_record: OpenRecord) {
+        self.open_record = Some(open_record);
+    }
+
+    /// Linha da fonte da última linha mostrada: onde o duplo clique na área vazia insere.
+    pub fn last_source_row(&self) -> Option<usize> {
+        self.rows().checked_sub(1).map(|i| self.source_row(i))
+    }
+
     fn is_json_column(&self, col: usize) -> bool {
         match &self.source {
             Source::Result(r) => r.json.get(col).copied().unwrap_or(false),
@@ -182,6 +222,14 @@ impl ResultGrid {
 
     pub fn current_target(&self) -> Option<Target> {
         self.current
+    }
+
+    /// Valor da coluna `name` na linha com o cursor (`None` se não há cursor, a coluna não existe
+    /// ou é NULL).
+    pub fn current_row_value(&self, name: &str) -> Option<String> {
+        let Some(Target::Row(row, _)) = self.current else { return None };
+        let col = self.column_names().iter().position(|n| n == name)?;
+        self.shown(row, col)
     }
 
     pub fn cell_info(&self, target: Target) -> Option<CellInfo> {
@@ -258,7 +306,40 @@ impl ResultGrid {
 
     /// Linhas mostradas (depois do filtro), sem a linha nova.
     pub fn rows(&self) -> usize {
+        self.matching().min(self.shown_limit)
+    }
+
+    /// Linhas que passam no filtro, carregadas ou não na grade.
+    pub fn matching(&self) -> usize {
         self.visible.as_ref().map_or_else(|| self.total(), Vec::len)
+    }
+
+    /// Ainda há linhas do resultado para carregar ao rolar até o fim?
+    fn has_unshown(&self) -> bool {
+        self.rows() < self.matching()
+    }
+
+    /// Carrega mais uma leva de linhas na grade; `false` se já estão todas.
+    fn show_more(&mut self) -> bool {
+        let more = self.has_unshown();
+        if more {
+            self.shown_limit += MORE_ROWS;
+        }
+        more
+    }
+
+    /// Texto da contagem na barra: o total, `mostradas de total` com filtro, e quantas estão
+    /// carregadas quando a grade ainda não mostra todas. `truncated`: o resultado foi cortado.
+    pub fn count_label(&self, truncated: bool) -> String {
+        let (total, matching) = (self.total(), self.matching());
+        let plus = if truncated { "+" } else { "" };
+        let mut label =
+            if matching == total { format!("{total}{plus}") } else { format!("{matching} de {total}{plus}") };
+        label.push_str(" linha(s)");
+        if self.has_unshown() {
+            label.push_str(&format!(" · mostrando {}", self.rows()));
+        }
+        label
     }
 
     /// Colunas do resultado.
@@ -287,6 +368,8 @@ impl ResultGrid {
 
     /// Recalcula as linhas mostradas: o filtro e depois a ordenação (estável).
     fn rebuild_view(&mut self) {
+        // outro filtro ou ordem: a carga progressiva recomeça do início, como a v1
+        self.shown_limit = FIRST_ROWS;
         let needle = self.filter.trim().to_lowercase();
         if needle.is_empty() && self.sort.is_none() {
             self.visible = None;
@@ -341,22 +424,37 @@ impl ResultGrid {
     }
 
     /// Registros para o modo Vertical: até `limit`, na ordem da grade, com os rascunhos.
-    pub fn records(&self, limit: usize) -> Vec<Vec<(SharedString, Option<SharedString>)>> {
+    pub fn records(&self, limit: usize) -> Vec<(usize, Vec<RecordField>)> {
         (0..self.rows().min(limit))
             .map(|i| {
                 let row = self.source_row(i);
-                self.column_names()
-                    .iter()
-                    .enumerate()
-                    .map(|(c, name)| (SharedString::from(name.clone()), self.shown(row, c).map(SharedString::from)))
-                    .collect()
+                (row, self.record_fields(row))
+            })
+            .collect()
+    }
+
+    /// Os campos de uma linha (da fonte) com os rascunhos e o ↗ das colunas de FK; `None` se a
+    /// linha não está entre as mostradas (saiu do filtro ou foi apagada).
+    pub fn record(&self, source_row: usize) -> Option<Vec<RecordField>> {
+        self.display_index(source_row).map(|_| self.record_fields(source_row))
+    }
+
+    fn record_fields(&self, row: usize) -> Vec<RecordField> {
+        self.column_names()
+            .iter()
+            .enumerate()
+            .map(|(c, name)| RecordField {
+                name: SharedString::from(name.clone()),
+                value: self.shown(row, c).map(SharedString::from),
+                // célula alterada: o valor ainda não é o do banco, então não leva ao registro apontado
+                fk: if self.is_changed(row, c) { None } else { self.fk_target(row, c) },
             })
             .collect()
     }
 
     /// CSV das linhas mostradas (depois do filtro), como o botão da v1.
     pub fn csv(&self) -> String {
-        let rows: Vec<Vec<Option<SharedString>>> = (0..self.rows())
+        let rows: Vec<Vec<Option<SharedString>>> = (0..self.matching())
             .map(|i| {
                 let row = self.source_row(i);
                 (0..self.numeric.len()).map(|c| self.raw_cell(row, c)).collect()
@@ -462,6 +560,19 @@ impl ResultGrid {
                     window.focus(&gpui_kit::Focusable::focus_handle(state, cx), cx);
                     cx.stop_propagation();
                     cx.notify();
+                } else if e.keystroke.key == "tab"
+                    && !e.keystroke.modifiers.control
+                    && !e.keystroke.modifiers.platform
+                    && !e.keystroke.modifiers.alt
+                {
+                    // linha nova: Tab e Shift+Tab andam entre as células, sem sair do teclado
+                    if state.delegate().in_new_row() {
+                        cx.stop_propagation();
+                        if let Some(col) = state.delegate_mut().tab_new_row(!e.keystroke.modifiers.shift, window, cx) {
+                            state.scroll_to_col(col + 1, cx);
+                        }
+                        cx.notify();
+                    }
                 }
             }))
             .child(div().flex_1().min_w(px(16.)).child(Input::new(input).xsmall()))
@@ -554,7 +665,7 @@ fn copy(toast: Option<Toast>, text: String, window: &mut Window, cx: &mut App) {
     say(toast, "Copiado", window, cx);
 }
 
-fn hover_chip(
+pub(crate) fn hover_chip(
     id: (&'static str, usize),
     group: &'static str,
     label: &'static str,
@@ -585,7 +696,17 @@ impl TableDelegate for ResultGrid {
     }
 
     fn rows_count(&self, _: &App) -> usize {
-        self.rows() + usize::from(self.edit.new_row.is_some())
+        self.rows() + usize::from(self.edit.new_row.is_some()) + usize::from(self.has_unshown())
+    }
+
+    fn has_more(&self, _: &App) -> bool {
+        self.has_unshown()
+    }
+
+    fn load_more(&mut self, _: &mut Window, cx: &mut Context<TableState<Self>>) {
+        if self.show_more() {
+            cx.notify();
+        }
     }
 
     fn column(&self, col_ix: usize, _: &App) -> Column {
@@ -595,6 +716,9 @@ impl TableDelegate for ResultGrid {
     fn render_th(&mut self, col_ix: usize, _: &mut Window, cx: &mut Context<TableState<Self>>) -> impl IntoElement {
         let p = Palette::of(cx);
         let sorted = col_ix.checked_sub(1).and_then(|c| self.sort.filter(|&(s, _)| s == c)).map(|(_, asc)| asc);
+        // tooltip do selo FK: a restrição, as colunas, a tabela apontada e as regras ON DELETE/UPDATE
+        let fk_title: Option<SharedString> =
+            col_ix.checked_sub(1).and_then(|c| self.fks.get(&c)).map(|l| l.fk.title().into());
         div()
             .id(("th", col_ix))
             .size_full()
@@ -604,6 +728,7 @@ impl TableDelegate for ResultGrid {
             .font_weight(FontWeight::SEMIBOLD)
             .border_r_1()
             .border_color(p.line)
+            .when_some(fk_title, |d, title| d.tooltip(move |window, cx| Tooltip::new(title.clone()).build(window, cx)))
             .when(col_ix == 0, |d| d.bg(p.bg2).justify_end().text_color(p.mut_))
             .when(col_ix > 0, |d| {
                 d.cursor_pointer().on_click(cx.listener(move |state, _: &ClickEvent, _, cx| {
@@ -641,18 +766,46 @@ impl TableDelegate for ResultGrid {
     ) -> impl IntoElement {
         let p = Palette::of(cx);
         let cell = div().size_full().relative().flex().items_center().px(px(12.)).border_r_1().border_color(p.line);
-        if row_ix >= self.rows() {
-            return self.render_new_cell(col_ix, cell, &p, cx);
+        // última linha: aviso de que há mais por carregar (a carga vem ao rolar até aqui)
+        if self.has_unshown() && row_ix == self.rows() + usize::from(self.edit.new_row.is_some()) {
+            let note = (col_ix == 1)
+                .then(|| format!("Mostrando {} de {} — role para carregar mais…", self.rows(), self.matching()));
+            return cell
+                .text_color(p.mut_)
+                .italic()
+                .children(note.map(|n| div().truncate().child(n)))
+                .into_any_element();
         }
-        let row = self.source_row(row_ix);
+        // a linha nova pode estar no meio (duplo clique no número): os dados abaixo dela descem
+        let Some(data_ix) = self.data_index(row_ix) else {
+            return self.render_new_cell(col_ix, cell, &p, cx);
+        };
+        let row = self.source_row(data_ix);
         let deleted = self.edit.deleted.contains(&row);
         let cell = cell.when(deleted, |d| d.bg(p.err.opacity(0.14)).text_color(p.err).line_through());
         if col_ix == 0 {
             return cell
+                .id(("rn", row_ix))
                 .bg(if deleted { p.err.opacity(0.14) } else { p.bg2 })
                 .justify_end()
                 .text_color(if deleted { p.err } else { p.mut_ })
-                .child(SharedString::from((row_ix + 1).to_string()))
+                .cursor_pointer()
+                .on_click(cx.listener(move |state, e: &ClickEvent, window, cx| {
+                    let grid = state.delegate();
+                    // duplo clique: linha nova logo abaixo; um clique: o registro inteiro no painel
+                    if e.click_count() >= 2 {
+                        if grid.can_insert_now()
+                            && let Some(add) = grid.add_row.clone()
+                        {
+                            add(Some(row), window, cx);
+                        }
+                    } else if let Some(open) = grid.open_record.clone() {
+                        state.delegate_mut().current = Some(Target::Row(row, 0));
+                        open(row, window, cx);
+                        cx.notify();
+                    }
+                }))
+                .child(SharedString::from((data_ix + 1).to_string()))
                 .into_any_element();
         }
         let col = col_ix - 1;
@@ -813,7 +966,7 @@ impl TableDelegate for ResultGrid {
 
     fn cell_label(&self, row_ix: usize, col_ix: usize, _: &App) -> Option<SharedString> {
         if col_ix == 0 {
-            return Some((row_ix + 1).to_string().into());
+            return Some((self.data_index(row_ix).unwrap_or(row_ix) + 1).to_string().into());
         }
         let col = col_ix - 1;
         match self.source_row_at(row_ix) {
@@ -879,6 +1032,158 @@ mod tests {
         assert_eq!(order(&grid), [0, 2]);
         grid.toggle_sort(1);
         assert_eq!(order(&grid), [2, 0]);
+    }
+
+    fn big_grid(n: usize) -> ResultGrid {
+        let rows =
+            (0..n).map(|i| vec![Some(i.to_string().into()), Some(format!("n{}", i % 7).into())].into()).collect();
+        let set = ResultSet {
+            columns: vec!["id".into(), "nome".into()],
+            numeric: vec![true, false],
+            rows,
+            ..Default::default()
+        };
+        ResultGrid::new(Source::Result(set), 800.0)
+    }
+
+    #[test]
+    fn rows_load_progressively_and_the_count_says_how_many() {
+        let mut grid = big_grid(1000);
+        assert_eq!((grid.rows(), grid.matching()), (300, 1000));
+        assert_eq!(grid.count_label(false), "1000 linha(s) · mostrando 300");
+        assert_eq!(grid.count_label(true), "1000+ linha(s) · mostrando 300");
+        assert!(grid.has_unshown());
+        assert!(grid.show_more());
+        assert_eq!(grid.rows(), 900);
+        assert!(grid.show_more());
+        assert_eq!((grid.rows(), grid.has_unshown()), (1000, false));
+        assert!(!grid.show_more());
+        assert_eq!(grid.count_label(false), "1000 linha(s)");
+        // CSV leva o resultado todo, não só o que a grade carregou
+        let mut grid = big_grid(1000);
+        assert_eq!(grid.csv().lines().count(), 1001);
+        // o filtro volta ao começo e a contagem mostra quantas passam
+        grid.show_more();
+        grid.set_filter("n3");
+        assert_eq!(grid.shown_limit, 300);
+        assert_eq!(grid.matching(), 143);
+        assert_eq!(grid.rows(), 143);
+        assert_eq!(grid.count_label(false), "143 de 1000 linha(s)");
+    }
+
+    #[test]
+    fn restoring_the_view_loads_up_to_the_row_and_puts_the_cursor_back() {
+        let mut grid = big_grid(1000);
+        assert_eq!(grid.restore_current(Target::Row(700, 1)), Some((700, 1)));
+        assert_eq!(grid.rows(), 701, "carregou até a linha guardada");
+        assert_eq!(grid.current_target(), Some(Target::Row(700, 1)));
+        assert_eq!(grid.reveal_row(5), Some(5));
+        // linha que não existe mais ou saiu do filtro: nada muda
+        assert_eq!(grid.restore_current(Target::Row(5000, 0)), None);
+        assert_eq!(grid.restore_current(Target::New(0)), None);
+        grid.set_filter("n3");
+        assert_eq!(grid.reveal_row(0), None, "a linha 0 (n0) não passa no filtro");
+    }
+
+    #[test]
+    fn new_row_after_an_unloaded_row_loads_up_to_it() {
+        let mut grid = big_grid(1000);
+        grid.edit.editable.insert = Some(("app".into(), "t".into()));
+        assert!(grid.open_new_row(Some(450)));
+        assert_eq!(grid.rows(), 451, "carrega até a linha de referência");
+        assert_eq!(grid.new_pos(), Some(451));
+    }
+
+    fn insertable_grid() -> ResultGrid {
+        let mut grid = editable_grid();
+        grid.edit.editable.insert = Some(("app".into(), "clientes".into()));
+        grid
+    }
+
+    #[test]
+    fn record_carries_the_fk_link_only_while_the_cell_is_unchanged() {
+        let mut grid = editable_grid();
+        let fk = ForeignKey {
+            name: "fk_nome".into(),
+            columns: vec!["nome".into()],
+            ref_db: "app".into(),
+            ref_table: "pessoas".into(),
+            ref_columns: vec!["nome".into()],
+            on_delete: "CASCADE".into(),
+            on_update: "RESTRICT".into(),
+        };
+        grid.set_foreign_keys(vec![fk], Rc::new(|_, _, _, _, _| {}));
+        let fields = grid.record(1).expect("linha 1 está à mostra");
+        assert_eq!(fields[0].name.as_ref(), "id");
+        assert!(fields[0].fk.is_none());
+        let (sql, table) = fields[1].fk.clone().expect("coluna de FK");
+        assert_eq!(sql, "SELECT * FROM `app`.`pessoas` WHERE `nome` = 'Bia' LIMIT 200;");
+        assert_eq!(table, "pessoas");
+
+        grid.begin_edits();
+        grid.apply_panel_value(Target::Row(1, 1), Some("Beatriz".into()));
+        let changed = grid.record(1).unwrap();
+        assert_eq!(changed[1].value.as_deref(), Some("Beatriz"));
+        assert!(changed[1].fk.is_none(), "valor ainda não gravado não aponta para registro");
+
+        grid.set_filter("ana");
+        assert!(grid.record(1).is_none(), "saiu do filtro: o painel fecha");
+        assert_eq!(grid.records(10).len(), 1);
+    }
+
+    #[test]
+    fn new_row_goes_below_the_chosen_row_and_pushes_the_rest_down() {
+        let mut grid = insertable_grid();
+        assert!(grid.can_insert_now());
+        assert!(grid.open_new_row(Some(0)));
+        assert!(!grid.can_insert_now(), "já há linha nova");
+        // 0 = Ana, 1 = linha nova, 2 = Bia
+        assert_eq!(grid.new_pos(), Some(1));
+        assert_eq!(grid.source_row_at(0), Some(0));
+        assert_eq!(grid.source_row_at(1), None);
+        assert_eq!(grid.source_row_at(2), Some(1));
+        assert_eq!(grid.data_index(2), Some(1));
+        assert_eq!(grid.table_row(0), 0);
+        assert_eq!(grid.table_row(1), 2);
+        assert_eq!(grid.rows(), 2);
+    }
+
+    #[test]
+    fn new_row_at_the_end_or_after_a_filtered_out_row() {
+        let mut grid = insertable_grid();
+        assert!(grid.open_new_row(None));
+        assert_eq!(grid.new_pos(), Some(2));
+        grid.discard();
+
+        assert!(grid.open_new_row(Some(1)));
+        assert_eq!(grid.new_pos(), Some(2), "abaixo da última");
+        grid.discard();
+
+        grid.set_filter("ana");
+        assert!(grid.open_new_row(Some(1)), "Bia saiu do filtro");
+        assert_eq!(grid.new_pos(), Some(1), "sem a linha de referência, vai para o fim");
+    }
+
+    #[test]
+    fn arrows_follow_the_sorted_view_and_skip_over_the_new_row() {
+        let mut grid = insertable_grid();
+        grid.toggle_sort(1);
+        grid.toggle_sort(1); // Nome decrescente: Bia (fonte 1), Ana (fonte 0)
+        assert_eq!(grid.source_row(0), 1);
+        assert_eq!(grid.move_current(Step::Down), Some((0, 0)), "sem cursor cai na primeira célula");
+        assert_eq!(grid.current_target(), Some(Target::Row(1, 0)));
+        assert_eq!(grid.move_current(Step::Down), Some((1, 0)));
+        assert_eq!(grid.current_target(), Some(Target::Row(0, 0)));
+        assert_eq!(grid.move_current(Step::Right), Some((1, 1)));
+        assert_eq!(grid.move_current(Step::Down), Some((1, 1)), "última linha: fica");
+
+        // com a linha nova no fim, a seta desce até ela
+        grid.open_new_row(None);
+        assert_eq!(grid.move_current(Step::Down), Some((2, 1)));
+        assert_eq!(grid.current_target(), Some(Target::New(1)));
+        assert!(grid.in_new_row());
+        assert_eq!(grid.move_current(Step::Up), Some((1, 1)));
+        assert!(!grid.in_new_row());
     }
 
     #[test]

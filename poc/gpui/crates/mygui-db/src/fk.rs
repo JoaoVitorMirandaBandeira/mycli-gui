@@ -10,7 +10,15 @@ pub struct ForeignKey {
     pub ref_db: String,
     pub ref_table: String,
     pub ref_columns: Vec<String>,
+    /// Regra `ON DELETE` (`CASCADE`, `SET NULL`, `RESTRICT`, `NO ACTION`…), de `referential_constraints`.
+    pub on_delete: String,
+    /// Regra `ON UPDATE`.
+    pub on_update: String,
 }
+
+/// Uma linha lida do `information_schema`, já ordenada por restrição e posição: restrição, coluna,
+/// banco, tabela e coluna referenciados, regra de exclusão e de atualização.
+pub(crate) type FkLine = (String, String, String, String, String, String, String);
 
 /// Literal SQL de um valor da grade: número finito como está, texto escapado sem barra invertida.
 fn literal(value: &str, numeric: bool) -> String {
@@ -39,12 +47,26 @@ impl ForeignKey {
         ))
     }
 
+    /// O texto do selo `FK` no cabeçalho (o `fkTitle` da v1).
+    pub fn title(&self) -> String {
+        format!(
+            "FK {}: {} → {}.{}({}) · ON DELETE {} · ON UPDATE {}",
+            self.name,
+            self.columns.join(", "),
+            self.ref_db,
+            self.ref_table,
+            self.ref_columns.join(", "),
+            self.on_delete,
+            self.on_update
+        )
+    }
+
     /// Agrupa as linhas do `information_schema` (já ordenadas por restrição e posição).
-    pub(crate) fn group(rows: Vec<(String, String, String, String, String)>) -> Vec<ForeignKey> {
+    pub(crate) fn group(rows: Vec<FkLine>) -> Vec<ForeignKey> {
         let mut out: Vec<ForeignKey> = Vec::new();
         // pelo nome exato, pelo mesmo motivo de `Schema::from_rows`: `FK_a` e `fk_a` podem vir intercalados
         let mut index: HashMap<String, usize> = HashMap::new();
-        for (name, column, ref_db, ref_table, ref_column) in rows {
+        for (name, column, ref_db, ref_table, ref_column, on_delete, on_update) in rows {
             match index.get(&name) {
                 Some(&i) => {
                     out[i].columns.push(column);
@@ -58,6 +80,8 @@ impl ForeignKey {
                         ref_db,
                         ref_table,
                         ref_columns: vec![ref_column],
+                        on_delete,
+                        on_update,
                     });
                 }
             }
@@ -78,6 +102,8 @@ mod tests {
             ref_db: "app".into(),
             ref_table: "pai`s".into(),
             ref_columns: vec!["a".into(), "b".into()],
+            on_delete: "CASCADE".into(),
+            on_update: "RESTRICT".into(),
         };
         assert_eq!(
             fk.lookup_sql(&[("42", true), ("d'Ávila\\", false)]).as_deref(),
@@ -88,8 +114,24 @@ mod tests {
     }
 
     #[test]
+    fn titulo_do_selo_traz_as_regras() {
+        let fk = ForeignKey {
+            name: "fk_pai".into(),
+            columns: vec!["x".into(), "y".into()],
+            ref_db: "app".into(),
+            ref_table: "pai".into(),
+            ref_columns: vec!["a".into(), "b".into()],
+            on_delete: "CASCADE".into(),
+            on_update: "SET NULL".into(),
+        };
+        assert_eq!(fk.title(), "FK fk_pai: x, y → app.pai(a, b) · ON DELETE CASCADE · ON UPDATE SET NULL");
+    }
+
+    #[test]
     fn agrupa_chave_composta() {
-        let r = |n: &str, c: &str, rc: &str| (n.into(), c.into(), "d".into(), "t".into(), rc.into());
+        let r = |n: &str, c: &str, rc: &str| -> FkLine {
+            (n.into(), c.into(), "d".into(), "t".into(), rc.into(), "CASCADE".into(), "SET NULL".into())
+        };
         let fks = ForeignKey::group(vec![r("a", "x", "id"), r("b", "y1", "k1"), r("b", "y2", "k2")]);
         assert_eq!(fks.len(), 2);
         assert_eq!(fks[1].columns, ["y1", "y2"]);
@@ -98,7 +140,9 @@ mod tests {
 
     #[test]
     fn agrupa_restricoes_com_nomes_so_de_caixa_diferente() {
-        let r = |n: &str, c: &str, rc: &str| (n.into(), c.into(), "d".into(), "t".into(), rc.into());
+        let r = |n: &str, c: &str, rc: &str| -> FkLine {
+            (n.into(), c.into(), "d".into(), "t".into(), rc.into(), "CASCADE".into(), "SET NULL".into())
+        };
         let fks = ForeignKey::group(vec![r("FK_a", "x1", "k1"), r("fk_a", "y1", "j1"), r("FK_a", "x2", "k2")]);
         assert_eq!(fks.len(), 2);
         assert_eq!(fks[0].name, "FK_a");
@@ -114,6 +158,8 @@ mod tests {
             ref_db: "app".into(),
             ref_table: "t".into(),
             ref_columns: vec!["a".into()],
+            on_delete: "CASCADE".into(),
+            on_update: "RESTRICT".into(),
         };
         for bad_num in ["NaN", "nan", "inf", "-inf", "+inf", "Infinity", "-Infinity", "1e9999"] {
             let sql = fk.lookup_sql(&[(bad_num, true)]).unwrap();
@@ -136,6 +182,8 @@ mod tests {
             ref_db: "app".into(),
             ref_table: "t".into(),
             ref_columns: vec!["a".into(), "b".into()],
+            on_delete: "CASCADE".into(),
+            on_update: "RESTRICT".into(),
         };
         assert_eq!(fk.lookup_sql(&[]), None);
         assert_eq!(fk.lookup_sql(&[("1", true)]), None);
@@ -148,6 +196,8 @@ mod tests {
             ref_db: "app".into(),
             ref_table: "t".into(),
             ref_columns: vec![],
+            on_delete: String::new(),
+            on_update: String::new(),
         };
         assert_eq!(empty_fk.lookup_sql(&[]), None);
     }
