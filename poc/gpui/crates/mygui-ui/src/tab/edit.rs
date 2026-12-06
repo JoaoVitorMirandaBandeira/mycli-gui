@@ -12,9 +12,10 @@ use gpui_kit::{
 };
 use mygui_db::edit;
 
+use super::GridView;
 use super::Tab;
 use super::output::{GridOutput, Output};
-use crate::grid::{ResultGrid, Target};
+use crate::grid::{GRID_HEADER, ROW_HEIGHT, ResultGrid, Step, Target};
 use crate::theme::Palette;
 use crate::widgets::{button, primary};
 
@@ -99,9 +100,89 @@ impl Tab {
 
     /// "＋ Linha" (Alt+Insert): abre a linha nova e busca as colunas da tabela.
     pub fn add_row(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // abaixo da linha com o cursor, como o `after = r.sel` da v1
+        let after = self.grid().and_then(|t| match t.read(cx).delegate().current_target() {
+            Some(Target::Row(row, _)) => Some(row),
+            _ => None,
+        });
+        self.add_row_after(after, window, cx);
+    }
+
+    /// Onde a grade está agora, para o "← Voltar" devolvê-la depois de uma navegação por FK.
+    pub(super) fn grid_view(&self, cx: &App) -> Option<GridView> {
+        let table = self.grid()?.read(cx);
+        let delegate = table.delegate();
+        let top = delegate.source_row_at(table.visible_range().rows().start);
+        Some(GridView { top, current: delegate.current_target() })
+    }
+
+    /// Devolve à grade nova a rolagem e a célula ativa guardadas (quando as linhas ainda existem).
+    pub(super) fn restore_grid_view(&mut self, view: GridView, cx: &mut Context<Self>) {
+        let Some(table) = self.grid().cloned() else { return };
+        table.update(cx, |t, cx| {
+            let grid = t.delegate_mut();
+            let current = view.current.and_then(|c| grid.restore_current(c));
+            let top = view.top.and_then(|row| grid.reveal_row(row));
+            if let Some((row, col)) = current {
+                t.set_selected_row(row, cx);
+                t.scroll_to_col(col + 1, cx);
+            }
+            // a rolagem vai para a linha do topo de antes; sem ela, para a célula ativa
+            if let Some(row) = top.or(current.map(|(row, _)| row)) {
+                t.scroll_to_row(row, cx);
+            }
+            cx.notify();
+        });
+    }
+
+    /// Setas, Home/End e PageUp/PageDown com a grade em foco: movem a célula ativa e a tabela
+    /// rola até ela (Ctrl+C, Delete e Espaço agem na célula ativa).
+    pub(super) fn move_grid_cursor(&mut self, step: Step, cx: &mut Context<Self>) {
+        let Some(table) = self.grid().cloned() else { return };
+        table.update(cx, |t, cx| {
+            if let Some((row, col)) = t.delegate_mut().move_current(step) {
+                t.set_selected_row(row, cx);
+                t.scroll_to_row(row, cx);
+                t.scroll_to_col(col + 1, cx);
+            }
+            cx.notify();
+        });
+    }
+
+    /// Tab e Shift+Tab na linha nova: próxima célula editável. `false` se a linha nova não tem o
+    /// cursor (a tecla segue o caminho normal).
+    pub(super) fn tab_in_new_row(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(table) = self.grid().cloned() else { return false };
+        if !table.read(cx).delegate().in_new_row() {
+            return false;
+        }
+        table.update(cx, |t, cx| {
+            if let Some(col) = t.delegate_mut().tab_new_row(forward, window, cx) {
+                t.scroll_to_col(col + 1, cx);
+            }
+            cx.notify();
+        });
+        true
+    }
+
+    /// Duplo clique na área vazia embaixo das linhas: linha nova no fim. `y` é a altura do clique
+    /// dentro da grade.
+    pub(super) fn double_click_empty_area(&mut self, y: f32, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(table) = self.grid().cloned() else { return };
+        let grid = table.read(cx).delegate();
+        let rows = grid.rows() + usize::from(grid.edit().new_row.is_some());
+        if !grid.can_insert_now() || y <= GRID_HEADER + rows as f32 * ROW_HEIGHT + 2. {
+            return;
+        }
+        let last = grid.last_source_row();
+        self.add_row_after(last, window, cx);
+    }
+
+    /// Abre a linha nova abaixo de `after` (linha da fonte; `None` = no fim).
+    pub fn add_row_after(&mut self, after: Option<usize>, window: &mut Window, cx: &mut Context<Self>) {
         let Some(table) = self.grid().cloned() else { return };
         let target = table.update(cx, |t, cx| {
-            let opened = t.delegate_mut().open_new_row();
+            let opened = t.delegate_mut().open_new_row(after);
             t.refresh(cx);
             opened.then(|| t.delegate().edit().editable.insert.clone()).flatten()
         });
@@ -115,8 +196,8 @@ impl Tab {
                     Ok(fields) => {
                         let first = t.delegate_mut().set_new_fields(fields);
                         t.refresh(cx);
-                        let last = t.delegate().rows();
-                        t.scroll_to_row(last, cx);
+                        let at = t.delegate().new_pos().unwrap_or_else(|| t.delegate().rows());
+                        t.scroll_to_row(at, cx);
                         if let Some(col) = first {
                             t.delegate_mut().start_editor(Target::New(col), window, cx);
                         }
@@ -183,7 +264,6 @@ impl Tab {
                         if !gone.is_empty() {
                             this.adjust_inspector_after_delete(&gone, &table, window, cx);
                         }
-                        this.update_count(&table, cx);
                         let text = match count {
                             (_, 0) => "Alterações salvas".to_string(),
                             (n, d) if n == d => format!("{d} linha(s) excluída(s)"),
@@ -215,16 +295,6 @@ impl Tab {
             t.delegate_mut().edit_mut().error = Some(error.into());
             cx.notify();
         });
-    }
-
-    /// A contagem da barra depois de excluir linhas.
-    fn update_count(&mut self, table: &Entity<TableState<ResultGrid>>, cx: &mut Context<Self>) {
-        // o total do resultado, não só as linhas que passam no filtro
-        let rows = table.read(cx).delegate().total_rows();
-        if let Output::Grid(g) = &mut self.output {
-            let rest = g.count.split_once(" linha(s)").map_or("", |(_, r)| r).to_string();
-            g.count = format!("{rows} linha(s){rest}").into();
-        }
     }
 
     /// "Copiar SQL": os UPDATE e DELETE que o Salvar vai rodar.
@@ -286,6 +356,8 @@ impl Tab {
 
     /// Botões à direita na barra do resultado, como o `editActions` da v1, mais Vertical e CSV.
     pub(super) fn edit_actions(&self, g: &GridOutput, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
+        // os botões de índice usam `cx.listener`: montam-se antes de emprestar a grade
+        let index_buttons = self.active_index_target().cloned().map(|t| self.index_buttons(&t, p, cx));
         let grid = g.table.read(cx).delegate();
         let state = grid.edit();
         let compact = |b: gpui_kit::Stateful<gpui_kit::Div>| b.py(px(3.)).px(px(10.)).text_size(px(13.));
@@ -350,6 +422,8 @@ impl Tab {
                         })
                         .child(if has_changes { "Descartar" } else { "Sair da edição" }),
                 );
+        } else if let Some(buttons) = index_buttons {
+            row = row.children(buttons);
         } else {
             if state.editable.insert.is_some() {
                 row = row.child(
@@ -417,55 +491,35 @@ impl Tab {
         if !grid.vertical {
             return None;
         }
-        let total = grid.rows();
+        let total = grid.matching();
         let records = grid.records(100);
-        let mono = Palette::mono(cx);
-        let list = records.into_iter().enumerate().map(|(i, fields)| {
-            div()
-                .m_3()
-                .border_1()
-                .border_color(p.line)
-                .rounded(px(8.))
-                .overflow_hidden()
-                .child(
-                    div()
-                        .px_3()
-                        .py(px(5.))
-                        .bg(p.bg3)
-                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                        .child(format!("Linha {}", i + 1)),
-                )
-                .children(fields.into_iter().enumerate().map(|(j, (name, value))| {
-                    let text = value.clone().unwrap_or_default();
-                    div()
-                        .id(("kv", i * 4096 + j))
-                        .flex()
-                        .font_family(mono.clone())
-                        .text_size(px(13.))
-                        .hover(|s| s.bg(p.bg3))
-                        .cursor(gpui_kit::CursorStyle::DragCopy)
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            cx.write_to_clipboard(ClipboardItem::new_string(text.to_string()));
-                            this.toast("Copiado", window, cx);
-                        }))
-                        .child(
-                            div()
-                                .w(px(200.))
-                                .flex_none()
-                                .px_3()
-                                .py(px(2.))
-                                .flex()
-                                .justify_end()
-                                .text_color(p.acc)
-                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                .child(name),
-                        )
-                        .child(match value {
-                            Some(v) => div().flex_1().min_w_0().px_3().py(px(2.)).child(v),
-                            None => div().flex_1().px_3().py(px(2.)).text_color(p.nul).italic().child("NULL"),
-                        })
-                }))
-        });
+        let list: Vec<AnyElement> = records
+            .into_iter()
+            .enumerate()
+            .map(|(i, (_, fields))| {
+                let rows: Vec<AnyElement> = fields
+                    .into_iter()
+                    .enumerate()
+                    .map(|(j, field)| self.kv_row(("kv", i * 4096 + j), field, 200., p, cx))
+                    .collect();
+                div()
+                    .m_3()
+                    .border_1()
+                    .border_color(p.line)
+                    .rounded(px(8.))
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .px_3()
+                            .py(px(5.))
+                            .bg(p.bg3)
+                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                            .child(format!("Linha {}", i + 1)),
+                    )
+                    .children(rows)
+                    .into_any_element()
+            })
+            .collect();
         let more = (total > 100).then(|| {
             div()
                 .p(px(28.))

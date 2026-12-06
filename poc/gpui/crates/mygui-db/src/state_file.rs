@@ -111,6 +111,7 @@ mod tests {
             }],
             sidebar_hidden: false,
             hist: vec![],
+            sidebar_width: None,
         }
     }
 

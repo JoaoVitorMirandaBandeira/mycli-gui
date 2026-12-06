@@ -2,10 +2,11 @@
 //! lateral), os bancos do servidor e o status. Cada aba aponta para um destino; abas no mesmo
 //! alias e banco compartilham este estado. Trocar de conexão ou de banco numa aba troca o
 //! destino só dela. As abas percebem o `info` novo na próxima execução e reconectam.
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use gpui_kit::{AppContext as _, Context, SharedString, Task};
-use mygui_db::{ConnInfo, DbError, Schema, Session};
+use mygui_db::{ConnInfo, DbError, ForeignKey, Schema, Session};
 
 pub enum Status {
     Connecting,
@@ -39,6 +40,13 @@ pub struct Connection {
     /// Falha ao ler schema ou bancos com a conexão de pé: a conexão segue `Connected`.
     pub warning: Option<SharedString>,
     _load: Task<()>,
+    /// Tabelas com a leitura de colunas em andamento (não se pede duas vezes).
+    loading_columns: HashSet<String>,
+    /// FKs que saem de cada tabela (banco, tabela), lidas uma vez: só o ⟳ (`reload`) as esquece.
+    fks: HashMap<(String, String), Arc<Vec<ForeignKey>>>,
+    /// Muda a cada `reload`: a leitura de colunas de um schema velho é descartada.
+    generation: u64,
+    _columns: Vec<Task<()>>,
 }
 
 impl Connection {
@@ -51,6 +59,10 @@ impl Connection {
             status: Status::Connecting,
             warning: None,
             _load: Task::ready(()),
+            loading_columns: HashSet::new(),
+            fks: HashMap::new(),
+            generation: 0,
+            _columns: vec![],
         };
         this.reload(cx);
         this
@@ -76,6 +88,10 @@ impl Connection {
     /// Conecta e lê schema e bancos em segundo plano; a janela abre sem esperar.
     pub fn reload(&mut self, cx: &mut Context<Self>) {
         self.warning = None;
+        self.generation += 1;
+        self.loading_columns.clear();
+        self.fks.clear();
+        self._columns.clear();
         if self.info.password.is_none() {
             // sem senha não há o que tentar: o servidor responderia 1045 só para sabermos que falta
             self.status = Status::NeedsPassword;
@@ -117,6 +133,68 @@ impl Connection {
             });
         });
         cx.notify();
+    }
+
+    /// As FKs de `db.table`, se já foram lidas desde o último ⟳.
+    pub fn cached_fks(&self, db: &str, table: &str) -> Option<Arc<Vec<ForeignKey>>> {
+        self.fks.get(&(db.to_string(), table.to_string())).cloned()
+    }
+
+    /// De qual leitura do schema vale o que está guardado (muda a cada ⟳).
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    /// Guarda as FKs lidas, se o ⟳ não passou no meio da leitura (`generation` é a de antes).
+    pub fn store_fks(&mut self, generation: u64, db: String, table: String, fks: Arc<Vec<ForeignKey>>) {
+        if generation == self.generation {
+            self.fks.insert((db, table), fks);
+        }
+    }
+
+    /// A leitura de colunas dessa tabela está em andamento?
+    pub fn is_loading_columns(&self, table: &str) -> bool {
+        self.loading_columns.contains(table)
+    }
+
+    /// Lê, em segundo plano, as colunas das tabelas pedidas que ainda não as têm (a lista lateral
+    /// ao abrir ≡ e o autocomplete para as tabelas que o código cita). Sem a consulta única de
+    /// todas as colunas do banco, que travava os bancos grandes.
+    pub fn ensure_columns<'a>(&mut self, names: impl IntoIterator<Item = &'a str>, cx: &mut Context<Self>) {
+        let wanted: Vec<String> =
+            self.schema.missing_columns(names).into_iter().filter(|t| !self.loading_columns.contains(t)).collect();
+        if wanted.is_empty() || !matches!(self.status, Status::Connected { .. }) {
+            return;
+        }
+        self.loading_columns.extend(wanted.iter().cloned());
+        let (info, db, generation) = (self.info.clone(), self.schema.db.clone(), self.generation);
+        let tables = wanted.clone();
+        let work = cx.background_spawn(async move {
+            let mut s = Session::connect(&info)?;
+            s.columns(&db, &tables)
+        });
+        let task = cx.spawn(async move |this, cx| {
+            let r = work.await;
+            _ = this.update(cx, |this, cx| {
+                if this.generation != generation {
+                    return;
+                }
+                for t in &wanted {
+                    this.loading_columns.remove(t);
+                }
+                match r {
+                    Ok(rows) => Arc::make_mut(&mut this.schema).set_columns(&wanted, rows),
+                    Err(e) => {
+                        // fica como lida (vazia): senão cada tecla pediria de novo; o ⟳ tenta outra vez
+                        Arc::make_mut(&mut this.schema).set_columns(&wanted, vec![]);
+                        this.warning = Some(format!("colunas: {e}").into());
+                    }
+                }
+                cx.notify();
+            });
+        });
+        self._columns.retain(|_| !self.loading_columns.is_empty());
+        self._columns.push(task);
     }
 }
 

@@ -44,6 +44,15 @@ fn catalog(schema: &Schema, databases: &[String]) -> Catalog {
     }
 }
 
+/// Tabelas do banco atual citadas no texto (palavra solta ou entre crases) sem colunas lidas.
+fn cited_tables(text: &str, schema: &Schema) -> Vec<String> {
+    if text.len() > MAX_AUTO_SQL || schema.tables.iter().all(|t| t.loaded) {
+        return vec![];
+    }
+    let words = text.split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '$'));
+    schema.missing_columns(words)
+}
+
 type Cached = (Arc<Schema>, Arc<Vec<String>>, Arc<Catalog>);
 
 pub struct SqlCompletion {
@@ -111,6 +120,11 @@ impl CompletionProvider for SqlCompletion {
         _: &mut Window,
         cx: &mut App,
     ) -> Task<Result<CompletionResponse>> {
+        // as colunas vêm sob demanda: pede as das tabelas que o código cita e responde com o que há
+        let cited = cited_tables(&text.to_string(), &self.connection.read(cx).schema);
+        if !cited.is_empty() {
+            self.connection.update(cx, |c, cx| c.ensure_columns(cited.iter().map(String::as_str), cx));
+        }
         let catalog = self.catalog(cx);
         Task::ready(Ok(CompletionResponse::Array(completions_for(&catalog, text, offset, context))))
     }
@@ -135,10 +149,16 @@ mod tests {
         let schema = Schema {
             db: "app".into(),
             tables: vec![
-                TableInfo { name: "clientes".into(), view: false, columns: vec![col("id", "PRI"), col("nome", "")] },
+                TableInfo {
+                    name: "clientes".into(),
+                    view: false,
+                    loaded: true,
+                    columns: vec![col("id", "PRI"), col("nome", "")],
+                },
                 TableInfo {
                     name: "pedidos".into(),
                     view: false,
+                    loaded: true,
                     columns: vec![col("id", "PRI"), col("cliente_id", "MUL"), col("total", "")],
                 },
             ],
