@@ -228,9 +228,12 @@ impl MainWindow {
         };
         let conn = self.target(alias, db, cx);
         let tab = self.open_tab(&t.sql, conn, window, cx);
-        if LIMITS.contains(&t.limit) {
-            tab.update(cx, |tab, _| tab.limit = t.limit);
-        }
+        tab.update(cx, |tab, _| {
+            if LIMITS.contains(&t.limit) {
+                tab.limit = t.limit;
+            }
+            tab.pinned = t.pinned;
+        });
         tab
     }
 
@@ -475,8 +478,7 @@ impl MainWindow {
         TabState {
             title: t.title.to_string(),
             sql: t.editor.read(cx).value().to_string(),
-            // a v2 ainda não tem abas fixadas; o flag da v1 não é mexido aqui
-            pinned: false,
+            pinned: t.pinned,
             alias: c.alias.clone().unwrap_or_default(),
             db: c.info.db.clone().unwrap_or_default(),
             limit: t.limit,

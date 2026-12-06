@@ -38,4 +38,9 @@ como rascunho: publicar faz toda instalação 1.x passar a ver o botão de atual
 ## Testes
 
 `tests/test_bridge.py` (migração, volta, `bin/my`, contrato do servidor, nomes do workflow) e
-`tests/test_prerelease.py` (a v1 oferece a 2.0.0 como atualização comum). Nada de MySQL nem de rede.
+`tests/test_prerelease.py` (a v1 oferece a 2.0.0 como atualização comum) e `tests/test_bridge_old_v1.py`
+(baixa as releases 1.0.0, 1.7.1 e 1.7.5 e roda o atualizador de cada uma contra a ponte; pulado sem rede,
+`MYGUI_OLD_V1_CACHE` guarda os downloads). Nada de MySQL.
+
+A limpeza de 7 dias depois da migração é da v2 (`mygui-db/src/migrated.rs`): apaga o perfil do Chrome,
+o backup da atualização e a v1 guardada (some o `my --v1`); mantém `state.v1.json` e o `~/.myclirc`.

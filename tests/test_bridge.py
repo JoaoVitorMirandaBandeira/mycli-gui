@@ -123,7 +123,14 @@ class MigrationTest(BridgeCase):
         self.assertIn('StartupWMClass=my-gui', desktop)
         self.assertIn(f'Exec={self.bin}/my -g', desktop)
         self.assertFalse((self.apps / 'chrome-127.0.0.1__-Default.desktop').exists())
-        self.assertTrue((self.home / '.config' / 'my-gui' / 'migrated.json').exists())
+        # o marcador que a v2 lê para a limpeza de 7 dias (mygui-db/src/migrated.rs): `at` em segundos
+        marker = json.loads((self.home / '.config' / 'my-gui' / 'migrated.json').read_text())
+        self.assertIsInstance(marker['at'], int)
+        self.assertAlmostEqual(marker['at'], time.time(), delta=60)
+        # as pastas que a v2 apaga são as que a ponte criou/herdou, relativas ao HOME
+        rel = lambda p: str(Path(p).relative_to(self.home))  # noqa: E731
+        self.assertEqual({rel(self.br.P.chrome_profile), rel(self.br.P.backup), rel(self.br.P.v1_dir)},
+                         {'.config/my-gui/chrome', '.local/share/my-gui/backup', '.local/share/my-gui-v1'})
         self.spawn.assert_not_called()
 
     def test_v1_guardada_nao_se_atualiza_sozinha(self):
