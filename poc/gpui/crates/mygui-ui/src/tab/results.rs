@@ -11,7 +11,8 @@ use gpui_kit::{
     SharedString, StatefulInteractiveElement as _, Styled, Subscription, Task, Window, div, px,
 };
 use mygui_core::plan;
-use mygui_db::{DbError, DbResult, ForeignKey, PlanReport, ResultSet};
+use mygui_core::sql::{join_links, select_items};
+use mygui_db::{DbError, DbResult, ForeignKey, LinkKind, PlanReport, ResultSet};
 
 use super::output::{GridOutput, Output};
 use super::runner::{Answer, Editable, Request};
@@ -300,7 +301,10 @@ impl Tab {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Output {
-        let Executed { sql, ms, .. } = done;
+        let Executed { raw, sql, ms } = done;
+        let mut set = set;
+        let db = self.runner_db();
+        let links = query_links(&mut set, raw, db.as_deref());
         let truncated = set.truncated;
         let tail = format!(" · {ms:.0} ms").into();
         let warn = truncated.then(|| "cortado no máximo de linhas".into());
@@ -313,6 +317,9 @@ impl Tab {
             _ = tab_inspect.update(cx, |t, cx| t.inspect_cell(target, edit, window, cx));
         });
         let mut grid = ResultGrid::new(Source::Result(set), grid_width(window, cx, false));
+        if !links.is_empty() {
+            grid.add_links(links, self.follow_fk(cx));
+        }
         grid.set_editable(editable);
         grid.set_toast(toast);
         grid.set_inspect(inspect);
@@ -357,10 +364,7 @@ impl Tab {
         sources: Vec<(String, String)>,
         cx: &mut Context<Self>,
     ) -> Vec<Task<()>> {
-        let tab = cx.entity().downgrade();
-        let follow: FollowFk = Rc::new(move |sql, _title, new_tab, window, cx| {
-            _ = tab.update(cx, |t, cx| t.follow(sql, new_tab, window, cx));
-        });
+        let follow = self.follow_fk(cx);
         let apply = {
             let table = table.downgrade();
             move |db: &str, name: &str, fks: &[ForeignKey], cx: &mut App| {
@@ -395,6 +399,51 @@ impl Tab {
         }
         tasks
     }
+}
+
+impl Tab {
+    /// O ↗ de uma célula: segue o link nesta aba (ou noutra, com Ctrl).
+    fn follow_fk(&self, cx: &mut Context<Self>) -> FollowFk {
+        let tab = cx.entity().downgrade();
+        Rc::new(move |sql, _title, new_tab, window, cx| {
+            _ = tab.update(cx, |t, cx| t.follow(sql, new_tab, window, cx));
+        })
+    }
+}
+
+/// O que o SQL diz quando o servidor não diz de onde vem a coluna:
+/// - coluna de subconsulta (`j.id` de `FROM (SELECT id … FROM jobs) j`): o servidor informa a
+///   tabela, mas não o banco nem a coluna real; os dois vêm do banco da aba e do item do `SELECT`,
+///   e a coluna passa a ganhar as FKs e a PK de `jobs` como as outras;
+/// - `ON s.id = j.sentence_id`: a coluna `j.sentence_id` (ou a mesma expressão calculada) aponta
+///   para `sentence.id`.
+fn query_links(set: &mut ResultSet, raw: &str, db: Option<&str>) -> Vec<(usize, ForeignKey)> {
+    let Some(items) = select_items(raw).filter(|items| items.len() == set.columns.len()) else { return vec![] };
+    if let Some(db) = db {
+        for (origin, item) in set.origins.iter_mut().zip(&items) {
+            if let (true, Some((_, column))) = (origin.db.is_empty() && !origin.org_table.is_empty(), &item.column) {
+                origin.db = db.to_string();
+                origin.org_name = column.clone();
+            }
+        }
+    }
+    join_links(raw)
+        .into_iter()
+        .filter_map(|link| {
+            let ref_db = link.db.or_else(|| db.map(str::to_string))?;
+            let fk = ForeignKey {
+                name: "ON".into(),
+                columns: vec![set.columns.get(link.column)?.clone()],
+                ref_db,
+                ref_table: link.table,
+                ref_columns: vec![link.ref_column],
+                on_delete: String::new(),
+                on_update: String::new(),
+                kind: LinkKind::Inferred,
+            };
+            Some((link.column, fk))
+        })
+        .collect()
 }
 
 /// Quantas tabelas de um resultado têm as FKs buscadas.

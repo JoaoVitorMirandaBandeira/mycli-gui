@@ -342,6 +342,14 @@ impl ResultGrid {
         self.follow = Some(follow);
     }
 
+    /// Liga colunas soltas a um registro (o `ON` da consulta diz para onde apontam).
+    pub fn add_links(&mut self, links: Vec<(usize, ForeignKey)>, follow: FollowFk) {
+        for (column, fk) in links {
+            self.fks.entry(column).or_insert_with(|| Rc::new(FkLink { fk, columns: vec![column] }));
+        }
+        self.follow = Some(follow);
+    }
+
     /// SQL do registro apontado pela FK da coluna `col` na linha `row` (da fonte).
     fn fk_target(&self, row: usize, col: usize) -> Option<(String, String)> {
         let link = self.fks.get(&col)?;

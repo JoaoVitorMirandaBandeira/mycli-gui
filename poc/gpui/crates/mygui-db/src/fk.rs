@@ -72,7 +72,7 @@ impl ForeignKey {
             LinkKind::Declared => {}
             LinkKind::Inferred => {
                 return format!(
-                    "{} → {target} · pelo nome da coluna (sem FK declarada no banco)",
+                    "{} → {target} · deduzida da consulta (sem FK declarada no banco)",
                     self.columns.join(", ")
                 );
             }
