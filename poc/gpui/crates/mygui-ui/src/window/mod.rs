@@ -5,6 +5,8 @@
 //! conexão ou o banco na aba ativa troca só o destino dela.
 mod connections;
 mod header;
+mod help;
+mod history;
 mod shutdown;
 mod sidebar;
 mod tab_bar;
@@ -16,10 +18,12 @@ use std::time::Duration;
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::{
     App, AppContext as _, Context, Entity, EntityId, Focusable as _, Global, InteractiveElement, IntoElement,
-    KeyBinding, ParentElement, Render, Styled, Subscription, Task, Window, actions, div, px,
+    KeyBinding, MouseButton, MouseMoveEvent, ParentElement, Render, Styled, Subscription, Task, Window, actions, div,
+    px,
 };
+use mygui_core::history::HistEntry;
 use mygui_core::session::{Session, TabState};
-use mygui_core::tabs::Abas;
+use mygui_core::tabs::{Abas, Fechadas, aba_do_atalho};
 use mygui_core::target::resolve_alias;
 use mygui_db::{ConnInfo, SavedConnection, state_file};
 
@@ -30,7 +34,8 @@ use crate::tab::{Tab, TabEvent};
 use crate::theme::Palette;
 use crate::update::Updater;
 
-actions!(window, [NewTab, CloseTab, NextTab, PrevTab]);
+actions!(window, [NewTab, CloseTab, NextTab, PrevTab, OpenHistory, OpenShortcuts, ReopenTab]);
+actions!(window, [GoTab1, GoTab2, GoTab3, GoTab4, GoTab5, GoTab6, GoTab7, GoTab8, GoTab9]);
 
 /// A lateral de tabelas está aberta? (a grade de cada aba precisa saber a própria largura)
 #[derive(Clone, Copy)]
@@ -38,8 +43,23 @@ pub(crate) struct SidebarOpen(pub bool);
 
 impl Global for SidebarOpen {}
 
-pub(crate) fn sidebar_open(cx: &App) -> bool {
-    cx.try_global::<SidebarOpen>().is_none_or(|s| s.0)
+/// Largura da lateral, arrastável na borda direita.
+#[derive(Clone, Copy)]
+pub(crate) struct SidebarWidth(pub f32);
+
+impl Global for SidebarWidth {}
+
+pub(crate) const SIDEBAR_DEFAULT: f32 = 250.;
+const SIDEBAR_MIN: f32 = 160.;
+const SIDEBAR_MAX: f32 = 640.;
+
+/// Quanto a lateral ocupa na janela: 0 quando escondida.
+pub(crate) fn sidebar_extent(cx: &App) -> f32 {
+    if cx.try_global::<SidebarOpen>().is_none_or(|s| s.0) {
+        cx.try_global::<SidebarWidth>().map_or(SIDEBAR_DEFAULT, |w| w.0)
+    } else {
+        0.
+    }
 }
 
 pub(crate) fn bind_keys(cx: &mut App) {
@@ -50,6 +70,18 @@ pub(crate) fn bind_keys(cx: &mut App) {
         KeyBinding::new("alt-w", CloseTab, None),
         KeyBinding::new("ctrl-tab", NextTab, None),
         KeyBinding::new("ctrl-shift-tab", PrevTab, None),
+        KeyBinding::new(secondary!("shift-t"), ReopenTab, None),
+        KeyBinding::new(secondary!("1"), GoTab1, None),
+        KeyBinding::new(secondary!("2"), GoTab2, None),
+        KeyBinding::new(secondary!("3"), GoTab3, None),
+        KeyBinding::new(secondary!("4"), GoTab4, None),
+        KeyBinding::new(secondary!("5"), GoTab5, None),
+        KeyBinding::new(secondary!("6"), GoTab6, None),
+        KeyBinding::new(secondary!("7"), GoTab7, None),
+        KeyBinding::new(secondary!("8"), GoTab8, None),
+        KeyBinding::new(secondary!("9"), GoTab9, None),
+        KeyBinding::new("alt-h", OpenHistory, None),
+        KeyBinding::new("f1", OpenShortcuts, None),
     ]);
 }
 
@@ -73,11 +105,18 @@ pub struct MainWindow {
     saved: Vec<SavedConnection>,
     /// Último banco escolhido em cada conexão salva (ao trocar de conexão, volta a ele).
     last_db: BTreeMap<String, String>,
+    /// Histórico de consultas (chave `hist` do `state.json`), da mais nova para a mais antiga.
+    hist: Vec<HistEntry>,
     /// Destinos abertos, por (alias, banco); "" quando não há alias ou banco.
     targets: HashMap<(String, String), Target>,
     tabs: Abas<Entity<Tab>>,
+    /// Abas fechadas com texto, para o Ctrl+Shift+T.
+    closed: Fechadas<TabState>,
     filter: Entity<InputState>,
     sidebar: bool,
+    sidebar_width: f32,
+    /// Arrastando a borda da lateral.
+    resizing_sidebar: bool,
     open_tables: HashSet<String>,
     /// Destino da aba ativa quando a lateral foi montada: mudou, as tabelas abertas não valem.
     sidebar_target: Option<EntityId>,
@@ -86,6 +125,8 @@ pub struct MainWindow {
     updater: Entity<Updater>,
     /// `state.json` da sessão; `None` sem `HOME`.
     state_path: Option<PathBuf>,
+    /// O aviso de fechar a janela com edições pendentes já está na tela.
+    close_prompt: bool,
     /// Gravação pendente: cada mudança substitui a anterior (debounce).
     _save: Task<()>,
     _subs: Vec<Subscription>,
@@ -114,19 +155,27 @@ impl MainWindow {
         let state_path = state_file::path();
         let session = state_path.as_deref().map(state_file::load_session).unwrap_or_default();
         cx.set_global(SidebarOpen(!session.sidebar_hidden));
+        let sidebar_width =
+            session.sidebar_width.map_or(SIDEBAR_DEFAULT, |w| (w as f32).clamp(SIDEBAR_MIN, SIDEBAR_MAX));
+        cx.set_global(SidebarWidth(sidebar_width));
         let mut this = MainWindow {
             home,
             saved,
             last_db: session.dbs.clone(),
+            hist: session.hist.clone(),
             targets: HashMap::new(),
             tabs: Abas::new(),
+            closed: Fechadas::default(),
             filter,
             sidebar: !session.sidebar_hidden,
+            sidebar_width,
+            resizing_sidebar: false,
             open_tables: HashSet::new(),
             sidebar_target: None,
             tab_subs: HashMap::new(),
             updater,
             state_path,
+            close_prompt: false,
             _save: Task::ready(()),
             _subs: subs,
         };
@@ -134,34 +183,54 @@ impl MainWindow {
         if session.tabs.is_empty() {
             this.new_tab("", window, cx);
         } else {
-            let aliases: Vec<String> = this.saved.iter().map(|s| s.alias.clone()).collect();
             for t in &session.tabs {
-                let alias = resolve_alias(&t.alias, &aliases, this.home.alias.as_deref());
-                // sem alias (MYGUI_DSN) o banco salvo não vale: é o da URL
-                let db = match &alias {
-                    None => None,
-                    Some(a) if t.db.is_empty() => this.last_db.get(a).cloned(),
-                    Some(_) => Some(t.db.clone()),
-                };
-                let conn = this.target(alias, db, cx);
-                let tab = this.open_tab(&t.sql, conn, window, cx);
-                if LIMITS.contains(&t.limit) {
-                    tab.update(cx, |tab, _| tab.limit = t.limit);
-                }
+                this.open_saved_tab(t, window, cx);
             }
             this.activate(session.act, window, cx);
         }
         // fechar a janela grava na hora, sem esperar o debounce, e cancela no servidor as
         // consultas em andamento (senão o MySQL seguiria executando depois que o app saiu)
         let weak = cx.entity().downgrade();
-        window.on_window_should_close(cx, move |_, cx| {
-            _ = weak.update(cx, |w, cx| {
-                w.save_now(cx);
-                w.kill_running_queries(cx);
-            });
-            true
+        window.on_window_should_close(cx, move |window, cx| {
+            weak.update(cx, |w, cx| w.should_close(window, cx)).unwrap_or(true)
         });
         this
+    }
+
+    /// Abre uma aba guardada (sessão anterior ou aba fechada): cada uma com o próprio alias,
+    /// banco e limite.
+    fn open_saved_tab(&mut self, t: &TabState, window: &mut Window, cx: &mut Context<Self>) -> Entity<Tab> {
+        let aliases: Vec<String> = self.saved.iter().map(|s| s.alias.clone()).collect();
+        let alias = resolve_alias(&t.alias, &aliases, self.home.alias.as_deref());
+        // sem alias (MYGUI_DSN) o banco salvo não vale: é o da URL
+        let db = match &alias {
+            None => None,
+            Some(a) if t.db.is_empty() => self.last_db.get(a).cloned(),
+            Some(_) => Some(t.db.clone()),
+        };
+        let conn = self.target(alias, db, cx);
+        let tab = self.open_tab(&t.sql, conn, window, cx);
+        if LIMITS.contains(&t.limit) {
+            tab.update(cx, |tab, _| tab.limit = t.limit);
+        }
+        tab
+    }
+
+    /// Ctrl+Shift+T: reabre a última aba fechada (texto, destino e limite).
+    pub fn reopen_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(t) = self.closed.pop() {
+            let tab = self.open_saved_tab(&t, window, cx);
+            window.focus(&tab.read(cx).editor.focus_handle(cx), cx);
+        }
+    }
+
+    /// Ctrl+1…9: vai direto para a aba (9 = a última).
+    fn go_to_tab(&mut self, digit: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(i) = aba_do_atalho(digit, self.tabs.len())
+            && i != self.tabs.ativa()
+        {
+            self.activate(i, window, cx);
+        }
     }
 
     /// `KILL QUERY` de toda aba que está executando, esperando no máximo `KILL_DEADLINE`.
@@ -253,6 +322,11 @@ impl MainWindow {
                 tab.update(cx, |t, cx| t.run(false, window, cx));
             }
             TabEvent::Changed => this.schedule_save(cx),
+            TabEvent::Ran { sql } => {
+                let c = emitter.read(cx).connection().read(cx);
+                let (alias, db) = (c.alias.clone().unwrap_or_default(), c.info.db.clone().unwrap_or_default());
+                this.record_history(sql.clone(), alias, db, cx);
+            }
             // `USE banco` deu certo: só esta aba passa a usar esse banco
             TabEvent::UseDb { db } => {
                 let alias = emitter.read(cx).connection().read(cx).alias.clone();
@@ -369,6 +443,21 @@ impl MainWindow {
         });
     }
 
+    /// O que se guarda de uma aba: título, SQL, destino e limite.
+    fn tab_state(&self, tab: &Entity<Tab>, cx: &App) -> TabState {
+        let t = tab.read(cx);
+        let c = t.connection().read(cx);
+        TabState {
+            title: t.title.to_string(),
+            sql: t.editor.read(cx).value().to_string(),
+            // a v2 ainda não tem abas fixadas; o flag da v1 não é mexido aqui
+            pinned: false,
+            alias: c.alias.clone().unwrap_or_default(),
+            db: c.info.db.clone().unwrap_or_default(),
+            limit: t.limit,
+        }
+    }
+
     /// Grava abas, SQL, aba ativa e o alias e banco de cada uma. Sem alias (conexão vinda de
     /// `MYGUI_DSN`), não grava: uma URL de teste não deve trocar a sessão salva do dia a dia.
     fn save_now(&self, cx: &App) {
@@ -376,27 +465,17 @@ impl MainWindow {
         if self.home.alias.is_none() {
             return;
         }
-        let tabs: Vec<TabState> = self
-            .tabs
-            .itens()
-            .iter()
-            .map(|t| {
-                let t = t.read(cx);
-                let c = t.connection().read(cx);
-                TabState {
-                    title: t.title.to_string(),
-                    sql: t.editor.read(cx).value().to_string(),
-                    // a v2 ainda não tem abas fixadas; o flag da v1 não é mexido aqui
-                    pinned: false,
-                    alias: c.alias.clone().unwrap_or_default(),
-                    db: c.info.db.clone().unwrap_or_default(),
-                    limit: t.limit,
-                }
-            })
-            .collect();
+        let tabs: Vec<TabState> = self.tabs.itens().iter().map(|t| self.tab_state(t, cx)).collect();
         let alias = self.active_connection(cx).read(cx).alias.clone().unwrap_or_default();
-        let session =
-            Session { alias, dbs: self.last_db.clone(), act: self.tabs.ativa(), tabs, sidebar_hidden: !self.sidebar };
+        let session = Session {
+            alias,
+            dbs: self.last_db.clone(),
+            act: self.tabs.ativa(),
+            tabs,
+            sidebar_hidden: !self.sidebar,
+            hist: self.hist.clone(),
+            sidebar_width: Some(self.sidebar_width.round() as u32),
+        };
         if let Err(e) = state_file::save_session(path, &session) {
             eprintln!("não foi possível gravar a sessão: {e}");
         }
@@ -409,10 +488,28 @@ impl MainWindow {
         cx.notify();
     }
 
+    /// Arrasto da borda da lateral: `x` é a posição do mouse na janela.
+    fn drag_sidebar(&mut self, x: f32, cx: &mut Context<Self>) {
+        let w = x.clamp(SIDEBAR_MIN, SIDEBAR_MAX);
+        if (w - self.sidebar_width).abs() >= 0.5 {
+            self.sidebar_width = w;
+            cx.set_global(SidebarWidth(w));
+            cx.notify();
+        }
+    }
+
+    fn end_sidebar_drag(&mut self, cx: &mut Context<Self>) {
+        if std::mem::take(&mut self.resizing_sidebar) {
+            self.schedule_save(cx);
+        }
+    }
+
     /// ≡ na lateral: mostra ou esconde as colunas da tabela.
     pub fn toggle_columns(&mut self, table: &str, cx: &mut Context<Self>) {
         if !self.open_tables.remove(table) {
             self.open_tables.insert(table.to_string());
+            let conn = self.active_connection(cx);
+            conn.update(cx, |c, cx| c.ensure_columns([table], cx));
         }
         cx.notify();
     }
@@ -434,6 +531,23 @@ impl MainWindow {
         let sql = format!("SELECT * FROM `{}` LIMIT 200;", table.replace('`', "``"));
         let tab = self.new_tab(&sql, window, cx);
         tab.update(cx, |t, cx| t.run(false, window, cx));
+    }
+
+    /// ⓘ na lateral: `DESCRIBE` da tabela numa aba nova.
+    pub fn open_structure(&mut self, table: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let sql = format!("DESCRIBE `{}`;", table.replace('`', "``"));
+        let tab = self.new_tab(&sql, window, cx);
+        tab.update(cx, |t, cx| t.run(false, window, cx));
+    }
+
+    /// Índices na lateral: `SHOW INDEX` da tabela numa aba nova, com criar e excluir índice.
+    pub fn open_indexes(&mut self, table: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(db) = self.active_connection(cx).read(cx).info.db.clone() else { return };
+        let tab = self.new_tab(&crate::tab::show_index_sql(&db, table), window, cx);
+        tab.update(cx, |t, cx| {
+            t.set_index_target(db, table.to_string());
+            t.run(false, window, cx);
+        });
     }
 
     /// ▶ Executar do cabeçalho: roda na aba ativa, onde quer que esteja o foco.
@@ -482,6 +596,11 @@ impl MainWindow {
     fn close_now(&mut self, i: usize, window: &mut Window, cx: &mut Context<Self>) {
         let Some(tab) = self.tabs.remover(i) else { return };
         self.tab_subs.remove(&tab.entity_id());
+        // aba sem texto não vale reabrir (como na v1)
+        if !tab.read(cx).editor.read(cx).value().trim().is_empty() {
+            let closed = self.tab_state(&tab, cx);
+            self.closed.push(closed);
+        }
         if tab.read(cx).is_running() {
             tab.update(cx, |t, cx| t.cancel(window, cx));
         }
@@ -491,6 +610,47 @@ impl MainWindow {
             self.activate(self.tabs.ativa(), window, cx);
         }
         self.schedule_save(cx);
+    }
+
+    /// Fechar a janela (X, Alt+F4): grava a sessão na hora. Com edições pendentes na grade de
+    /// alguma aba, não fecha: pergunta antes. Devolve se a janela pode fechar já.
+    fn should_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        self.save_now(cx);
+        let pending = self.tabs.itens().iter().filter(|t| t.read(cx).has_pending_edits(cx)).count();
+        if pending == 0 {
+            self.kill_running_queries(cx);
+            return true;
+        }
+        if self.close_prompt {
+            return false;
+        }
+        self.close_prompt = true;
+        let this = cx.entity().downgrade();
+        let on_close = this.clone();
+        window.open_alert_dialog(cx, move |alert, _, _| {
+            let (this, on_close) = (this.clone(), on_close.clone());
+            alert
+                .title("Fechar o my-gui e descartar as alterações pendentes?")
+                .description(format!(
+                    "{pending} aba(s) têm células alteradas, linhas marcadas para excluir ou linha nova que ainda não foram gravadas. Elas se perdem ao fechar."
+                ))
+                .ok_text("Descartar e fechar")
+                .cancel_text("Voltar")
+                .show_cancel(true)
+                .on_ok(move |_, window, cx| {
+                    // a sessão (abas e SQL) já foi gravada acima; só as edições da grade se perdem
+                    _ = this.update(cx, |w, cx| {
+                        w.close_prompt = false;
+                        w.kill_running_queries(cx);
+                    });
+                    window.remove_window();
+                    true
+                })
+                .on_close(move |_, _, cx| {
+                    _ = on_close.update(cx, |w, _| w.close_prompt = false);
+                })
+        });
+        false
     }
 
     /// Botão "⬆ Atualizar": se há edições pendentes em alguma aba, pergunta antes. Não descarta
@@ -537,8 +697,10 @@ impl Render for MainWindow {
         let width = f32::from(window.viewport_size().width);
         let header = header::render(self, &p, width, cx);
         let schema = self.active_connection(cx).read(cx).schema.clone();
-        let sidebar =
-            self.sidebar.then(|| sidebar::render(&self.filter.clone(), &schema, &self.open_tables.clone(), &p, cx));
+        let sidebar = self.sidebar.then(|| {
+            sidebar::render(&self.filter.clone(), &schema, &self.open_tables.clone(), self.sidebar_width, &p, cx)
+        });
+        let inset = window.client_inset().map_or(0.0, f32::from);
         let tab_bar = tab_bar::render(self.tabs.itens(), self.tabs.ativa(), &p, cx);
         div()
             .key_context("MainWindow")
@@ -546,6 +708,28 @@ impl Render for MainWindow {
             .on_action(cx.listener(|this, _: &CloseTab, window, cx| this.close(this.tabs.ativa(), window, cx)))
             .on_action(cx.listener(|this, _: &NextTab, window, cx| this.cycle(1, window, cx)))
             .on_action(cx.listener(|this, _: &PrevTab, window, cx| this.cycle(-1, window, cx)))
+            .on_action(cx.listener(|this, _: &OpenHistory, window, cx| this.open_history(window, cx)))
+            .on_action(cx.listener(|this, _: &ReopenTab, window, cx| this.reopen_tab(window, cx)))
+            .on_action(cx.listener(|this, _: &GoTab1, window, cx| this.go_to_tab(1, window, cx)))
+            .on_action(cx.listener(|this, _: &GoTab2, window, cx| this.go_to_tab(2, window, cx)))
+            .on_action(cx.listener(|this, _: &GoTab3, window, cx| this.go_to_tab(3, window, cx)))
+            .on_action(cx.listener(|this, _: &GoTab4, window, cx| this.go_to_tab(4, window, cx)))
+            .on_action(cx.listener(|this, _: &GoTab5, window, cx| this.go_to_tab(5, window, cx)))
+            .on_action(cx.listener(|this, _: &GoTab6, window, cx| this.go_to_tab(6, window, cx)))
+            .on_action(cx.listener(|this, _: &GoTab7, window, cx| this.go_to_tab(7, window, cx)))
+            .on_action(cx.listener(|this, _: &GoTab8, window, cx| this.go_to_tab(8, window, cx)))
+            .on_action(cx.listener(|this, _: &GoTab9, window, cx| this.go_to_tab(9, window, cx)))
+            .on_action(cx.listener(|this, _: &OpenShortcuts, window, cx| this.open_shortcuts(window, cx)))
+            .on_mouse_move(cx.listener(move |this, e: &MouseMoveEvent, _, cx| {
+                if this.resizing_sidebar {
+                    if e.pressed_button == Some(MouseButton::Left) {
+                        this.drag_sidebar(f32::from(e.position.x) - inset, cx);
+                    } else {
+                        this.end_sidebar_drag(cx);
+                    }
+                }
+            }))
+            .on_mouse_up(MouseButton::Left, cx.listener(|this, _, _, cx| this.end_sidebar_drag(cx)))
             .size_full()
             .flex()
             .flex_col()

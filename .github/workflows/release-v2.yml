@@ -1,0 +1,154 @@
+name: Release v2 (ponte v1→v2, Linux)
+
+# Publica a release FINAL da v2 (X.Y.Z, sem sufixo) com os dois pacotes de que a migração precisa:
+#   - my-gui-vX.Y.Z-linux-x86_64.tar.xz (+ .sha256): o app nativo, que a ponte baixa;
+#   - my-gui-X.Y.Z.tar.gz (+ .sha256): a versão ponte, no formato que o atualizador da v1 já
+#     entende (bin/my, my-gui/server.py migrador, index.html, ícone e VERSION).
+# Depois de publicada (não rascunho), TODA instalação 1.x passa a ver "⬆ Atualizar": por isso o
+# padrão é rascunho. Revise o rascunho, teste a atualização a partir de uma v1 e só então publique.
+# Prévias (X.Y.Z-alpha.N) continuam saindo por prerelease-v2.yml.
+
+on:
+  workflow_dispatch:
+    inputs:
+      draft:
+        description: Criar como rascunho (revisar antes de publicar para todos os usuários da v1)
+        type: boolean
+        default: true
+      notes:
+        description: Notas adicionais da release
+        type: string
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Build, ponte e publicação (ubuntu-22.04)
+    runs-on: ubuntu-22.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Ler e validar a versão final
+        id: meta
+        run: |
+          ver="$(grep -m1 '^version = ' poc/gpui/Cargo.toml | cut -d'"' -f2)"
+          if [[ ! "$ver" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "Versão em poc/gpui/Cargo.toml precisa ser final (ex.: 2.0.0), veio: '$ver'"
+            exit 1
+          fi
+          # a ponte só é oferecida pela v1 se a versão dela for maior que a da v1 mais nova
+          v1="$(tr -d '[:space:]' < my-gui/VERSION)"
+          if [ "$(printf '%s\n%s\n' "$v1" "$ver" | sort -V | tail -1)" != "$ver" ] || [ "$v1" = "$ver" ]; then
+            echo "A versão $ver precisa ser maior que a da v1 ($v1) para a v1 oferecer a atualização."
+            exit 1
+          fi
+          echo "ver=$ver" >> "$GITHUB_OUTPUT"
+          echo "tag=v$ver" >> "$GITHUB_OUTPUT"
+
+      - name: Conferir que a release ainda não existe
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          if gh release view "$TAG" >/dev/null 2>&1 || [ -n "$(git ls-remote --tags origin "refs/tags/$TAG")" ]; then
+            echo "A release ou tag $TAG já existe; atualize a versão em poc/gpui/Cargo.toml."
+            exit 1
+          fi
+
+      - uses: ./.github/actions/deps-gpui
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: poc/gpui
+          shared-key: gpui-dist
+
+      - name: Compilar binário dist
+        working-directory: poc/gpui
+        run: cargo build --locked --profile dist
+
+      - name: Auditar bibliotecas dinâmicas e GLIBC
+        working-directory: poc/gpui
+        run: |
+          ldd target/dist/my-gui
+          objdump -T target/dist/my-gui | grep -oE 'GLIBC_[0-9.]+' | sort -Vu | tail -5
+
+      - name: Empacotar o app nativo (.tar.xz + .sha256)
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          pkg="my-gui-${TAG}-linux-x86_64.tar.xz"
+          stage="$(mktemp -d)"
+          trap 'rm -rf "$stage"' EXIT
+          dir="$stage/my-gui-${TAG}"
+          mkdir -p "$dir" dist
+          install -m 755 poc/gpui/target/dist/my-gui "$dir/my-gui"
+          install -m 644 LICENSE "$dir/LICENSE"
+          install -m 644 THIRD-PARTY-NOTICES.md "$dir/THIRD-PARTY-NOTICES.md"
+          printf '%s\n' \
+            "my-gui ${TAG} (Linux x86_64, glibc >= 2.35)" \
+            "" \
+            "Quem usa a v1 atualiza pelo botão ⬆ Atualizar: a migração baixa este pacote," \
+            "mantém ~/.myclirc e as abas e deixa a v1 disponível com 'my --v1'." \
+            "Para rodar direto: ./my-gui" \
+            > "$dir/LEIA-ME.txt"
+          tar -cJf "dist/$pkg" -C "$stage" "my-gui-${TAG}"
+          (cd dist && sha256sum "$pkg" > "$pkg.sha256")
+          cat "dist/$pkg.sha256"
+
+      - name: Montar a versão ponte (.tar.gz da v1 + .sha256)
+        env:
+          VER: ${{ steps.meta.outputs.ver }}
+        run: tools/make-bridge.sh dist "$VER"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: my-gui-${{ steps.meta.outputs.tag }}-ponte
+          path: dist/*
+
+      - name: Criar a release no GitHub
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.meta.outputs.tag }}
+          VER: ${{ steps.meta.outputs.ver }}
+          DRAFT: ${{ inputs.draft }}
+          EXTRA_NOTES: ${{ inputs.notes }}
+        run: |
+          native="my-gui-${TAG}-linux-x86_64.tar.xz"
+          bridge="my-gui-${VER}.tar.gz"
+          notes_file="$(mktemp)"
+          trap 'rm -f "$notes_file"' EXIT
+          printf '%s\n' \
+            "my-gui ${VER}: a versão nativa (Rust + GPUI)." \
+            "" \
+            "### Quem usa a v1" \
+            "Clique em **⬆ Atualizar**. A migração mantém ~/.myclirc, abas, SQL e histórico; a v1 fica disponível com \`my --v1\`. Se a v2 não abrir, a v1 volta sozinha e o motivo fica em ~/.cache/my-gui/migration.log." \
+            "" \
+            "### Requisitos" \
+            "- Linux x86_64 com \`glibc >= 2.35\` (Ubuntu 22.04+, Debian 12+, Fedora, Arch, etc.)." \
+            "" \
+            "### Arquivos" \
+            "- \`${native}\`: o app nativo." \
+            "- \`${bridge}\`: pacote da versão ponte (é o que o atualizador da v1 baixa)." \
+            > "$notes_file"
+          if [ -n "$EXTRA_NOTES" ]; then
+            printf '\n### Notas desta versão\n%s\n' "$EXTRA_NOTES" >> "$notes_file"
+          fi
+          args=(
+            "$TAG"
+            "dist/$native" "dist/$native.sha256"
+            "dist/$bridge" "dist/$bridge.sha256"
+            --target "${{ github.sha }}"
+            --latest
+            --title "my-gui ${VER}"
+            --notes-file "$notes_file"
+          )
+          if [ "$DRAFT" = "true" ]; then
+            args+=(--draft)
+          fi
+          gh release create "${args[@]}"

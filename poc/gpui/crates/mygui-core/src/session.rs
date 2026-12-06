@@ -1,9 +1,11 @@
 //! Sessão da janela (abas, SQL, aba ativa, último banco por conexão) no formato da seção `ui` do
 //! `state.json` da v1. Só converte entre `Value` e `Session`; o arquivo fica no `mygui-db`.
-//! As demais chaves do documento (ex.: `hist`, o histórico da v1) são preservadas.
+//! O histórico (`hist`, formato da v1) vai junto; as demais chaves do documento são preservadas.
 use std::collections::BTreeMap;
 
 use serde_json::{Map, Value, json};
+
+use crate::history::{self, HistEntry};
 
 /// Limite do documento, como na v1.
 pub const MAX_BYTES: usize = 8_000_000;
@@ -37,6 +39,10 @@ pub struct Session {
     pub tabs: Vec<TabState>,
     /// Lateral escondida. Falso (padrão) quando o documento não diz nada: lateral aberta.
     pub sidebar_hidden: bool,
+    /// Histórico de consultas (chave `hist` da v1), da mais nova para a mais antiga.
+    pub hist: Vec<HistEntry>,
+    /// Largura da lateral em px (v2); `None` quando o documento não diz (largura padrão).
+    pub sidebar_width: Option<u32>,
 }
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
@@ -76,7 +82,16 @@ impl Session {
             .collect();
         let act = ui.get("act").and_then(Value::as_u64).unwrap_or(0) as usize;
         let sidebar_hidden = ui.get("sidebar").and_then(Value::as_bool) == Some(false);
-        Session { alias: text(ui, "alias"), dbs, act: act.min(tabs.len().saturating_sub(1)), tabs, sidebar_hidden }
+        let sidebar_width = ui.get("sidebarW").and_then(Value::as_u64).and_then(|n| u32::try_from(n).ok());
+        Session {
+            alias: text(ui, "alias"),
+            dbs,
+            act: act.min(tabs.len().saturating_sub(1)),
+            tabs,
+            sidebar_hidden,
+            hist: history::from_doc(doc),
+            sidebar_width,
+        }
     }
 
     /// Grava a seção `ui` em `doc` e mantém o resto. `dbs` de outras conexões, já salvos,
@@ -96,11 +111,15 @@ impl Session {
                 json!({"title": t.title, "sql": t.sql, "pinned": t.pinned, "alias": t.alias, "db": t.db, "limit": t.limit})
             })
             .collect();
-        let ui =
+        let mut ui =
             json!({"alias": self.alias, "dbs": dbs, "act": self.act, "tabs": tabs, "sidebar": !self.sidebar_hidden});
+        if let (Some(w), Some(map)) = (self.sidebar_width, ui.as_object_mut()) {
+            map.insert("sidebarW".into(), json!(w));
+        }
         if let Value::Object(map) = doc {
             map.insert("ui".into(), ui);
         }
+        history::write_into(doc, &self.hist);
         let size = serde_json::to_string(doc).map(|s| s.len()).unwrap_or(0);
         if size > MAX_BYTES {
             return Err(SessionError::TooLarge(size));
@@ -169,6 +188,7 @@ mod tests {
         let s = Session::from_doc(&v1_doc());
         assert!(s.tabs.iter().all(|t| t.limit == DEFAULT_LIMIT));
         assert!(!s.sidebar_hidden, "documento sem a chave: lateral aberta");
+        assert_eq!(s.sidebar_width, None);
     }
 
     #[test]
@@ -194,9 +214,12 @@ mod tests {
                 limit: 5000,
             }],
             sidebar_hidden: true,
+            hist: Session::from_doc(&doc).hist,
+            sidebar_width: Some(320),
         };
         s.write_into(&mut doc).unwrap();
-        assert_eq!(doc["hist"], v1_doc()["hist"]);
+        assert_eq!(doc["hist"][0]["sql"], "select 0");
+        assert_eq!(Session::from_doc(&doc).sidebar_width, Some(320));
         assert_eq!(doc["ui"]["dbs"]["prod"], "x");
         assert_eq!(doc["ui"]["dbs"]["local"], "outro");
         assert_eq!(Session::from_doc(&doc).tabs, s.tabs);

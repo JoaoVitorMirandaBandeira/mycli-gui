@@ -1,0 +1,74 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<title>my — migrando para a v2</title>
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<style>
+:root{color-scheme:light dark;--bg:#fff;--fg:#1c2330;--mut:#6b7585;--acc:#2f6fed;--err:#c62828;--ok:#2e9e5b;--line:#d9dde4}
+@media (prefers-color-scheme:dark){:root{--bg:#14171c;--fg:#e4e8ee;--mut:#8b95a5;--acc:#5b92ff;--err:#ff7b72;--ok:#4cc38a;--line:#2c323c}}
+html,body{height:100%;margin:0}
+body{display:flex;align-items:center;justify-content:center;background:var(--bg);color:var(--fg);font:15px system-ui,sans-serif}
+main{width:min(520px,90vw);text-align:center}
+img{width:64px;height:64px}
+h1{font-size:20px;margin:12px 0 4px}
+p{color:var(--mut);margin:6px 0}
+.bar{height:6px;border-radius:3px;background:var(--line);overflow:hidden;margin:18px 0 10px}
+.bar i{display:block;height:100%;width:40%;background:var(--acc);border-radius:3px;animation:run 1.2s ease-in-out infinite}
+@keyframes run{0%{margin-left:-40%}100%{margin-left:100%}}
+.done .bar i{animation:none;width:100%;background:var(--ok);margin:0}
+.fail .bar i{animation:none;width:100%;background:var(--err);margin:0}
+#err{color:var(--err);white-space:pre-wrap;text-align:left;margin-top:14px}
+a,button{color:var(--acc);font:inherit;background:none;border:0;cursor:pointer;text-decoration:underline;padding:0}
+code{font:13px ui-monospace,monospace}
+[hidden]{display:none!important}
+</style>
+</head>
+<body>
+<main id="m">
+  <img src="/icon.svg" alt="">
+  <h1 id="title">Migrando para a v2…</h1>
+  <p id="msg">Preparando a migração…</p>
+  <div class="bar"><i></i></div>
+  <p>Suas abas, o SQL, o histórico e as conexões continuam aqui. Não feche esta janela.</p>
+  <div id="err" hidden></div>
+  <p id="back" hidden><a id="go" href="#">Abrir a v1 agora</a> <span id="cd"></span></p>
+  <p id="logline" hidden>Detalhes em <code id="log"></code></p>
+</main>
+<script>
+const TOKEN='__TOKEN__';
+const $=id=>document.getElementById(id);
+let target=null,timer=null;
+async function poll(){
+  let s;
+  try{
+    s=await (await fetch('/api/status',{headers:{'X-Token':TOKEN}})).json();
+  }catch(e){
+    // o servidor saiu: ou a v2 abriu (e esta janela está fechando) ou a v1 voltou sem avisar
+    $('msg').textContent='Aguardando…';
+    return setTimeout(poll,1000);
+  }
+  $('msg').textContent=s.message;
+  if(s.phase==='done'){
+    $('m').className='done';$('title').textContent='Pronto!';
+    return;
+  }
+  if(s.phase==='rolledback'||s.phase==='failed'){
+    $('m').className='fail';
+    $('title').textContent=s.phase==='rolledback'?'Continuamos na v1':'A migração falhou';
+    $('err').hidden=false;$('err').textContent=s.error||'';
+    $('logline').hidden=false;$('log').textContent=s.log||'';
+    if(s.url&&!target){
+      target=s.url;$('back').hidden=false;$('go').href=target;
+      let left=12;
+      $('cd').textContent='(abre sozinho em '+left+' s)';
+      timer=setInterval(()=>{left--;$('cd').textContent='(abre sozinho em '+left+' s)';if(left<=0){clearInterval(timer);location.href=target}},1000);
+    }
+    return;
+  }
+  setTimeout(poll,500);
+}
+poll();
+</script>
+</body>
+</html>

@@ -27,7 +27,7 @@ pub fn load_session(path: &Path) -> Session {
     Session::from_doc(&load(path))
 }
 
-/// Grava a sessão e mantém o resto do documento (ex.: o histórico da v1).
+/// Grava a sessão (com o histórico) e mantém o resto do documento.
 pub fn save_session(path: &Path, session: &Session) -> Result<(), StateError> {
     let mut doc = load(path);
     session.write_into(&mut doc)?;
@@ -86,6 +86,7 @@ fn read_object(path: &Path) -> Option<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use mygui_core::history::HistEntry;
     use mygui_core::session::TabState;
 
     fn dir(name: &str) -> PathBuf {
@@ -109,6 +110,8 @@ mod tests {
                 limit: 1000,
             }],
             sidebar_hidden: false,
+            hist: vec![],
+            sidebar_width: None,
         }
     }
 
@@ -135,9 +138,16 @@ mod tests {
     #[test]
     fn preserva_hist_da_v1() {
         let p = dir("hist").join("state.json");
-        save(&p, &serde_json::json!({"hist": [{"sql": "antigo"}]})).unwrap();
-        save_session(&p, &session("x")).unwrap();
-        assert_eq!(load(&p)["hist"][0]["sql"], "antigo");
+        let old = serde_json::json!({"sql": "antigo", "alias": "a", "db": "d", "t": 5});
+        save(&p, &serde_json::json!({ "hist": [old] })).unwrap();
+        // abrir e gravar sem mexer no histórico não o perde
+        save_session(&p, &load_session(&p)).unwrap();
+        assert_eq!(load(&p)["hist"][0], old);
+        let mut s = load_session(&p);
+        s.hist.insert(0, HistEntry { sql: "novo".into(), alias: "a".into(), db: "d".into(), t: 9 });
+        save_session(&p, &s).unwrap();
+        assert_eq!(load_session(&p).hist.len(), 2);
+        assert_eq!(load_session(&p).hist[0].sql, "novo");
     }
 
     #[cfg(unix)]

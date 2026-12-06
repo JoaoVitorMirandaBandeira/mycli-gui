@@ -89,9 +89,84 @@ impl<T> Abas<T> {
     }
 }
 
+/// Quantas abas fechadas o Ctrl+Shift+T lembra (como a v1).
+pub const FECHADAS_MAX: usize = 20;
+
+/// Pilha das abas fechadas: a última que fechou é a primeira a voltar. Passando de
+/// `FECHADAS_MAX`, a mais antiga sai.
+#[derive(Debug, Clone)]
+pub struct Fechadas<T> {
+    itens: Vec<T>,
+}
+
+impl<T> Default for Fechadas<T> {
+    fn default() -> Self {
+        Fechadas { itens: Vec::new() }
+    }
+}
+
+impl<T> Fechadas<T> {
+    pub fn push(&mut self, item: T) {
+        self.itens.push(item);
+        if self.itens.len() > FECHADAS_MAX {
+            self.itens.remove(0);
+        }
+    }
+
+    pub fn pop(&mut self) -> Option<T> {
+        self.itens.pop()
+    }
+
+    pub fn len(&self) -> usize {
+        self.itens.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.itens.is_empty()
+    }
+}
+
+/// Ctrl+1…9: o índice da aba para o dígito. 9 é sempre a última; 1…8 sem aba correspondente
+/// não fazem nada (`None`), como na v1.
+pub fn aba_do_atalho(digito: usize, total: usize) -> Option<usize> {
+    match digito {
+        1..=8 if digito <= total => Some(digito - 1),
+        9 if total > 0 => Some(total - 1),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn atalho_numerico_vai_para_a_aba_e_9_para_a_ultima() {
+        assert_eq!(aba_do_atalho(1, 3), Some(0));
+        assert_eq!(aba_do_atalho(3, 3), Some(2));
+        assert_eq!(aba_do_atalho(4, 3), None);
+        assert_eq!(aba_do_atalho(9, 3), Some(2));
+        assert_eq!(aba_do_atalho(9, 12), Some(11));
+        assert_eq!(aba_do_atalho(8, 12), Some(7));
+        assert_eq!(aba_do_atalho(9, 0), None);
+        assert_eq!(aba_do_atalho(0, 3), None);
+    }
+
+    #[test]
+    fn fechadas_voltam_da_mais_nova_e_guardam_vinte() {
+        let mut f = Fechadas::default();
+        for i in 0..FECHADAS_MAX + 5 {
+            f.push(i);
+        }
+        assert_eq!(f.len(), FECHADAS_MAX);
+        assert_eq!(f.pop(), Some(FECHADAS_MAX + 4));
+        let mut resto = vec![];
+        while let Some(i) = f.pop() {
+            resto.push(i);
+        }
+        assert_eq!(resto.last(), Some(&5), "as 5 mais antigas saíram");
+        assert!(f.is_empty());
+    }
 
     /// Uma aba de teste: o nome e o destino (alias, banco) que a aba aponta.
     #[derive(Debug, Clone, PartialEq)]

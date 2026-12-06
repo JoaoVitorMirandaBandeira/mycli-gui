@@ -2,16 +2,17 @@
 //! quando há mais de um (script com várias instruções, `CALL` que devolve vários conjuntos).
 //! O resultado mostrado fica em `Tab::output`; os outros esperam em `Tab::results`.
 use std::rc::Rc;
+use std::sync::Arc;
 
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::component::table::TableState;
 use gpui_kit::{
-    AnyElement, AppContext as _, Context, Entity, InteractiveElement as _, IntoElement, ParentElement, SharedString,
-    StatefulInteractiveElement as _, Styled, Subscription, Task, Window, div, px,
+    AnyElement, App, AppContext as _, Context, Entity, InteractiveElement as _, IntoElement, ParentElement,
+    SharedString, StatefulInteractiveElement as _, Styled, Subscription, Task, Window, div, px,
 };
 use mygui_core::plan;
 use mygui_core::sql::simple_select;
-use mygui_db::{DbError, DbResult, ResultSet};
+use mygui_db::{DbError, DbResult, ForeignKey, ResultSet};
 
 use super::output::{GridOutput, Output};
 use super::runner::{Answer, Editable, Request};
@@ -162,6 +163,10 @@ impl Tab {
         }
         // com um resultado só não há sub-abas
         self.results = if tabs.len() > 1 { tabs } else { Vec::new() };
+        // "← Voltar": a grade volta à rolagem e à linha de antes de seguir a FK
+        if let Some(view) = self.restore_view.take() {
+            self.restore_grid_view(view, cx);
+        }
         cx.notify();
     }
 
@@ -246,8 +251,8 @@ impl Tab {
         cx: &mut Context<Self>,
     ) -> Output {
         let Executed { raw, sql, ms } = done;
-        let (n, truncated) = (set.rows.len(), set.truncated);
-        let count = format!("{n}{} linha(s) · {ms:.0} ms", if truncated { "+" } else { "" }).into();
+        let truncated = set.truncated;
+        let tail = format!(" · {ms:.0} ms").into();
         let warn = truncated.then(|| "cortado no máximo de linhas".into());
         let tab = cx.entity().downgrade();
         let toast: Toast = Rc::new(move |text, window, cx| {
@@ -261,11 +266,20 @@ impl Tab {
         grid.set_editable(editable);
         grid.set_toast(toast);
         grid.set_inspect(inspect);
+        let tab_add = cx.entity().downgrade();
+        grid.set_add_row(Rc::new(move |after, window, cx| {
+            _ = tab_add.update(cx, |t, cx| t.add_row_after(after, window, cx));
+        }));
+        let tab_record = cx.entity().downgrade();
+        grid.set_open_record(Rc::new(move |row, _, cx| {
+            _ = tab_record.update(cx, |t, cx| t.open_record(row, cx));
+        }));
         let table = cx.new(|cx| TableState::new(grid, window, cx));
         // a barra (Salvar, contagem) acompanha o que muda na grade
         // e o painel da célula segue o cursor da grade (fora do `render`, que não cria entidades)
         built.subs.push(cx.observe_in(&table, window, |this, _, window, cx| {
             this.sync_inspector(window, cx);
+            this.sync_record(cx);
             cx.notify();
         }));
         built.fks.extend(self.load_foreign_keys(&table, raw, cx));
@@ -280,10 +294,12 @@ impl Tab {
                 });
             }
         }));
-        Output::Grid(GridOutput { table, filter, sql: sql.clone(), count, warn })
+        Output::Grid(GridOutput { table, filter, sql: sql.clone(), tail, warn })
     }
 
-    /// Resultado de `SELECT` simples de uma tabela: busca as FKs dela e liga o ↗ nas células.
+    /// Resultado de `SELECT` simples de uma tabela: liga o ↗ nas células com as FKs dela. As FKs
+    /// ficam em cache no destino (por tabela) e só o ⟳ da lateral as esquece; a primeira vez vai ao
+    /// servidor, as seguintes não.
     fn load_foreign_keys(
         &mut self,
         table: &Entity<TableState<ResultGrid>>,
@@ -292,22 +308,38 @@ impl Tab {
     ) -> Option<Task<()>> {
         let source = simple_select(raw)?;
         let db = source.db.or_else(|| self.runner_db())?;
+        let (connection, tab) = (self.connection.clone(), cx.entity().downgrade());
+        let apply = {
+            let (table, tab) = (table.downgrade(), tab.clone());
+            move |fks: &[ForeignKey], cx: &mut App| {
+                if fks.is_empty() {
+                    return;
+                }
+                let fks = fks.to_vec();
+                let tab = tab.clone();
+                let follow: FollowFk = Rc::new(move |sql, _title, new_tab, window, cx| {
+                    _ = tab.update(cx, |t, cx| t.follow(sql, new_tab, window, cx));
+                });
+                _ = table.update(cx, |t, cx| {
+                    t.delegate_mut().set_foreign_keys(fks, follow);
+                    t.refresh(cx);
+                });
+            }
+        };
+        if let Some(cached) = connection.read(cx).cached_fks(&db, &source.table) {
+            apply(&cached, cx);
+            return None;
+        }
+        let generation = connection.read(cx).generation();
         let runner = self.runner.clone();
-        let work =
-            cx.background_spawn(async move { runner.execute(None, Request::ForeignKeys { db, table: source.table }) });
-        let (table, tab) = (table.downgrade(), cx.entity().downgrade());
+        let name = source.table.clone();
+        let (key_db, key_table) = (db.clone(), source.table);
+        let work = cx.background_spawn(async move { runner.execute(None, Request::ForeignKeys { db, table: name }) });
         Some(cx.spawn(async move |_, cx| {
             let Ok(Answer::ForeignKeys(fks)) = work.await else { return };
-            if fks.is_empty() {
-                return;
-            }
-            let follow: FollowFk = Rc::new(move |sql, _title, new_tab, window, cx| {
-                _ = tab.update(cx, |t, cx| t.follow(sql, new_tab, window, cx));
-            });
-            _ = table.update(cx, |t, cx| {
-                t.delegate_mut().set_foreign_keys(fks, follow);
-                t.refresh(cx);
-            });
+            let fks = Arc::new(fks);
+            connection.update(cx, |c, _| c.store_fks(generation, key_db, key_table, fks.clone()));
+            cx.update(|cx| apply(&fks, cx));
         }))
     }
 }

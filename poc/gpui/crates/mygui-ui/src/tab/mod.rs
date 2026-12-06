@@ -1,8 +1,10 @@
 //! Uma aba: editor SQL, a sessão própria da aba e o resultado.
 mod confirm;
 mod edit;
+mod index;
 mod inspector;
 pub mod output;
+mod record;
 mod results;
 mod runner;
 mod script;
@@ -25,8 +27,9 @@ use mygui_db::DbResult;
 
 use crate::connection::Connection;
 use crate::editor::{SqlCompletion, analyze};
-use crate::grid::{ResultGrid, Source};
+use crate::grid::{ResultGrid, Source, Step};
 use crate::theme::Palette;
+pub use index::show_index_sql;
 use output::{Extras, GridOutput, Output};
 pub use runner::Editable;
 use runner::{Answer, CancelAction, Request, Runner};
@@ -56,6 +59,22 @@ pub enum TabEvent {
     Changed,
     /// Um `USE banco` deu certo: a aba passa a usar esse banco (e só ela).
     UseDb { db: String },
+    /// Uma instrução saiu para o servidor: a janela a põe no histórico.
+    Ran { sql: String },
+}
+
+/// Onde a grade estava ao seguir uma FK: a primeira linha à vista e a célula ativa, como linhas da
+/// fonte (a mesma consulta devolve a mesma ordem).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct GridView {
+    pub top: Option<usize>,
+    pub current: Option<crate::grid::Target>,
+}
+
+/// Uma navegação por FK que o "← Voltar" desfaz: o SQL de antes e a grade de antes.
+struct BackEntry {
+    sql: String,
+    view: Option<GridView>,
 }
 
 /// Linhas por resultado de uma aba nova (a opção "1000" da v1).
@@ -105,10 +124,19 @@ pub struct Tab {
     last_sql: SharedString,
     last_raw: String,
     /// Texto do editor antes de cada navegação por FK, para o "← Voltar".
-    back: Vec<String>,
+    back: Vec<BackEntry>,
+    /// Rolagem e linha a devolver à grade quando o resultado do "← Voltar" chegar.
+    restore_view: Option<GridView>,
     /// Aviso rápido no rodapé ("Copiado", "Alterações salvas").
     toast: Option<SharedString>,
     inspector: Option<inspector::CellInspector>,
+    /// Aba de índices (`SHOW INDEX`): a tabela, para o "＋ Novo índice" e o "Excluir índice".
+    index_target: Option<index::IndexTarget>,
+    /// Painel do registro inteiro: a linha (da fonte) aberta pelo clique no número.
+    record: Option<usize>,
+    _index_task: Task<()>,
+    /// Onde a área da grade está na janela (o duplo clique na parte vazia compara com ela).
+    grid_bounds: Rc<std::cell::Cell<gpui_kit::Bounds<gpui_kit::Pixels>>>,
     _toast_task: Task<()>,
     _edit_task: Task<()>,
     _csv_task: Task<()>,
@@ -173,8 +201,13 @@ impl Tab {
             last_sql: SharedString::default(),
             last_raw: String::new(),
             back: Vec::new(),
+            restore_view: None,
             toast: None,
             inspector: None,
+            index_target: None,
+            record: None,
+            _index_task: Task::ready(()),
+            grid_bounds: Rc::default(),
             _toast_task: Task::ready(()),
             _edit_task: Task::ready(()),
             _csv_task: Task::ready(()),
@@ -369,6 +402,7 @@ impl Tab {
             return;
         }
         self.begin_execution(&sql, cx);
+        cx.emit(TabEvent::Ran { sql: sql.clone() });
         let limit = self.limit;
         let request = if explain { Request::Explain { sql } } else { Request::Query { sql, limit } };
         let run_id = self.runner.begin_run();
@@ -468,8 +502,9 @@ impl Tab {
     }
 
     fn navigate(&mut self, sql: String, window: &mut Window, cx: &mut Context<Self>) {
-        let before = self.editor.read(cx).value().to_string();
-        self.back.push(before);
+        let entry = BackEntry { sql: self.editor.read(cx).value().to_string(), view: self.grid_view(cx) };
+        self.back.push(entry);
+        self.restore_view = None;
         if self.back.len() > BACK_DEPTH {
             self.back.remove(0);
         }
@@ -481,24 +516,29 @@ impl Tab {
             return;
         }
         if self.has_pending_edits(cx) {
-            self.confirm_discard(
-                |t, window, cx| {
-                    if let Some(sql) = t.back.pop() {
-                        t.set_sql_and_run(&sql, window, cx);
-                    }
-                },
-                window,
-                cx,
-            );
+            self.confirm_discard(|t, window, cx| t.pop_back(window, cx), window, cx);
             return;
         }
-        if let Some(sql) = self.back.pop() {
-            self.set_sql_and_run(&sql, window, cx);
+        self.pop_back(window, cx);
+    }
+
+    /// Volta ao SQL anterior; o resultado novo recebe de volta a rolagem e a linha de antes.
+    fn pop_back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(entry) = self.back.pop() {
+            self.restore_view = entry.view;
+            self.set_sql_and_run(&entry.sql, window, cx);
         }
     }
 
     pub fn can_go_back(&self) -> bool {
         !self.back.is_empty()
+    }
+
+    /// Troca o texto do editor por `sql` (sem executar), como ao escolher um item do histórico.
+    pub fn set_sql(&mut self, sql: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.editor.update(cx, |e, cx| e.set_value(sql.to_string(), window, cx));
+        self.update_title(cx);
+        cx.emit(TabEvent::Changed);
     }
 
     /// Põe o SQL no editor (cursor no fim, dentro da instrução) e executa.
@@ -566,7 +606,7 @@ impl Tab {
             table: table.clone(),
             filter,
             sql: "grade sintética".into(),
-            count: format!("{rows} linha(s) × {cols} colunas").into(),
+            tail: format!(" × {cols} colunas").into(),
             warn: None,
         });
         cx.notify();
@@ -607,7 +647,7 @@ impl Render for Tab {
         let p = Palette::of(cx);
         // a largura muda com a janela, a lateral e o painel: a grade se redimensiona
         if let Output::Grid(g) = &self.output {
-            let width = grid_width(window, cx, self.inspector.is_some());
+            let width = grid_width(window, cx, self.inspector.is_some() || self.record.is_some());
             let table = g.table.clone();
             table.update(cx, |t, cx| {
                 if t.delegate_mut().fit(width) {
@@ -622,7 +662,14 @@ impl Render for Tab {
             extras.actions = Some(self.edit_actions(g, &p, cx));
             extras.notice = self.edit_notice(g, &p, cx);
             extras.body = self.vertical_view(g, &p, cx);
-            extras.side = self.render_inspector(&p, cx);
+            extras.side = self.render_inspector(&p, cx).or_else(|| self.render_record(&p, cx));
+            let tab = cx.entity().downgrade();
+            extras.area = Some(output::GridArea {
+                bounds: self.grid_bounds.clone(),
+                on_double_click: Rc::new(move |y, window, cx| {
+                    _ = tab.update(cx, |t, cx| t.double_click_empty_area(y, window, cx));
+                }),
+            });
         }
         extras.back = self.can_go_back().then(|| {
             crate::widgets::button("go-back", &p)
@@ -665,6 +712,21 @@ impl Render for Tab {
                     this.delete_row(cx);
                 } else {
                     cx.propagate();
+                }
+            }))
+            // setas e Tab na grade: antes das teclas da própria tabela, que só selecionam a linha
+            .capture_key_down(cx.listener(|this, e: &KeyDownEvent, window, cx| {
+                let m = e.keystroke.modifiers;
+                if m.control || m.platform || m.alt || !this.grid_focused(window, cx) {
+                    return;
+                }
+                if !m.shift
+                    && let Some(step) = Step::from_key(&e.keystroke.key)
+                {
+                    cx.stop_propagation();
+                    this.move_grid_cursor(step, cx);
+                } else if e.keystroke.key == "tab" && this.tab_in_new_row(!m.shift, window, cx) {
+                    cx.stop_propagation();
                 }
             }))
             .on_key_down(cx.listener(|this, e: &KeyDownEvent, window, cx| {
@@ -725,11 +787,11 @@ impl Render for Tab {
     }
 }
 
-/// Largura da área da grade: a janela menos a sombra da borda (Linux), a lateral (250 px) e a
+/// Largura da área da grade: a janela menos a sombra da borda (Linux), a lateral e a
 /// barra de rolagem.
 fn grid_width(window: &Window, cx: &App, inspector: bool) -> f32 {
     let shadow = window.client_inset().map_or(0.0, f32::from) * 2.0;
-    let sidebar = if crate::window::sidebar_open(cx) { 250.0 } else { 0.0 };
+    let sidebar = crate::window::sidebar_extent(cx);
     let panel = if inspector { 460.0 } else { 0.0 };
     f32::from(window.viewport_size().width) - shadow - sidebar - panel - 14.0
 }
