@@ -38,7 +38,7 @@ fn explain_becomes_a_plan() {
     let schema = s.schema().unwrap();
     // as tabelas `_mygui_*` são criadas e apagadas pelos outros testes, em paralelo
     let Some(t) = schema.tables.iter().find(|t| !t.name.starts_with("_mygui")) else { return };
-    let p = plan::parse(&s.explain(&format!("SELECT * FROM `{}` LIMIT 10", t.name)).unwrap()).unwrap();
+    let p = plan::parse(&s.explain(&format!("SELECT * FROM `{}` LIMIT 10", t.name)).unwrap().plan).unwrap();
     assert!(p.nodes().iter().any(|(n, _)| n.kind == plan::Kind::Table));
 }
 
@@ -332,7 +332,7 @@ fn explain_blocks_stacked_and_analyze_and_strips_prefix() {
 
     // Prefixo EXPLAIN já escrito pelo usuário é removido (não gera erro 1064).
     let plan_val = s.explain("EXPLAIN SELECT * FROM _mygui_explain_safe").unwrap();
-    let p = plan::parse(&plan_val).unwrap();
+    let p = plan::parse(&plan_val.plan).unwrap();
     assert!(p.nodes().iter().any(|(n, _)| n.kind == plan::Kind::Table));
 
     // EXPLAIN ANALYZE é recusado.
@@ -525,4 +525,72 @@ fn schema_without_database_is_empty_not_an_error() {
     let schema = s.schema().expect("sem banco não é erro");
     assert!(schema.tables.is_empty());
     assert!(!s.databases().expect("SHOW DATABASES").is_empty());
+}
+
+#[test]
+fn explain_traz_aviso_tabela_e_consulta_reescrita() {
+    let Some(mut s) = session() else { return };
+    let var = |s: &mut db::Session| {
+        let sets = s.query("SELECT CAST(@@SESSION.explain_json_format_version AS CHAR)", 1).ok()?;
+        sets.first()?.rows.first()?[0].as_deref().map(str::to_string)
+    };
+    let before = var(&mut s);
+    let report = s.explain("SELECT 1 AS n").unwrap();
+    // só o MySQL manda a consulta reescrita (nota 1003) no EXPLAIN FORMAT=JSON; o MariaDB só com EXTENDED
+    if !report.server.is_mariadb() {
+        assert!(report.rewritten.as_deref().is_some_and(|r| r.contains("select")), "{:?}", report.rewritten);
+    }
+    assert!(!report.tabular.columns.is_empty() && !report.tabular.rows.is_empty());
+    assert!(matches!(report.server.flavor.as_str(), "MySQL" | "MariaDB"));
+    // o EXPLAIN não deixa a sessão com outro formato de JSON
+    assert_eq!(var(&mut s), before);
+}
+
+#[test]
+fn medir_so_aceita_leitura_e_devolve_tempo() {
+    let Some(mut s) = session() else { return };
+    assert!(matches!(s.measure_query("DELETE FROM _mygui_nao_existe", &|| false), Err(db::DbError::Explain(_))));
+    let info = s.server_info().unwrap();
+    if info.can_measure() {
+        let m = s.measure_query("SELECT SLEEP(0.01)", &|| false).unwrap();
+        assert!(m.ms >= 0.0);
+    }
+}
+
+#[test]
+fn explain_forca_json_v1_e_restaura_o_formato_da_sessao() {
+    let Some(mut s) = session() else { return };
+    if !s.server_info().unwrap().can_measure() || s.server_info().unwrap().is_mariadb() {
+        return;
+    }
+    // só o MySQL 8.3+ tem a variável; antes, a tentativa de mudar falha e não há o que conferir
+    if s.query("SET @@SESSION.explain_json_format_version = 2", 1).is_err() {
+        return;
+    }
+    let report = s.explain("SELECT 1 AS n").unwrap();
+    // o diagrama só lê o v1: o plano veio no formato 1 mesmo com a sessão no 2
+    assert!(plan::parse(&report.plan).is_ok(), "{}", report.plan);
+    let v = s.query("SELECT CAST(@@SESSION.explain_json_format_version AS CHAR)", 1).unwrap();
+    assert_eq!(v[0].rows[0][0].as_deref(), Some("2"));
+}
+
+#[test]
+fn medir_de_verdade_devolve_tempo_do_servidor() {
+    let Some(mut s) = session() else { return };
+    let info = s.server_info().unwrap();
+    if !info.can_measure() {
+        return;
+    }
+    // `SELECT SLEEP()` seria resolvida antes da execução (raiz "Rows fetched before execution")
+    let heavy = "WITH RECURSIVE c(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM c WHERE n < 1000) SELECT COUNT(*) FROM c a JOIN c b";
+    let m = s.measure_query(heavy, &|| false).unwrap();
+    assert!(m.server_ms && m.ms > 0.0, "{m:?}");
+    // o ANALYZE FORMAT=JSON do MariaDB não informa as linhas
+    if !info.is_mariadb() {
+        assert_eq!(m.rows, Some(1.0), "{m:?}");
+    }
+    // consulta rápida roda duas vezes e fica com o menor tempo; cancelada entre as duas, só uma
+    let m = s.measure_query("SELECT 1", &|| true).unwrap();
+    assert!(m.ms < 2000.0);
+    assert!(matches!(s.measure_query("UPDATE _mygui_nao_existe SET a = 1", &|| false), Err(db::DbError::Explain(_))));
 }

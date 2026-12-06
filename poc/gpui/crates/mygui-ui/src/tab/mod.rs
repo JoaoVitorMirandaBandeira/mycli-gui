@@ -6,7 +6,7 @@ mod inspector;
 pub mod output;
 mod record;
 mod results;
-mod runner;
+pub(crate) mod runner;
 mod script;
 
 use std::rc::Rc;
@@ -29,6 +29,7 @@ use crate::connection::Connection;
 use crate::editor::{SqlCompletion, analyze};
 use crate::grid::{ResultGrid, Source, Step};
 use crate::theme::Palette;
+pub(crate) use edit::downloads_dir;
 pub use index::show_index_sql;
 use output::{Extras, GridOutput, Output};
 pub use runner::Editable;
@@ -61,6 +62,8 @@ pub enum TabEvent {
     UseDb { db: String },
     /// Uma instrução saiu para o servidor: a janela a põe no histórico.
     Ran { sql: String },
+    /// "Abrir em nova aba" no plano: a aba nova leva o SQL e, com `report`, já mostra o plano.
+    OpenPlan { sql: String, report: Option<std::sync::Arc<mygui_db::PlanReport>> },
 }
 
 /// Onde a grade estava ao seguir uma FK: a primeira linha à vista e a célula ativa, como linhas da
@@ -424,7 +427,7 @@ impl Tab {
 
     /// O que toda execução faz antes de mandar ao servidor: guarda o SQL (para a barra do
     /// resultado, o "Gravar" e as FKs) e confere se a sessão ainda é da conexão atual.
-    fn begin_execution(&mut self, sql: &str, cx: &mut Context<Self>) {
+    pub(super) fn begin_execution(&mut self, sql: &str, cx: &mut Context<Self>) {
         self.last_sql = sql.split_whitespace().collect::<Vec<_>>().join(" ").into();
         self.last_raw = sql.to_string();
         self.inspector = None;

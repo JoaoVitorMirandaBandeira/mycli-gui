@@ -346,6 +346,14 @@ impl MainWindow {
                 let tab = this.open_tab(sql, conn, window, cx);
                 tab.update(cx, |t, cx| t.run(false, window, cx));
             }
+            // "Abrir em nova aba" no plano: a aba nova leva o SQL e, se já se tem o plano, mostra-o
+            TabEvent::OpenPlan { sql, report } => {
+                let conn = emitter.read(cx).connection().clone();
+                let tab = this.open_tab(sql, conn, window, cx);
+                if let Some(report) = report {
+                    tab.update(cx, |t, cx| t.show_plan(report.clone(), sql.trim().to_string(), window, cx));
+                }
+            }
             TabEvent::Changed => this.schedule_save(cx),
             TabEvent::Ran { sql } => {
                 let c = emitter.read(cx).connection().read(cx);

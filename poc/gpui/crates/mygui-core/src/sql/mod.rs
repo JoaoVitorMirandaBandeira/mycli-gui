@@ -23,7 +23,7 @@ pub use danger::{danger, danger_reason, is_dangerous_command};
 pub use document::{Document, js_len};
 pub use editable::{ColumnOrigin, select_source, select_target, select_target_parts};
 pub use explain::{explain_target, explain_target_with_mode};
-pub use format::{Token, TokenKind, format_sql, lex};
+pub use format::{Token, TokenKind, format_sql, is_keyword, lex};
 pub use lexer::{is_js_space, trim_js};
 pub use readonly::{is_read_only, is_read_only_command};
 pub use simple_select::{SimpleSelect, simple_select};

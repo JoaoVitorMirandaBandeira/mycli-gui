@@ -6,7 +6,7 @@ use mysql::prelude::Queryable;
 
 use crate::fk::FkLine;
 use crate::value::row_cells;
-use crate::{ColumnInfo, ConnInfo, DbError, DbResult, ForeignKey, Schema};
+use crate::{ColumnInfo, ConnInfo, DbResult, ForeignKey, Schema};
 
 /// Uma linha: células formatadas como texto (`None` = NULL).
 pub type Row = Box<[Option<Box<str>>]>;
@@ -181,14 +181,6 @@ impl Session {
         Ok(out)
     }
 
-    /// `EXPLAIN FORMAT=JSON` da instrução, sem executá-la.
-    pub fn explain(&mut self, sql: &str) -> DbResult<serde_json::Value> {
-        let nbe = self.conn()?.no_backslash_escape();
-        let target = mygui_core::sql::explain_target_with_mode(sql, nbe).map_err(|e| DbError::Explain(e.0))?;
-        let json: Option<String> = self.conn()?.query_first(format!("EXPLAIN FORMAT=JSON {target}"))?;
-        Ok(serde_json::from_str(&json.ok_or(DbError::EmptyPlan)?)?)
-    }
-
     /// Tabelas do banco atual (nome e tipo), sem colunas: ver [`Session::columns`].
     pub fn schema(&mut self) -> DbResult<Schema> {
         // conexão sem banco (o formulário de conexões não pede um): não há tabelas a listar, e
@@ -316,6 +308,7 @@ mod tests {
     use std::thread;
 
     use super::*;
+    use crate::DbError;
 
     #[test]
     fn rotulo_do_servidor_mysql_e_mariadb() {

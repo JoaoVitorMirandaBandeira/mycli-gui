@@ -25,7 +25,7 @@ pub(super) fn names(n: &Node, aliases: &HashMap<String, String>) -> (String, Opt
     }
 }
 
-fn clip(s: &str, n: usize) -> String {
+pub(super) fn clip(s: &str, n: usize) -> String {
     if s.chars().count() > n { format!("{}…", s.chars().take(n - 1).collect::<String>()) } else { s.to_string() }
 }
 

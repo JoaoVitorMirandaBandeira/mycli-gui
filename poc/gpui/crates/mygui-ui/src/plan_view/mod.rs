@@ -1,25 +1,35 @@
 //! Diagrama do plano de execução, no visual da v1: barra com a consulta e os controles, o
 //! diagrama de baixo para cima (zoom com a roda, arrastar, F ajusta), legenda e painel de
 //! detalhes do nó selecionado. O modo JSON mostra o EXPLAIN formatado.
+mod details;
+mod minimap;
 mod node;
+mod ribbon;
 mod scene;
+mod sqlcode;
+mod suggest;
+mod svg;
+mod tables;
 mod transform;
 
 use std::cell::Cell;
 use std::collections::HashMap;
 use std::rc::Rc;
+use std::sync::Arc;
 
 use gpui_kit::component::input::{Editor, EditorState};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, App, AppContext as _, Bounds, ClickEvent, ClipboardItem, Context, Div, Entity, FocusHandle, Focusable,
-    FontWeight, InteractiveElement, IntoElement, KeyBinding, MouseButton, MouseDownEvent, MouseMoveEvent,
-    ParentElement, Pixels, Point, Render, ScrollEvent, SharedString, StatefulInteractiveElement, Styled, Window,
-    actions, canvas, div, linear_color_stop, linear_gradient, point, px,
+    AnyElement, App, AppContext as _, Bounds, ClickEvent, ClipboardItem, Context, Div, Entity, EventEmitter,
+    FocusHandle, Focusable, FontWeight, InteractiveElement, IntoElement, KeyBinding, MouseButton, MouseDownEvent,
+    MouseMoveEvent, ParentElement, Pixels, Point, Render, ScrollEvent, SharedString, StatefulInteractiveElement,
+    Styled, Task, Window, actions, canvas, div, linear_color_stop, linear_gradient, point, px,
 };
-use mygui_core::plan::{self, Kind, Plan};
+use mygui_core::plan::{self, Insight, Kind, Note, Plan, Server};
+use mygui_db::PlanReport;
 
 use crate::tab::output::result_bar;
+use crate::tab::runner::Runner;
 use crate::theme::Palette;
 use crate::widgets::{button, segmented, select_box};
 use node::{Card, ColorMode};
@@ -32,6 +42,8 @@ const ZOOM_STEP: f32 = 1.2;
 /// Margem do ajuste à tela (`m` do `fit()` da v1).
 const FIT_MARGIN: f32 = 32.0;
 const DETAILS_W: f32 = 330.0;
+/// Largura do balão ao passar o ponteiro num nó.
+const TIP_W: f32 = 270.0;
 
 pub(crate) fn bind_keys(cx: &mut App) {
     cx.bind_keys([
@@ -46,11 +58,52 @@ pub(crate) fn bind_keys(cx: &mut App) {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Mode {
     Diagram,
+    Tree,
+    Table,
     Json,
+    Suggestions,
+}
+
+impl Mode {
+    /// As visões que mostram o painel de detalhes do nó à direita.
+    fn has_details(self) -> bool {
+        matches!(self, Mode::Diagram | Mode::Tree | Mode::Table)
+    }
+
+    /// O painel lateral aparece sempre no diagrama; nas tabelas só com um nó selecionado (elas
+    /// precisam da largura).
+    fn shows_details(self, selected: bool) -> bool {
+        self == Mode::Diagram || (self.has_details() && selected)
+    }
+}
+
+/// Pedidos do plano à aba que o mostra.
+pub enum PlanEvent {
+    /// Uma mensagem passageira ("Copiado").
+    Toast(SharedString),
+    /// "Abrir em nova aba": com `report`, a aba já abre mostrando o plano dessa consulta.
+    OpenTab { sql: String, report: Option<Arc<PlanReport>> },
+    /// Duplo clique num nó de tabela: seleciona a tabela no texto da consulta, no editor.
+    FindTable { table: String, alias: Option<String> },
+}
+
+/// Tudo o que o plano precisa para abrir.
+pub struct PlanInit {
+    pub plan: Plan,
+    pub report: Arc<PlanReport>,
+    pub aliases: HashMap<String, String>,
+    /// A consulta como aparece na barra (espaços colapsados).
+    pub sql: SharedString,
+    pub meta: SharedString,
+    /// A sessão da aba: confere as reescritas com `EXPLAIN` e mede de verdade.
+    pub runner: Runner,
+    /// O banco da aba, para tirar `` `banco`. `` da consulta reescrita.
+    pub db: Option<String>,
 }
 
 pub struct PlanView {
     plan: Plan,
+    report: Arc<PlanReport>,
     json: SharedString,
     aliases: HashMap<String, String>,
     sql: SharedString,
@@ -66,25 +119,52 @@ pub struct PlanView {
     dragged: bool,
     /// Área do diagrama, gravada a cada quadro (o ajuste e o zoom pelo teclado precisam dela).
     bounds: Rc<Cell<Bounds<Pixels>>>,
+    /// Área do minimapa, gravada a cada quadro (clicar nele precisa dela).
+    mini_bounds: Rc<Cell<Bounds<Pixels>>>,
     fitted: bool,
     focus: FocusHandle,
     /// EXPLAIN em JSON, somente leitura (selecionar e copiar); criado ao abrir o modo JSON.
     json_editor: Option<Entity<EditorState>>,
+    /// Diagnósticos do plano e conselhos da consulta, por gravidade.
+    insights: Vec<Insight>,
+    /// A consulta reescrita pelo otimizador, pronta para mostrar.
+    rewritten: Option<String>,
+    /// O JSON bruto do nó selecionado está aberto no painel.
+    raw_open: bool,
+    /// Nó sob o ponteiro (o balão).
+    hover: Option<usize>,
+    runner: Runner,
+    alts: Vec<suggest::Alt>,
+    /// A consulta atual medida de verdade.
+    base: Option<suggest::Base>,
+    measuring: bool,
+    stop_measure: bool,
+    _validate: Task<()>,
+    _measure: Task<()>,
 }
 
+impl EventEmitter<PlanEvent> for PlanView {}
+
 impl PlanView {
-    pub fn new(
-        plan: Plan,
-        json: serde_json::Value,
-        aliases: HashMap<String, String>,
-        sql: SharedString,
-        meta: SharedString,
-        cx: &mut Context<Self>,
-    ) -> Self {
-        PlanView {
+    pub fn new(init: PlanInit, cx: &mut Context<Self>) -> Self {
+        let PlanInit { plan, report, aliases, sql, meta, runner, db } = init;
+        let notes: Vec<Note> = report
+            .notes
+            .iter()
+            .map(|w| Note { level: w.level.clone(), code: i64::from(w.code), message: w.message.clone() })
+            .collect();
+        let server = Server { flavor: report.server.flavor.clone(), version: report.server.version.clone() };
+        let insights = plan::diagnostics(&report.sql, &plan, &aliases, &notes);
+        let alts = plan::rewrites(&report.sql, &plan, &aliases, &notes, Some(&server))
+            .into_iter()
+            .map(suggest::Alt::new)
+            .collect();
+        let rewritten = report.rewritten.as_deref().map(|r| plan::rewritten_for_display(r, db.as_deref()));
+        let mut view = PlanView {
             scene: Rc::new(Scene::build(&plan)),
             plan,
-            json: serde_json::to_string_pretty(&json).unwrap_or_default().into(),
+            json: serde_json::to_string_pretty(&report.plan).unwrap_or_default().into(),
+            report,
             aliases,
             sql: sql.split_whitespace().collect::<Vec<_>>().join(" ").into(),
             meta,
@@ -96,10 +176,24 @@ impl PlanView {
             press_at: point(px(0.), px(0.)),
             dragged: false,
             bounds: Rc::default(),
+            mini_bounds: Rc::default(),
             fitted: false,
             focus: cx.focus_handle(),
             json_editor: None,
-        }
+            insights,
+            rewritten,
+            raw_open: false,
+            hover: None,
+            runner,
+            alts,
+            base: None,
+            measuring: false,
+            stop_measure: false,
+            _validate: Task::ready(()),
+            _measure: Task::ready(()),
+        };
+        view.start_validation(cx);
+        view
     }
 
     pub fn plan(&self) -> &Plan {
@@ -141,8 +235,91 @@ impl PlanView {
     }
 
     fn select(&mut self, id: Option<usize>, cx: &mut Context<Self>) {
+        if self.selected != id {
+            self.raw_open = false;
+        }
         self.selected = id;
         cx.notify();
+    }
+
+    fn set_mode(&mut self, mode: Mode, cx: &mut Context<Self>) {
+        self.mode = mode;
+        cx.notify();
+    }
+
+    /// Clique num diagnóstico: volta ao diagrama, seleciona o nó e o centraliza.
+    fn goto_node(&mut self, id: usize, cx: &mut Context<Self>) {
+        self.mode = Mode::Diagram;
+        self.selected = Some(id);
+        self.raw_open = false;
+        if let Some((n, _)) = self.plan.nodes().get(id) {
+            let size = self.bounds.get().size;
+            let z = self.transform.zoom;
+            self.transform.offset =
+                point(size.width / 2.0 - px(n.x as f32 * z), size.height / 2.0 - px((n.y + n.h / 2.0) as f32 * z));
+        }
+        cx.notify();
+    }
+
+    fn copy_text(&mut self, text: String, cx: &mut Context<Self>) {
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
+        cx.emit(PlanEvent::Toast("Copiado".into()));
+    }
+
+    /// Linha da visão Tabela: seleciona o nó da tabela e mostra o diagrama de volta ao nó.
+    fn select_table(&mut self, table: &str, cx: &mut Context<Self>) {
+        let found =
+            self.plan.nodes().iter().position(|(n, _)| n.kind == Kind::Table && n.title.as_deref() == Some(table));
+        if let Some(i) = found {
+            self.select(Some(i), cx);
+        }
+    }
+
+    /// Duplo clique num nó de tabela: pede à aba que selecione a tabela no editor.
+    fn find_in_editor(&mut self, i: usize, cx: &mut Context<Self>) {
+        let Some((n, _)) = self.plan.nodes().get(i).copied() else { return };
+        if n.kind != Kind::Table {
+            return;
+        }
+        let (table, alias) = node::names(n, &self.aliases);
+        cx.emit(PlanEvent::FindTable { table, alias });
+    }
+
+    /// "⤓ Exportar SVG": pergunta onde salvar e grava o diagrama inteiro.
+    fn export_svg(&mut self, cx: &mut Context<Self>) {
+        let c = |h: gpui_kit::Hsla| svg::hex(h);
+        let p = Palette::of(cx);
+        let access =
+            ["blue", "green", "yellow", "orange", "red"].into_iter().map(|n| (n, c(Palette::access(n, cx)))).collect();
+        let colors = svg::SvgColors {
+            bg: c(p.bg),
+            node: c(p.pv_node),
+            line: c(p.line),
+            fg: c(p.fg),
+            muted: c(p.mut_),
+            edge: c(p.pv_edge),
+            hot: c(p.pv_hot),
+            warn: c(p.warn),
+            track: c(p.bg3),
+            accent: c(p.acc),
+            frame: c(p.mut_),
+            access,
+        };
+        let text = svg::export(&self.plan, &self.scene, &self.aliases, self.color == ColorMode::Heat, &colors);
+        let path = cx.prompt_for_new_path(&crate::tab::downloads_dir(), Some("plano.svg"));
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(Some(path))) = path.await else { return };
+            let r = cx.background_executor().spawn({
+                let path = path.clone();
+                async move { std::fs::write(&path, text) }
+            });
+            let message = match r.await {
+                Ok(()) => format!("SVG salvo em {}", path.display()),
+                Err(e) => format!("Não foi possível salvar o SVG: {e}"),
+            };
+            _ = this.update(cx, |_, cx| cx.emit(PlanEvent::Toast(message.into())));
+        })
+        .detach();
     }
 
     fn on_wheel(&mut self, e: &ScrollEvent, _: &mut Window, cx: &mut Context<Self>) {
@@ -200,14 +377,31 @@ impl PlanView {
             ColorMode::Access => "cor: tipo de acesso",
             ColorMode::Heat => "cor: % do custo",
         };
+        let suggestions = match self.suggestion_count() {
+            0 => "Sugestões".to_string(),
+            n => format!("Sugestões ({n})"),
+        };
+        let modes = [
+            (Mode::Diagram, "Diagrama".to_string()),
+            (Mode::Tree, "Árvore".to_string()),
+            (Mode::Table, "Tabela".to_string()),
+            (Mode::Json, "JSON".to_string()),
+            (Mode::Suggestions, suggestions),
+        ];
         let zoom_btn = |id: &'static str, label: &'static str| button(id, p).px(px(8.)).py(px(3.)).child(label);
         result_bar(&self.sql, p, cx)
             .text_size(px(13.))
-            .child(div().flex_1().min_w(px(40.)))
+            .child(div().flex_1().min_w_0())
             .child(
-                div().flex_none().text_size(px(12.5)).text_color(p.mut_).whitespace_nowrap().child(self.meta.clone()),
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .text_size(px(12.5))
+                    .text_color(p.mut_)
+                    .whitespace_nowrap()
+                    .child(self.meta.clone()),
             )
-            .child(segmented("pv-mode", &[(Mode::Diagram, "Diagrama"), (Mode::Json, "JSON")], self.mode, p, pick_mode))
+            .child(segmented("pv-mode", &modes, self.mode, p, pick_mode))
             .when(self.mode == Mode::Json, |d| {
                 d.child(button("pv-copy-json", p).px(px(8.)).py(px(3.)).child("Copiar JSON").on_click(
                     cx.listener(|v, _, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(v.json.to_string()))),
@@ -244,6 +438,11 @@ impl PlanView {
                                 .on_click(cx.listener(|v, _, _, cx| v.zoom_center(ZOOM_STEP, cx))),
                         )
                         .child(zoom_btn("pv-fit", "⤢").on_click(cx.listener(|v, _, _, cx| v.fit(cx)))),
+                )
+                .child(
+                    zoom_btn("pv-svg", "⤓ Exportar SVG")
+                        .text_size(px(12.5))
+                        .on_click(cx.listener(|v, _, _, cx| v.export_svg(cx))),
                 )
             })
     }
@@ -383,222 +582,6 @@ impl PlanView {
         out
     }
 
-    fn details(&self, p: &Palette, cx: &mut Context<Self>) -> impl IntoElement {
-        let aside = div()
-            .id("pv-details")
-            .w(px(DETAILS_W))
-            .flex_none()
-            .h_full()
-            .overflow_y_scroll()
-            .border_l_1()
-            .border_color(p.line)
-            .bg(p.bg2)
-            .text_size(px(12.5))
-            .text_color(p.fg);
-        let nodes = self.plan.nodes();
-        let Some(n) = self.selected.and_then(|i| nodes.get(i)).map(|(n, _)| *n) else {
-            return aside.child(
-                div()
-                    .p(px(14.))
-                    .flex()
-                    .flex_col()
-                    .gap(px(10.))
-                    .line_height(px(19.))
-                    .text_color(p.mut_)
-                    .child(
-                        div()
-                            .child(div().font_weight(FontWeight::BOLD).text_color(p.fg).child("Plano estimado"))
-                            .child("Previsão do otimizador (EXPLAIN FORMAT=JSON). A consulta não foi executada."),
-                    )
-                    .child("Clique num nó para ver os detalhes.")
-                    .child("Roda do mouse: zoom · arrastar: mover · F: ajustar."),
-            );
-        };
-        let row = |k: &str, v: Option<String>| {
-            v.filter(|v| !v.is_empty()).map(|v| {
-                div()
-                    .flex()
-                    .gap(px(12.))
-                    .py(px(2.))
-                    .child(div().flex_none().text_color(p.mut_).child(k.to_string()))
-                    .child(div().min_w_0().child(v))
-            })
-        };
-        let h4 = |t: &'static str| {
-            div().mt(px(12.)).mb(px(4.)).text_size(px(11.)).font_weight(FontWeight::BOLD).text_color(p.mut_).child(t)
-        };
-        let section = |title: &'static str, rows: Vec<Option<Div>>| {
-            div().px(px(14.)).child(h4(title)).children(rows.into_iter().flatten())
-        };
-        let raw = |k: &str| {
-            n.raw.get(k).map(|v| match v {
-                serde_json::Value::Array(a) => a
-                    .iter()
-                    .map(|x| x.as_str().map_or_else(|| x.to_string(), str::to_string))
-                    .collect::<Vec<_>>()
-                    .join(", "),
-                serde_json::Value::String(s) => s.clone(),
-                other => other.to_string(),
-            })
-        };
-        let (name, alias) = match n.kind {
-            Kind::Table => node::names(n, &self.aliases),
-            Kind::Nl => ("Junção".into(), None),
-            _ => (n.title.clone().unwrap_or_default(), None),
-        };
-        let mut body = div().pb(px(14.)).child(
-            div()
-                .relative()
-                .px(px(14.))
-                .pt(px(12.))
-                .pb(px(2.))
-                .pr(px(34.))
-                .flex()
-                .flex_wrap()
-                .items_center()
-                .gap(px(8.))
-                .text_size(px(15.))
-                .font_weight(FontWeight::BOLD)
-                .when_some(n.access.clone().filter(|_| n.kind == Kind::Table), |d, a| {
-                    d.child(
-                        div()
-                            .px(px(6.))
-                            .py(px(1.))
-                            .rounded(px(4.))
-                            .bg(Palette::access(n.access_color(), cx))
-                            .text_size(px(11.))
-                            .text_color(gpui_kit::white())
-                            .child(a),
-                    )
-                })
-                .child(name)
-                .when_some(alias, |d, a| d.child(div().font_weight(FontWeight::NORMAL).text_color(p.mut_).child(a)))
-                .child(
-                    div()
-                        .id("pv-close")
-                        .absolute()
-                        .right(px(8.))
-                        .top(px(8.))
-                        .px(px(6.))
-                        .text_size(px(16.))
-                        .text_color(p.mut_)
-                        .cursor_pointer()
-                        .child("×")
-                        .on_click(cx.listener(|v, _, _, cx| v.select(None, cx))),
-                ),
-        );
-        if n.kind == Kind::Table {
-            body = body.child(div().px(px(14.)).text_color(p.mut_).child(format!(
-                "{} ({})",
-                node::access_name(n.access.as_deref()),
-                n.access.as_deref().unwrap_or("?")
-            )));
-        }
-        if !n.flags.is_empty() {
-            body = body.child(div().px(px(14.)).pt(px(6.)).flex().flex_wrap().gap(px(4.)).children(
-                n.flags.iter().map(|f| {
-                    let warn = ["temp", "filesort", "buffer"].iter().any(|w| f.contains(w));
-                    div()
-                        .px(px(7.))
-                        .rounded(px(10.))
-                        .border_1()
-                        .border_color(if warn { p.warn } else { p.line })
-                        .text_color(if warn { p.warn } else { p.fg })
-                        .bg(p.bg)
-                        .text_size(px(11.))
-                        .child(f.clone())
-                }),
-            ));
-        }
-        let e = &n.est;
-        let fmt = |v: Option<f64>| v.map(|v| plan::fmt_n(Some(v)));
-        match n.kind {
-            Kind::Table => {
-                body = body
-                    .child(section(
-                        "ÍNDICE",
-                        vec![
-                            row("usado", Some(n.key.clone().unwrap_or_else(|| "nenhum".into()))),
-                            row("partes usadas", raw("used_key_parts")),
-                            row("tamanho da chave", raw("key_length")),
-                            row("ref", raw("ref")),
-                            row("possíveis", raw("possible_keys")),
-                        ],
-                    ))
-                    .child(section(
-                        "LINHAS (ESTIMADAS)",
-                        vec![
-                            row("lidas por varredura", fmt(e.scan)),
-                            row("seguem para o próximo passo", fmt(e.rows)),
-                            row("filtered", e.filtered.map(|f| format!("{}%", plan::fmt_n(Some(f))))),
-                        ],
-                    ))
-                    .child(section(
-                        "CUSTO",
-                        vec![
-                            row("leitura", fmt(e.read)),
-                            row("avaliação", fmt(e.eval)),
-                            row("acumulado (prefix)", fmt(e.prefix)),
-                            row("execuções estimadas", (n.mult > 1.0).then(|| plan::fmt_n(Some(n.mult)))),
-                            row("% do total", Some(plan::pct_s(Some(n.pct)))),
-                        ],
-                    ))
-                    .child(
-                        div().mx(px(14.)).mt(px(3.)).h(px(6.)).rounded(px(3.)).bg(p.bg3).overflow_hidden().child(
-                            div()
-                                .h_full()
-                                .w(px((DETAILS_W - 28.) * n.pct as f32))
-                                .bg(Palette::access(plan::heat(n.pct), cx)),
-                        ),
-                    )
-                    .when_some(n.cond.clone(), |d, c| d.child(code_box("CONDIÇÃO APLICADA", c, p, cx)));
-            }
-            Kind::Nl => {
-                body = body.child(
-                    div()
-                        .px(px(14.))
-                        .pt(px(6.))
-                        .text_color(p.mut_)
-                        .child("A primeira tabela dirige: para cada linha dela, o MySQL busca as correspondentes nas próximas, nesta ordem."),
-                );
-                let rows = n
-                    .children
-                    .iter()
-                    .enumerate()
-                    .map(|(i, c)| {
-                        let name = if c.kind == Kind::Table {
-                            node::names(c, &self.aliases).0
-                        } else {
-                            c.title.clone().unwrap_or_default()
-                        };
-                        let join = if i > 0 {
-                            format!(" · {}", n.joins.get(i - 1).cloned().unwrap_or_default())
-                        } else {
-                            String::new()
-                        };
-                        row(
-                            &format!("{}º", i + 1),
-                            Some(format!("{name} → {} linhas{join}", plan::fmt_n(plan::out_rows(c)))),
-                        )
-                    })
-                    .collect();
-                body = body.child(section("ORDEM DO JOIN", rows));
-            }
-            _ => {
-                body = body.child(section(
-                    "DETALHES",
-                    vec![
-                        row("tipo", Some(if n.kind == Kind::Block { "bloco SELECT" } else { "operação" }.into())),
-                        row("detalhe", n.detail.clone()),
-                        row("linhas", fmt(plan::out_rows(n))),
-                        row(if n.kind == Kind::Block { "custo do bloco" } else { "custo" }, fmt(e.cost)),
-                    ],
-                ));
-            }
-        }
-        aside.child(body)
-    }
-
     fn diagram(&mut self, p: &Palette, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = self.transform;
         let colors = Colors {
@@ -634,7 +617,20 @@ impl PlanView {
                             cx.stop_propagation();
                         }),
                     )
-                    .on_click(cx.listener(move |v, _: &ClickEvent, _, cx| v.select(Some(i), cx)))
+                    .on_click(cx.listener(move |v, e: &ClickEvent, _, cx| {
+                        v.select(Some(i), cx);
+                        if is_double_click(e) {
+                            v.find_in_editor(i, cx);
+                        }
+                    }))
+                    .on_hover(cx.listener(move |v, hovered: &bool, _, cx| {
+                        if *hovered {
+                            v.hover = Some(i);
+                        } else if v.hover == Some(i) {
+                            v.hover = None;
+                        }
+                        cx.notify();
+                    }))
                     .into_any_element()
             })
             .collect();
@@ -679,32 +675,76 @@ impl PlanView {
             .children(labels)
             .children(cards)
             .child(legend)
+            .children(self.minimap(p, cx))
+            .children(self.tooltip(p))
+    }
+
+    /// O balão ao passar o ponteiro num nó (como o `tip` da v1).
+    fn tooltip(&self, p: &Palette) -> Option<Div> {
+        if self.dragged && self.drag_from.is_some() {
+            return None;
+        }
+        let nodes = self.plan.nodes();
+        let (n, _) = *nodes.get(self.hover?)?;
+        let t = self.transform;
+        let width = f32::from(self.bounds.get().size.width);
+        let right = t.at((n.x + n.w / 2.0) as f32 + 10.0, n.y as f32);
+        // sem espaço à direita do nó, o balão abre à esquerda dele
+        let at = if f32::from(right.x) + TIP_W + 8.0 > width {
+            t.at((n.x - n.w / 2.0) as f32 - 10.0, n.y as f32) - point(px(TIP_W), px(0.))
+        } else {
+            right
+        };
+        let line = |k: &str, v: String| {
+            div().flex().gap(px(10.)).justify_between().child(div().text_color(p.mut_).child(k.to_string())).child(v)
+        };
+        let title = match n.kind {
+            Kind::Nl => "Junção".to_string(),
+            Kind::Table => node::names(n, &self.aliases).0,
+            _ => n.title.clone().unwrap_or_default(),
+        };
+        let hint = if n.kind == Kind::Nl {
+            Some(
+                "Para cada linha que chega da esquerda, o MySQL busca as correspondentes na tabela de baixo."
+                    .to_string(),
+            )
+        } else {
+            plan::access(n.access.as_deref().unwrap_or_default()).map(|a| format!("{}: {}", a.pt, a.hint))
+        };
+        let tip = div()
+            .absolute()
+            .left(at.x)
+            .top(at.y)
+            .w(px(TIP_W))
+            .p(px(8.))
+            .rounded(px(8.))
+            .border_1()
+            .border_color(p.line)
+            .bg(p.bg2)
+            .shadow_md()
+            .text_size(px(12.))
+            .text_color(p.fg)
+            .child(div().font_weight(FontWeight::BOLD).child(title))
+            .children(hint.map(|h| div().text_color(p.mut_).child(h)))
+            .when(n.kind == Kind::Table, |d| {
+                d.child(line("linhas lidas", plan::fmt_n(n.est.scan)))
+                    .child(line("linhas que seguem", plan::fmt_n(n.est.rows)))
+                    .child(line("custo", format!("{} · {}", plan::fmt_n(n.est.cost), plan::pct_s(Some(n.pct)))))
+            })
+            .child(
+                div()
+                    .mt(px(4.))
+                    .text_size(px(11.5))
+                    .text_color(p.mut_)
+                    .child("clique: detalhes · duplo clique: achar no editor"),
+            );
+        Some(tip)
     }
 }
 
-fn code_box(title: &'static str, text: String, p: &Palette, cx: &App) -> Div {
-    div()
-        .px(px(14.))
-        .child(
-            div()
-                .mt(px(12.))
-                .mb(px(4.))
-                .text_size(px(11.))
-                .font_weight(FontWeight::BOLD)
-                .text_color(p.mut_)
-                .child(title),
-        )
-        .child(
-            div()
-                .p(px(8.))
-                .rounded(px(6.))
-                .border_1()
-                .border_color(p.line)
-                .bg(p.bg)
-                .font_family(Palette::mono(cx))
-                .text_size(px(12.))
-                .child(text),
-        )
+/// Segundo clique seguido no mesmo lugar.
+fn is_double_click(e: &ClickEvent) -> bool {
+    matches!(e, ClickEvent::Mouse(m) if m.down.click_count >= 2)
 }
 
 impl Focusable for PlanView {
@@ -716,25 +756,42 @@ impl Focusable for PlanView {
 impl Render for PlanView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = Palette::of(cx);
-        let body: AnyElement = match self.mode {
-            Mode::Diagram => div()
-                .flex()
-                .flex_1()
-                .min_h_0()
-                .child(self.diagram(&p, window, cx))
-                .child(self.details(&p, cx))
-                .into_any_element(),
+        let ribbon = self.ribbon(&p, cx);
+        let main: AnyElement = match self.mode {
+            Mode::Diagram => self.diagram(&p, window, cx).into_any_element(),
+            Mode::Tree => self.tree_view(&p, cx),
+            Mode::Table => self.tabular_view(&p, cx),
             Mode::Json => div()
                 .id("pv-json")
                 .flex_1()
+                .min_w_0()
                 .min_h_0()
+                .h_full()
                 .bg(p.bg)
                 .font_family(Palette::mono(cx))
                 .text_size(px(12.5))
                 .text_color(p.fg)
                 .children(self.json_editor.as_ref().map(|e| Editor::new(e).h_full().bordered(false).into_any_element()))
                 .into_any_element(),
+            Mode::Suggestions => div()
+                .id("pv-suggestions")
+                .flex_1()
+                .min_w_0()
+                .min_h_0()
+                .h_full()
+                .overflow_y_scroll()
+                .bg(p.bg)
+                .text_size(px(12.5))
+                .text_color(p.fg)
+                .child(self.suggestions(&p, cx))
+                .into_any_element(),
         };
+        let body = div()
+            .flex()
+            .flex_1()
+            .min_h_0()
+            .child(main)
+            .when(self.mode.shows_details(self.selected.is_some()), |d| d.child(self.details(&p, cx)));
         div()
             .key_context("PlanView")
             .track_focus(&self.focus)
@@ -742,7 +799,7 @@ impl Render for PlanView {
             .on_action(cx.listener(|v, _: &ZoomIn, _, cx| v.zoom_center(ZOOM_STEP, cx)))
             .on_action(cx.listener(|v, _: &ZoomOut, _, cx| v.zoom_center(1.0 / ZOOM_STEP, cx)))
             .on_action(cx.listener(|v, _: &ClearSelection, _, cx| {
-                if v.mode == Mode::Diagram {
+                if v.mode.has_details() {
                     v.select(None, cx);
                 }
             }))
@@ -750,6 +807,7 @@ impl Render for PlanView {
             .flex()
             .flex_col()
             .child(self.toolbar(&p, cx))
+            .children(ribbon)
             .child(body)
     }
 }
