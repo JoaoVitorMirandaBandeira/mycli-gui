@@ -67,7 +67,8 @@ pub struct ConnInfo {
     pub host: String,
     pub port: u16,
     pub user: String,
-    pub password: String,
+    /// `None` = senha omitida (a interface pergunta ao conectar); `Some("")` = senha vazia de propósito.
+    pub password: Option<String>,
     pub db: Option<String>,
     pub ssl_mode: SslMode,
     pub ssl_ca: Option<PathBuf>,
@@ -103,7 +104,11 @@ impl ConnInfo {
         let (main, query) = rest.split_once('?').unwrap_or((rest, ""));
         // sem `@` não há usuário (a v1 lê como usuário vazio)
         let (auth, location) = main.rsplit_once('@').unwrap_or(("", main));
-        let (user, password) = auth.split_once(':').unwrap_or((auth, ""));
+        // `usuário@host` omite a senha (a interface pergunta); `usuário:@host` é senha vazia
+        let (user, password) = match auth.split_once(':') {
+            Some((user, password)) => (user, Some(password)),
+            None => (auth, None),
+        };
         let (hostport, db) = location.split_once('/').unwrap_or((location, ""));
         let (host, port) = split_host_port(hostport).ok_or_else(|| bad("endereço do servidor inválido"))?;
         if host.is_empty() {
@@ -174,7 +179,7 @@ impl ConnInfo {
             host: host.into(),
             port,
             user: percent_decode(user),
-            password: percent_decode(password),
+            password: password.map(percent_decode),
             db: (!db.is_empty()).then(|| percent_decode(db)),
             ssl_mode,
             ssl_ca,
@@ -186,14 +191,14 @@ impl ConnInfo {
     /// A URL do `~/.myclirc` que `from_url` lê de volta igual: usuário, senha e banco com
     /// `%`-escape, IPv6 entre colchetes e o TLS como `?ssl=false`/`?ssl=true` (o que o `mycli`
     /// entende) ou `ssl_mode`/`ssl_ca`/`ssl_cert`/`ssl_key` nos modos que isso não expressa.
-    /// Senha vazia sai sem os dois pontos.
+    /// Senha omitida sai sem os dois pontos; senha vazia, com eles (`usuário:@host`).
     pub fn to_url(&self) -> String {
         let mut url = String::from("mysql://");
-        if !self.user.is_empty() || !self.password.is_empty() {
+        if !self.user.is_empty() || self.password.is_some() {
             url.push_str(&percent_encode(&self.user));
-            if !self.password.is_empty() {
+            if let Some(password) = &self.password {
                 url.push(':');
-                url.push_str(&percent_encode(&self.password));
+                url.push_str(&percent_encode(password));
             }
             url.push('@');
         }
@@ -275,7 +280,7 @@ impl ConnInfo {
             .ip_or_hostname(Some(self.host.clone()))
             .tcp_port(self.port)
             .user(Some(self.user.clone()))
-            .pass(Some(self.password.clone()))
+            .pass(self.password.clone())
             .db_name(db)
             .tcp_connect_timeout(Some(connect_timeout))
             .read_timeout(Some(read_timeout))
@@ -420,8 +425,8 @@ mod tests {
     fn url_like_myclirc() {
         let c = ConnInfo::from_url("mysql://root:s%40nha@127.0.0.1:3398/demo?ssl=false").unwrap();
         assert_eq!(
-            (c.host.as_str(), c.port, c.user.as_str(), c.password.as_str()),
-            ("127.0.0.1", 3398, "root", "s@nha")
+            (c.host.as_str(), c.port, c.user.as_str(), c.password.as_deref()),
+            ("127.0.0.1", 3398, "root", Some("s@nha"))
         );
         assert_eq!(c.db.as_deref(), Some("demo"));
         assert!(!c.ssl());
@@ -615,6 +620,17 @@ mod tests {
             let info = ConnInfo::from_url(url).unwrap();
             let back = ConnInfo::from_url(&info.to_url()).unwrap();
             assert_eq!(back, info, "{url} -> {}", info.to_url());
+        }
+    }
+
+    #[test]
+    fn senha_omitida_difere_de_senha_vazia() {
+        assert_eq!(ConnInfo::from_url("mysql://root@h/").unwrap().password, None);
+        assert_eq!(ConnInfo::from_url("mysql://root:@h/").unwrap().password.as_deref(), Some(""));
+        assert_eq!(ConnInfo::from_url("mysql://root:x@h/").unwrap().password.as_deref(), Some("x"));
+        assert_eq!(ConnInfo::from_url("mysql://h/").unwrap().password, None);
+        for url in ["mysql://root@h:3306/?ssl=false", "mysql://root:@h:3306/?ssl=false"] {
+            assert_eq!(ConnInfo::from_url(url).unwrap().to_url(), url);
         }
     }
 

@@ -10,8 +10,21 @@ use mygui_db::{ConnInfo, DbError, ForeignKey, Schema, Session};
 
 pub enum Status {
     Connecting,
-    Connected { version: SharedString },
+    Connected {
+        version: SharedString,
+    },
     Failed(SharedString),
+    /// Senha omitida (`usuário@host`): a janela pergunta antes de conectar.
+    NeedsPassword,
+    /// `1045 Access denied`: usuário ou senha recusados; a janela pergunta de novo.
+    Denied(SharedString),
+}
+
+impl Status {
+    /// A janela precisa pedir a senha para seguir.
+    pub fn needs_password(&self) -> bool {
+        matches!(self, Status::NeedsPassword | Status::Denied(_))
+    }
 }
 
 /// Opções de "linhas máx." da v1.
@@ -74,12 +87,19 @@ impl Connection {
 
     /// Conecta e lê schema e bancos em segundo plano; a janela abre sem esperar.
     pub fn reload(&mut self, cx: &mut Context<Self>) {
-        self.status = Status::Connecting;
         self.warning = None;
         self.generation += 1;
         self.loading_columns.clear();
         self.fks.clear();
         self._columns.clear();
+        if self.info.password.is_none() {
+            // sem senha não há o que tentar: o servidor responderia 1045 só para sabermos que falta
+            self.status = Status::NeedsPassword;
+            self._load = Task::ready(());
+            cx.notify();
+            return;
+        }
+        self.status = Status::Connecting;
         let info = self.info.clone();
         let work = cx.background_spawn(async move {
             let mut s = Session::connect(&info)?;
@@ -106,6 +126,7 @@ impl Connection {
                         }
                         this.warning = (!errors.is_empty()).then(|| errors.join(" · ").into());
                     }
+                    Err(e) if e.is_access_denied() => this.status = Status::Denied(e.to_string().into()),
                     Err(e) => this.status = Status::Failed(e.to_string().into()),
                 }
                 cx.notify();
@@ -174,5 +195,19 @@ impl Connection {
         });
         self._columns.retain(|_| !self.loading_columns.is_empty());
         self._columns.push(task);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_missing_or_denied_password_asks() {
+        assert!(Status::NeedsPassword.needs_password());
+        assert!(Status::Denied("x".into()).needs_password());
+        assert!(!Status::Connecting.needs_password());
+        assert!(!Status::Failed("x".into()).needs_password());
+        assert!(!Status::Connected { version: "8".into() }.needs_password());
     }
 }

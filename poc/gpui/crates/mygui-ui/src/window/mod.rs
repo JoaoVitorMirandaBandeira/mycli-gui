@@ -7,6 +7,7 @@ mod connections;
 mod header;
 mod help;
 mod history;
+mod password;
 mod shutdown;
 mod sidebar;
 mod tab_bar;
@@ -109,6 +110,13 @@ pub struct MainWindow {
     hist: Vec<HistEntry>,
     /// Destinos abertos, por (alias, banco); "" quando não há alias ou banco.
     targets: HashMap<(String, String), Target>,
+    /// Senhas digitadas no pedido de senha, só em memória: alias → (usuário@host:porta, senha).
+    session_passwords: HashMap<String, (String, String)>,
+    /// Conexões com o pedido de senha aberto (não abrir dois para a mesma).
+    prompting: HashSet<String>,
+    handle: gpui_kit::AnyWindowHandle,
+    /// Filtro do seletor de bancos do cabeçalho.
+    db_filter: Entity<InputState>,
     tabs: Abas<Entity<Tab>>,
     /// Abas fechadas com texto, para o Ctrl+Shift+T.
     closed: Fechadas<TabState>,
@@ -143,9 +151,15 @@ impl MainWindow {
     ) -> Self {
         crate::theme::follow_system(window, cx);
         let filter = cx.new(|cx| InputState::new(window, cx).placeholder("filtrar tabelas…"));
+        let db_filter = cx.new(|cx| InputState::new(window, cx).placeholder("filtrar bancos…"));
         let updater = cx.new(|cx| Updater::new(relaunch, cx));
         let subs = vec![
             cx.observe(&updater, |_, _, cx| cx.notify()),
+            cx.subscribe(&db_filter, |_, _, e: &InputEvent, cx| {
+                if matches!(e, InputEvent::Change) {
+                    cx.notify();
+                }
+            }),
             cx.subscribe(&filter, |_, _, e: &InputEvent, cx| {
                 if matches!(e, InputEvent::Change) {
                     cx.notify();
@@ -164,6 +178,10 @@ impl MainWindow {
             last_db: session.dbs.clone(),
             hist: session.hist.clone(),
             targets: HashMap::new(),
+            session_passwords: HashMap::new(),
+            prompting: HashSet::new(),
+            handle: window.window_handle(),
+            db_filter,
             tabs: Abas::new(),
             closed: Fechadas::default(),
             filter,
@@ -282,8 +300,12 @@ impl MainWindow {
             Some(d) => ConnInfo { db: Some(d), ..base },
             None => base,
         };
+        let info = self.with_session_password(alias.as_deref(), info);
         let conn = cx.new(|cx| Connection::new(info, alias, cx));
-        let sub = cx.observe(&conn, |_, _, cx| cx.notify());
+        let sub = cx.observe(&conn, |this, conn, cx| {
+            this.on_connection_changed(&conn, cx);
+            cx.notify();
+        });
         self.targets.insert(key, Target { conn: conn.clone(), _sub: sub });
         conn
     }
@@ -347,6 +369,7 @@ impl MainWindow {
         let conn = self.target(alias, db, cx);
         tab.update(cx, |t, cx| t.set_connection(conn, cx));
         self.sync_sidebar_target(cx);
+        self.prompt_if_needed(cx);
         self.schedule_save(cx);
         cx.notify();
     }
@@ -368,6 +391,7 @@ impl MainWindow {
                 Some(s) => {
                     let db = (!key.1.is_empty()).then(|| key.1.clone());
                     let info = ConnInfo { db: db.or_else(|| s.info.db.clone()), ..s.info.clone() };
+                    let info = self.with_session_password(Some(&key.0), info);
                     self.targets[&key].conn.update(cx, |c, cx| c.set_info(info, cx));
                 }
                 None => {
@@ -420,6 +444,7 @@ impl MainWindow {
     pub fn activate(&mut self, i: usize, window: &mut Window, cx: &mut Context<Self>) {
         self.tabs.ativar(i);
         self.sync_sidebar_target(cx);
+        self.prompt_if_needed(cx);
         let editor = self.tabs.ativo().read(cx).editor.clone();
         window.focus(&editor.focus_handle(cx), cx);
         self.schedule_save(cx);

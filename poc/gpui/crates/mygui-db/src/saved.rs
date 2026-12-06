@@ -121,6 +121,22 @@ pub fn save(path: &Path, old: Option<&str>, alias: &str, info: &ConnInfo) -> io:
     write_atomic(path, &edit_text(&text, alias, Some(&info.to_url())))
 }
 
+/// Grava vários aliases numa única escrita atômica (a importação do DBeaver); lista vazia não toca
+/// no arquivo.
+pub fn save_many(path: &Path, entries: &[(&str, &ConnInfo)]) -> io::Result<()> {
+    if entries.is_empty() {
+        return Ok(());
+    }
+    if let Some((alias, _)) = entries.iter().find(|(a, _)| !valid_alias(a)) {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("Nome inválido: {alias}")));
+    }
+    let mut text = read_for_edit(path)?;
+    for (alias, info) in entries {
+        text = edit_text(&text, alias, Some(&info.to_url()));
+    }
+    write_atomic(path, &text)
+}
+
 /// Apaga `alias` do arquivo; sem o alias, não mexe em nada.
 pub fn delete(path: &Path, alias: &str) -> io::Result<()> {
     let text = read_for_edit(path)?;
@@ -233,7 +249,7 @@ mod tests {
         // `#` sem escape começa fragmento na URL (como no urlparse da v1); senha com `#` vai codificada
         let codificado = parse("[alias_dsn]\nx = mysql://u:p%23q@h/db\n");
         assert_eq!(codificado.len(), 1);
-        assert_eq!(codificado[0].info.password, "p#q");
+        assert_eq!(codificado[0].info.password.as_deref(), Some("p#q"));
     }
 
     fn dir(name: &str) -> PathBuf {

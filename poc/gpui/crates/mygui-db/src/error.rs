@@ -1,6 +1,9 @@
 /// Código MySQL/MariaDB para consulta interrompida por `KILL QUERY` (`ER_QUERY_INTERRUPTED`).
 pub const ER_QUERY_INTERRUPTED: u16 = 1317;
 
+/// Código MySQL/MariaDB para usuário ou senha recusados (`ER_ACCESS_DENIED_ERROR`).
+pub const ER_ACCESS_DENIED: u16 = 1045;
+
 /// Erros da camada de banco. A mensagem do servidor chega intacta, como na v1.
 #[derive(Debug, thiserror::Error)]
 pub enum DbError {
@@ -17,6 +20,11 @@ pub enum DbError {
     /// `EXPLAIN` recusado antes de ir ao servidor, com o motivo para o usuário.
     #[error("{0}")]
     Explain(String),
+    /// A conexão caiu durante uma instrução que pode escrever: não é repetida sozinha.
+    #[error(
+        "A conexão com o servidor caiu durante a execução ({0}). Se a instrução escreve, ela pode ter sido aplicada ou não: confira antes de executar de novo."
+    )]
+    ConnectionLost(String),
     /// Gravação pela grade recusada, com o motivo para o usuário.
     #[error("{0}")]
     Edit(String),
@@ -35,12 +43,20 @@ impl DbError {
     /// Erro de transporte/conexão (socket caiu, timeout, TLS ou servidor desconectou).
     pub fn is_connectivity_error(&self) -> bool {
         match self {
+            Self::ConnectionLost(_) => true,
             Self::Mysql(err) => {
                 err.is_connectivity_error()
                     || matches!(err, mysql::Error::MySqlError(e) if matches!(e.code, 2006 | 2013 | 2055 | 4031))
             }
             _ => false,
         }
+    }
+}
+
+impl DbError {
+    /// `1045 Access denied`: usuário ou senha recusados pelo servidor.
+    pub fn is_access_denied(&self) -> bool {
+        matches!(self, Self::Mysql(mysql::Error::MySqlError(e)) if e.code == ER_ACCESS_DENIED)
     }
 }
 

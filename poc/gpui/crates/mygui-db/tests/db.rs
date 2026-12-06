@@ -481,7 +481,7 @@ fn test_connection_reports_server_and_latency() {
     assert!(t.server.starts_with("MySQL ") || t.server.starts_with("MariaDB "), "{}", t.server);
     assert!(t.latency < std::time::Duration::from_secs(5));
 
-    let wrong = db::ConnInfo { password: "senha-errada-xyz".into(), ..info };
+    let wrong = db::ConnInfo { password: Some("senha-errada-xyz".into()), ..info };
     assert!(db::test_connection(&wrong).is_err());
 }
 
