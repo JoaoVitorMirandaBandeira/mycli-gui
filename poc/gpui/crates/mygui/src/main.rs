@@ -166,7 +166,7 @@ fn main() {
             },
             None => match saved.first() {
                 Some(s) => (s.info.clone(), Some(s.alias.clone())),
-                None => (ConnInfo::from_url("mysql://root@127.0.0.1:3306/").expect("URL fixa"), None),
+                None => (ConnInfo::from_url("mysql://root:@127.0.0.1:3306/").expect("URL fixa"), None),
             },
         },
     };

@@ -23,10 +23,21 @@ pub enum Answer {
     ForeignKeys(Vec<ForeignKey>),
 }
 
+#[derive(Clone)]
 pub enum Request {
     Query { sql: String, limit: usize },
     Explain { sql: String },
     ForeignKeys { db: String, table: String },
+}
+
+impl Request {
+    /// Dá para repetir sozinho depois que a conexão cai? Só leitura (`SELECT`/`SHOW`/`EXPLAIN`…).
+    pub fn is_read_only(&self) -> bool {
+        match self {
+            Request::Query { sql, .. } => mygui_core::sql::is_read_only(sql),
+            Request::Explain { .. } | Request::ForeignKeys { .. } => true,
+        }
+    }
 }
 
 /// Ação devolvida por [`Runner::request_cancel`] para a aba saber como cancelar.
@@ -157,17 +168,56 @@ impl Runner {
         Ok(guard.as_mut().expect("sessão conectada"))
     }
 
-    /// Bloqueia: chamar fora da thread da interface.
+    /// Bloqueia: chamar fora da thread da interface. Se a conexão cair no meio de uma leitura, a
+    /// sessão é refeita e a leitura repetida uma vez; uma escrita nunca é repetida (o servidor
+    /// pode ter aplicado antes de a conexão cair) e o erro avisa isso.
     pub fn execute(&self, run_id: Option<u64>, request: Request) -> DbResult<Answer> {
         let _run_guard = RunGuard { state: &self.state, run_id };
+        let read_only = request.is_read_only();
+        let (first, lost) = self.execute_once(run_id, request.clone());
+        if !lost {
+            return first;
+        }
+        if read_only && !self.is_cancelled(run_id) {
+            return self.execute_once(run_id, request).0;
+        }
+        match first {
+            Err(e) if !read_only => Err(DbError::ConnectionLost(e.to_string())),
+            other => other,
+        }
+    }
+
+    /// Uma tentativa; o `bool` diz que o transporte caiu (a sessão já foi descartada).
+    fn execute_once(&self, run_id: Option<u64>, request: Request) -> (DbResult<Answer>, bool) {
         if self.is_cancelled(run_id) {
-            return Err(DbError::Cancelled);
+            return (Err(DbError::Cancelled), false);
         }
         let mut guard = self.session.lock().unwrap_or_else(PoisonError::into_inner);
         let mut transport_err = false;
-        let r = match request {
+        let r = self.run_request(&mut guard, run_id, request, &mut transport_err);
+        let drop_session = match guard.as_mut() {
+            None => true,
+            Some(session) => !session.is_connected() || transport_err || (r.is_err() && !session.ping()),
+        };
+        if drop_session {
+            *guard = None; // a conexão caiu ou foi descartada no truncamento: a próxima execução reconecta
+            self.set_connection_id(0);
+        } else if let Some(session) = guard.as_ref() {
+            self.set_connection_id(session.connection_id());
+        }
+        (r, transport_err)
+    }
+
+    fn run_request(
+        &self,
+        guard: &mut Option<Session>,
+        run_id: Option<u64>,
+        request: Request,
+        transport_err: &mut bool,
+    ) -> DbResult<Answer> {
+        match request {
             Request::Query { sql, limit } => {
-                let query_res = self.ensure_connected(&mut guard, run_id)?.query(&sql, limit);
+                let query_res = self.ensure_connected(guard, run_id)?.query(&sql, limit);
                 match query_res {
                     Ok(_) if self.is_cancelled(run_id) => {
                         if guard.as_ref().is_some_and(|s| !s.is_connected()) {
@@ -182,7 +232,7 @@ impl Runner {
                             self.set_connection_id(0);
                         }
                         let ed = match sets.iter().rfind(|s| !s.columns.is_empty()) {
-                            Some(set) => self.editable(&mut guard, run_id, &sql, set),
+                            Some(set) => self.editable(guard, run_id, &sql, set),
                             None => Ok(Editable::default()),
                         };
                         match ed {
@@ -192,41 +242,30 @@ impl Runner {
                         }
                     }
                     Err(e) => {
-                        transport_err = e.is_connectivity_error();
+                        *transport_err = e.is_connectivity_error();
                         Err(if self.is_cancelled(run_id) { DbError::Cancelled } else { e })
                     }
                 }
             }
             Request::Explain { sql } => {
-                let explain_res = self.ensure_connected(&mut guard, run_id)?.explain(&sql);
+                let explain_res = self.ensure_connected(guard, run_id)?.explain(&sql);
                 match explain_res {
                     Ok(_) if self.is_cancelled(run_id) => Err(DbError::Cancelled),
                     Ok(plan) => Ok(Answer::Plan(plan)),
                     Err(e) => {
-                        transport_err = e.is_connectivity_error();
+                        *transport_err = e.is_connectivity_error();
                         Err(if self.is_cancelled(run_id) { DbError::Cancelled } else { e })
                     }
                 }
             }
-            Request::ForeignKeys { db, table } => self
-                .ensure_connected(&mut guard, run_id)?
-                .foreign_keys(&db, &table)
-                .map(Answer::ForeignKeys)
-                .inspect_err(|e| {
-                    transport_err = e.is_connectivity_error();
-                }),
-        };
-        let drop_session = match guard.as_mut() {
-            None => true,
-            Some(session) => !session.is_connected() || transport_err || (r.is_err() && !session.ping()),
-        };
-        if drop_session {
-            *guard = None; // a conexão caiu ou foi descartada no truncamento: a próxima execução reconecta
-            self.set_connection_id(0);
-        } else if let Some(session) = guard.as_ref() {
-            self.set_connection_id(session.connection_id());
+            Request::ForeignKeys { db, table } => {
+                self.ensure_connected(guard, run_id)?.foreign_keys(&db, &table).map(Answer::ForeignKeys).inspect_err(
+                    |e| {
+                        *transport_err = e.is_connectivity_error();
+                    },
+                )
+            }
         }
-        r
     }
 
     /// A regra do `run_query` da v1 para o resultado de uma instrução só: o texto diz a tabela
@@ -465,6 +504,71 @@ mod tests {
         assert_eq!(runner.connection_id(), 0);
         assert_eq!(runner.request_cancel(), CancelAction::None);
 
+        server.join().unwrap();
+    }
+
+    /// Responde a um `SELECT 1` com uma linha.
+    fn answer_select_one(s: &mut TcpStream) {
+        write_packet(s, 1, &[1]).unwrap();
+        write_packet(s, 2, &col_def_packet("1")).unwrap();
+        write_packet(s, 3, &eof_packet()).unwrap();
+        let mut row = Vec::new();
+        lenenc_str(&mut row, b"1");
+        write_packet(s, 4, &row).unwrap();
+        write_packet(s, 5, &eof_packet()).unwrap();
+    }
+
+    #[test]
+    fn leitura_repete_uma_vez_quando_a_conexao_cai() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = thread::spawn(move || {
+            // 1ª conexão: recebe a consulta e cai (o servidor fechou a conexão ociosa)
+            let (mut s, _) = listener.accept().unwrap();
+            server_handshake(&mut s, 11).unwrap();
+            let _ = read_packet(&mut s).unwrap();
+            drop(s);
+            // 2ª conexão: a repetição da mesma leitura
+            let (mut s, _) = listener.accept().unwrap();
+            server_handshake(&mut s, 12).unwrap();
+            let (_, cmd) = read_packet(&mut s).unwrap();
+            assert_eq!(String::from_utf8_lossy(&cmd[1..]), "SELECT 1");
+            answer_select_one(&mut s);
+            let _ = read_packet(&mut s);
+        });
+        let runner = Runner::new(mock_info(port));
+        let run = runner.begin_run();
+        let answer = runner.execute(Some(run), Request::Query { sql: "SELECT 1".into(), limit: 10 });
+        assert!(matches!(answer, Ok(Answer::Sets(..))), "a leitura deveria ter sido repetida");
+        assert_eq!(runner.connection_id(), 12);
+        drop(runner);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn escrita_nunca_repete_e_avisa_que_pode_ter_sido_aplicada() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        listener.set_nonblocking(false).unwrap();
+        let server = thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            server_handshake(&mut s, 21).unwrap();
+            let (_, cmd) = read_packet(&mut s).unwrap();
+            assert_eq!(String::from_utf8_lossy(&cmd[1..]), "UPDATE t SET a = 1");
+            drop(s);
+            // nenhuma 2ª conexão pode chegar: quem tentar repetir a escrita aparece aqui
+            listener.set_nonblocking(true).unwrap();
+            thread::sleep(Duration::from_millis(600));
+            assert!(listener.accept().is_err(), "a escrita foi repetida sozinha");
+        });
+        let runner = Runner::new(mock_info(port));
+        let run = runner.begin_run();
+        let err = runner
+            .execute(Some(run), Request::Query { sql: "UPDATE t SET a = 1".into(), limit: 10 })
+            .err()
+            .expect("a escrita deveria falhar");
+        assert!(matches!(err, DbError::ConnectionLost(_)), "{err:?}");
+        assert!(err.to_string().contains("pode ter sido aplicada"), "{err}");
         server.join().unwrap();
     }
 

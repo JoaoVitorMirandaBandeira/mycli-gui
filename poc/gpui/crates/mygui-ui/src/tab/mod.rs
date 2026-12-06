@@ -13,7 +13,7 @@ use std::rc::Rc;
 use std::time::Instant;
 
 use gpui_kit::StatefulInteractiveElement as _;
-use gpui_kit::component::input::{Editor, EditorState, InputEvent, InputState, ShowCompletions};
+use gpui_kit::component::input::{Editor, EditorState, FoldRange, InputEvent, InputState, ShowCompletions};
 use gpui_kit::component::resizable::{resizable_panel, v_resizable};
 use gpui_kit::component::table::TableState;
 use gpui_kit::{
@@ -147,7 +147,10 @@ pub struct Tab {
     /// Redesenha o cronômetro a cada 0,1 s enquanto a consulta roda (sem animar a 60+ FPS).
     _tick_task: Task<()>,
     /// Reaplica os recolhimentos da especificação depois que o tree-sitter termina de reler o texto.
-    _fold_task: Task<()>,
+    /// Os recolhimentos da especificação (valem por cima dos do tree-sitter) e o que o editor
+    /// guardou depois de aplicá-los: se mudar sem a gente, foi o realce assíncrono.
+    spec_folds: Vec<FoldRange>,
+    applied_folds: Vec<FoldRange>,
     task: Task<()>,
     /// Os outros resultados da execução (sub-abas); o mostrado fica em `output`. Vazio com um só.
     results: Vec<results::ResultTab>,
@@ -183,13 +186,14 @@ impl Tab {
         let subs = vec![cx.subscribe_in(&editor, window, |this: &mut Self, _, e: &InputEvent, window, cx| match e {
             InputEvent::Change => {
                 this.apply_folds(cx);
-                this.reapply_folds_later(cx);
                 this.update_title(cx);
                 cx.emit(TabEvent::Changed);
             }
             InputEvent::PressEnter { secondary: true, .. } => this.run(false, window, cx),
             _ => {}
         })];
+        let mut subs = subs;
+        subs.push(cx.observe(&editor, |this, _, cx| this.restore_spec_folds(cx)));
         let mut tab = Tab {
             title: title_of(&sql_title),
             editor,
@@ -213,7 +217,8 @@ impl Tab {
             _csv_task: Task::ready(()),
             _fk_tasks: Vec::new(),
             _tick_task: Task::ready(()),
-            _fold_task: Task::ready(()),
+            spec_folds: Vec::new(),
+            applied_folds: Vec::new(),
             task: Task::ready(()),
             results: Vec::new(),
             active: 0,
@@ -223,38 +228,40 @@ impl Tab {
             _grid_subs: Vec::new(),
         };
         tab.apply_folds(cx);
-        tab.reapply_folds_later(cx);
         tab
-    }
-
-    /// O realce do tree-sitter relê o texto em segundo plano e, ao terminar, troca os
-    /// recolhimentos pelos dele (inclusive acima de 300 mil caracteres). Sem como saber quando
-    /// termina, a especificação é reaplicada pouco depois da última edição.
-    fn reapply_folds_later(&mut self, cx: &mut Context<Self>) {
-        self._fold_task = cx.spawn(async move |this, cx| {
-            for wait in [150u64, 600] {
-                cx.background_executor().timer(std::time::Duration::from_millis(wait)).await;
-                if this.update(cx, |t, cx| t.apply_folds(cx)).is_err() {
-                    return;
-                }
-            }
-        });
     }
 
     /// O tree-sitter também propõe recolhimentos; os da especificação valem por cima. O mesmo
     /// parse diz se o script tem erro de delimitador (o editor avisa).
     fn apply_folds(&mut self, cx: &mut Context<Self>) {
         let mut error = None;
+        let mut spec = Vec::new();
         self.editor.update(cx, |state, cx| {
             let analysis = analyze(&state.value());
             error = analysis.error;
+            spec = analysis.folds.clone();
             state.apply_highlighter_fold_candidates(analysis.folds, cx);
         });
+        self.spec_folds = spec;
+        self.applied_folds = self.editor.read(cx).fold_candidates().to_vec();
         let error = error.map(SharedString::from);
         if error != self.syntax_error {
             self.syntax_error = error;
             cx.notify();
         }
+    }
+
+    /// O realce do tree-sitter relê o texto em segundo plano e, ao terminar, troca os
+    /// recolhimentos pelos dele (inclusive acima de 300 mil caracteres) e avisa com `notify`.
+    /// Se os candidatos do editor não são os que aplicamos, repõe os da especificação, sem
+    /// esperar tempo nenhum e sem reler o texto.
+    fn restore_spec_folds(&mut self, cx: &mut Context<Self>) {
+        if self.editor.read(cx).fold_candidates() == self.applied_folds.as_slice() {
+            return;
+        }
+        let folds = self.spec_folds.clone();
+        self.editor.update(cx, |state, cx| state.apply_highlighter_fold_candidates(folds, cx));
+        self.applied_folds = self.editor.read(cx).fold_candidates().to_vec();
     }
 
     /// Como a v1: o SQL com os espaços colapsados, até 28 caracteres; vazio vira "consulta".

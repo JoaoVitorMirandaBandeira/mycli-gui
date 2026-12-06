@@ -10,6 +10,8 @@ pub struct ConnDraft {
     pub port: String,
     pub user: String,
     pub password: String,
+    /// Não guardar a senha: o app pergunta ao conectar (`ConnInfo.password = None`).
+    pub ask_password: bool,
     pub ssl: bool,
 }
 
@@ -27,6 +29,7 @@ impl ConnDraft {
             port: saved.info.port.to_string(),
             user: saved.info.user.clone(),
             password: String::new(),
+            ask_password: saved.info.password.is_none(),
             ssl: saved.info.ssl(),
         }
     }
@@ -43,9 +46,17 @@ impl ConnDraft {
             "" => 3306,
             p => p.parse::<u16>().ok().filter(|&p| p > 0).ok_or("Porta inválida")?,
         };
-        let password = match base {
-            Some(b) if self.password.is_empty() => b.password.clone(),
-            _ => self.password.clone(),
+        // "perguntar ao conectar" vence; em branco ao editar mantém a senha atual; em branco numa
+        // conexão nova é senha vazia de propósito (como `root` sem senha no MySQL local)
+        let password = if self.ask_password {
+            None
+        } else if self.password.is_empty() {
+            match base {
+                Some(b) => b.password.clone().or_else(|| Some(String::new())),
+                None => Some(String::new()),
+            }
+        } else {
+            Some(self.password.clone())
         };
         let mut info = ConnInfo {
             host: host.to_string(),
@@ -101,6 +112,7 @@ mod tests {
             port: "3398".into(),
             user: "root".into(),
             password: "demo".into(),
+            ask_password: false,
             ssl: false,
         }
     }
@@ -114,8 +126,8 @@ mod tests {
         let (name, info) = draft().validate(None, &[], None).unwrap();
         assert_eq!(name, "local");
         assert_eq!(
-            (info.host.as_str(), info.port, info.user.as_str(), info.password.as_str()),
-            ("127.0.0.1", 3398, "root", "demo")
+            (info.host.as_str(), info.port, info.user.as_str(), info.password.as_deref()),
+            ("127.0.0.1", 3398, "root", Some("demo"))
         );
         assert_eq!(info.ssl_mode, SslMode::Disabled);
         assert_eq!(info.db, None);
@@ -155,13 +167,21 @@ mod tests {
         assert!(from.ssl && from.password.is_empty());
         // só o host muda: tudo mais continua
         let info = ConnDraft { host: "novo".into(), ..from.clone() }.conn_info(Some(&base)).unwrap();
-        assert_eq!(info.password, "segredo");
+        assert_eq!(info.password.as_deref(), Some("segredo"));
         assert_eq!(info.db.as_deref(), Some("vendas"));
         assert_eq!(info.ssl_mode, SslMode::VerifyCa);
         assert_eq!(info.ssl_ca, base.ssl_ca);
         // senha digitada troca a atual
         let info = ConnDraft { password: "nova".into(), ..from.clone() }.conn_info(Some(&base)).unwrap();
-        assert_eq!(info.password, "nova");
+        assert_eq!(info.password.as_deref(), Some("nova"));
+        // "perguntar ao conectar" apaga a senha guardada; em branco numa conexão nova é senha vazia
+        let asking = ConnDraft { ask_password: true, ..from.clone() }.conn_info(Some(&base)).unwrap();
+        assert_eq!(asking.password, None);
+        assert_eq!(asking.to_url(), "mysql://root@h:3306/vendas?ssl_mode=verify-ca&ssl_ca=%2Fetc%2Fca.pem");
+        let empty = ConnDraft { password: String::new(), ..draft() }.conn_info(None).unwrap();
+        assert_eq!(empty.password.as_deref(), Some(""));
+        assert_eq!(empty.to_url(), "mysql://root:@127.0.0.1:3398/?ssl=false");
+        assert!(ConnDraft::from_saved(&SavedConnection { alias: "a".into(), info: asking }).ask_password);
         // desligar o TLS limpa os caminhos
         let info = ConnDraft { ssl: false, ..from.clone() }.conn_info(Some(&base)).unwrap();
         assert_eq!((info.ssl_mode, info.ssl_ca), (SslMode::Disabled, None));
