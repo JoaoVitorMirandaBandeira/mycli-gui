@@ -51,6 +51,7 @@ impl Request {
         match self {
             Request::Query { sql, .. } => mygui_core::sql::is_read_only(sql),
             Request::Explain { .. } | Request::ForeignKeys { .. } => true,
+            Request::Measure { .. } => false,
         }
     }
 }
@@ -268,14 +269,14 @@ impl Runner {
                     Ok(_) if self.is_cancelled(run_id) => Err(DbError::Cancelled),
                     Ok(report) => Ok(Answer::Plan(Box::new(report))),
                     Err(e) => {
-                        transport_err = e.is_connectivity_error();
+                        *transport_err = e.is_connectivity_error();
                         Err(if self.is_cancelled(run_id) { DbError::Cancelled } else { e })
                     }
                 }
             }
             Request::Measure { sql } => {
                 let measure_res =
-                    self.ensure_connected(&mut guard, run_id)?.measure_query(&sql, &|| self.is_cancelled(run_id));
+                    self.ensure_connected(guard, run_id)?.measure_query(&sql, &|| self.is_cancelled(run_id));
                 match measure_res {
                     Ok(_) if self.is_cancelled(run_id) => Err(DbError::Cancelled),
                     Ok(m) => Ok(Answer::Measure(m)),
