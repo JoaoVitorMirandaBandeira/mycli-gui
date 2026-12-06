@@ -7,6 +7,7 @@ pub mod edit;
 mod error;
 mod fk;
 mod index;
+pub mod migrated;
 pub mod saved;
 mod schema;
 mod session;

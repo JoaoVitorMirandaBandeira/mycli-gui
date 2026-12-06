@@ -192,6 +192,19 @@ fn main() {
         }
     };
 
+    // Pós-migração da v1 (#47): sete dias depois, apaga o perfil do Chrome e a v1 guardada. Só a
+    // instância principal, sem URL explícita nem harness, e em segundo plano (é um `stat`).
+    #[cfg(unix)]
+    if !has_explicit_dsn && !harness_active() {
+        std::thread::spawn(|| match mygui_db::migrated::cleanup_at_startup() {
+            Ok(removed) if !removed.is_empty() => {
+                logfile::info(&format!("limpeza pós-migração: {} pasta(s) da v1 removida(s)", removed.len()));
+            }
+            Ok(_) => {}
+            Err(e) => logfile::warn(&format!("limpeza pós-migração falhou: {e}")),
+        });
+    }
+
     let probe = measure::Probe::from_env(started);
     let script = script::from_env();
     let opened_ok = Rc::new(Cell::new(true));
