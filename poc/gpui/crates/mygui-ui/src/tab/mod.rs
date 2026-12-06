@@ -74,10 +74,23 @@ pub(crate) struct GridView {
     pub current: Option<crate::grid::Target>,
 }
 
-/// Uma navegação por FK que o "← Voltar" desfaz: o SQL de antes e a grade de antes.
+/// Uma navegação por FK que o "← Voltar" desfaz: o SQL de antes e o resultado de antes, inteiro
+/// (grade com rolagem, filtro e sub-abas), para voltar sem executar de novo.
 struct BackEntry {
     sql: String,
     view: Option<GridView>,
+    shown: Option<Shown>,
+}
+
+/// O resultado à vista numa aba, guardado pelo "← Voltar".
+struct Shown {
+    output: Output,
+    results: Vec<results::ResultTab>,
+    active: usize,
+    last_sql: SharedString,
+    last_raw: String,
+    grid_subs: Vec<Subscription>,
+    fk_tasks: Vec<Task<()>>,
 }
 
 /// Linhas por resultado de uma aba nova (a opção "1000" da v1).
@@ -509,7 +522,22 @@ impl Tab {
     }
 
     fn navigate(&mut self, sql: String, window: &mut Window, cx: &mut Context<Self>) {
-        let entry = BackEntry { sql: self.editor.read(cx).value().to_string(), view: self.grid_view(cx) };
+        let view = self.grid_view(cx);
+        let shown = match self.output {
+            Output::Grid(_) => Some(Shown {
+                output: std::mem::replace(&mut self.output, Output::Empty),
+                results: std::mem::take(&mut self.results),
+                active: self.active,
+                last_sql: self.last_sql.clone(),
+                last_raw: self.last_raw.clone(),
+                grid_subs: std::mem::take(&mut self._grid_subs),
+                fk_tasks: std::mem::take(&mut self._fk_tasks),
+            }),
+            _ => None,
+        };
+        self.inspector = None;
+        self.record = None;
+        let entry = BackEntry { sql: self.editor.read(cx).value().to_string(), view, shown };
         self.back.push(entry);
         self.restore_view = None;
         if self.back.len() > BACK_DEPTH {
@@ -529,12 +557,30 @@ impl Tab {
         self.pop_back(window, cx);
     }
 
-    /// Volta ao SQL anterior; o resultado novo recebe de volta a rolagem e a linha de antes.
+    /// Volta ao SQL e ao resultado de antes, sem ir ao banco. Só executa de novo se não havia
+    /// grade guardada (o resultado de antes era um erro, por exemplo).
     fn pop_back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(entry) = self.back.pop() {
+        let Some(entry) = self.back.pop() else { return };
+        let Some(shown) = entry.shown else {
             self.restore_view = entry.view;
             self.set_sql_and_run(&entry.sql, window, cx);
+            return;
+        };
+        self.set_sql(&entry.sql, window, cx);
+        self.output = shown.output;
+        self.results = shown.results;
+        self.active = shown.active;
+        self.last_sql = shown.last_sql;
+        self.last_raw = shown.last_raw;
+        self._grid_subs = shown.grid_subs;
+        self._fk_tasks = shown.fk_tasks;
+        self.inspector = None;
+        self.record = None;
+        self.restore_view = None;
+        if let Some(view) = entry.view {
+            self.restore_grid_view(view, cx);
         }
+        cx.notify();
     }
 
     pub fn can_go_back(&self) -> bool {
