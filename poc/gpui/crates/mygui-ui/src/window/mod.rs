@@ -114,6 +114,8 @@ pub struct MainWindow {
     session_passwords: HashMap<String, (String, String)>,
     /// Conexões com o pedido de senha aberto (não abrir dois para a mesma).
     prompting: HashSet<String>,
+    /// Conexões salvas marcadas como somente leitura (`connections` do `state.json`, #30).
+    read_only: HashSet<String>,
     handle: gpui_kit::AnyWindowHandle,
     /// Filtro do seletor de bancos do cabeçalho.
     db_filter: Entity<InputState>,
@@ -168,6 +170,8 @@ impl MainWindow {
         ];
         let state_path = state_file::path();
         let session = state_path.as_deref().map(state_file::load_session).unwrap_or_default();
+        let read_only =
+            state_path.as_deref().map(|p| state_file::read_only_aliases(&state_file::load(p))).unwrap_or_default();
         cx.set_global(SidebarOpen(!session.sidebar_hidden));
         let sidebar_width =
             session.sidebar_width.map_or(SIDEBAR_DEFAULT, |w| (w as f32).clamp(SIDEBAR_MIN, SIDEBAR_MAX));
@@ -180,6 +184,7 @@ impl MainWindow {
             targets: HashMap::new(),
             session_passwords: HashMap::new(),
             prompting: HashSet::new(),
+            read_only,
             handle: window.window_handle(),
             db_filter,
             tabs: Abas::new(),
@@ -272,6 +277,11 @@ impl MainWindow {
         &self.saved
     }
 
+    /// A conexão salva `alias` está marcada como somente leitura?
+    pub fn is_read_only(&self, alias: &str) -> bool {
+        self.read_only.contains(alias)
+    }
+
     pub fn updater(&self) -> &Entity<Updater> {
         &self.updater
     }
@@ -304,7 +314,9 @@ impl MainWindow {
             None => base,
         };
         let info = self.with_session_password(alias.as_deref(), info);
+        let read_only = alias.as_ref().is_some_and(|a| self.read_only.contains(a));
         let conn = cx.new(|cx| Connection::new(info, alias, cx));
+        conn.update(cx, |c, _| c.read_only = read_only);
         let sub = cx.observe(&conn, |this, conn, cx| {
             this.on_connection_changed(&conn, cx);
             cx.notify();
@@ -393,6 +405,9 @@ impl MainWindow {
         if let Some(path) = mygui_db::saved::myclirc_path() {
             self.saved = mygui_db::saved::load(&path);
         }
+        if let Some(path) = &self.state_path {
+            self.read_only = state_file::read_only_aliases(&state_file::load(path));
+        }
         let keys: Vec<(String, String)> = self.targets.keys().cloned().collect();
         for key in keys {
             if key.0.is_empty() {
@@ -403,7 +418,12 @@ impl MainWindow {
                     let db = (!key.1.is_empty()).then(|| key.1.clone());
                     let info = ConnInfo { db: db.or_else(|| s.info.db.clone()), ..s.info.clone() };
                     let info = self.with_session_password(Some(&key.0), info);
-                    self.targets[&key].conn.update(cx, |c, cx| c.set_info(info, cx));
+                    let read_only = self.read_only.contains(&key.0);
+                    self.targets[&key].conn.update(cx, |c, cx| {
+                        c.read_only = read_only;
+                        cx.notify();
+                        c.set_info(info, cx)
+                    });
                 }
                 None => {
                     self.targets.remove(&key);

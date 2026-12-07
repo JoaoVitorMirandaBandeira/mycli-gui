@@ -396,6 +396,9 @@ impl Tab {
         if self.is_running() {
             return;
         }
+        if !explain && self.refuse_write(&sql, cx) {
+            return;
+        }
         if self.has_pending_edits(cx) {
             self.confirm_discard(move |t, window, cx| t.execute(sql.clone(), explain, window, cx), window, cx);
             return;
@@ -481,12 +484,26 @@ impl Tab {
         &self.connection
     }
 
-    /// "conexão · banco" embaixo do título da aba.
+    /// "conexão · banco" embaixo do título da aba; "🔒" na conexão somente leitura.
     pub fn subtitle(&self, cx: &App) -> SharedString {
         let c = self.connection.read(cx);
         let alias = c.alias.clone().unwrap_or_else(|| c.info.user.clone());
         let db = c.info.db.clone().unwrap_or_else(|| "(sem banco)".into());
-        format!("{alias} · {db}").into()
+        let lock = if c.read_only { "🔒 " } else { "" };
+        format!("{lock}{alias} · {db}").into()
+    }
+
+    /// Conexão somente leitura (#30) e `sql` escreve (ou pode escrever): mostra o erro na aba e
+    /// devolve `true`. Nada vai ao servidor.
+    pub(super) fn refuse_write(&mut self, sql: &str, cx: &mut Context<Self>) -> bool {
+        let c = self.connection.read(cx);
+        if !c.read_only || mygui_core::sql::allowed_on_read_only(sql) {
+            return false;
+        }
+        let alias = c.alias.clone().unwrap_or_default();
+        self.output = Output::Error(read_only_message(&alias).into());
+        cx.notify();
+        true
     }
 
     fn show(&mut self, answer: DbResult<Answer>, started: Instant, window: &mut Window, cx: &mut Context<Self>) {
@@ -850,6 +867,14 @@ fn grid_width(window: &Window, cx: &App, inspector: bool) -> f32 {
 }
 
 impl EventEmitter<TabEvent> for Tab {}
+
+/// O recado de escrita recusada numa conexão somente leitura.
+pub(super) fn read_only_message(alias: &str) -> String {
+    format!(
+        "A conexão “{alias}” está em somente leitura: o comando altera dados ou estrutura e não foi enviado ao \
+         servidor. Para escrever, desmarque “Somente leitura” em Editar conexão."
+    )
+}
 
 #[cfg(test)]
 mod tests {

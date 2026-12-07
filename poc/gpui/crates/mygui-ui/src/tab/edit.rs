@@ -212,6 +212,12 @@ impl Tab {
     /// "Salvar" (Ctrl+S): a linha nova, ou as alterações e exclusões numa transação.
     pub fn save_edits(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(table) = self.grid().cloned() else { return };
+        let conn = self.connection().read(cx);
+        if conn.read_only {
+            let message = super::read_only_message(conn.alias.as_deref().unwrap_or_default());
+            self.edit_failed(&table, message, cx);
+            return;
+        }
         let info = self.runner.info().clone();
         let grid = table.read(cx).delegate();
         let state = grid.edit();
