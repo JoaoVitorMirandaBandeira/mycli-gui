@@ -154,6 +154,38 @@ fn databases_and_foreign_keys() {
 }
 
 #[test]
+fn indexes_incoming_fks_and_read_only_session() {
+    let Some(mut s) = session() else { return };
+    let Some(db) = s.current_db().unwrap() else { return };
+    s.query("DROP TABLE IF EXISTS _mygui_mcp_item, _mygui_mcp_pedido", 0).unwrap();
+    s.query("CREATE TABLE _mygui_mcp_pedido (id INT PRIMARY KEY, loja INT, KEY ix_loja (loja, id))", 0).unwrap();
+    s.query(
+        "CREATE TABLE _mygui_mcp_item (id INT PRIMARY KEY, pedido_id INT, \
+         CONSTRAINT fk_item_pedido FOREIGN KEY (pedido_id) REFERENCES _mygui_mcp_pedido (id) ON DELETE CASCADE)",
+        0,
+    )
+    .unwrap();
+    let indexes = s.indexes(&db, "_mygui_mcp_pedido");
+    let incoming = s.incoming_foreign_keys(&db, "_mygui_mcp_pedido");
+    let mut ro = db::Session::connect(s.info()).unwrap();
+    ro.set_read_only().unwrap();
+    let write = ro.query("INSERT INTO _mygui_mcp_pedido VALUES (1, 1)", 0);
+    let read = ro.query("SELECT COUNT(*) FROM _mygui_mcp_pedido", 10);
+    s.query("DROP TABLE _mygui_mcp_item, _mygui_mcp_pedido", 0).unwrap();
+    let indexes = indexes.unwrap();
+    let ix = indexes.iter().find(|i| i.name == "ix_loja").expect("ix_loja");
+    assert_eq!((ix.unique, ix.columns.as_slice()), (false, ["loja".to_string(), "id".to_string()].as_slice()));
+    assert!(indexes.iter().any(|i| i.name == "PRIMARY" && i.unique));
+    let incoming = incoming.unwrap();
+    assert_eq!(incoming.len(), 1);
+    assert_eq!((incoming[0].table.as_str(), incoming[0].fk.name.as_str()), ("_mygui_mcp_item", "fk_item_pedido"));
+    assert_eq!(incoming[0].fk.columns, ["pedido_id"]);
+    assert_eq!(incoming[0].fk.on_delete, "CASCADE");
+    assert!(write.is_err(), "sessão somente leitura aceitou INSERT");
+    assert_eq!(read.unwrap()[0].rows[0][0].as_deref(), Some("0"));
+}
+
+#[test]
 fn links_without_declared_fk() {
     let Some(mut s) = session() else { return };
     let Some(db) = s.current_db().unwrap() else { return };

@@ -50,6 +50,8 @@ Linha de comando (`my-gui --help`): `my-gui [ALIAS]` abre a conexão salva no `~
 
 **Instância única.** Rodar de novo com a janela aberta traz a janela para frente e, com ALIAS, abre uma aba nessa conexão (socket Unix em `$XDG_RUNTIME_DIR/my-gui.sock`, ou `~/.cache/my-gui/v2.sock`; sem dependências). Quem abriu com `MYGUI_DSN`/`--dsn-stdin` não participa (a senha não trafega); `--new-instance` assume o lugar em vez de entregar (é o que o atualizador usa ao reabrir). No Wayland o compositor pode só piscar o ícone em vez de focar.
 
+**Modo MCP (#41).** `my-gui --mcp` não abre janela: é um servidor MCP pela entrada/saída padrão para o Claude Code ou Claude Desktop consultar as conexões salvas no `~/.myclirc`, sem copiar a senha para outro lugar. No Claude Code: `claude mcp add my-gui -- my-gui --mcp`. Ferramentas: `list_connections`, `list_databases`, `list_tables`, `describe_table` (colunas, índices, FKs que saem e `referenced_by`, as que chegam) e `query`. Tudo é somente leitura: `query` recusa escrita antes de conectar (`mygui_core::sql::is_read_only`) e a sessão roda com `SET SESSION TRANSACTION READ ONLY`; no máximo 100 linhas por resultado (`max_rows` até 1000). Cada chamada vai para o log. O processo sai quando o cliente fecha a entrada.
+
 **Log.** `~/.cache/my-gui/v2.log` (rotaciona em 1 MiB para `v2.log.1`), sem senhas: toda linha passa por `logfile::redact`.
 
 A conexão vem de `MYGUI_DSN`, nunca de um argumento, porque o `ps` mostraria a senha (#21).
