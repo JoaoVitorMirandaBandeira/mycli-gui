@@ -5,6 +5,9 @@ use crate::num::{pt_br_text, to_fixed};
 pub const PRETTY_LIMIT: usize = 512 * 1024;
 /// Limiar para mostrar o botão discreto de inspeção no hover da célula.
 pub const LONG_THRESHOLD: usize = 80;
+/// Máximo de bytes de uma célula que a grade desenha (#25): `TEXT`/`JSON`/`BLOB` grandes não
+/// são copiados inteiros a cada quadro; o valor completo fica no painel do registro e no inspetor.
+pub const GRID_PREVIEW_BYTES: usize = 2048;
 
 pub fn looks_like_json(text: &str) -> bool {
     let t = text.trim();
@@ -14,6 +17,25 @@ pub fn looks_like_json(text: &str) -> bool {
 pub fn is_long_or_json(text: &str) -> bool {
     // mais de LONG_THRESHOLD caracteres: basta achar o de número LONG_THRESHOLD, sem contar tudo
     text.contains('\n') || text.chars().nth(LONG_THRESHOLD).is_some() || looks_like_json(text)
+}
+
+/// Texto da célula na grade: no máximo [`GRID_PREVIEW_BYTES`] (sem partir caractere), com
+/// quebra de linha como `⏎` e `…` no fim quando o valor foi cortado.
+pub fn grid_preview(text: &str) -> String {
+    let (head, cut) = if text.len() > GRID_PREVIEW_BYTES {
+        let mut end = GRID_PREVIEW_BYTES;
+        while !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        (&text[..end], true)
+    } else {
+        (text, false)
+    };
+    let mut out = head.replace('\n', "⏎");
+    if cut {
+        out.push('…');
+    }
+    out
 }
 
 pub fn pretty_json(text: &str) -> Option<String> {
@@ -90,6 +112,22 @@ mod tests {
         assert_eq!(format_bytes(1_887_437), "1,8 MB");
         assert_eq!(format_bytes(1_048_575), "1,0 MB");
         assert_eq!(format_bytes(1024), "1,0 KB");
+    }
+
+    #[test]
+    fn previa_da_grade_corta_celulas_grandes() {
+        assert_eq!(grid_preview("a\nb"), "a⏎b");
+        let exact = "x".repeat(GRID_PREVIEW_BYTES);
+        assert_eq!(grid_preview(&exact), exact);
+        let big = "y".repeat(5 * 1024 * 1024);
+        let shown = grid_preview(&big);
+        assert_eq!(shown.len(), GRID_PREVIEW_BYTES + '…'.len_utf8());
+        assert!(shown.ends_with('…'));
+        // não parte caractere de vários bytes no limite
+        let multi = format!("a{}", "é".repeat(GRID_PREVIEW_BYTES));
+        let shown = grid_preview(&multi);
+        assert!(shown.ends_with('…'));
+        assert!(shown.len() <= GRID_PREVIEW_BYTES + '…'.len_utf8());
     }
 
     #[test]

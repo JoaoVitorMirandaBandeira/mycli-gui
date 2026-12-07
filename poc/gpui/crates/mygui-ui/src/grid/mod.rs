@@ -470,7 +470,7 @@ impl ResultGrid {
             .filter(|&r| {
                 needle.is_empty()
                     || (0..self.numeric.len())
-                        .any(|c| self.cell(r, c).is_some_and(|s| s.to_lowercase().contains(&needle)))
+                        .any(|c| self.filter_text(r, c).is_some_and(|s| s.to_lowercase().contains(&needle)))
             })
             .collect();
         if let Some((col, asc)) = self.sort {
@@ -487,6 +487,14 @@ impl ResultGrid {
         self.visible.as_ref().map_or(row, |v| v[row])
     }
 
+    /// Texto que o filtro procura: o valor inteiro, não só o que a grade desenha.
+    fn filter_text(&self, row: usize, col: usize) -> Option<SharedString> {
+        match &self.source {
+            Source::Result(_) => self.shown_str(row, col).map(|s| SharedString::from(s.replace('\n', "⏎"))),
+            Source::Synthetic { .. } => self.cell(row, col),
+        }
+    }
+
     /// Valor original, como veio do banco.
     fn raw_cell(&self, row: usize, col: usize) -> Option<SharedString> {
         match &self.source {
@@ -495,10 +503,13 @@ impl ResultGrid {
         }
     }
 
-    /// Texto da célula na grade (com o rascunho; quebra de linha vira ⏎).
+    /// Texto da célula na grade (com o rascunho; quebra de linha vira ⏎; cortado em
+    /// [`mygui_core::cell::GRID_PREVIEW_BYTES`]).
     fn cell(&self, row: usize, col: usize) -> Option<SharedString> {
         match &self.source {
-            Source::Result(_) => self.shown(row, col).map(|s| SharedString::from(s.replace('\n', "⏎"))),
+            Source::Result(_) => {
+                self.shown_str(row, col).map(|s| SharedString::from(mygui_core::cell::grid_preview(s)))
+            }
             Source::Synthetic { rows, cols } => {
                 if row >= *rows || col >= *cols {
                     return None;
@@ -956,7 +967,7 @@ impl TableDelegate for ResultGrid {
             }));
         match self.cell(row, col) {
             Some(text) => {
-                let is_long = self.shown(row, col).as_deref().is_some_and(mygui_core::cell::is_long_or_json);
+                let is_long = self.shown_str(row, col).is_some_and(mygui_core::cell::is_long_or_json);
                 let cell = cell.child(div().min_w_0().truncate().child(text));
                 match (self.fk_target(row, col), self.follow.clone()) {
                     // ↗ aparece com o mouse sobre a célula (`.fkgo` da v1); Ctrl+clique abre noutra aba
