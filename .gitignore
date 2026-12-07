@@ -9,3 +9,6 @@ __pycache__/
 # Rust: saída da compilação
 target/
 /poc/gpui/.cargo/
+
+# pacotes gerados por tools/make-*.sh
+/dist/

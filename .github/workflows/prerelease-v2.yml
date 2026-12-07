@@ -1,4 +1,4 @@
-name: Pré-release v2 (Linux)
+name: Pré-release v2 (Linux e macOS)
 
 on:
   workflow_dispatch:
@@ -21,6 +21,8 @@ jobs:
     name: Build e empacotamento (ubuntu-22.04)
     runs-on: ubuntu-22.04
     timeout-minutes: 30
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
     steps:
       - uses: actions/checkout@v4
 
@@ -86,14 +88,52 @@ jobs:
           name: my-gui-${{ steps.meta.outputs.tag }}-linux-x86_64
           path: dist/*
 
+  build-macos:
+    name: Build e empacotamento (macOS arm64)
+    # Apple Silicon; macOS 14+ porque o ícone é desenhado do SVG pelo NSImage
+    runs-on: macos-14
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: poc/gpui
+          shared-key: gpui-dist-macos
+
+      # assinatura ad-hoc, sem notarização (sem conta Apple Developer)
+      - name: Compilar e montar o .dmg (+ .sha256)
+        run: tools/make-macos-dmg.sh dist
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: my-gui-macos-arm64
+          path: dist/*
+
+  release:
+    name: Publicar pré-release
+    needs: [build, build-macos]
+    runs-on: ubuntu-22.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
       - name: Criar pré-release no GitHub
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAG: ${{ steps.meta.outputs.tag }}
+          TAG: ${{ needs.build.outputs.tag }}
           DRAFT: ${{ inputs.draft }}
           EXTRA_NOTES: ${{ inputs.notes }}
         run: |
           pkg="my-gui-${TAG}-linux-x86_64.tar.xz"
+          dmg="my-gui-${TAG}-macos-arm64.dmg"
           if gh release view "$TAG" >/dev/null 2>&1 || [ -n "$(git ls-remote --tags origin "refs/tags/$TAG")" ]; then
             echo "A release ou tag $TAG já existe; atualize a versão em poc/gpui/Cargo.toml antes de gerar nova pré-release."
             exit 1
@@ -105,8 +145,9 @@ jobs:
             "" \
             "### Requisitos" \
             "- Linux x86_64 com \`glibc >= 2.35\` (Ubuntu 22.04+, Debian 12+, Fedora, Arch, etc.)." \
+            "- macOS 11+ em Apple Silicon (M1 ou mais novo)." \
             "" \
-            "### Como testar" \
+            "### Como testar no Linux" \
             '```sh' \
             "sha256sum -c ${pkg}.sha256" \
             "tar -xf ${pkg}" \
@@ -116,6 +157,9 @@ jobs:
             "" \
             "- Conexões salvas da v1 em \`~/.myclirc\` são lidas automaticamente." \
             "- Sem \`~/.myclirc\`, use \`MYGUI_DSN='mysql://usuario:senha@host:3306/banco' ./my-gui\`." \
+            "" \
+            "### Como testar no macOS" \
+            "Abra \`${dmg}\` e arraste **my-gui.app** para Aplicativos. O app não é notarizado pela Apple: na 1ª abertura, libere em Ajustes do Sistema → Privacidade e Segurança → **Abrir Mesmo Assim**, ou rode \`xattr -dr com.apple.quarantine /Applications/my-gui.app\`." \
             > "$notes_file"
           if [ -n "$EXTRA_NOTES" ]; then
             printf '\n### Notas desta prévia\n%s\n' "$EXTRA_NOTES" >> "$notes_file"
@@ -124,6 +168,8 @@ jobs:
             "$TAG"
             "dist/$pkg"
             "dist/$pkg.sha256"
+            "dist/$dmg"
+            "dist/$dmg.sha256"
             --target "${{ github.sha }}"
             --prerelease
             --title "my-gui $TAG (prévia v2)"
