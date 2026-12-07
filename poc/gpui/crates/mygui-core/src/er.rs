@@ -151,22 +151,20 @@ pub fn infer(tables: &[ErTable], declared: &[Relation]) -> Vec<Relation> {
     out
 }
 
-/// Nome que o Mermaid aceita sem aspas: letras, dígitos, `_` e `-`, sem começar por dígito.
-fn plain(name: &str) -> bool {
-    let mut chars = name.chars();
-    chars.next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
-        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
-}
-
-/// Nome de entidade: como está quando o Mermaid aceita, senão entre aspas (sem aspas dentro).
+/// Nome de entidade, sempre entre aspas (sem aspas dentro): sem aspas, nomes como `class`,
+/// `style`, `to`, `one`, `u` ou `u-x` são palavras reservadas do `erDiagram` e quebram o
+/// diagrama inteiro.
 fn entity(name: &str) -> String {
-    if plain(name) { name.to_string() } else { format!("\"{}\"", name.replace('"', "'")) }
+    format!("\"{}\"", name.replace('"', "'"))
 }
 
-/// Palavra para tipo e nome de atributo: o que não for letra, dígito ou `_` vira `_`.
+/// Palavra para tipo e nome de atributo: o que não for letra, dígito ou `_` vira `_`; começa
+/// com `_` se não começar por letra ou `_`, ou se for `pk`, `fk` ou `uk` (as chaves do
+/// `erDiagram`, em qualquer caixa).
 fn word(text: &str) -> String {
     let mut out: String = text.chars().map(|c| if c.is_ascii_alphanumeric() || c == '_' { c } else { '_' }).collect();
-    if !out.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_') {
+    let reserved = ["pk", "fk", "uk"].iter().any(|k| out.eq_ignore_ascii_case(k));
+    if reserved || !out.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_') {
         out.insert(0, '_');
     }
     out
@@ -333,19 +331,19 @@ mod tests {
         assert_eq!(
             mermaid(&tables, &relations),
             "erDiagram\n\
-             \x20   clientes {\n\
+             \x20   \"clientes\" {\n\
              \x20       int id PK\n\
              \x20       varchar nome\n\
              \x20   }\n\
-             \x20   pedidos {\n\
+             \x20   \"pedidos\" {\n\
              \x20       int id PK\n\
              \x20       int cliente_id FK\n\
              \x20       decimal valor_total\n\
              \x20   }\n\
              \x20   \"log de 'uso'\" {\n\
              \x20   }\n\
-             \x20   clientes ||--o{ pedidos : \"cliente_id\"\n\
-             \x20   clientes ||..o{ pedidos : \"cliente_id (deduzida, alta)\"\n"
+             \x20   \"clientes\" ||--o{ \"pedidos\" : \"cliente_id\"\n\
+             \x20   \"clientes\" ||..o{ \"pedidos\" : \"cliente_id (deduzida, alta)\"\n"
         );
     }
 
@@ -353,8 +351,18 @@ mod tests {
     fn palavras_validas_para_o_mermaid() {
         assert_eq!(word("2fa"), "_2fa");
         assert_eq!(word("ação"), "a__o");
-        assert!(plain("tbl-x_1"));
-        assert!(!plain("1tbl"));
-        assert!(!plain("a b"));
+        for key in ["pk", "FK", "Uk"] {
+            assert_eq!(word(key), format!("_{key}"));
+        }
+        assert_eq!(word("pk_id"), "pk_id");
+    }
+
+    #[test]
+    fn entidades_reservadas_vao_entre_aspas() {
+        for name in ["class", "STYLE", "classDef", "to", "one", "Many", "u", "accTitle", "accDescr", "u-x", "one-x"] {
+            assert_eq!(entity(name), format!("\"{name}\""));
+        }
+        let tables = vec![ErTable { name: "class".into(), columns: vec![col("PK", "int", true, true)] }];
+        assert_eq!(mermaid(&tables, &[]), "erDiagram\n    \"class\" {\n        int _PK PK\n    }\n");
     }
 }

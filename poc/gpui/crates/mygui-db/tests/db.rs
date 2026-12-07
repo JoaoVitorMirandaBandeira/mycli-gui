@@ -197,7 +197,7 @@ fn er_map_declared_and_inferred() {
         ]
     );
     let text = mygui_core::er::mermaid(&tables, &relations);
-    assert!(text.contains("_mygui_er_pedido ||--o{ _mygui_er_item : \"pedido\""), "{text}");
+    assert!(text.contains("\"_mygui_er_pedido\" ||--o{ \"_mygui_er_item\" : \"pedido\""), "{text}");
 }
 
 #[test]

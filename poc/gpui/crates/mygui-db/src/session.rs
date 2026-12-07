@@ -303,7 +303,8 @@ impl Session {
             (db,),
         )?;
         let mut tables: Vec<ErTable> = vec![];
-        // pelo nome exato (o filtro do servidor não diferencia caixa no Linux)
+        // pelo nome exato: conforme `lower_case_table_names` e a colação, o filtro do servidor
+        // pode não diferenciar caixa e trazer `App` junto de `app`
         for (schema, table, column, ty, key) in rows {
             let (Some(table), Some(column)) = (table, column) else { continue };
             if schema.as_deref() != Some(db) {
@@ -337,32 +338,34 @@ type ErColumnRow = (Option<String>, Option<String>, Option<String>, Option<Strin
 /// tabela, coluna).
 type FkMapRow = (String, String, String, String, String, String, String);
 
-/// FKs declaradas de `db` como ligações do mapa, agrupando as compostas. Só as que apontam para
-/// o próprio banco (o mapa é de um banco) e pelo nome exato do esquema.
+/// FKs declaradas de `db` como ligações do mapa, agrupando as compostas por (tabela, restrição).
+/// Só as que apontam para o próprio banco (o mapa é de um banco) e pelo nome exato do esquema.
 fn declared_relations(rows: Vec<FkMapRow>, db: &str) -> Vec<Relation> {
-    let mut out: Vec<(String, Relation)> = vec![];
+    let mut out: Vec<Relation> = vec![];
+    let mut index: HashMap<(String, String), usize> = HashMap::new();
     for (schema, table, name, column, ref_schema, ref_table, ref_column) in rows {
         if schema != db || ref_schema != db {
             continue;
         }
-        match out.iter_mut().find(|(n, r)| *n == name && r.from == table) {
-            Some((_, r)) => {
-                r.from_columns.push(column);
-                r.to_columns.push(ref_column);
+        let key = (table.clone(), name);
+        match index.get(&key) {
+            Some(&i) => {
+                out[i].from_columns.push(column);
+                out[i].to_columns.push(ref_column);
             }
-            None => out.push((
-                name,
-                Relation {
+            None => {
+                index.insert(key, out.len());
+                out.push(Relation {
                     from: table,
                     from_columns: vec![column],
                     to: ref_table,
                     to_columns: vec![ref_column],
                     origin: ErOrigin::Declared,
-                },
-            )),
+                });
+            }
         }
     }
-    out.into_iter().map(|(_, r)| r).collect()
+    out
 }
 
 /// Linha de `schema`: tabela, coluna, tipo e chave, cada uma anulável (NULL no `information_schema`).
@@ -372,8 +375,9 @@ type SchemaRow = (Option<String>, Option<String>, Option<String>, Option<String>
 /// coluna) e as regras de exclusão e atualização.
 type FkRow = (String, String, String, String, String, String, String, String, String);
 
-/// Fica só o que é de `db.table` pelo nome exato. O `information_schema` compara nomes sem
-/// diferença de caixa no Linux, então `Users` e `users` voltam juntos do filtro do servidor.
+/// Fica só o que é de `db.table` pelo nome exato. Conforme `lower_case_table_names` e a colação,
+/// o `information_schema` pode comparar nomes sem diferença de caixa, e `Users` e `users` voltam
+/// juntos do filtro do servidor.
 fn exact_fk_rows(rows: Vec<FkRow>, db: &str, table: &str) -> Vec<FkLine> {
     rows.into_iter().filter(|r| r.0 == db && r.1 == table).map(|r| (r.2, r.3, r.4, r.5, r.6, r.7, r.8)).collect()
 }
