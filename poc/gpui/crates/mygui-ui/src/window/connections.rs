@@ -1,18 +1,20 @@
 //! Gerenciador de conexões (#71): a janela "Nova conexão" / "Editar conexão" (nome, host, porta,
-//! usuário, senha, SSL e "Testar conexão") e a confirmação de apagar. As regras de validação e a
+//! usuário, senha, modo TLS com CA/certificado/chave (#23) e "Testar conexão") e a confirmação de apagar. As regras de validação e a
 //! gravação atômica do `~/.myclirc` estão em `mygui-db` (`ConnDraft`, `saved::save`).
 use gpui_kit::component::WindowExt as _;
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{Input, InputState};
+use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     App, AppContext as _, Context, Entity, Focusable as _, IntoElement, ParentElement, Render, SharedString,
     StatefulInteractiveElement as _, Styled, Task, WeakEntity, Window, div, px,
 };
-use mygui_db::{ConnDraft, SavedConnection, dbeaver, saved};
+use mygui_db::{ConnDraft, SavedConnection, SslMode, dbeaver, saved};
 
 use super::MainWindow;
 use crate::theme::Palette;
-use crate::widgets::{button, primary};
+use crate::widgets::{MenuTrigger, button, primary, select_box};
 
 /// Resultado do "Testar conexão".
 enum Probe {
@@ -31,7 +33,10 @@ pub struct ConnectionForm {
     port: Entity<InputState>,
     user: Entity<InputState>,
     password: Entity<InputState>,
-    ssl: bool,
+    ssl_mode: SslMode,
+    ssl_ca: Entity<InputState>,
+    ssl_cert: Entity<InputState>,
+    ssl_key: Entity<InputState>,
     ask_password: bool,
     probe: Probe,
     error: Option<SharedString>,
@@ -56,6 +61,9 @@ impl ConnectionForm {
         let user = field(window, cx, &draft.user, "usuário");
         let hint = if editing.is_some() { "em branco mantém a atual" } else { "senha" };
         let password = cx.new(|cx| InputState::new(window, cx).placeholder(hint).masked(true));
+        let ssl_ca = field(window, cx, &draft.ssl_ca, "em branco usa as CAs do sistema");
+        let ssl_cert = field(window, cx, &draft.ssl_cert, "opcional (mTLS)");
+        let ssl_key = field(window, cx, &draft.ssl_key, "opcional (mTLS)");
         ConnectionForm {
             win,
             editing,
@@ -64,7 +72,10 @@ impl ConnectionForm {
             port,
             user,
             password,
-            ssl: draft.ssl,
+            ssl_mode: draft.ssl_mode,
+            ssl_ca,
+            ssl_cert,
+            ssl_key,
             ask_password: draft.ask_password,
             probe: Probe::Idle,
             error: None,
@@ -81,7 +92,10 @@ impl ConnectionForm {
             user: text(&self.user),
             password: text(&self.password),
             ask_password: self.ask_password,
-            ssl: self.ssl,
+            ssl_mode: self.ssl_mode,
+            ssl_ca: text(&self.ssl_ca),
+            ssl_cert: text(&self.ssl_cert),
+            ssl_key: text(&self.ssl_key),
         }
     }
 
@@ -153,13 +167,21 @@ impl Render for ConnectionForm {
             Probe::Ok(text) => Some((p.ok, format!("✓ Conectou: {text}"))),
             Probe::Failed(text) => Some((p.err, format!("✗ {text}"))),
         };
-        let ssl = Checkbox::new("conn-ssl")
-            .label("Usar SSL (criptografa, sem validar o certificado)")
-            .checked(self.ssl)
-            .on_click(cx.listener(|this, checked: &bool, _, cx| {
-                this.ssl = *checked;
-                cx.notify();
-            }));
+        let (form, current) = (cx.entity(), self.ssl_mode);
+        let ssl =
+            MenuTrigger::new(select_box("conn-ssl-mode", current.label(), &p)).dropdown_menu(move |menu, _, _| {
+                SslMode::ALL.into_iter().fold(menu, |menu, mode| {
+                    let form = form.clone();
+                    menu.item(PopupMenuItem::new(mode.label()).checked(mode == current).on_click(
+                        move |_, _: &mut Window, cx: &mut App| {
+                            form.update(cx, |f, cx| {
+                                f.ssl_mode = mode;
+                                cx.notify();
+                            })
+                        },
+                    ))
+                })
+            });
         let ask = Checkbox::new("conn-ask-password")
             .label("Perguntar a senha ao conectar (não fica guardada)")
             .checked(self.ask_password)
@@ -182,7 +204,12 @@ impl Render for ConnectionForm {
             .child(row("Usuário", &p, Input::new(&self.user)))
             .child(row("Senha", &p, Input::new(&self.password).mask_toggle()))
             .child(ask)
-            .child(ssl)
+            .child(row("SSL/TLS (--ssl-mode)", &p, ssl))
+            .when(self.ssl_mode != SslMode::Disabled, |d| {
+                d.child(row("CA (arquivo .pem)", &p, Input::new(&self.ssl_ca)))
+                    .child(row("Certificado do cliente", &p, Input::new(&self.ssl_cert)))
+                    .child(row("Chave do cliente", &p, Input::new(&self.ssl_key)))
+            })
             .children(status.map(|(color, text)| div().text_size(px(13.)).text_color(color).child(text)))
             .children(self.error.clone().map(|e| div().text_size(px(13.)).text_color(p.err).child(e)))
     }

@@ -80,6 +80,12 @@ impl Session {
         Ok(())
     }
 
+    /// A cifra TLS da sessão (`SHOW SESSION STATUS LIKE 'Ssl_cipher'`); `None` = sem TLS (#23).
+    pub fn ssl_cipher(&mut self) -> DbResult<Option<String>> {
+        let row: Option<(String, String)> = self.conn()?.query_first("SHOW SESSION STATUS LIKE 'Ssl_cipher'")?;
+        Ok(row.map(|(_, cipher)| cipher).filter(|c| !c.is_empty()))
+    }
+
     pub(crate) fn conn(&mut self) -> DbResult<&mut Conn> {
         match self.conn {
             Some(ref mut conn) => Ok(conn),
