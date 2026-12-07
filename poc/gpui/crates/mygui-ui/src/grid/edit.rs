@@ -131,9 +131,14 @@ impl ResultGrid {
 
     /// Valor mostrado numa célula da fonte: o rascunho, se houver.
     pub(super) fn shown(&self, row: usize, col: usize) -> Option<String> {
+        self.shown_str(row, col).map(str::to_string)
+    }
+
+    /// Como [`Self::shown`], sem copiar o valor (células grandes não são duplicadas a cada quadro).
+    pub(super) fn shown_str(&self, row: usize, col: usize) -> Option<&str> {
         match self.edit.drafts.as_ref().and_then(|d| d.get(&row)).and_then(|r| r.get(&col)) {
-            Some(v) => v.clone(),
-            None => self.raw(row, col).map(str::to_string),
+            Some(v) => v.as_deref(),
+            None => self.raw(row, col),
         }
     }
 
