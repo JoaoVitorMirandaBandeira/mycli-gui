@@ -182,7 +182,7 @@ impl Render for ConnectionForm {
                 cx.notify();
             }));
         let read_only = Checkbox::new("conn-read-only")
-            .label("Somente leitura (o app recusa escrita antes de enviar ao servidor)")
+            .label("Somente leitura (recusa escrita antes de enviar; o filtro lê o texto do SQL, função armazenada que escreve passa)")
             .checked(self.read_only)
             .on_click(cx.listener(|this, checked: &bool, _, cx| {
                 this.read_only = *checked;
