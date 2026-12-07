@@ -29,10 +29,24 @@ type IncomingRow = (String, String, String, String, String, String, String, Stri
 type IndexRow = (Option<String>, Option<String>, Option<i64>, Option<String>);
 
 impl Session {
-    /// Liga `SET SESSION TRANSACTION READ ONLY`: o servidor recusa escrita mesmo que uma passe pelo
-    /// filtro do app. Vale para a conexão atual; quem reconecta precisa chamar de novo.
+    /// Prepara a sessão para consultas de fora do app (modo MCP): tira `NO_BACKSLASH_ESCAPES` e
+    /// `ANSI_QUOTES` do `sql_mode` (o servidor passa a ler os textos como o filtro do app leu), liga
+    /// `SET SESSION TRANSACTION READ ONLY` (o servidor recusa escrita que escape do filtro) e põe um
+    /// teto de `MCP_STATEMENT_SECS` por instrução. Vale para a conexão atual; quem reconecta precisa
+    /// chamar de novo.
     pub fn set_read_only(&mut self) -> DbResult<()> {
-        self.conn()?.query_drop("SET SESSION TRANSACTION READ ONLY")?;
+        let conn = self.conn()?;
+        let mode: Option<String> = conn.query_first("SELECT @@SESSION.sql_mode")?;
+        let mode = mode.unwrap_or_default();
+        let kept = safe_sql_mode(&mode);
+        if kept != mode {
+            conn.exec_drop("SET SESSION sql_mode = ?", (kept,))?;
+        }
+        conn.query_drop("SET SESSION TRANSACTION READ ONLY")?;
+        // MySQL: `max_execution_time` (ms, só SELECT); MariaDB: `max_statement_time` (s). Cada
+        // servidor recusa a variável do outro: o erro é esperado e não derruba a sessão.
+        _ = conn.query_drop(format!("SET SESSION max_execution_time = {}", MCP_STATEMENT_SECS * 1000));
+        _ = conn.query_drop(format!("SET SESSION max_statement_time = {MCP_STATEMENT_SECS}"));
         Ok(())
     }
 
@@ -65,6 +79,23 @@ impl Session {
         // o filtro do servidor ignora a caixa no Linux: fica só o nome exato
         Ok(group_incoming(rows.into_iter().filter(|r| r.4 == db && r.5 == table)))
     }
+}
+
+/// Teto de tempo por instrução numa sessão preparada por [`Session::set_read_only`].
+pub const MCP_STATEMENT_SECS: u64 = 30;
+
+/// Modos que mudam como o texto é lido: os dois de verdade e as combinações que ligam
+/// `ANSI_QUOTES` (o MariaDB mostra `ANSI`, `ORACLE`… sem expandir, e eles valeriam de novo).
+const TEXT_MODES: [&str; 8] =
+    ["NO_BACKSLASH_ESCAPES", "ANSI_QUOTES", "ANSI", "DB2", "MAXDB", "MSSQL", "ORACLE", "POSTGRESQL"];
+
+/// `sql_mode` sem [`TEXT_MODES`].
+fn safe_sql_mode(mode: &str) -> String {
+    mode.split(',')
+        .map(str::trim)
+        .filter(|m| !m.is_empty() && !TEXT_MODES.iter().any(|t| m.eq_ignore_ascii_case(t)))
+        .collect::<Vec<_>>()
+        .join(",")
 }
 
 fn group_indexes(rows: impl IntoIterator<Item = (String, bool, String)>) -> Vec<IndexInfo> {
@@ -108,6 +139,19 @@ fn group_incoming(rows: impl IntoIterator<Item = IncomingRow>) -> Vec<IncomingFk
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sql_mode_seguro_tira_so_os_modos_de_leitura_de_texto() {
+        assert_eq!(
+            safe_sql_mode(
+                "REAL_AS_FLOAT,PIPES_AS_CONCAT,ANSI_QUOTES,IGNORE_SPACE,NO_BACKSLASH_ESCAPES,STRICT_TRANS_TABLES"
+            ),
+            "REAL_AS_FLOAT,PIPES_AS_CONCAT,IGNORE_SPACE,STRICT_TRANS_TABLES"
+        );
+        assert_eq!(safe_sql_mode("PIPES_AS_CONCAT,ANSI,oracle,STRICT_ALL_TABLES"), "PIPES_AS_CONCAT,STRICT_ALL_TABLES");
+        assert_eq!(safe_sql_mode(""), "");
+        assert_eq!(safe_sql_mode("STRICT_TRANS_TABLES"), "STRICT_TRANS_TABLES");
+    }
 
     #[test]
     fn indices_juntam_colunas_na_ordem() {

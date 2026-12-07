@@ -185,6 +185,49 @@ fn indexes_incoming_fks_and_read_only_session() {
     assert_eq!(read.unwrap()[0].rows[0][0].as_deref(), Some("0"));
 }
 
+/// Sessão do MCP (#41) aberta num servidor com `NO_BACKSLASH_ESCAPES` e `ANSI_QUOTES`: o modo sai,
+/// os textos voltam a ser lidos como o filtro leu e o lote escondido num texto não apaga nada.
+#[test]
+fn mcp_session_drops_text_modes_and_stays_read_only() {
+    let Some(mut s) = session() else { return };
+    if s.current_db().unwrap().is_none() {
+        return;
+    }
+    s.query("DROP TABLE IF EXISTS _mygui_mcp_modo", 0).unwrap();
+    s.query("CREATE TABLE _mygui_mcp_modo (id INT PRIMARY KEY)", 0).unwrap();
+    s.query("INSERT INTO _mygui_mcp_modo VALUES (1)", 0).unwrap();
+    let attacks = [
+        "SELECT 'a\\'; SET SESSION TRANSACTION READ WRITE; DELETE FROM _mygui_mcp_modo WHERE id=1; -- '",
+        "SELECT 1 AS \"a\\\"; SET SESSION TRANSACTION READ WRITE; DELETE FROM _mygui_mcp_modo; -- \"",
+    ];
+    let mut outcome = vec![];
+    for mode in ["NO_BACKSLASH_ESCAPES", "ANSI_QUOTES", "ANSI,NO_BACKSLASH_ESCAPES"] {
+        // MySQL: `ANSI` expande na hora; MariaDB guarda `ANSI` e mostra os dois
+        let mut ro = db::Session::connect(s.info()).unwrap();
+        ro.query(&format!("SET SESSION sql_mode = CONCAT(@@SESSION.sql_mode, ',{mode}')"), 0).unwrap();
+        ro.set_read_only().unwrap();
+        let after = ro.query("SELECT @@SESSION.sql_mode", 10).unwrap()[0].rows[0][0].clone().unwrap_or_default();
+        let ran: Vec<_> = attacks.iter().map(|sql| ro.query(sql, 10).map(|sets| sets.len())).collect();
+        let write = ro.query("DELETE FROM _mygui_mcp_modo", 0);
+        outcome.push((mode, after, ran, write.is_err()));
+    }
+    let left = s.query("SELECT COUNT(*) FROM _mygui_mcp_modo", 10).unwrap()[0].rows[0][0].clone();
+    s.query("DROP TABLE _mygui_mcp_modo", 0).unwrap();
+    for (mode, after, ran, write_refused) in outcome {
+        let after: Vec<&str> = after.split(',').collect();
+        assert!(
+            !after.iter().any(|m| ["NO_BACKSLASH_ESCAPES", "ANSI_QUOTES", "ANSI"].contains(m)),
+            "{mode}: {after:?}"
+        );
+        for r in ran {
+            // um texto só: um resultado, nenhum DELETE
+            assert_eq!(r.unwrap(), 1, "{mode}");
+        }
+        assert!(write_refused, "{mode}: sessão aceitou DELETE");
+    }
+    assert_eq!(left.as_deref(), Some("1"), "a linha foi apagada");
+}
+
 #[test]
 fn links_without_declared_fk() {
     let Some(mut s) = session() else { return };

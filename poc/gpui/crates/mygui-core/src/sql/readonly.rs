@@ -5,7 +5,7 @@ use std::sync::OnceLock;
 
 use regex::Regex;
 
-use super::command::sql_command;
+use super::command::{sql_command, sql_command_with_mode};
 use super::statements::{statements, statements_with_mode};
 
 fn patterns() -> &'static (Regex, Regex) {
@@ -58,6 +58,46 @@ pub fn is_read_only(sql: &str) -> bool {
 /// escreve, chamada dentro de um `SELECT`, passa.
 pub fn allowed_on_read_only(sql: &str) -> bool {
     [false, true].into_iter().all(|no_backslash| allowed_in_mode(sql, no_backslash))
+}
+
+/// Uma única instrução de leitura, para quem não é o usuário (o modo MCP, #41). Mais estrito que
+/// [`allowed_on_read_only`]:
+/// - uma instrução só, sem `USE` nem `DELIMITER`, e nenhum `;` no comando já sem comentários: com
+///   `CLIENT_MULTI_STATEMENTS`, um `SET SESSION TRANSACTION READ WRITE` no meio do lote desligaria a
+///   trava do servidor;
+/// - nada de comentário executável (`/*! … */`, `/*M! … */`) nem de `SET_VAR` em dica do otimizador;
+/// - nada que trave, durma, leia arquivo do servidor ou mude a sessão (`SLEEP`, `BENCHMARK`,
+///   `GET_LOCK`, `LOAD_FILE`, `:=`, `EXPLAIN ANALYZE`…).
+///
+/// Validado nas duas leituras de barra invertida, como `explain_target_with_mode`: sob
+/// `NO_BACKSLASH_ESCAPES` (e em `"…"` com `ANSI_QUOTES`) a `\` não escapa e o texto fecha antes.
+pub fn is_single_read_only(sql: &str) -> bool {
+    let lower = sql.to_ascii_lowercase();
+    if ["/*!", "/*m!", "set_var"].iter().any(|bad| lower.contains(bad))
+        || lower.lines().any(|l| l.trim_start().starts_with("delimiter"))
+    {
+        return false;
+    }
+    [false, true].into_iter().all(|no_backslash| {
+        let Ok(list) = statements_with_mode(sql, no_backslash) else { return false };
+        let commands: Vec<String> = list
+            .iter()
+            .map(|s| sql_command_with_mode(&sql[s.from..s.body_end], no_backslash).trim().to_string())
+            .filter(|c| !c.is_empty())
+            .collect();
+        let [command] = commands.as_slice() else { return false };
+        is_read_only_command(command) && !command.contains(';') && !unsafe_for_others().is_match(command)
+    })
+}
+
+fn unsafe_for_others() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(
+            r"(?i):=|(?-u:\b)(?:sleep|benchmark|get_lock|release_lock|release_all_locks|is_free_lock|is_used_lock|load_file|master_pos_wait|source_pos_wait|outfile|dumpfile|analyze)(?-u:\b)",
+        )
+        .unwrap()
+    })
 }
 
 fn allowed_in_mode(sql: &str, no_backslash_escapes: bool) -> bool {
@@ -151,6 +191,50 @@ mod tests {
             "SELECT \"a\\\"; DELETE FROM t; -- \"",
         ] {
             assert!(!allowed_on_read_only(sql), "deveria recusar: {sql:?}");
+        }
+    }
+
+    #[test]
+    fn uma_leitura_so_para_o_mcp() {
+        for sql in [
+            "SELECT 1",
+            "SELECT 1;",
+            "  -- nota\nSHOW TABLES",
+            "SELECT 'a\\\\'",
+            "SELECT 'it''s' AS x",
+            "WITH c AS (SELECT 1) SELECT * FROM c",
+        ] {
+            assert!(is_single_read_only(sql), "deveria passar: {sql:?}");
+        }
+        for sql in [
+            "",
+            "SELECT 1; SELECT 2",
+            "USE demo",
+            "SET SESSION TRANSACTION READ WRITE",
+            "SELECT 1; SET SESSION TRANSACTION READ WRITE",
+            "SELECT 1 INTO OUTFILE '/tmp/x'",
+            "SELECT 1 INTO DUMPFILE '/tmp/x'",
+            "SELECT 1 /*! ; DELETE FROM t */",
+            "SELECT 1 /*M!100000 ; DELETE FROM t */",
+            "SELECT 'a\\'; SET SESSION TRANSACTION READ WRITE; DELETE FROM pedidos WHERE id=1; -- '",
+            "SELECT 1 AS \"a\\\"; SET SESSION TRANSACTION READ WRITE; DELETE FROM pedidos; -- \"",
+            "SELECT 'a\\'; SELECT 1 INTO OUTFILE '/tmp/x'; -- '",
+            "SELECT '\\' INTO OUTFILE '/tmp/x' -- '",
+            "SELECT 1 /*! ; SET SESSION TRANSACTION READ WRITE; PREPARE s FROM 'x'; EXECUTE s */",
+            "DELIMITER //\nSELECT 1; DROP TABLE t//",
+            "SELECT SLEEP(60)",
+            "SELECT BENCHMARK(1000000, MD5('x'))",
+            "SELECT GET_LOCK('k', 10)",
+            "SELECT RELEASE_LOCK('k')",
+            "SELECT RELEASE_ALL_LOCKS()",
+            "SELECT LOAD_FILE('/etc/passwd')",
+            "SELECT @x := 1",
+            "EXPLAIN ANALYZE SELECT 1",
+            "SELECT /*+ SET_VAR(sql_mode = 'NO_BACKSLASH_ESCAPES') */ 1",
+            "PREPARE s FROM 'SELECT 1'",
+            "EXECUTE s",
+        ] {
+            assert!(!is_single_read_only(sql), "deveria recusar: {sql:?}");
         }
     }
 }

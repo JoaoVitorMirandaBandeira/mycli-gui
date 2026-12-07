@@ -23,7 +23,7 @@ pub use edit::{Change, ChangeKind, InsertField, TableEdit};
 pub use error::{DbError, DbResult};
 pub use fk::{ForeignKey, LinkKind};
 pub use index::{NewIndex, create_index, drop_index, drop_index_sql};
-pub use introspect::{IncomingFk, IndexInfo};
+pub use introspect::{IncomingFk, IndexInfo, MCP_STATEMENT_SECS};
 pub use plan::{Measure, PlanReport, ServerInfo, Tabular, Warning};
 pub use saved::SavedConnection;
 pub use schema::{ColumnInfo, Schema, TableInfo};
