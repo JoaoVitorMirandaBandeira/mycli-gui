@@ -49,9 +49,9 @@ pub struct ConnectionForm {
     _save: Task<()>,
     /// Leitura da senha guardada no cofre, ao editar.
     _vault: Task<()>,
-    /// A leitura do cofre ainda não voltou: até lá não se sabe se há senha guardada, então "Salvar"
-    /// espera por ela (senão "perguntar ao conectar", ainda marcado, apagaria a senha do cofre).
-    vault_loading: bool,
+    /// O que se sabe da senha no cofre. Enquanto a leitura não volta, "Salvar" espera por ela; se
+    /// ela falhar, salvar não apaga nem troca a senha guardada sem uma escolha explícita.
+    lookup: vault::Lookup,
     /// "Salvar" clicado durante a leitura do cofre: salva quando ela voltar.
     save_queued: bool,
     /// O usuário mexeu em "perguntar ao conectar": a leitura do cofre não troca a escolha dele.
@@ -87,13 +87,28 @@ impl ConnectionForm {
             cx.spawn_in(window, async move |this, cx| {
                 let found = read.await;
                 _ = this.update_in(cx, |f, window, cx| {
-                    f.vault_loading = false;
-                    if let (Some(password), Some(e)) = (found, f.editing.as_mut()) {
-                        e.info.password = Some(password);
-                        if !f.ask_touched {
-                            f.ask_password = false;
+                    f.lookup = match found {
+                        Ok(Some(password)) => {
+                            if let Some(e) = f.editing.as_mut() {
+                                e.info.password = Some(password);
+                            }
+                            if !f.ask_touched {
+                                f.ask_password = false;
+                            }
+                            vault::Lookup::Found
                         }
-                    }
+                        Ok(None) => vault::Lookup::Missing,
+                        Err(e) => {
+                            f.error = Some(
+                                format!(
+                                    "Não deu para ler a senha no cofre do sistema ({e}). Salvar mantém a senha \
+                                     guardada; para trocá-la, digite a nova."
+                                )
+                                .into(),
+                            );
+                            vault::Lookup::Failed
+                        }
+                    };
                     if std::mem::take(&mut f.save_queued) {
                         f.save(window, cx);
                     }
@@ -120,7 +135,7 @@ impl ConnectionForm {
             _probe: Task::ready(()),
             saving: false,
             _save: Task::ready(()),
-            vault_loading: vault.is_some(),
+            lookup: if vault.is_some() { vault::Lookup::Loading } else { vault::Lookup::NotNeeded },
             save_queued: false,
             ask_touched: false,
             _vault: vault.unwrap_or_else(|| Task::ready(())),
@@ -175,14 +190,14 @@ impl ConnectionForm {
         if self.saving {
             return;
         }
-        if self.vault_loading {
+        if self.lookup == vault::Lookup::Loading {
             self.save_queued = true;
             return;
         }
         let existing = self.win.read_with(cx, |w, _| w.saved().to_vec()).unwrap_or_default();
         let old = self.editing.as_ref().map(|s| s.alias.as_str());
         let draft = self.draft(cx);
-        let (name, info) = match draft.validate(self.editing.as_ref().map(|s| &s.info), &existing, old) {
+        let (name, mut info) = match draft.validate(self.editing.as_ref().map(|s| &s.info), &existing, old) {
             Ok(ok) => ok,
             Err(e) => {
                 self.error = Some(e.into());
@@ -195,16 +210,29 @@ impl ConnectionForm {
             cx.notify();
             return;
         }
+        let action =
+            vault::on_save(&info, self.lookup, !draft.password.is_empty(), draft.ask_password && self.ask_touched);
+        if action == vault::OnSave::Keep {
+            // a senha do cofre não foi lida: a linha fica `usuário@host` e o cofre como está
+            if old.is_some_and(|o| o != name) {
+                self.error = Some(
+                    "Para renomear sem ler o cofre, digite a senha de novo (ou marque “perguntar ao conectar”).".into(),
+                );
+                cx.notify();
+                return;
+            }
+            info.password = None;
+        }
         // o que sai do cofre (nome antigo, "perguntar ao conectar") só sai em `finish_save`, depois
         // de o `~/.myclirc` gravado: se a gravação falhar, nada se perde
-        let write = vault::secret(&info).map(|_| write_secret(&name, &info, cx));
+        let write = (action == vault::OnSave::Write).then(|| write_secret(&name, &info, cx));
         self.saving = true;
         self._save = cx.spawn_in(window, async move |this, cx| {
             let stored = match write {
                 Some(w) => w.await.map(|()| true),
                 None => Ok(false),
             };
-            _ = this.update_in(cx, |f, window, cx| f.finish_save(name, info, stored, window, cx));
+            _ = this.update_in(cx, |f, window, cx| f.finish_save(name, info, action, stored, window, cx));
         });
     }
 
@@ -214,6 +242,7 @@ impl ConnectionForm {
         &mut self,
         name: String,
         info: ConnInfo,
+        action: vault::OnSave,
         stored: Result<bool, String>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -236,9 +265,11 @@ impl ConnectionForm {
             forget_secret(old, cx);
             _ = self.win.update(cx, |w, _| w.forget_password(old));
         }
-        if stored == Ok(false) {
+        if action == vault::OnSave::Forget {
             forget_secret(&name, cx);
         }
+        // `Keep`: a senha continua no cofre, sem ter sido lida; a da memória (se houver) segue valendo
+        let remember = action != vault::OnSave::Keep;
         // a marca vai para o `state.json`; falhar aqui não desfaz a conexão já gravada
         let marked = state_file::path()
             .ok_or_else(|| "sem HOME".to_string())
@@ -246,7 +277,9 @@ impl ConnectionForm {
         if let Err(e) = marked {
             self.error = Some(format!("Conexão salva, mas não deu para gravar o somente leitura: {e}").into());
             _ = self.win.update(cx, |w, cx| {
-                w.remember_password(&name, &info);
+                if remember {
+                    w.remember_password(&name, &info);
+                }
                 w.saved_changed(None, cx);
             });
             cx.notify();
@@ -254,7 +287,9 @@ impl ConnectionForm {
         }
         let is_new = self.editing.is_none();
         _ = self.win.update(cx, |w, cx| {
-            w.remember_password(&name, &info);
+            if remember {
+                w.remember_password(&name, &info);
+            }
             w.saved_changed(is_new.then_some(name), cx);
             if let Err(e) = &stored {
                 w.show_connection_error(&unavailable(e), cx);
@@ -327,7 +362,7 @@ impl Render for ConnectionForm {
                     div()
                         .text_size(px(12.))
                         .text_color(p.mut_)
-                        .child("A senha fica no cofre do sistema, não no ~/.myclirc."),
+                        .child("A senha vai para o cofre do sistema; sem cofre, fica no ~/.myclirc (com aviso)."),
                 )
             })
             .child(row("SSL/TLS (--ssl-mode)", &p, ssl))

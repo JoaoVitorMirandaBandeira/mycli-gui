@@ -42,6 +42,47 @@ pub fn plain(saved: &[SavedConnection]) -> Vec<&SavedConnection> {
     saved.iter().filter(|s| secret(&s.info).is_some()).collect()
 }
 
+/// O que se sabe da senha guardada no cofre quando o formulário "Editar" abre.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Lookup {
+    /// Conexão nova, ou a senha está no arquivo: o cofre não foi consultado.
+    NotNeeded,
+    /// A leitura ainda não voltou.
+    Loading,
+    /// Achou a senha (e ela já é a senha atual do formulário).
+    Found,
+    /// O cofre respondeu: não há senha desta conexão.
+    Missing,
+    /// O cofre não respondeu (trancado, prompt cancelado, Secret Service fora): pode haver uma
+    /// senha lá que não deu para ler.
+    Failed,
+}
+
+/// O que "Salvar" faz com o cofre.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OnSave {
+    /// Grava a senha (nova, a lida do cofre ou a que estava no arquivo).
+    Write,
+    /// Tira a senha do cofre: o usuário escolheu "perguntar ao conectar" ou senha vazia.
+    Forget,
+    /// Não mexe no cofre e o arquivo fica `usuário@host`: há (talvez) uma senha lá que não deu
+    /// para ler, e o usuário não pediu para trocá-la nem para apagá-la.
+    Keep,
+}
+
+/// Decide o que "Salvar" faz com o cofre. `info` é o resultado do formulário; `typed`, se o usuário
+/// digitou uma senha; `ask_chosen`, se ele mesmo marcou "perguntar ao conectar". Sem ter lido o
+/// cofre (falhou ou ainda não voltou), só uma escolha explícita apaga a senha guardada.
+pub fn on_save(info: &ConnInfo, lookup: Lookup, typed: bool, ask_chosen: bool) -> OnSave {
+    if secret(info).is_some() {
+        OnSave::Write
+    } else if matches!(lookup, Lookup::Failed | Lookup::Loading) && !typed && !ask_chosen {
+        OnSave::Keep
+    } else {
+        OnSave::Forget
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -88,5 +129,25 @@ mod tests {
             "[alias_dsn]\na = mysql://u:p@h/\nb = mysql://u@h/\nc = mysql://u:@h/\nd = mysql://u:q%23@h/\n",
         );
         assert_eq!(plain(&saved).iter().map(|s| s.alias.as_str()).collect::<Vec<_>>(), ["a", "d"]);
+    }
+
+    #[test]
+    fn leitura_do_cofre_falhou_e_salvar_nao_apaga() {
+        // editar uma conexão `usuário@host` com o cofre trancado: o formulário abre com
+        // "perguntar ao conectar" marcado (não deu para saber da senha) e o usuário só salva
+        let perguntar = info("mysql://root@h/");
+        assert_eq!(on_save(&perguntar, Lookup::Failed, false, false), OnSave::Keep);
+        assert_eq!(on_save(&perguntar, Lookup::Loading, false, false), OnSave::Keep);
+        // desmarcou "perguntar" e deixou a senha em branco (= manter): também não apaga
+        let vazia = info("mysql://root:@h/");
+        assert_eq!(on_save(&vazia, Lookup::Failed, false, false), OnSave::Keep);
+        // escolha explícita: marcou "perguntar ao conectar" ou digitou outra senha
+        assert_eq!(on_save(&perguntar, Lookup::Failed, false, true), OnSave::Forget);
+        assert_eq!(on_save(&info("mysql://root:nova@h/"), Lookup::Failed, true, false), OnSave::Write);
+        // cofre lido: sem senha a guardar, tira a que houver; com senha, grava
+        assert_eq!(on_save(&perguntar, Lookup::Missing, false, false), OnSave::Forget);
+        assert_eq!(on_save(&perguntar, Lookup::Found, false, true), OnSave::Forget);
+        assert_eq!(on_save(&vazia, Lookup::NotNeeded, false, false), OnSave::Forget);
+        assert_eq!(on_save(&info("mysql://root:x@h/"), Lookup::Found, false, false), OnSave::Write);
     }
 }

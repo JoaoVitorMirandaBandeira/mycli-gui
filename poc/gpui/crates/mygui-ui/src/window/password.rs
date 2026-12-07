@@ -108,7 +108,7 @@ impl MainWindow {
         let handle = self.handle;
         cx.spawn(async move |this, cx| {
             if let Some(read) = vault
-                && let Some(password) = read.await
+                && let Ok(Some(password)) = read.await
             {
                 _ = this.update(cx, |w, cx| w.set_session_password(&key, password, cx));
                 return;

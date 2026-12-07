@@ -8,13 +8,16 @@ use mygui_db::{ConnInfo, SavedConnection, saved, vault};
 use super::MainWindow;
 use super::password::identity;
 
-/// A senha desta conexão no cofre; `None` sem senha guardada, de outro dono ou sem cofre.
-pub(super) fn read_secret(alias: &str, info: ConnInfo, cx: &App) -> Task<Option<String>> {
+/// A senha desta conexão no cofre: `Ok(None)` sem senha guardada (ou de outro dono), `Err` quando o
+/// cofre não respondeu (trancado, prompt cancelado, sem Secret Service). Quem edita precisa
+/// distinguir os dois: sem ter lido o cofre, não se pode concluir que não há senha lá.
+pub(super) fn read_secret(alias: &str, info: ConnInfo, cx: &App) -> Task<Result<Option<String>, String>> {
     let read = cx.read_credentials(&vault::key(alias));
     cx.background_executor().spawn(async move {
         match read.await {
-            Ok(Some((who, secret))) => vault::accept(&info, &who, secret),
-            Ok(None) | Err(_) => None,
+            Ok(Some((who, secret))) => Ok(vault::accept(&info, &who, secret)),
+            Ok(None) => Ok(None),
+            Err(e) => Err(e.to_string()),
         }
     })
 }
@@ -27,16 +30,23 @@ pub(super) fn read_secret(alias: &str, info: ConnInfo, cx: &App) -> Task<Option<
 /// preciso apagar antes: no Secret Service a gravação criaria um segundo item na mesma chave, e a
 /// leitura poderia devolver o antigo. Assim, uma gravação que falha (cofre trancado, prompt
 /// cancelado) não leva junto a senha que já estava lá.
-pub(super) fn write_secret(alias: &str, info: &ConnInfo, cx: &App) -> Task<Result<(), String>> {
+///
+/// A gravação roda solta (`detach`): fechar o formulário no meio não a interrompe entre o apagar e
+/// o gravar. Quem chama só espera o resultado.
+pub(super) fn write_secret(alias: &str, info: &ConnInfo, cx: &App) -> impl Future<Output = Result<(), String>> + use<> {
     let (key, who) = (vault::key(alias), vault::account(info));
     let secret = vault::secret(info).unwrap_or_default().as_bytes().to_vec();
+    let (tx, rx) = async_channel::bounded(1);
     cx.spawn(async move |cx| {
         let current = cx.update(|cx| cx.read_credentials(&key)).await;
         if matches!(&current, Ok(Some((owner, _))) if *owner != who) {
             _ = cx.update(|cx| cx.delete_credentials(&key)).await;
         }
-        cx.update(|cx| cx.write_credentials(&key, &who, &secret)).await.map_err(|e| e.to_string())
+        let r = cx.update(|cx| cx.write_credentials(&key, &who, &secret)).await.map_err(|e| e.to_string());
+        _ = tx.send(r).await;
     })
+    .detach();
+    async move { rx.recv().await.unwrap_or_else(|_| Err("gravação no cofre interrompida".into())) }
 }
 
 /// Tira a senha da conexão do cofre (apagar, renomear, "perguntar ao conectar"). Sem cofre ou sem
@@ -111,19 +121,27 @@ impl MainWindow {
             }
             return;
         }
-        let stripped: Vec<(&str, ConnInfo)> =
-            moved.iter().map(|s| (s.alias.as_str(), vault::without_secret(&s.info))).collect();
-        let entries: Vec<(&str, &ConnInfo)> = stripped.iter().map(|(a, i)| (*a, i)).collect();
+        // relê o arquivo agora e só tira a senha das linhas que não mudaram enquanto o cofre
+        // respondia; o resto da linha (parâmetros, comentários) fica como está
+        let entries: Vec<(&str, &ConnInfo)> = moved.iter().map(|s| (s.alias.as_str(), &s.info)).collect();
         let written = saved::myclirc_path()
             .ok_or_else(|| "sem HOME".to_string())
-            .and_then(|path| saved::save_many(&path, &entries).map_err(|e| format!("{}: {e}", path.display())));
+            .and_then(|path| saved::strip_passwords(&path, &entries).map_err(|e| format!("{}: {e}", path.display())));
         let mut text = match written {
-            Ok(()) => {
-                for s in &moved {
+            Ok(done) => {
+                for s in moved.iter().filter(|s| done.contains(&s.alias)) {
                     self.remember_password(&s.alias, &s.info);
                 }
                 self.saved_changed(None, cx);
-                format!("{} senha(s) movida(s) para o cofre do sistema; o ~/.myclirc ficou sem elas.", moved.len())
+                let mut t =
+                    format!("{} senha(s) movida(s) para o cofre do sistema; o ~/.myclirc ficou sem elas.", done.len());
+                if done.len() < moved.len() {
+                    t.push_str(&format!(
+                        " {} conexão(ões) mudou(aram) no ~/.myclirc durante a operação e ficou(aram) como estava(m).",
+                        moved.len() - done.len()
+                    ));
+                }
+                t
             }
             Err(e) => format!("Não deu para regravar o ~/.myclirc ({e}); as senhas continuam nele."),
         };
