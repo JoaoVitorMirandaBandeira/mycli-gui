@@ -5,6 +5,7 @@ mod details;
 mod minimap;
 mod node;
 mod ribbon;
+pub use ribbon::{PREF_KEY as RIBBON_PREF_KEY, set_open as set_ribbon_open};
 mod scene;
 mod sqlcode;
 mod suggest;
