@@ -38,6 +38,20 @@ pub enum SslMode {
 }
 
 impl SslMode {
+    /// Todos os modos, na ordem do menu do formulário.
+    pub const ALL: [Self; 5] = [Self::Disabled, Self::Preferred, Self::Required, Self::VerifyCa, Self::VerifyIdentity];
+
+    /// Rótulo curto para a interface: o nome do `--ssl-mode` e o que ele faz.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Disabled => "DISABLED · sem TLS",
+            Self::Preferred => "PREFERRED · tenta TLS, sem validar",
+            Self::Required => "REQUIRED · exige TLS, sem validar",
+            Self::VerifyCa => "VERIFY_CA · valida a cadeia (CA)",
+            Self::VerifyIdentity => "VERIFY_IDENTITY · valida cadeia e host",
+        }
+    }
+
     pub fn parse(s: &str) -> Option<Self> {
         match s.trim().to_ascii_lowercase().as_str() {
             "disabled" | "off" | "false" => Some(Self::Disabled),
