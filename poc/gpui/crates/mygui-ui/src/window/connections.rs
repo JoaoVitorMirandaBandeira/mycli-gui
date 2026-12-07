@@ -10,9 +10,10 @@ use gpui_kit::{
     App, AppContext as _, Context, Entity, Focusable as _, IntoElement, ParentElement, Render, SharedString,
     StatefulInteractiveElement as _, Styled, Task, WeakEntity, Window, div, px,
 };
-use mygui_db::{ConnDraft, SavedConnection, SslMode, dbeaver, saved, state_file};
+use mygui_db::{ConnDraft, ConnInfo, SavedConnection, SslMode, dbeaver, saved, state_file, vault};
 
 use super::MainWindow;
+use super::vault::{forget_secret, read_secret, unavailable, write_secret};
 use crate::theme::Palette;
 use crate::widgets::{MenuTrigger, button, primary, select_box};
 
@@ -43,6 +44,11 @@ pub struct ConnectionForm {
     probe: Probe,
     error: Option<SharedString>,
     _probe: Task<()>,
+    /// Gravando (o cofre responde em segundo plano): um segundo "Salvar" espera este.
+    saving: bool,
+    _save: Task<()>,
+    /// Leitura da senha guardada no cofre, ao editar.
+    _vault: Task<()>,
 }
 
 impl ConnectionForm {
@@ -67,6 +73,21 @@ impl ConnectionForm {
         let ssl_ca = field(window, cx, &draft.ssl_ca, "em branco usa as CAs do sistema");
         let ssl_cert = field(window, cx, &draft.ssl_cert, "opcional (mTLS)");
         let ssl_key = field(window, cx, &draft.ssl_key, "opcional (mTLS)");
+        // editar uma conexão sem senha no arquivo: a senha pode estar no cofre (#22); achando,
+        // ela passa a ser a senha atual (em branco mantém) e "perguntar ao conectar" desmarca
+        let vault = editing.as_ref().filter(|s| s.info.password.is_none()).map(|s| {
+            let read = read_secret(&s.alias, s.info.clone(), cx);
+            cx.spawn(async move |this, cx| {
+                let Some(password) = read.await else { return };
+                _ = this.update(cx, |f, cx| {
+                    if let Some(e) = f.editing.as_mut() {
+                        e.info.password = Some(password);
+                        f.ask_password = false;
+                        cx.notify();
+                    }
+                });
+            })
+        });
         ConnectionForm {
             win,
             editing,
@@ -84,6 +105,9 @@ impl ConnectionForm {
             probe: Probe::Idle,
             error: None,
             _probe: Task::ready(()),
+            saving: false,
+            _save: Task::ready(()),
+            _vault: vault.unwrap_or_else(|| Task::ready(())),
         }
     }
 
@@ -129,8 +153,12 @@ impl ConnectionForm {
         cx.notify();
     }
 
-    /// "Salvar": valida, grava no `~/.myclirc` e avisa a janela para recarregar o seletor.
+    /// "Salvar": valida, guarda a senha no cofre do sistema (#22), grava o `~/.myclirc` (sem a
+    /// senha, se o cofre aceitou) e avisa a janela para recarregar o seletor.
     fn save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.saving {
+            return;
+        }
         let existing = self.win.read_with(cx, |w, _| w.saved().to_vec()).unwrap_or_default();
         let old = self.editing.as_ref().map(|s| s.alias.as_str());
         let draft = self.draft(cx);
@@ -142,13 +170,51 @@ impl ConnectionForm {
                 return;
             }
         };
-        let Some(path) = saved::myclirc_path() else {
+        if saved::myclirc_path().is_none() {
             self.error = Some("Não achei a pasta pessoal (HOME) para gravar o ~/.myclirc.".into());
             cx.notify();
             return;
+        }
+        // renomeada: a senha guardada no nome antigo sai do cofre; sem senha a guardar ("perguntar
+        // ao conectar" ou senha vazia), a do nome atual também
+        if let Some(old) = old.filter(|o| *o != name) {
+            forget_secret(old, cx);
+        }
+        let write = match vault::secret(&info) {
+            Some(_) => Some(write_secret(&name, &info, cx)),
+            None => {
+                forget_secret(&name, cx);
+                None
+            }
         };
-        if let Err(e) = saved::save(&path, old, &name, &info) {
-            self.error = Some(format!("Não deu para gravar {}: {e}", path.display()).into());
+        self.saving = true;
+        self._save = cx.spawn_in(window, async move |this, cx| {
+            let stored = match write {
+                Some(w) => w.await.map(|()| true),
+                None => Ok(false),
+            };
+            _ = this.update_in(cx, |f, window, cx| f.finish_save(name, info, stored, window, cx));
+        });
+    }
+
+    /// Grava o `~/.myclirc` depois do cofre: com a senha no cofre, a linha fica `usuário@host`;
+    /// sem cofre, a senha vai para o arquivo como antes e a janela avisa.
+    fn finish_save(
+        &mut self,
+        name: String,
+        info: ConnInfo,
+        stored: Result<bool, String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.saving = false;
+        let old = self.editing.as_ref().map(|s| s.alias.as_str());
+        let file_info = if stored == Ok(true) { vault::without_secret(&info) } else { info.clone() };
+        let written = saved::myclirc_path().ok_or_else(|| "sem HOME".to_string()).and_then(|path| {
+            saved::save(&path, old, &name, &file_info).map_err(|e| format!("{}: {e}", path.display()))
+        });
+        if let Err(e) = written {
+            self.error = Some(format!("Não deu para gravar {e}").into());
             cx.notify();
             return;
         }
@@ -158,12 +224,21 @@ impl ConnectionForm {
             .and_then(|p| state_file::set_read_only(&p, old, &name, self.read_only).map_err(|e| e.to_string()));
         if let Err(e) = marked {
             self.error = Some(format!("Conexão salva, mas não deu para gravar o somente leitura: {e}").into());
-            _ = self.win.update(cx, |w, cx| w.saved_changed(None, cx));
+            _ = self.win.update(cx, |w, cx| {
+                w.remember_password(&name, &info);
+                w.saved_changed(None, cx);
+            });
             cx.notify();
             return;
         }
         let is_new = self.editing.is_none();
-        _ = self.win.update(cx, |w, cx| w.saved_changed(is_new.then_some(name), cx));
+        _ = self.win.update(cx, |w, cx| {
+            w.remember_password(&name, &info);
+            w.saved_changed(is_new.then_some(name), cx);
+            if let Err(e) = &stored {
+                w.show_connection_error(&unavailable(e), cx);
+            }
+        });
         window.close_dialog(cx);
     }
 }
@@ -225,6 +300,14 @@ impl Render for ConnectionForm {
             .child(row("Usuário", &p, Input::new(&self.user)))
             .child(row("Senha", &p, Input::new(&self.password).mask_toggle()))
             .child(ask)
+            .when(!self.ask_password, |d| {
+                d.child(
+                    div()
+                        .text_size(px(12.))
+                        .text_color(p.mut_)
+                        .child("A senha fica no cofre do sistema, não no ~/.myclirc."),
+                )
+            })
             .child(row("SSL/TLS (--ssl-mode)", &p, ssl))
             .when(self.ssl_mode != SslMode::Disabled, |d| {
                 d.child(row("CA (arquivo .pem)", &p, Input::new(&self.ssl_ca)))
@@ -302,7 +385,7 @@ impl MainWindow {
             alert
                 .title(format!("Apagar a conexão “{alias}”?"))
                 .description(
-                    "A linha sai do ~/.myclirc. As abas abertas nela continuam funcionando até serem fechadas.",
+                    "A linha sai do ~/.myclirc e a senha, do cofre. As abas abertas nela continuam funcionando até serem fechadas.",
                 )
                 .ok_text("Apagar")
                 .cancel_text("Voltar")
@@ -318,7 +401,10 @@ impl MainWindow {
                         _ = state_file::set_read_only(&state, None, &name, false);
                     }
                     _ = win.update(cx, |w, cx| match result {
-                        Ok(()) => w.saved_changed(None, cx),
+                        Ok(()) => {
+                            forget_secret(&name, cx);
+                            w.saved_changed(None, cx);
+                        }
                         Err(e) => w.show_connection_error(&format!("Não deu para apagar “{name}”: {e}"), cx),
                     });
                     true

@@ -15,6 +15,7 @@ mod schema;
 mod session;
 pub mod state_file;
 mod value;
+pub mod vault;
 
 pub use conn_form::ConnDraft;
 pub use conn_info::{ConnInfo, SslMode};
