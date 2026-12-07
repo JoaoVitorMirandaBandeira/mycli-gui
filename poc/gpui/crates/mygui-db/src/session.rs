@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
+use mygui_core::er::{ErColumn, ErTable, Origin as ErOrigin, Relation};
 use mysql::Conn;
 use mysql::consts::ColumnType;
 use mysql::prelude::Queryable;
@@ -292,6 +293,78 @@ impl Session {
     }
 }
 
+impl Session {
+    /// O mapa de `db` (#38): tabelas com as colunas, FKs declaradas e as ligações deduzidas pelo
+    /// nome. Duas consultas ao `information_schema` do banco inteiro, só quando o usuário pede.
+    pub fn er_map(&mut self, db: &str) -> DbResult<(Vec<ErTable>, Vec<Relation>)> {
+        let rows: Vec<ErColumnRow> = self.conn()?.exec(
+            "SELECT table_schema, table_name, column_name, column_type, column_key \
+                 FROM information_schema.columns WHERE table_schema = ? ORDER BY table_name, ordinal_position",
+            (db,),
+        )?;
+        let mut tables: Vec<ErTable> = vec![];
+        // pelo nome exato (o filtro do servidor não diferencia caixa no Linux)
+        for (schema, table, column, ty, key) in rows {
+            let (Some(table), Some(column)) = (table, column) else { continue };
+            if schema.as_deref() != Some(db) {
+                continue;
+            }
+            let key = key.unwrap_or_default();
+            let col =
+                ErColumn { name: column, ty: ty.unwrap_or_default(), primary: key == "PRI", indexed: !key.is_empty() };
+            match tables.iter_mut().rev().find(|t| t.name == table) {
+                Some(t) => t.columns.push(col),
+                None => tables.push(ErTable { name: table, columns: vec![col] }),
+            }
+        }
+        let rows: Vec<FkMapRow> = self.conn()?.exec(
+            "SELECT table_schema, table_name, constraint_name, column_name, referenced_table_schema, \
+             referenced_table_name, referenced_column_name FROM information_schema.key_column_usage \
+             WHERE table_schema = ? AND referenced_table_name IS NOT NULL \
+             ORDER BY table_name, constraint_name, ordinal_position",
+            (db,),
+        )?;
+        let mut relations = declared_relations(rows, db);
+        relations.extend(mygui_core::er::infer(&tables, &relations));
+        Ok((tables, relations))
+    }
+}
+
+/// Coluna de `er_map`: esquema, tabela, coluna, tipo e chave, cada um anulável.
+type ErColumnRow = (Option<String>, Option<String>, Option<String>, Option<String>, Option<String>);
+
+/// Linha de `er_map`: esquema e tabela de origem, restrição, coluna e a referência (esquema,
+/// tabela, coluna).
+type FkMapRow = (String, String, String, String, String, String, String);
+
+/// FKs declaradas de `db` como ligações do mapa, agrupando as compostas. Só as que apontam para
+/// o próprio banco (o mapa é de um banco) e pelo nome exato do esquema.
+fn declared_relations(rows: Vec<FkMapRow>, db: &str) -> Vec<Relation> {
+    let mut out: Vec<(String, Relation)> = vec![];
+    for (schema, table, name, column, ref_schema, ref_table, ref_column) in rows {
+        if schema != db || ref_schema != db {
+            continue;
+        }
+        match out.iter_mut().find(|(n, r)| *n == name && r.from == table) {
+            Some((_, r)) => {
+                r.from_columns.push(column);
+                r.to_columns.push(ref_column);
+            }
+            None => out.push((
+                name,
+                Relation {
+                    from: table,
+                    from_columns: vec![column],
+                    to: ref_table,
+                    to_columns: vec![ref_column],
+                    origin: ErOrigin::Declared,
+                },
+            )),
+        }
+    }
+    out.into_iter().map(|(_, r)| r).collect()
+}
+
 /// Linha de `schema`: tabela, coluna, tipo e chave, cada uma anulável (NULL no `information_schema`).
 type SchemaRow = (Option<String>, Option<String>, Option<String>, Option<String>);
 
@@ -356,6 +429,30 @@ mod tests {
     use std::thread;
 
     use super::*;
+
+    #[test]
+    fn ligacoes_declaradas_do_mapa() {
+        let r = |schema: &str, t: &str, n: &str, c: &str, rs: &str, rt: &str, rc: &str| -> FkMapRow {
+            (schema.into(), t.into(), n.into(), c.into(), rs.into(), rt.into(), rc.into())
+        };
+        let got = declared_relations(
+            vec![
+                r("app", "itens", "fk_par", "a", "app", "pares", "x"),
+                r("app", "itens", "fk_par", "b", "app", "pares", "y"),
+                r("app", "itens", "fk_ped", "pedido_id", "app", "pedidos", "id"),
+                r("App", "itens", "fk_outro", "c", "App", "pares", "x"),
+                r("app", "itens", "fk_fora", "d", "outro", "t", "id"),
+            ],
+            "app",
+        );
+        assert_eq!(got.len(), 2);
+        assert_eq!(
+            (got[0].from_columns.clone(), got[0].to_columns.clone()),
+            (vec!["a".into(), "b".into()], vec!["x".into(), "y".into()])
+        );
+        assert_eq!(got[1].to, "pedidos");
+        assert_eq!(got[1].origin, ErOrigin::Declared);
+    }
     use crate::DbError;
 
     #[test]

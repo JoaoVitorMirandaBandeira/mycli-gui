@@ -18,9 +18,9 @@ use std::time::Duration;
 
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::{
-    App, AppContext as _, Context, Entity, EntityId, Focusable as _, Global, InteractiveElement, IntoElement,
-    KeyBinding, MouseButton, MouseMoveEvent, ParentElement, Render, Styled, Subscription, Task, Window, actions, div,
-    px,
+    App, AppContext as _, ClipboardItem, Context, Entity, EntityId, Focusable as _, Global, InteractiveElement,
+    IntoElement, KeyBinding, MouseButton, MouseMoveEvent, ParentElement, Render, Styled, Subscription, Task, Window,
+    actions, div, px,
 };
 use mygui_core::history::HistEntry;
 use mygui_core::session::{Session, TabState};
@@ -139,6 +139,8 @@ pub struct MainWindow {
     close_prompt: bool,
     /// Gravação pendente: cada mudança substitui a anterior (debounce).
     _save: Task<()>,
+    /// Leitura do mapa do banco (◫ na lateral); um novo clique substitui o anterior.
+    _er_map: Task<()>,
     _subs: Vec<Subscription>,
 }
 
@@ -200,6 +202,7 @@ impl MainWindow {
             state_path,
             close_prompt: false,
             _save: Task::ready(()),
+            _er_map: Task::ready(()),
             _subs: subs,
         };
         // a sessão anterior volta: cada aba com o próprio alias e banco, e a aba ativa
@@ -602,6 +605,34 @@ impl MainWindow {
         tab.update(cx, |t, cx| {
             t.set_index_target(db, table.to_string());
             t.run(false, window, cx);
+        });
+    }
+
+    /// ◫ na lateral (#38): o mapa do banco atual (tabelas, FKs declaradas e as deduzidas pelo
+    /// nome, com a confiança) em Mermaid `erDiagram`, copiado para colar num README, numa issue
+    /// ou no mermaid.live. A leitura é em segundo plano, numa conexão só para ela.
+    pub fn copy_er_map(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let conn = self.active_connection(cx).read(cx);
+        let (info, db) = (conn.info.clone(), conn.schema.db.clone());
+        let tab = self.active_tab().clone();
+        if db.is_empty() {
+            tab.update(cx, |t, cx| t.toast("Escolha um banco para copiar o mapa", window, cx));
+            return;
+        }
+        tab.update(cx, |t, cx| t.toast("Lendo o mapa do banco…", window, cx));
+        let work = cx.background_spawn(async move {
+            let (tables, relations) = mygui_db::Session::connect(&info)?.er_map(&db)?;
+            Ok::<_, mygui_db::DbError>((tables.len(), relations.len(), mygui_core::er::mermaid(&tables, &relations)))
+        });
+        self._er_map = cx.spawn_in(window, async move |_, cx| {
+            let r = work.await;
+            _ = tab.update_in(cx, |t, window, cx| match r {
+                Ok((tables, links, text)) => {
+                    cx.write_to_clipboard(ClipboardItem::new_string(text));
+                    t.toast(format!("Mapa copiado em Mermaid: {tables} tabelas, {links} ligações"), window, cx);
+                }
+                Err(e) => t.toast(format!("Não leu o mapa: {e}"), window, cx),
+            });
         });
     }
 
