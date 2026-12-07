@@ -49,6 +49,13 @@ pub struct ConnectionForm {
     _save: Task<()>,
     /// Leitura da senha guardada no cofre, ao editar.
     _vault: Task<()>,
+    /// A leitura do cofre ainda não voltou: até lá não se sabe se há senha guardada, então "Salvar"
+    /// espera por ela (senão "perguntar ao conectar", ainda marcado, apagaria a senha do cofre).
+    vault_loading: bool,
+    /// "Salvar" clicado durante a leitura do cofre: salva quando ela voltar.
+    save_queued: bool,
+    /// O usuário mexeu em "perguntar ao conectar": a leitura do cofre não troca a escolha dele.
+    ask_touched: bool,
 }
 
 impl ConnectionForm {
@@ -77,14 +84,20 @@ impl ConnectionForm {
         // ela passa a ser a senha atual (em branco mantém) e "perguntar ao conectar" desmarca
         let vault = editing.as_ref().filter(|s| s.info.password.is_none()).map(|s| {
             let read = read_secret(&s.alias, s.info.clone(), cx);
-            cx.spawn(async move |this, cx| {
-                let Some(password) = read.await else { return };
-                _ = this.update(cx, |f, cx| {
-                    if let Some(e) = f.editing.as_mut() {
+            cx.spawn_in(window, async move |this, cx| {
+                let found = read.await;
+                _ = this.update_in(cx, |f, window, cx| {
+                    f.vault_loading = false;
+                    if let (Some(password), Some(e)) = (found, f.editing.as_mut()) {
                         e.info.password = Some(password);
-                        f.ask_password = false;
-                        cx.notify();
+                        if !f.ask_touched {
+                            f.ask_password = false;
+                        }
                     }
+                    if std::mem::take(&mut f.save_queued) {
+                        f.save(window, cx);
+                    }
+                    cx.notify();
                 });
             })
         });
@@ -107,6 +120,9 @@ impl ConnectionForm {
             _probe: Task::ready(()),
             saving: false,
             _save: Task::ready(()),
+            vault_loading: vault.is_some(),
+            save_queued: false,
+            ask_touched: false,
             _vault: vault.unwrap_or_else(|| Task::ready(())),
         }
     }
@@ -159,6 +175,10 @@ impl ConnectionForm {
         if self.saving {
             return;
         }
+        if self.vault_loading {
+            self.save_queued = true;
+            return;
+        }
         let existing = self.win.read_with(cx, |w, _| w.saved().to_vec()).unwrap_or_default();
         let old = self.editing.as_ref().map(|s| s.alias.as_str());
         let draft = self.draft(cx);
@@ -175,18 +195,9 @@ impl ConnectionForm {
             cx.notify();
             return;
         }
-        // renomeada: a senha guardada no nome antigo sai do cofre; sem senha a guardar ("perguntar
-        // ao conectar" ou senha vazia), a do nome atual também
-        if let Some(old) = old.filter(|o| *o != name) {
-            forget_secret(old, cx);
-        }
-        let write = match vault::secret(&info) {
-            Some(_) => Some(write_secret(&name, &info, cx)),
-            None => {
-                forget_secret(&name, cx);
-                None
-            }
-        };
+        // o que sai do cofre (nome antigo, "perguntar ao conectar") só sai em `finish_save`, depois
+        // de o `~/.myclirc` gravado: se a gravação falhar, nada se perde
+        let write = vault::secret(&info).map(|_| write_secret(&name, &info, cx));
         self.saving = true;
         self._save = cx.spawn_in(window, async move |this, cx| {
             let stored = match write {
@@ -217,6 +228,16 @@ impl ConnectionForm {
             self.error = Some(format!("Não deu para gravar {e}").into());
             cx.notify();
             return;
+        }
+        // gravado: renomeada, a senha do nome antigo sai do cofre (e da memória); sem senha a
+        // guardar ("perguntar ao conectar" ou senha vazia), a do nome atual também
+        let renamed = old.filter(|o| *o != name).map(str::to_string);
+        if let Some(old) = &renamed {
+            forget_secret(old, cx);
+            _ = self.win.update(cx, |w, _| w.forget_password(old));
+        }
+        if stored == Ok(false) {
+            forget_secret(&name, cx);
         }
         // a marca vai para o `state.json`; falhar aqui não desfaz a conexão já gravada
         let marked = state_file::path()
@@ -276,6 +297,7 @@ impl Render for ConnectionForm {
             .checked(self.ask_password)
             .on_click(cx.listener(|this, checked: &bool, _, cx| {
                 this.ask_password = *checked;
+                this.ask_touched = true;
                 cx.notify();
             }));
         let read_only = Checkbox::new("conn-read-only")
@@ -403,6 +425,7 @@ impl MainWindow {
                     _ = win.update(cx, |w, cx| match result {
                         Ok(()) => {
                             forget_secret(&name, cx);
+                            w.forget_password(&name);
                             w.saved_changed(None, cx);
                         }
                         Err(e) => w.show_connection_error(&format!("Não deu para apagar “{name}”: {e}"), cx),

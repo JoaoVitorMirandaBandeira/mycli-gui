@@ -19,14 +19,22 @@ pub(super) fn read_secret(alias: &str, info: ConnInfo, cx: &App) -> Task<Option<
     })
 }
 
-/// Guarda a senha de `info` no cofre, trocando a que houver (o dono pode ter mudado). `Err` quando
-/// não há cofre (servidor sem sessão gráfica, Secret Service ausente): quem chama mantém a senha no
-/// arquivo e avisa.
+/// Guarda a senha de `info` no cofre, trocando a que houver. `Err` quando não há cofre (servidor sem
+/// sessão gráfica, Secret Service ausente): quem chama mantém a senha no arquivo e avisa.
+///
+/// Gravar por cima já troca a senha do mesmo dono em todos os backends (Keychain e Credential
+/// Manager trocam pela chave; o Secret Service, pela chave + usuário). Só quando o dono mudou é
+/// preciso apagar antes: no Secret Service a gravação criaria um segundo item na mesma chave, e a
+/// leitura poderia devolver o antigo. Assim, uma gravação que falha (cofre trancado, prompt
+/// cancelado) não leva junto a senha que já estava lá.
 pub(super) fn write_secret(alias: &str, info: &ConnInfo, cx: &App) -> Task<Result<(), String>> {
     let (key, who) = (vault::key(alias), vault::account(info));
     let secret = vault::secret(info).unwrap_or_default().as_bytes().to_vec();
     cx.spawn(async move |cx| {
-        _ = cx.update(|cx| cx.delete_credentials(&key)).await;
+        let current = cx.update(|cx| cx.read_credentials(&key)).await;
+        if matches!(&current, Ok(Some((owner, _))) if *owner != who) {
+            _ = cx.update(|cx| cx.delete_credentials(&key)).await;
+        }
         cx.update(|cx| cx.write_credentials(&key, &who, &secret)).await.map_err(|e| e.to_string())
     })
 }
@@ -44,11 +52,22 @@ pub(super) fn unavailable(e: &str) -> String {
 
 impl MainWindow {
     /// A senha que acabou de ser salva vale já para os destinos abertos dessa conexão (sem pedir de
-    /// novo nem usar uma senha antiga digitada antes).
+    /// novo nem usar uma senha antiga digitada antes). Sem senha ("perguntar ao conectar"), a que
+    /// estava em memória sai: o próximo conectar pergunta.
     pub(super) fn remember_password(&mut self, alias: &str, info: &ConnInfo) {
-        if let Some(password) = &info.password {
-            self.session_passwords.insert(alias.to_string(), (identity(info), password.clone()));
+        match &info.password {
+            Some(password) => {
+                self.session_passwords.insert(alias.to_string(), (identity(info), password.clone()));
+            }
+            None => {
+                self.session_passwords.remove(alias);
+            }
         }
+    }
+
+    /// A conexão saiu (apagada ou renomeada): a senha em memória do nome antigo sai junto.
+    pub(super) fn forget_password(&mut self, alias: &str) {
+        self.session_passwords.remove(alias);
     }
 
     /// Conexões com a senha em texto puro no `~/.myclirc`.
@@ -58,11 +77,13 @@ impl MainWindow {
 
     /// "Mover N senhas para o cofre": cada senha vai para o cofre, uma por vez; só as que entraram
     /// saem do `~/.myclirc`, numa única escrita atômica.
+    /// Um segundo clique enquanto o cofre ainda responde (esperando desbloqueio) não faz nada.
     pub fn move_passwords_to_vault(&mut self, cx: &mut Context<Self>) {
         let plain: Vec<SavedConnection> = vault::plain(&self.saved).into_iter().cloned().collect();
-        if plain.is_empty() {
+        if plain.is_empty() || self.moving_to_vault {
             return;
         }
+        self.moving_to_vault = true;
         cx.spawn(async move |this, cx| {
             let (mut moved, mut failed) = (vec![], None);
             for s in plain {
@@ -80,6 +101,16 @@ impl MainWindow {
     }
 
     fn finish_move(&mut self, moved: Vec<SavedConnection>, failed: Option<String>, cx: &mut Context<Self>) {
+        self.moving_to_vault = false;
+        if moved.is_empty() {
+            if let Some(e) = failed {
+                self.show_connection_error(
+                    &format!("Cofre de senhas do sistema indisponível ({e}): as senhas continuam no ~/.myclirc."),
+                    cx,
+                );
+            }
+            return;
+        }
         let stripped: Vec<(&str, ConnInfo)> =
             moved.iter().map(|s| (s.alias.as_str(), vault::without_secret(&s.info))).collect();
         let entries: Vec<(&str, &ConnInfo)> = stripped.iter().map(|(a, i)| (*a, i)).collect();

@@ -114,6 +114,8 @@ pub struct MainWindow {
     /// Senhas em uso, só em memória (digitadas no pedido, lidas do cofre ou recém-salvas):
     /// alias → (usuário@host:porta, senha).
     session_passwords: HashMap<String, (String, String)>,
+    /// "Mover senhas para o cofre" em andamento (um segundo clique espera este).
+    moving_to_vault: bool,
     /// Conexões com o pedido de senha aberto (não abrir dois para a mesma).
     prompting: HashSet<String>,
     /// Conexões salvas marcadas como somente leitura (`connections` do `state.json`, #30).
@@ -185,6 +187,7 @@ impl MainWindow {
             hist: session.hist.clone(),
             targets: HashMap::new(),
             session_passwords: HashMap::new(),
+            moving_to_vault: false,
             prompting: HashSet::new(),
             read_only,
             handle: window.window_handle(),
