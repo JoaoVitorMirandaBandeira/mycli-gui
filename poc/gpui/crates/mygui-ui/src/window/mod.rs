@@ -4,6 +4,7 @@
 //! (alias, banco): duas abas no mesmo banco usam o mesmo schema e o mesmo status. Trocar a
 //! conexão ou o banco na aba ativa troca só o destino dela.
 mod connections;
+mod goto;
 mod header;
 mod help;
 mod history;
@@ -35,7 +36,7 @@ use crate::tab::{Tab, TabEvent};
 use crate::theme::Palette;
 use crate::update::Updater;
 
-actions!(window, [NewTab, CloseTab, NextTab, PrevTab, OpenHistory, OpenShortcuts, ReopenTab]);
+actions!(window, [NewTab, CloseTab, NextTab, PrevTab, OpenHistory, OpenShortcuts, ReopenTab, OpenGoTo]);
 actions!(window, [GoTab1, GoTab2, GoTab3, GoTab4, GoTab5, GoTab6, GoTab7, GoTab8, GoTab9]);
 
 /// A lateral de tabelas está aberta? (a grade de cada aba precisa saber a própria largura)
@@ -83,7 +84,9 @@ pub(crate) fn bind_keys(cx: &mut App) {
         KeyBinding::new(secondary!("9"), GoTab9, None),
         KeyBinding::new("alt-h", OpenHistory, None),
         KeyBinding::new("f1", OpenShortcuts, None),
+        KeyBinding::new(secondary!("p"), OpenGoTo, None),
     ]);
+    goto::bind_keys(cx);
 }
 
 /// Quanto esperar depois da última mudança antes de gravar a sessão.
@@ -775,6 +778,7 @@ impl Render for MainWindow {
             .on_action(cx.listener(|this, _: &GoTab8, window, cx| this.go_to_tab(8, window, cx)))
             .on_action(cx.listener(|this, _: &GoTab9, window, cx| this.go_to_tab(9, window, cx)))
             .on_action(cx.listener(|this, _: &OpenShortcuts, window, cx| this.open_shortcuts(window, cx)))
+            .on_action(cx.listener(|this, _: &OpenGoTo, window, cx| this.open_goto(window, cx)))
             .on_mouse_move(cx.listener(move |this, e: &MouseMoveEvent, _, cx| {
                 if this.resizing_sidebar {
                     if e.pressed_button == Some(MouseButton::Left) {
