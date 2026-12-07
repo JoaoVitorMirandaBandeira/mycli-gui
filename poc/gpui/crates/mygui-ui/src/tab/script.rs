@@ -77,6 +77,9 @@ impl Tab {
                 return;
             }
         };
+        if self.refuse_write(&sql, cx) {
+            return;
+        }
         if self.has_pending_edits(cx) {
             self.confirm_discard(move |t, window, cx| t.execute_script(sql.clone(), window, cx), window, cx);
             return;

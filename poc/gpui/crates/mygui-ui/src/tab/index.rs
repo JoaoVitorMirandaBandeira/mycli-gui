@@ -78,6 +78,10 @@ impl Tab {
     }
 
     fn confirm_drop_index(&mut self, name: String, table: String, window: &mut Window, cx: &mut Context<Self>) {
+        if self.connection.read(cx).read_only {
+            self.toast("Conexão em somente leitura: índices não podem ser alterados", window, cx);
+            return;
+        }
         let Some(db) = self.index_target.as_ref().map(|t| t.db.clone()) else { return };
         let tab = cx.entity().downgrade();
         window.open_alert_dialog(cx, move |alert, _, _| {
@@ -116,6 +120,10 @@ impl Tab {
     }
 
     fn open_index_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.connection.read(cx).read_only {
+            self.toast("Conexão em somente leitura: índices não podem ser alterados", window, cx);
+            return;
+        }
         let Some(target) = self.index_target.clone() else { return };
         let tab = cx.entity().downgrade();
         let info = self.runner.info().clone();
