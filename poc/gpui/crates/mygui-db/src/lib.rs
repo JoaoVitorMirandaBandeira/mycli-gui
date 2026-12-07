@@ -14,6 +14,7 @@ pub mod saved;
 mod schema;
 mod session;
 pub mod state_file;
+pub mod tunnel;
 mod value;
 
 pub use conn_form::ConnDraft;

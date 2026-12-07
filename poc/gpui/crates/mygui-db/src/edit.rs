@@ -443,7 +443,7 @@ pub fn apply_changes(
 /// Colunas para a linha nova: as que a grade edita (sem as geradas nem BIT e binários), na ordem
 /// da tabela.
 pub fn insert_fields(info: &ConnInfo, db: &str, table: &str) -> DbResult<Vec<InsertField>> {
-    let mut conn = Conn::new(info.opts())?;
+    let mut conn = info.connect()?;
     read_insert_fields(&mut conn, db, table)
 }
 

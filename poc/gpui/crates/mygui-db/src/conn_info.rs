@@ -88,6 +88,8 @@ pub struct ConnInfo {
     pub ssl_ca: Option<PathBuf>,
     pub ssl_cert: Option<PathBuf>,
     pub ssl_key: Option<PathBuf>,
+    /// Túnel SSH (#29): host do `~/.ssh/config` ou `usuário@bastion`; `None` = conexão direta.
+    pub ssh_host: Option<String>,
 }
 
 impl fmt::Debug for ConnInfo {
@@ -102,6 +104,7 @@ impl fmt::Debug for ConnInfo {
             .field("ssl_ca", &self.ssl_ca)
             .field("ssl_cert", &self.ssl_cert)
             .field("ssl_key", &self.ssl_key)
+            .field("ssh_host", &self.ssh_host)
             .finish()
     }
 }
@@ -109,7 +112,7 @@ impl fmt::Debug for ConnInfo {
 impl ConnInfo {
     /// `mysql://usuário:senha@host:porta/banco?ssl=true`, o formato do `~/.myclirc`.
     /// Suporta também `ssl_mode` (`disabled`, `preferred`, `required`, `verify-ca`,
-    /// `verify-identity`), `ssl_ca`, `ssl_cert` e `ssl_key`.
+    /// `verify-identity`), `ssl_ca`, `ssl_cert`, `ssl_key` e `ssh_host` (túnel SSH, #29).
     pub fn from_url(url: &str) -> Result<Self, DbError> {
         let bad = |m: &str| DbError::InvalidUrl(m.into());
         // `#` começa um fragmento (como no urlparse da v1): não faz parte da URL
@@ -140,6 +143,7 @@ impl ConnInfo {
         let mut ssl_ca: Option<PathBuf> = None;
         let mut ssl_cert: Option<PathBuf> = None;
         let mut ssl_key: Option<PathBuf> = None;
+        let mut ssh_host: Option<String> = None;
 
         for kv in query.split('&').filter(|s| !s.is_empty()) {
             let Some((k, v)) = kv.split_once('=') else { continue };
@@ -160,6 +164,12 @@ impl ConnInfo {
                 "ssl_ca" | "ssl-ca" if !v.is_empty() => ssl_ca = Some(PathBuf::from(v)),
                 "ssl_cert" | "ssl-cert" if !v.is_empty() => ssl_cert = Some(PathBuf::from(v)),
                 "ssl_key" | "ssl-key" if !v.is_empty() => ssl_key = Some(PathBuf::from(v)),
+                "ssh_host" | "ssh-host" if !v.is_empty() => {
+                    if !crate::tunnel::valid_dest(&v) {
+                        return Err(bad("ssh_host inválido"));
+                    }
+                    ssh_host = Some(v);
+                }
                 _ => {}
             }
         }
@@ -199,6 +209,7 @@ impl ConnInfo {
             ssl_ca,
             ssl_cert,
             ssl_key,
+            ssh_host,
         })
     }
 
@@ -236,6 +247,9 @@ impl ConnInfo {
                 params.push(format!("{key}={}", percent_encode(&path.to_string_lossy())));
             }
         }
+        if let Some(ssh) = &self.ssh_host {
+            params.push(format!("ssh_host={}", percent_encode(ssh)));
+        }
         url.push('?');
         url.push_str(&params.join("&"));
         url
@@ -246,15 +260,26 @@ impl ConnInfo {
         self.ssl_mode != SslMode::Disabled
     }
 
-    /// `usuário@host:porta/banco`, sem a senha, para o cabeçalho da janela.
+    /// `usuário@host:porta/banco`, sem a senha, para o cabeçalho da janela; com túnel SSH,
+    /// termina em ` via bastion` (#29).
     pub fn label(&self) -> String {
         format!(
-            "{}@{}:{}{}",
+            "{}@{}:{}{}{}",
             self.user,
             self.host,
             self.port,
-            self.db.as_deref().map(|d| format!("/{d}")).unwrap_or_default()
+            self.db.as_deref().map(|d| format!("/{d}")).unwrap_or_default(),
+            self.ssh_host.as_deref().map(|s| format!(" via {s}")).unwrap_or_default()
         )
+    }
+
+    /// Onde o socket TCP conecta: o próprio servidor ou, com `ssh_host`, a ponta local do túnel
+    /// (que é aberto aqui, se preciso).
+    fn tcp_target(&self) -> DbResult<(String, u16)> {
+        match &self.ssh_host {
+            None => Ok((self.host.clone(), self.port)),
+            Some(dest) => Ok(("127.0.0.1".into(), crate::tunnel::local_port(dest, &self.host, self.port)?)),
+        }
     }
 
     pub(crate) fn ssl_opts(&self) -> Option<SslOpts> {
@@ -283,16 +308,18 @@ impl ConnInfo {
 
     fn base_opts(
         &self,
+        (host, port): (String, u16),
         ssl_opts: Option<SslOpts>,
         db: Option<String>,
         connect_timeout: Duration,
         read_timeout: Duration,
         write_timeout: Duration,
     ) -> OptsBuilder {
-        let prefer_socket = ssl_opts.is_none();
+        // pelo túnel o 127.0.0.1 é a ponta do `ssh`: o socket Unix local seria outro servidor
+        let prefer_socket = ssl_opts.is_none() && self.ssh_host.is_none();
         let opts = OptsBuilder::new()
-            .ip_or_hostname(Some(self.host.clone()))
-            .tcp_port(self.port)
+            .ip_or_hostname(Some(host))
+            .tcp_port(port)
             .user(Some(self.user.clone()))
             .pass(self.password.clone())
             .db_name(db)
@@ -311,31 +338,35 @@ impl ConnInfo {
         opts
     }
 
-    fn opts_with_ssl(&self, ssl_opts: Option<SslOpts>) -> OptsBuilder {
-        self.base_opts(ssl_opts, self.db.clone(), CONNECT_TIMEOUT, READ_TIMEOUT, WRITE_TIMEOUT)
+    fn opts_with_ssl(&self, target: (String, u16), ssl_opts: Option<SslOpts>) -> OptsBuilder {
+        self.base_opts(target, ssl_opts, self.db.clone(), CONNECT_TIMEOUT, READ_TIMEOUT, WRITE_TIMEOUT)
     }
 
-    fn kill_opts_with_ssl(&self, ssl_opts: Option<SslOpts>) -> OptsBuilder {
-        self.base_opts(ssl_opts, None, KILL_CONNECT_TIMEOUT, KILL_IO_TIMEOUT, KILL_IO_TIMEOUT)
+    fn kill_opts_with_ssl(&self, target: (String, u16), ssl_opts: Option<SslOpts>) -> OptsBuilder {
+        self.base_opts(target, ssl_opts, None, KILL_CONNECT_TIMEOUT, KILL_IO_TIMEOUT, KILL_IO_TIMEOUT)
     }
 
+    #[cfg(test)]
     pub(crate) fn opts(&self) -> OptsBuilder {
-        self.opts_with_ssl(self.ssl_opts())
+        self.opts_with_ssl((self.host.clone(), self.port), self.ssl_opts())
     }
 
     /// Opções para `KILL QUERY`: sem `db_name` (funciona mesmo se o banco foi removido) e timeouts curtos.
+    #[cfg(test)]
     pub(crate) fn kill_opts(&self) -> OptsBuilder {
-        self.kill_opts_with_ssl(self.ssl_opts())
+        self.kill_opts_with_ssl((self.host.clone(), self.port), self.ssl_opts())
     }
 
-    /// Abre a conexão respeitando `ssl_mode` (incluindo fallback sem TLS em `Preferred`).
+    /// Abre a conexão respeitando `ssl_mode` (incluindo fallback sem TLS em `Preferred`) e o
+    /// túnel SSH, se houver.
     pub(crate) fn connect(&self) -> DbResult<Conn> {
-        match Conn::new(self.opts()) {
+        let target = self.tcp_target()?;
+        match Conn::new(self.opts_with_ssl(target.clone(), self.ssl_opts())) {
             Ok(conn) => Ok(conn),
             Err(mysql::Error::DriverError(mysql::DriverError::TlsNotSupported))
                 if self.ssl_mode == SslMode::Preferred =>
             {
-                Ok(Conn::new(self.opts_with_ssl(None))?)
+                Ok(Conn::new(self.opts_with_ssl(target, None))?)
             }
             Err(e) => Err(e.into()),
         }
@@ -343,12 +374,13 @@ impl ConnInfo {
 
     /// Abre conexão para `KILL QUERY` sem `db_name`, com timeouts curtos e respeitando `ssl_mode`.
     pub(crate) fn connect_kill(&self) -> DbResult<Conn> {
-        match Conn::new(self.kill_opts()) {
+        let target = self.tcp_target()?;
+        match Conn::new(self.kill_opts_with_ssl(target.clone(), self.ssl_opts())) {
             Ok(conn) => Ok(conn),
             Err(mysql::Error::DriverError(mysql::DriverError::TlsNotSupported))
                 if self.ssl_mode == SslMode::Preferred =>
             {
-                Ok(Conn::new(self.kill_opts_with_ssl(None))?)
+                Ok(Conn::new(self.kill_opts_with_ssl(target, None))?)
             }
             Err(e) => Err(e.into()),
         }
@@ -629,12 +661,24 @@ mod tests {
             "mysql://u:p@h:3306/?ssl_mode=preferred",
             "mysql://u:p@h:3306/db?ssl_mode=verify-identity&ssl_ca=%2Fetc%2Fssl%2Fca%20x.pem&ssl_cert=%2Ft%2Fc.pem&ssl_key=%2Ft%2Fk.pem",
             "mysql://u:p@h:3306/?ssl_mode=required&ssl_ca=%2Fca.pem",
+            "mysql://u:p@db.interno:3306/app?ssl=false&ssh_host=joao%40bastion",
         ];
         for url in urls {
             let info = ConnInfo::from_url(url).unwrap();
             let back = ConnInfo::from_url(&info.to_url()).unwrap();
             assert_eq!(back, info, "{url} -> {}", info.to_url());
         }
+    }
+
+    #[test]
+    fn ssh_host_na_url() {
+        let c = ConnInfo::from_url("mysql://u@db.interno/app?ssh_host=bastion-prod").unwrap();
+        assert_eq!(c.ssh_host.as_deref(), Some("bastion-prod"));
+        assert_eq!(c.label(), "u@db.interno:3306/app via bastion-prod");
+        assert_eq!(ConnInfo::from_url("mysql://u@h/?ssh_host=").unwrap().ssh_host, None);
+        assert!(ConnInfo::from_url("mysql://u@h/?ssh_host=-oProxyCommand%3Dx").is_err());
+        // sem túnel, nada muda no rótulo nem na URL
+        assert_eq!(ConnInfo::from_url("mysql://u@h/").unwrap().to_url(), "mysql://u@h:3306/?ssl=false");
     }
 
     #[test]
