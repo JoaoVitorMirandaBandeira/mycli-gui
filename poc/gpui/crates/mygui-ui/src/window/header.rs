@@ -46,7 +46,10 @@ pub(super) fn render(this: &MainWindow, p: &Palette, width: f32, cx: &mut Contex
         Status::Denied(_) => (p.err, "acesso negado: clique para informar a senha".into(), p.err),
     };
     let server = match &connection.status {
-        Status::Connected { version } => format!(" · {version}"),
+        // cadeado com a cifra real da sessão (#23); TLS pedido mas ausente (PREFERRED sem TLS) avisa
+        Status::Connected { version, cipher: Some(cipher) } => format!(" · {version} · 🔒 {cipher}"),
+        Status::Connected { version, cipher: None } if connection.info.ssl() => format!(" · {version} · 🔓 sem TLS"),
+        Status::Connected { version, .. } => format!(" · {version}"),
         _ => String::new(),
     };
     let label = connection.label();

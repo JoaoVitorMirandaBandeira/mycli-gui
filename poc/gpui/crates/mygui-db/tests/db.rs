@@ -626,3 +626,18 @@ fn medir_de_verdade_devolve_tempo_do_servidor() {
     assert!(m.ms < 2000.0);
     assert!(matches!(s.measure_query("UPDATE _mygui_nao_existe SET a = 1", &|| false), Err(db::DbError::Explain(_))));
 }
+
+/// O cadeado do cabeçalho (#23): sem TLS não há cifra; com TLS exigido, a cifra da sessão aparece.
+#[test]
+fn ssl_cipher_reflects_the_session() {
+    let Ok(url) = std::env::var("MYGUI_TEST_DSN") else { return };
+    let mut info = db::ConnInfo::from_url(&url).unwrap();
+    info.ssl_mode = db::SslMode::Disabled;
+    let mut plain = db::Session::connect(&info).unwrap();
+    assert_eq!(plain.ssl_cipher().unwrap(), None);
+    // nem todo servidor de teste tem TLS (MariaDB 10.11 sem certificado): aí não há o que conferir
+    info.ssl_mode = db::SslMode::Required;
+    if let Ok(mut tls) = db::Session::connect(&info) {
+        assert!(tls.ssl_cipher().unwrap().is_some_and(|c| !c.is_empty()));
+    }
+}
