@@ -34,6 +34,8 @@ pub struct Connection {
     pub info: Arc<ConnInfo>,
     /// Nome da conexão salva em uso (`None` quando veio de `MYGUI_DSN` sem alias).
     pub alias: Option<String>,
+    /// Somente leitura (#30): a aba recusa escrita antes de enviar ao servidor.
+    pub read_only: bool,
     pub schema: Arc<Schema>,
     pub databases: Arc<Vec<String>>,
     pub status: Status,
@@ -54,6 +56,7 @@ impl Connection {
         let mut this = Connection {
             info: Arc::new(info),
             alias,
+            read_only: false,
             schema: Arc::default(),
             databases: Arc::default(),
             status: Status::Connecting,

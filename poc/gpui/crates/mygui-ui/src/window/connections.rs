@@ -8,7 +8,7 @@ use gpui_kit::{
     App, AppContext as _, Context, Entity, Focusable as _, IntoElement, ParentElement, Render, SharedString,
     StatefulInteractiveElement as _, Styled, Task, WeakEntity, Window, div, px,
 };
-use mygui_db::{ConnDraft, SavedConnection, dbeaver, saved};
+use mygui_db::{ConnDraft, SavedConnection, dbeaver, saved, state_file};
 
 use super::MainWindow;
 use crate::theme::Palette;
@@ -33,6 +33,8 @@ pub struct ConnectionForm {
     password: Entity<InputState>,
     ssl: bool,
     ask_password: bool,
+    /// Somente leitura (#30): fica no `state.json`, não no `~/.myclirc`.
+    read_only: bool,
     probe: Probe,
     error: Option<SharedString>,
     _probe: Task<()>,
@@ -42,6 +44,7 @@ impl ConnectionForm {
     fn new(
         win: WeakEntity<MainWindow>,
         editing: Option<SavedConnection>,
+        read_only: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -66,6 +69,7 @@ impl ConnectionForm {
             password,
             ssl: draft.ssl,
             ask_password: draft.ask_password,
+            read_only,
             probe: Probe::Idle,
             error: None,
             _probe: Task::ready(()),
@@ -134,6 +138,16 @@ impl ConnectionForm {
             cx.notify();
             return;
         }
+        // a marca vai para o `state.json`; falhar aqui não desfaz a conexão já gravada
+        let marked = state_file::path()
+            .ok_or_else(|| "sem HOME".to_string())
+            .and_then(|p| state_file::set_read_only(&p, old, &name, self.read_only).map_err(|e| e.to_string()));
+        if let Err(e) = marked {
+            self.error = Some(format!("Conexão salva, mas não deu para gravar o somente leitura: {e}").into());
+            _ = self.win.update(cx, |w, cx| w.saved_changed(None, cx));
+            cx.notify();
+            return;
+        }
         let is_new = self.editing.is_none();
         _ = self.win.update(cx, |w, cx| w.saved_changed(is_new.then_some(name), cx));
         window.close_dialog(cx);
@@ -167,6 +181,13 @@ impl Render for ConnectionForm {
                 this.ask_password = *checked;
                 cx.notify();
             }));
+        let read_only = Checkbox::new("conn-read-only")
+            .label("Somente leitura (o app recusa escrita antes de enviar ao servidor)")
+            .checked(self.read_only)
+            .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                this.read_only = *checked;
+                cx.notify();
+            }));
         div()
             .flex()
             .flex_col()
@@ -183,6 +204,7 @@ impl Render for ConnectionForm {
             .child(row("Senha", &p, Input::new(&self.password).mask_toggle()))
             .child(ask)
             .child(ssl)
+            .child(read_only)
             .children(status.map(|(color, text)| div().text_size(px(13.)).text_color(color).child(text)))
             .children(self.error.clone().map(|e| div().text_size(px(13.)).text_color(p.err).child(e)))
     }
@@ -192,9 +214,10 @@ impl MainWindow {
     /// Abre "Nova conexão" (`None`) ou "Editar conexão" (o nome de uma conexão salva).
     pub fn open_connection_form(&mut self, editing: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
         let current = editing.and_then(|a| self.saved().iter().find(|s| s.alias == a).cloned());
+        let read_only = current.as_ref().is_some_and(|s| self.is_read_only(&s.alias));
         let title = if current.is_some() { "Editar conexão" } else { "Nova conexão" };
         let win = cx.entity().downgrade();
-        let form = cx.new(|cx| ConnectionForm::new(win, current, window, cx));
+        let form = cx.new(|cx| ConnectionForm::new(win, current, read_only, window, cx));
         let first = form.read(cx).name.read(cx).focus_handle(cx);
         window.open_dialog(cx, move |dialog, _, cx| {
             let p = Palette::of(cx);
@@ -261,6 +284,12 @@ impl MainWindow {
                     let result = saved::myclirc_path()
                         .ok_or_else(|| "sem HOME".to_string())
                         .and_then(|path| saved::delete(&path, &name).map_err(|e| format!("{}: {e}", path.display())));
+                    if result.is_ok()
+                        && let Some(state) = state_file::path()
+                    {
+                        // a marca de somente leitura sai junto (best effort: a conexão já foi)
+                        _ = state_file::set_read_only(&state, None, &name, false);
+                    }
                     _ = win.update(cx, |w, cx| match result {
                         Ok(()) => w.saved_changed(None, cx),
                         Err(e) => w.show_connection_error(&format!("Não deu para apagar “{name}”: {e}"), cx),
