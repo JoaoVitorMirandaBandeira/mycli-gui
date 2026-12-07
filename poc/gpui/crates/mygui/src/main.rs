@@ -225,6 +225,15 @@ fn main() {
                 window_decorations: Some(WindowDecorations::Client),
                 ..TitleBar::window_options()
             };
+            // o cabeçalho é mais alto que o `TitleBar` padrão: o semáforo do macOS fica no meio dele
+            let (x, y) = mygui_ui::window::MACOS_TRAFFIC_LIGHTS;
+            let options = WindowOptions {
+                titlebar: options.titlebar.map(|t| gpui_kit::TitlebarOptions {
+                    traffic_light_position: Some(gpui_kit::point(px(x), px(y))),
+                    ..t
+                }),
+                ..options
+            };
             let opened = gpui_kit::open_window(options, cx, move |window, cx| {
                 let main = cx.new(|cx| MainWindow::new(Home { alias, info }, saved, relaunch, window, cx));
                 probe.attach(&main, window, cx);

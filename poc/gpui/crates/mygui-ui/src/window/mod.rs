@@ -5,6 +5,7 @@
 //! conexão ou o banco na aba ativa troca só o destino dela.
 mod connections;
 mod header;
+pub use header::MACOS_TRAFFIC_LIGHTS;
 mod help;
 mod history;
 mod password;
@@ -730,7 +731,7 @@ impl Render for MainWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = Palette::of(cx);
         let width = f32::from(window.viewport_size().width);
-        let header = header::render(self, &p, width, cx);
+        let header = header::render(self, &p, width, window.is_fullscreen(), cx);
         let schema = self.active_connection(cx).read(cx).schema.clone();
         let sidebar = self.sidebar.then(|| {
             sidebar::render(&self.filter.clone(), &schema, &self.open_tables.clone(), self.sidebar_width, &p, cx)
