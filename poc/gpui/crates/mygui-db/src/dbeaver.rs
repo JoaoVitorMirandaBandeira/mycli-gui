@@ -131,6 +131,7 @@ pub fn parse(sources: &str, credentials: Option<&str>) -> Result<Vec<SavedConnec
                 ssl_ca: None,
                 ssl_cert: None,
                 ssl_key: None,
+                ssh_host: None,
             },
         });
     }

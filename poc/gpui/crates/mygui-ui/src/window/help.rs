@@ -54,6 +54,7 @@ const SHORTCUTS: [(&str, &[(&str, &str)]); 5] = [
     (
         "Geral",
         &[
+            ("Ir para tabela ou view (Enter dados, Shift+Enter estrutura, Alt+Enter insere)", "Ctrl+P"),
             ("Histórico de consultas", "Alt+H"),
             ("Esta ajuda", "F1"),
             ("Copiar valor de uma célula", "Ctrl+clique"),
