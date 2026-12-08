@@ -6,14 +6,14 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use gpui_kit::{AppContext as _, Context, SharedString, Task};
-use mygui_db::{ConnInfo, DbError, ForeignKey, Schema, Session};
+use mygui_db::{ConnInfo, DbError, ForeignKey, Schema, Session, TlsState};
 
 pub enum Status {
     Connecting,
     Connected {
         version: SharedString,
-        /// Cifra TLS da sessão (`Ssl_cipher`); `None` = sem TLS ou não deu para ler.
-        cipher: Option<SharedString>,
+        /// O TLS da sessão (`Ssl_cipher`); falha ao ler é `Unknown`, não "sem TLS" (#174).
+        tls: TlsState,
     },
     Failed(SharedString),
     /// Senha omitida (`usuário@host`): a janela pergunta antes de conectar.
@@ -110,17 +110,18 @@ impl Connection {
             let mut s = Session::connect(&info)?;
             // se a consulta falhar, fica o rótulo provisório do handshake; a conexão segue
             _ = s.read_server_label();
-            let cipher = s.ssl_cipher().ok().flatten();
+            // sem TLS pedido não há o que consultar: poupa uma ida ao servidor
+            let tls = if info.ssl() { TlsState::from_query(s.ssl_cipher()) } else { TlsState::Plain };
             // só a falha ao conectar derruba a conexão; schema e bancos que falham viram aviso
             let (schema, databases) = (s.schema(), s.databases());
-            Ok::<_, DbError>((s.server_label().to_string(), cipher, schema, databases))
+            Ok::<_, DbError>((s.server_label().to_string(), tls, schema, databases))
         });
         self._load = cx.spawn(async move |this, cx| {
             let r = work.await;
             _ = this.update(cx, |this, cx| {
                 match r {
-                    Ok((version, cipher, schema, databases)) => {
-                        this.status = Status::Connected { version: version.into(), cipher: cipher.map(Into::into) };
+                    Ok((version, tls, schema, databases)) => {
+                        this.status = Status::Connected { version: version.into(), tls };
                         let mut errors = vec![];
                         match schema {
                             Ok(schema) => this.schema = Arc::new(schema),
@@ -214,6 +215,6 @@ mod tests {
         assert!(Status::Denied("x".into()).needs_password());
         assert!(!Status::Connecting.needs_password());
         assert!(!Status::Failed("x".into()).needs_password());
-        assert!(!Status::Connected { version: "8".into(), cipher: None }.needs_password());
+        assert!(!Status::Connected { version: "8".into(), tls: TlsState::Plain }.needs_password());
     }
 }

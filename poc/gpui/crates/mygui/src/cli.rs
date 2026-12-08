@@ -1,4 +1,4 @@
-//! Linha de comando do `my-gui`: `--help`, `--version`, `--dsn-stdin`, `--new-instance` e um alias
+//! Linha de comando do `my-gui`: `--help`, `--version`, `--dsn-stdin`, `--new-instance`, `--mcp` e um alias
 //! posicional que abre a conexão salva. Puro (sem GPUI) para ser testado sem abrir janela.
 //! A URL de conexão nunca vem por argumento: o `ps` mostraria a senha (#21).
 
@@ -19,6 +19,9 @@ Opções:
       --dsn-stdin     lê a URL mysql:// da entrada padrão (a senha não aparece no ps)
       --new-instance  não repassa para a janela já aberta: abre outra e assume o lugar de
                       instância principal (usado ao reabrir depois de atualizar)
+      --mcp           sem janela: servidor MCP pela entrada/saída padrão, para o Claude Code ou
+                      Claude Desktop consultar as conexões salvas (somente leitura)
+                      claude mcp add my-gui -- my-gui --mcp
   -h, --help          mostra esta ajuda e sai
   -V, --version       mostra a versão e sai
 
@@ -34,6 +37,8 @@ pub struct Args {
     pub alias: Option<String>,
     pub dsn_stdin: bool,
     pub new_instance: bool,
+    /// Servidor MCP pela entrada/saída padrão, sem janela (#41).
+    pub mcp: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -49,6 +54,8 @@ pub enum Error {
     ExtraArgument(String),
     /// `--dsn-stdin` e ALIAS ao mesmo tempo: dois destinos para a mesma janela.
     DsnAndAlias,
+    /// `--mcp` com ALIAS ou `--dsn-stdin`: o servidor MCP usa todas as conexões salvas.
+    McpWithConnection,
 }
 
 impl std::fmt::Display for Error {
@@ -57,6 +64,7 @@ impl std::fmt::Display for Error {
             Error::UnknownOption(a) => write!(f, "opção desconhecida: {}", shown(a)),
             Error::ExtraArgument(a) => write!(f, "argumento a mais: {} (só um alias é aceito)", shown(a)),
             Error::DsnAndAlias => write!(f, "--dsn-stdin e ALIAS não podem ser usados juntos"),
+            Error::McpWithConnection => write!(f, "--mcp usa as conexões salvas: não aceita ALIAS nem --dsn-stdin"),
         }
     }
 }
@@ -94,11 +102,15 @@ where
             "-V" | "--version" => return Ok(Parsed::Version),
             "--dsn-stdin" => out.dsn_stdin = true,
             "--new-instance" => out.new_instance = true,
+            "--mcp" => out.mcp = true,
             other => _ = error.get_or_insert_with(|| Error::UnknownOption(other.to_string())),
         }
     }
     if let Some(e) = error {
         return Err(e);
+    }
+    if out.mcp && (out.dsn_stdin || out.alias.is_some()) {
+        return Err(Error::McpWithConnection);
     }
     if out.dsn_stdin && out.alias.is_some() {
         return Err(Error::DsnAndAlias);
@@ -165,6 +177,14 @@ mod tests {
     }
 
     #[test]
+    fn mcp_runs_alone() {
+        let Ok(Parsed::Run(a)) = run(&["--mcp"]) else { panic!("esperava Run") };
+        assert!(a.mcp && a.alias.is_none());
+        assert_eq!(run(&["--mcp", "prod"]), Err(Error::McpWithConnection));
+        assert_eq!(run(&["--dsn-stdin", "--mcp"]), Err(Error::McpWithConnection));
+    }
+
+    #[test]
     fn double_dash_allows_alias_starting_with_dash() {
         let Ok(Parsed::Run(a)) = run(&["--", "-estranho"]) else { panic!("esperava Run") };
         assert_eq!(a.alias.as_deref(), Some("-estranho"));
@@ -189,7 +209,7 @@ mod tests {
 
     #[test]
     fn help_mentions_every_option() {
-        for opt in ["--dsn-stdin", "--new-instance", "--help", "--version", "ALIAS", "MYGUI_DSN"] {
+        for opt in ["--dsn-stdin", "--new-instance", "--mcp", "--help", "--version", "ALIAS", "MYGUI_DSN"] {
             assert!(HELP.contains(opt), "ajuda sem {opt}");
         }
     }

@@ -87,6 +87,21 @@ fn usage_error(message: impl std::fmt::Display) -> ! {
     std::process::exit(cli::EXIT_USAGE);
 }
 
+/// `--mcp`: atende o cliente MCP pela entrada/saída padrão até ela fechar, sem abrir janela (#41).
+fn run_mcp() {
+    let saved = saved::myclirc_path().map(|p| saved::load(&p)).unwrap_or_default();
+    logfile::info(&format!("my-gui {} em modo MCP ({} conexão(ões) salvas)", env!("CARGO_PKG_VERSION"), saved.len()));
+    let mut server = mygui::mcp::Server::new(saved, logfile::info);
+    let result = mygui::mcp::serve(&mut server, std::io::stdin().lock(), std::io::stdout().lock());
+    match result {
+        Ok(()) => logfile::info("modo MCP: entrada fechada, encerrando"),
+        Err(e) => {
+            logfile::warn(&format!("modo MCP encerrado por erro de E/S: {e}"));
+            std::process::exit(cli::EXIT_FAILURE);
+        }
+    }
+}
+
 fn main() {
     let started = Instant::now();
     // Argumentos antes de tudo: --help/--version não precisam de display, banco nem ambiente.
@@ -114,6 +129,10 @@ fn main() {
     // para que processos filhos (portais XDG / diálogos nativos de arquivo) não herdem a senha.
     #[allow(unsafe_code)]
     let env_dsn = unsafe { mygui::dsn::take_env() };
+    if args.mcp {
+        run_mcp();
+        return;
+    }
     // Um alias pedido de propósito vale mais que um MYGUI_DSN esquecido no ambiente.
     let env_dsn = if args.alias.is_some() { None } else { env_dsn };
     let explicit_dsn = if args.dsn_stdin {

@@ -43,7 +43,8 @@ pub fn statements(sql: &str) -> Result<Vec<Statement<'_>>, SqlParseError> {
     statements_with_mode(sql, false)
 }
 
-pub(super) fn statements_with_mode(sql: &str, no_backslash_escapes: bool) -> Result<Vec<Statement<'_>>, SqlParseError> {
+pub(super) fn statements_with_mode(sql: &str, mode: impl Into<Quotes>) -> Result<Vec<Statement<'_>>, SqlParseError> {
+    let mode: Quotes = mode.into();
     let mut ranges = Vec::new();
     let mut delimiter: &str = ";";
     let (mut from, mut body_end): (Option<usize>, usize) = (None, 0);
@@ -54,14 +55,14 @@ pub(super) fn statements_with_mode(sql: &str, no_backslash_escapes: bool) -> Res
         body_end: usize,
         to: usize,
         delimiter: &'s str,
-        no_backslash_escapes: bool,
+        mode: Quotes,
     ) -> Result<(), SqlParseError> {
         let Some(start) = from.take() else { return Ok(()) };
         // Um corpo sem delimitador próprio nunca deve virar uma série de comandos avulsos.
         let head_end = sql[start..].char_indices().nth(8).map_or(sql.len(), |(k, _)| start + k);
         if delimiter == ";"
             && routine_head(&sql[start..head_end])
-            && routine().is_match(&sql_command_with_mode(&sql[start..body_end], no_backslash_escapes))
+            && routine().is_match(&sql_command_with_mode(&sql[start..body_end], mode))
         {
             return Err(SqlParseError("Use DELIMITER para executar a definição inteira da rotina".into()));
         }
@@ -88,7 +89,7 @@ pub(super) fn statements_with_mode(sql: &str, no_backslash_escapes: bool) -> Res
             continue;
         }
         if sql[i..].starts_with(delimiter) {
-            add(sql, &mut ranges, &mut from, body_end, i + delimiter.len(), delimiter, no_backslash_escapes)?;
+            add(sql, &mut ranges, &mut from, body_end, i + delimiter.len(), delimiter, mode)?;
             i += delimiter.len();
             continue;
         }
@@ -97,8 +98,8 @@ pub(super) fn statements_with_mode(sql: &str, no_backslash_escapes: bool) -> Res
             continue;
         }
         from.get_or_insert(i);
-        let token = quoted(sql, i, no_backslash_escapes)
-            .or_else(|| directive(sql, i, no_backslash_escapes).map(|(end, _)| end))
+        let token = quoted(sql, i, mode)
+            .or_else(|| directive(sql, i, mode).map(|(end, _)| end))
             .or_else(|| if delimiter == ";" { plain(sql, i) } else { None });
         i = token.unwrap_or_else(|| i + char_at(sql, i).map_or(1, char::len_utf8));
         body_end = i;
@@ -106,6 +107,6 @@ pub(super) fn statements_with_mode(sql: &str, no_backslash_escapes: bool) -> Res
     if from.is_some() && delimiter != ";" {
         return Err(SqlParseError(format!("Falta o delimitador {delimiter} no fim da instrução")));
     }
-    add(sql, &mut ranges, &mut from, body_end, body_end, delimiter, no_backslash_escapes)?;
+    add(sql, &mut ranges, &mut from, body_end, body_end, delimiter, mode)?;
     Ok(ranges)
 }
