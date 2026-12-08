@@ -54,8 +54,7 @@ pub fn is_read_only(sql: &str) -> bool {
 /// (trocar de banco não escreve). Na dúvida, não: o app recusa sem enviar nada.
 ///
 /// O texto é dividido nas três leituras de barra invertida (padrão, `NO_BACKSLASH_ESCAPES` e
-/// `ANSI_QUOTES`): sob
-/// esse modo, `'a\'; DELETE …` fecha o texto no `\'` e o `DELETE` vira outra instrução. Se qualquer
+/// `ANSI_QUOTES`): sob `NO_BACKSLASH_ESCAPES`, `'a\'; DELETE …` fecha o texto no `\'` e o `DELETE` vira outra instrução. Se qualquer
 /// leitura achar instrução não permitida, recusa. O filtro é textual: uma função armazenada que
 /// escreve, chamada dentro de um `SELECT`, passa.
 pub fn allowed_on_read_only(sql: &str) -> bool {
