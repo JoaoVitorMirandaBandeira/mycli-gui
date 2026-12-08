@@ -63,6 +63,33 @@ impl SslMode {
         }
     }
 
+    /// Valida o certificado do servidor (cadeia, e no `VerifyIdentity` também o host).
+    pub fn verifies_cert(self) -> bool {
+        matches!(self, Self::VerifyCa | Self::VerifyIdentity)
+    }
+
+    /// A conexão só abre com TLS: se o servidor não oferecer, falha em vez de seguir sem.
+    pub fn requires_tls(self) -> bool {
+        matches!(self, Self::Required | Self::VerifyCa | Self::VerifyIdentity)
+    }
+
+    /// O risco do modo, para o aviso do formulário (#174); `None` no `VerifyIdentity`.
+    pub fn risk(self) -> Option<&'static str> {
+        match self {
+            Self::Disabled => Some("⚠ Sem TLS: senha e dados trafegam sem criptografia."),
+            Self::Preferred => Some(
+                "⚠ Se o servidor não tiver TLS, conecta sem criptografia; com TLS, aceita qualquer \
+                 certificado (não protege contra intermediário, MITM). Fora da rede local, prefira VERIFY_IDENTITY.",
+            ),
+            Self::Required => Some(
+                "⚠ Criptografa, mas aceita qualquer certificado: não protege contra intermediário (MITM). \
+                 Fora da rede local, prefira VERIFY_IDENTITY.",
+            ),
+            Self::VerifyCa => Some("Valida a cadeia, mas não o nome do host (útil com túnel SSH ou IP)."),
+            Self::VerifyIdentity => None,
+        }
+    }
+
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Disabled => "disabled",
@@ -71,6 +98,44 @@ impl SslMode {
             Self::VerifyCa => "verify-ca",
             Self::VerifyIdentity => "verify-identity",
         }
+    }
+}
+
+/// O TLS que a sessão de fato usa, lido de `Ssl_cipher` depois de conectar (#23, #174).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TlsState {
+    /// Sessão com TLS, com esta cifra.
+    Cipher(String),
+    /// Sessão sem TLS.
+    Plain,
+    /// Não deu para ler `Ssl_cipher` (sem permissão, servidor que não expõe a variável…).
+    Unknown,
+}
+
+impl TlsState {
+    /// O resultado de [`crate::Session::ssl_cipher`]: erro vira `Unknown`, nunca "sem TLS".
+    pub fn from_query(r: DbResult<Option<String>>) -> Self {
+        match r {
+            Ok(Some(cipher)) => Self::Cipher(cipher),
+            Ok(None) => Self::Plain,
+            Err(_) => Self::Unknown,
+        }
+    }
+
+    /// O cadeado do cabeçalho; `None` quando o TLS nem foi pedido (`Disabled`).
+    /// Com `Unknown`, os modos que exigem TLS mostram o cadeado mesmo assim: sem TLS a conexão
+    /// nem teria aberto. Modos que não validam o certificado avisam disso.
+    pub fn badge(&self, mode: SslMode) -> Option<String> {
+        if mode == SslMode::Disabled {
+            return None;
+        }
+        let unverified = if mode.verifies_cert() { "" } else { " · ⚠ certificado não validado" };
+        Some(match self {
+            Self::Cipher(cipher) => format!("🔒 {cipher}{unverified}"),
+            Self::Plain => "🔓 sem TLS".into(),
+            Self::Unknown if mode.requires_tls() => format!("🔒 TLS{unverified}"),
+            Self::Unknown => "❔ TLS não confirmado".into(),
+        })
     }
 }
 
@@ -237,9 +302,12 @@ impl ConnInfo {
             url.push_str(&percent_encode(db));
         }
         let plain = self.ssl_ca.is_none() && self.ssl_cert.is_none() && self.ssl_key.is_none();
+        // o mycli não lê `ssl_mode` da URL (só `--ssl-mode`/config, com auto/on/off): nos modos que
+        // exigem TLS, `ssl=true` junto faz o mycli criptografar também; aqui `ssl_mode` vence
         let mut params: Vec<String> = match (self.ssl_mode, plain) {
             (SslMode::Disabled, true) => vec!["ssl=false".into()],
             (SslMode::Required, true) => vec!["ssl=true".into()],
+            (mode, _) if mode.requires_tls() => vec!["ssl=true".into(), format!("ssl_mode={}", mode.as_str())],
             (mode, _) => vec![format!("ssl_mode={}", mode.as_str())],
         };
         for (key, path) in [("ssl_ca", &self.ssl_ca), ("ssl_cert", &self.ssl_cert), ("ssl_key", &self.ssl_key)] {
@@ -659,7 +727,7 @@ mod tests {
             "mysql://app:s%40nh%3Aa%2F%23%25@db.exemplo:3306/vendas?ssl=true",
             "mysql://u@[::1]:3307/?ssl=false",
             "mysql://u:p@h:3306/?ssl_mode=preferred",
-            "mysql://u:p@h:3306/db?ssl_mode=verify-identity&ssl_ca=%2Fetc%2Fssl%2Fca%20x.pem&ssl_cert=%2Ft%2Fc.pem&ssl_key=%2Ft%2Fk.pem",
+            "mysql://u:p@h:3306/db?ssl=true&ssl_mode=verify-identity&ssl_ca=%2Fetc%2Fssl%2Fca%20x.pem&ssl_cert=%2Ft%2Fc.pem&ssl_key=%2Ft%2Fk.pem",
             "mysql://u:p@h:3306/?ssl_mode=required&ssl_ca=%2Fca.pem",
             "mysql://u:p@db.interno:3306/app?ssl=false&ssh_host=joao%40bastion",
         ];
@@ -700,5 +768,54 @@ mod tests {
         assert_eq!(sem_senha.to_url(), "mysql://joao@h:3306/?ssl=false");
         let sem_nada = ConnInfo::from_url("mysql://h/").unwrap();
         assert_eq!(sem_nada.to_url(), "mysql://h:3306/?ssl=false");
+    }
+
+    #[test]
+    fn url_dos_modos_que_exigem_tls_tambem_liga_o_ssl_do_mycli() {
+        // o mycli ignora `ssl_mode` na URL: sem o `ssl=true`, VERIFY_IDENTITY sem CA abriria sem TLS nele
+        let url = ConnInfo::from_url("mysql://u@h/?ssl_mode=verify-identity").unwrap().to_url();
+        assert_eq!(url, "mysql://u@h:3306/?ssl=true&ssl_mode=verify-identity");
+        // `ssl_mode` vence o `ssl` ao ler de volta, em qualquer ordem
+        let info = ConnInfo::from_url("mysql://u@h/?ssl_mode=verify-ca&ssl=false").unwrap();
+        assert_eq!(info.ssl_mode, SslMode::VerifyCa);
+        // PREFERRED não tem equivalente na URL do mycli (lá vira sem TLS): fica só o `ssl_mode`
+        let url = ConnInfo::from_url("mysql://u@h/?ssl_mode=auto").unwrap().to_url();
+        assert_eq!(url, "mysql://u@h:3306/?ssl_mode=preferred");
+    }
+
+    #[test]
+    fn modos_que_validam_e_que_exigem_tls() {
+        use SslMode::*;
+        let verifies: Vec<_> = SslMode::ALL.into_iter().filter(|m| m.verifies_cert()).collect();
+        assert_eq!(verifies, [VerifyCa, VerifyIdentity]);
+        let requires: Vec<_> = SslMode::ALL.into_iter().filter(|m| m.requires_tls()).collect();
+        assert_eq!(requires, [Required, VerifyCa, VerifyIdentity]);
+        // só o modo que valida cadeia e host fica sem aviso
+        let quiet: Vec<_> = SslMode::ALL.into_iter().filter(|m| m.risk().is_none()).collect();
+        assert_eq!(quiet, [VerifyIdentity]);
+        assert!(Required.risk().unwrap().contains("MITM"));
+    }
+
+    #[test]
+    fn falha_ao_ler_a_cifra_nao_vira_sem_tls() {
+        let unknown = TlsState::from_query(Err(DbError::InvalidUrl("x".into())));
+        assert_eq!(unknown, TlsState::Unknown);
+        assert_eq!(TlsState::from_query(Ok(None)), TlsState::Plain);
+        let aes = TlsState::from_query(Ok(Some("TLS_AES_256_GCM_SHA384".into())));
+        // REQUIRED e VERIFY_*: sem TLS a conexão nem abriria, então o cadeado aparece
+        assert_eq!(unknown.badge(SslMode::Required).as_deref(), Some("🔒 TLS · ⚠ certificado não validado"));
+        assert_eq!(unknown.badge(SslMode::VerifyIdentity).as_deref(), Some("🔒 TLS"));
+        // PREFERRED pode ter caído para sem TLS: não afirma nada
+        assert_eq!(unknown.badge(SslMode::Preferred).as_deref(), Some("❔ TLS não confirmado"));
+        assert_eq!(TlsState::Plain.badge(SslMode::Preferred).as_deref(), Some("🔓 sem TLS"));
+        assert_eq!(aes.badge(SslMode::VerifyCa).as_deref(), Some("🔒 TLS_AES_256_GCM_SHA384"));
+        assert_eq!(
+            aes.badge(SslMode::Preferred).as_deref(),
+            Some("🔒 TLS_AES_256_GCM_SHA384 · ⚠ certificado não validado")
+        );
+        // DISABLED: TLS nem foi pedido, não há cadeado
+        for state in [unknown, TlsState::Plain, aes] {
+            assert_eq!(state.badge(SslMode::Disabled), None);
+        }
     }
 }

@@ -19,7 +19,7 @@ mod value;
 pub mod vault;
 
 pub use conn_form::ConnDraft;
-pub use conn_info::{ConnInfo, SslMode};
+pub use conn_info::{ConnInfo, SslMode, TlsState};
 pub use edit::{Change, ChangeKind, InsertField, TableEdit};
 pub use error::{DbError, DbResult};
 pub use fk::{ForeignKey, LinkKind};

@@ -371,6 +371,10 @@ impl Render for ConnectionForm {
             })
             .child(row("Túnel SSH (host ou usuário@bastion)", &p, Input::new(&self.ssh_host)))
             .child(row("SSL/TLS (--ssl-mode)", &p, ssl))
+            .children(self.ssl_mode.risk().map(|risk| {
+                let color = if self.ssl_mode.verifies_cert() { p.mut_ } else { p.warn };
+                div().text_size(px(12.)).text_color(color).child(risk)
+            }))
             .when(self.ssl_mode != SslMode::Disabled, |d| {
                 d.child(row("CA (arquivo .pem)", &p, Input::new(&self.ssl_ca)))
                     .child(row("Certificado do cliente", &p, Input::new(&self.ssl_cert)))
