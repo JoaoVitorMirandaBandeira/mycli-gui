@@ -565,6 +565,30 @@ impl ResultGrid {
         mygui_core::export::csv(self.column_names(), rows.iter().map(|r| r.iter().map(|v| v.as_deref())))
     }
 
+    /// "Copiar como" (#32): as linhas mostradas (depois do filtro) em `format`; `table` vai no
+    /// `INSERT` e a lista `IN` usa a coluna do cursor (ou a primeira).
+    pub fn export_as(&self, format: mygui_core::export::Format, table: &str) -> String {
+        let rows: Vec<Vec<Option<SharedString>>> = (0..self.matching())
+            .map(|i| {
+                let row = self.source_row(i);
+                (0..self.numeric.len()).map(|c| self.raw_cell(row, c)).collect()
+            })
+            .collect();
+        let rows: Vec<Vec<Option<&str>>> = rows.iter().map(|r| r.iter().map(|v| v.as_deref()).collect()).collect();
+        let column = match self.current {
+            Some(Target::Row(_, c)) if c < self.numeric.len() => c,
+            _ => 0,
+        };
+        let sheet = mygui_core::export::Sheet {
+            columns: self.column_names(),
+            numeric: &self.numeric,
+            rows: &rows,
+            table,
+            column,
+        };
+        mygui_core::export::render(format, &sheet)
+    }
+
     fn say(&self, text: &str, window: &mut Window, cx: &mut App) {
         say(self.toast.clone(), text, window, cx);
     }
@@ -1191,6 +1215,11 @@ mod tests {
         assert_eq!(grid.matching(), 143);
         assert_eq!(grid.rows(), 143);
         assert_eq!(grid.count_label(false), "143 de 1000 linha(s)");
+        // "Copiar como" segue o filtro e leva todas as linhas que passam, não só as carregadas
+        use mygui_core::export::Format;
+        assert_eq!(grid.export_as(Format::Ndjson, "t").lines().count(), 143);
+        assert_eq!(grid.export_as(Format::Tsv, "t").lines().count(), 144);
+        assert!(grid.export_as(Format::Insert, "app.t").starts_with("INSERT INTO `app`.`t` ("));
     }
 
     #[test]
