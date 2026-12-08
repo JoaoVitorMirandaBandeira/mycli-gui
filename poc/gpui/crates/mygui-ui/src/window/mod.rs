@@ -582,6 +582,25 @@ impl MainWindow {
         cx.notify();
     }
 
+    /// "Desconectar" do menu de conexões: fecha as sessões de todas as abas na conexão da aba
+    /// ativa (em qualquer banco) e deixa cada destino dela desconectado.
+    pub fn disconnect(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let active = self.active_connection(cx);
+        let conns: Vec<Entity<Connection>> = match active.read(cx).alias.clone() {
+            Some(alias) => self.targets.iter().filter(|(k, _)| k.0 == alias).map(|(_, t)| t.conn.clone()).collect(),
+            None => vec![active],
+        };
+        for tab in self.tabs.itens().to_vec() {
+            if conns.iter().any(|c| c == tab.read(cx).connection()) {
+                tab.update(cx, |t, cx| t.drop_session(window, cx));
+            }
+        }
+        for conn in conns {
+            conn.update(cx, |c, cx| c.disconnect(cx));
+        }
+        cx.notify();
+    }
+
     /// ⟳ na lateral: relê tabelas e colunas do destino da aba ativa.
     pub fn reload_schema(&mut self, cx: &mut Context<Self>) {
         let conn = self.active_connection(cx);

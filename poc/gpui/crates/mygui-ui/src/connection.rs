@@ -21,6 +21,8 @@ pub enum Status {
     NeedsPassword,
     /// `1045 Access denied`: usuário ou senha recusados; a janela pergunta de novo.
     Denied(SharedString),
+    /// O usuário desconectou: nenhuma sessão aberta. O clique no estado ou uma consulta reconecta.
+    Disconnected,
 }
 
 impl Status {
@@ -94,6 +96,25 @@ impl Connection {
         }
         self.info = Arc::new(info);
         self.reload(cx);
+    }
+
+    /// Desconectou pelo menu: esquece schema e bancos e descarta a leitura em andamento. As
+    /// sessões das abas são fechadas pela janela (`MainWindow::disconnect`).
+    pub fn disconnect(&mut self, cx: &mut Context<Self>) {
+        self.generation += 1;
+        self.loading_columns.clear();
+        self.fks.clear();
+        self._columns.clear();
+        self._load = Task::ready(());
+        self.schema = Arc::default();
+        self.databases = Arc::default();
+        self.warning = None;
+        self.status = Status::Disconnected;
+        cx.notify();
+    }
+
+    pub fn is_disconnected(&self) -> bool {
+        matches!(self.status, Status::Disconnected)
     }
 
     /// Conecta e lê schema e bancos em segundo plano; a janela abre sem esperar.
@@ -221,6 +242,8 @@ mod tests {
         assert!(Status::Denied("x".into()).needs_password());
         assert!(!Status::Connecting.needs_password());
         assert!(!Status::Failed("x".into()).needs_password());
+        // desconectar não pede senha: o clique no estado só reconecta
+        assert!(!Status::Disconnected.needs_password());
         assert!(!Status::Connected { version: "8".into(), tls: TlsState::Plain }.needs_password());
     }
 }

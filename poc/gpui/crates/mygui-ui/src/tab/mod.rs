@@ -455,6 +455,22 @@ impl Tab {
         if !self.runner.uses(&info) {
             self.runner = Runner::new(info); // trocou a conexão ou o banco
         }
+        // desconectada pelo menu: a consulta reconecta (a aba abre a sessão dela no `execute`)
+        self.connection.update(cx, |c, cx| {
+            if c.is_disconnected() {
+                c.reload(cx);
+            }
+        });
+    }
+
+    /// Fecha a sessão da aba com o servidor (o "Desconectar" da janela): cancela o que estiver
+    /// rodando e troca o runner; soltar o antigo fecha o socket. A próxima consulta reabre.
+    pub fn drop_session(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_running() {
+            self.cancel(window, cx);
+        }
+        let info = self.runner.info().clone();
+        self.runner = Runner::new(info);
     }
 
     /// Redesenha o cronômetro a cada 0,1 s enquanto a consulta roda.
