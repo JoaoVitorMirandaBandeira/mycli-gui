@@ -44,6 +44,12 @@ MAX_STATE = 8_000_000
 MAX_HIST = 300
 # quanto a v2 precisa ficar de pé depois de aberta para valer como "funcionou"
 PROBE_SECONDS = 8.0
+# quanto esperar o Chrome da v1 sair após SIGTERM antes de forçar SIGKILL
+CLOSE_WAIT_SECONDS = 3.0
+# quanto esperar após SIGKILL para confirmar que o processo saiu
+CLOSE_KILL_WAIT = 1.0
+# tempo máximo esperando o ping do _spawn_server da v1 ou a abertura da janela antes de migrar
+HANDOFF_WAIT_SECONDS = 2.0
 # depois de terminar (certo ou errado), quanto o servidor ainda espera a janela ler o resultado
 LINGER_SECONDS = 20.0
 # trava de segurança: nenhum servidor da ponte vive mais que isso
@@ -52,6 +58,24 @@ MAX_LIFETIME = 600.0
 V1_FILES = ('bin/my', 'my-gui/server.py', 'my-gui/index.html', 'my-gui/my-gui.svg', 'my-gui/VERSION')
 
 HTML_PATH = os.path.join(os.path.dirname(os.path.realpath(__file__)), 'index.html')
+# carregados antes da migração começar: se houver rollback rápido, restore_v1_files() devolve
+# o index.html da v1 no disco, mas esta página ainda precisa mostrar o motivo e redirecionar
+_HTML_CACHE = None
+_ICON_CACHE = None
+
+
+def _load_assets():
+    global _HTML_CACHE, _ICON_CACHE
+    try:
+        with open(HTML_PATH, encoding='utf-8') as f:
+            _HTML_CACHE = f.read()
+    except OSError:
+        pass
+    try:
+        with open(os.path.join(P.share, 'my-gui.svg'), 'rb') as f:
+            _ICON_CACHE = f.read()
+    except OSError:
+        pass
 
 
 class Paths:
@@ -375,24 +399,221 @@ def restore_desktop():
 
 
 # -------------------------------------------------------------- processos ---
-def close_window():
-    """Fecha o Chrome do perfil dedicado do my-gui (a v1 o abriu); não o deixa órfão."""
-    flag = f'--user-data-dir={P.chrome_profile}'.encode()
-    me = os.getpid()
+_window_procs = []
+
+
+def _reap_window_procs():
+    alive = []
+    for p in _window_procs:
+        if p.poll() is None:
+            alive.append(p)
+    _window_procs[:] = alive
+
+
+def _terminate_proc(p, wait_secs=2.0):
+    """Encerra um subprocesso filho (SIGTERM e, se insistir, SIGKILL) sem deixar órfão."""
+    if p is None or p.poll() is not None:
+        return
     try:
-        pids = [int(d) for d in os.listdir('/proc') if d.isdigit()]
+        p.terminate()
     except OSError:
         return
-    for pid in pids:
-        if pid == me:
+    try:
+        p.wait(timeout=wait_secs)
+    except subprocess.TimeoutExpired:
+        try:
+            p.kill()
+            p.wait(timeout=1.0)
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+
+
+def _proc_stat(pid, proc_root='/proc'):
+    """Devolve `(state, ppid, starttime)` de `/proc/<pid>/stat`, ou None se já saiu."""
+    try:
+        with open(os.path.join(proc_root, str(pid), 'stat'), 'rb') as f:
+            data = f.read()
+        end = data.rfind(b')')
+        if end == -1:
+            return None
+        rest = data[end + 2:].split()
+        return rest[0].decode('ascii', 'replace'), int(rest[1]), rest[19].decode('ascii', 'replace')
+    except (OSError, ValueError, IndexError):
+        return None
+
+
+def _norm_path_bytes(raw):
+    if not raw:
+        return b''
+    try:
+        return os.path.normpath(raw)
+    except (ValueError, OSError):
+        return b''
+
+
+def _profile_variants(profile):
+    if not profile:
+        return set()
+    raw = os.fsencode(profile)
+    out = set()
+    for p in (_norm_path_bytes(raw), _norm_path_bytes(os.path.realpath(raw))):
+        if p and p != b'/':
+            out.add(p)
+    return out
+
+
+def _cmdline_uses_profile(args, profiles):
+    """Confere `--user-data-dir=<perfil>` ou `--user-data-dir <perfil>` (com normalização)."""
+    if not profiles:
+        return False
+    prefix = b'--user-data-dir='
+
+    def _matches(val):
+        norm = _norm_path_bytes(val)
+        if norm in profiles:
+            return True
+        if not norm:
+            return False
+        try:
+            return _norm_path_bytes(os.path.realpath(norm)) in profiles
+        except (OSError, ValueError):
+            return False
+
+    for i, arg in enumerate(args):
+        if arg.startswith(prefix):
+            if _matches(arg[len(prefix):]):
+                return True
+        elif arg == b'--user-data-dir' and i + 1 < len(args):
+            if _matches(args[i + 1]):
+                return True
+    return False
+
+
+def _ancestor_pids(pid, stats):
+    out = {pid, 1}
+    cur = pid
+    while cur in stats:
+        ppid = stats[cur][1]
+        if ppid <= 0 or ppid in out:
+            break
+        out.add(ppid)
+        cur = ppid
+    return out
+
+
+def _find_chrome_targets(proc_root='/proc'):
+    """Mapeia `pid -> starttime` dos processos do Chrome do perfil dedicado e seus descendentes."""
+    profiles = _profile_variants(P.chrome_profile)
+    if not profiles:
+        return {}
+    try:
+        names = os.listdir(proc_root)
+    except OSError:
+        return {}
+    my_uid = os.getuid()
+    stats = {}
+    for name in names:
+        if not name.isdigit():
+            continue
+        pid = int(name)
+        try:
+            if os.stat(os.path.join(proc_root, name)).st_uid != my_uid:
+                continue
+        except OSError:
+            continue
+        st = _proc_stat(pid, proc_root)
+        if st is None or st[0] == 'Z':
+            continue
+        stats[pid] = st
+    protected = _ancestor_pids(os.getpid(), stats)
+    matched = set()
+    for pid in stats:
+        if pid in protected:
             continue
         try:
-            with open(f'/proc/{pid}/cmdline', 'rb') as f:
-                args = f.read().split(b'\0')
-            if flag in args:
-                os.kill(pid, signal.SIGTERM)
-        except (OSError, ValueError):
-            pass
+            with open(os.path.join(proc_root, str(pid), 'cmdline'), 'rb') as f:
+                args = [a for a in f.read().split(b'\0') if a]
+        except OSError:
+            continue
+        if _cmdline_uses_profile(args, profiles):
+            matched.add(pid)
+    if not matched:
+        return {}
+    children = {}
+    for pid, (_, ppid, _) in stats.items():
+        children.setdefault(ppid, []).append(pid)
+    all_pids = set(matched)
+    stack = list(matched)
+    while stack:
+        cur = stack.pop()
+        for child in children.get(cur, ()):
+            if child not in all_pids and child not in protected:
+                all_pids.add(child)
+                stack.append(child)
+    return {pid: stats[pid][2] for pid in all_pids}
+
+
+def _alive_targets(targets, proc_root='/proc'):
+    """Filtra só os `(pid, starttime)` ainda vivos (ignora zumbi e PID reciclado)."""
+    _reap_window_procs()
+    alive = {}
+    for pid, start in targets.items():
+        st = _proc_stat(pid, proc_root)
+        if st is not None and st[0] != 'Z' and st[2] == start:
+            alive[pid] = start
+    return alive
+
+
+def close_window(timeout=None, kill_wait=None, proc_root='/proc'):
+    """Fecha o Chrome do perfil dedicado do my-gui e confirma o encerramento, sem órfãos."""
+    timeout = CLOSE_WAIT_SECONDS if timeout is None else timeout
+    kill_wait = CLOSE_KILL_WAIT if kill_wait is None else kill_wait
+    targets = _find_chrome_targets(proc_root)
+    if not targets:
+        return dict(found=[], terminated=[], killed=[], remaining=[])
+
+    def _signal_pids(pids, sig):
+        sent = set()
+        for pid in pids:
+            try:
+                os.kill(pid, sig)
+                sent.add(pid)
+            except (ProcessLookupError, PermissionError, OSError):
+                pass
+        return sent
+
+    _signal_pids(sorted(targets), signal.SIGTERM)
+    deadline = time.monotonic() + max(0.0, timeout)
+    while True:
+        for pid, start in _find_chrome_targets(proc_root).items():
+            if targets.get(pid) != start:
+                targets[pid] = start
+                _signal_pids((pid,), signal.SIGTERM)
+        still = _alive_targets(targets, proc_root)
+        if not still or time.monotonic() >= deadline:
+            break
+        time.sleep(0.05)
+
+    killed = set()
+    if still:
+        log(f'Chrome da v1 ainda ativo após SIGTERM ({sorted(still)}); forçando encerramento')
+        killed |= _signal_pids(sorted(still), signal.SIGKILL)
+        kill_deadline = time.monotonic() + max(0.0, kill_wait)
+        while True:
+            for pid, start in _find_chrome_targets(proc_root).items():
+                if targets.get(pid) != start:
+                    targets[pid] = start
+                    killed |= _signal_pids((pid,), signal.SIGKILL)
+            still = _alive_targets(targets, proc_root)
+            if not still or time.monotonic() >= kill_deadline:
+                break
+            time.sleep(0.05)
+
+    if still:
+        log(f'aviso: processo(s) do Chrome da v1 ainda ativo(s): {sorted(still)}')
+    terminated = sorted(p for p in targets if p not in still and p not in killed)
+    killed_gone = sorted(p for p in killed if p not in still)
+    return dict(found=sorted(targets), terminated=terminated, killed=killed_gone, remaining=sorted(still))
 
 
 def launch_v2():
@@ -411,9 +632,10 @@ def launch_v2():
         if code is not None:
             # 0 = a v2 já estava aberta e repassou o pedido (instância única); o resto é queda
             if code == 0:
-                return
+                return None
             raise MigrationError(f'a v2 fechou logo ao abrir (código {code}); veja ~/.cache/my-gui/log')
         time.sleep(0.1)
+    return p
 
 
 def spawn_v1_server():
@@ -438,8 +660,7 @@ def spawn_v1_server():
             except (OSError, ValueError, KeyError):
                 pass
         time.sleep(0.25)
-    if p.poll() is None:
-        p.terminate()
+    _terminate_proc(p)
     return None
 
 
@@ -456,6 +677,7 @@ class Migration:
         self.finished_at = None
         self.installed_v2 = False
         self.touched = False  # já mexeu em algo que a volta precisa desfazer
+        self.v2_proc = None
 
     def set(self, phase, message, **kw):
         with self.lock:
@@ -498,18 +720,24 @@ class Migration:
         write_file(P.v2_flag, f'{ver}\n'.encode(), 0o644)
         self.set('desktop', 'Trocando o atalho e o ícone…')
         switch_desktop()
+        marker = json.dumps(dict(version=ver, at=int(time.time()), v1=P.v1_dir, backup=P.backup,
+                                 chrome_profile=P.chrome_profile)).encode('utf-8')
+        write_file(P.migrated, marker, 0o644)  # a v2 apaga o backup da v1 depois de 7 dias
         self.set('launching', 'Abrindo a v2…')
-        launch_v2()
-        with open(P.migrated, 'w', encoding='utf-8') as f:  # a v2 apaga o backup da v1 depois de 7 dias
-            json.dump(dict(version=ver, at=int(time.time()), v1=P.v1_dir, backup=P.backup,
-                           chrome_profile=P.chrome_profile), f)
-        self.finish('done', 'Pronto! A v2 está aberta.')
+        self.v2_proc = launch_v2()
+        # mostra "Pronto!" antes de fechar a janela, mas só marca `finished_at` depois que
+        # `close_window()` confirmar o encerramento, para o watchdog não sair no meio
+        self.set('done', 'Pronto! A v2 está aberta.')
         drop_instance()
         close_window()
+        with self.lock:
+            self.finished_at = time.monotonic()
 
     def rollback(self, reason):
         self.set('rollingback', 'A migração falhou; voltando para a v1…', error=reason)
         try:
+            _terminate_proc(self.v2_proc)
+            self.v2_proc = None
             if self.touched:
                 restore_desktop()
                 for path in (P.v2_flag, P.migrated):
@@ -538,6 +766,7 @@ class Migration:
 MIG = Migration()
 TOKEN = secrets.token_urlsafe(24)
 _codes, _codes_lock = {}, threading.Lock()
+_HANDOFF_ACK = threading.Event()
 CODE_TTL = 120
 PORT = 0
 last_ping = time.monotonic()
@@ -623,16 +852,24 @@ class Handler(http.server.BaseHTTPRequestHandler):
         u = urllib.parse.urlparse(self.path)
         qs = urllib.parse.parse_qs(u.query)
         if u.path == '/' and (hmac.compare_digest(qs.get('t', [''])[0], TOKEN) or take_code(qs.get('c', [''])[0])):
-            with open(HTML_PATH, encoding='utf-8') as f:
-                html = f.read().replace('__TOKEN__', TOKEN)
+            _HANDOFF_ACK.set()
+            if _HTML_CACHE is not None:
+                tpl = _HTML_CACHE
+            else:
+                with open(HTML_PATH, encoding='utf-8') as f:
+                    tpl = f.read()
+            html = tpl.replace('__TOKEN__', TOKEN)
             return self._send(200, html, 'text/html; charset=utf-8')
         if u.path == '/icon.svg':
+            if _ICON_CACHE is not None:
+                return self._send(200, _ICON_CACHE, 'image/svg+xml')
             try:
                 with open(os.path.join(P.share, 'my-gui.svg'), 'rb') as f:
                     return self._send(200, f.read(), 'image/svg+xml')
             except OSError:
                 return self._send(404, 'not found', 'text/plain')
         if u.path in ('/api/ping', '/api/status') and self._tok_ok():
+            _HANDOFF_ACK.set()
             last_ping = time.monotonic()
             return self._send(200, MIG.status() if u.path == '/api/status' else {})
         self._send(404, 'not found', 'text/plain')
@@ -652,7 +889,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
 def watchdog():
     """Sai quando a migração terminou e a janela já leu o resultado (ou passou o prazo)."""
     while True:
-        time.sleep(1)
+        time.sleep(min(1.0, max(0.05, LINGER_SECONDS / 2)))
         now = time.monotonic()
         done = MIG.finished_at
         if (done and now - done > LINGER_SECONDS) or now - started > MAX_LIFETIME:
@@ -669,7 +906,9 @@ def open_window(url):
         if exe:
             args = [exe, f'--user-data-dir={P.chrome_profile}', f'--app={url}', '--no-first-run',
                     '--no-default-browser-check', '--password-store=basic']
-            subprocess.Popen(args, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+            _window_procs.append(
+                subprocess.Popen(args, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+            )
             return
     webbrowser.open(url)
 
@@ -688,6 +927,7 @@ def main():
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except OSError:
         return  # já há uma migração em andamento: nunca duas ao mesmo tempo
+    _load_assets()
     # `v1 update_apply` espera o instance.json deste processo, então a janela e a migração só
     # começam depois que o servidor responde
     srv = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Handler)
@@ -700,8 +940,14 @@ def main():
         os._exit(1)
     for sg in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
         signal.signal(sg, _bye)
+    def _run_migration():
+        # espera o ping inicial do _spawn_server da v1 (ou a abertura da página) para que um
+        # rollback imediato não apague instance.json antes da v1 confirmar que a ponte subiu
+        _HANDOFF_ACK.wait(timeout=HANDOFF_WAIT_SECONDS)
+        MIG.run()
+
     threading.Thread(target=watchdog, daemon=True).start()
-    threading.Thread(target=MIG.run, daemon=True).start()
+    threading.Thread(target=_run_migration, daemon=True).start()
     open_window(f'http://127.0.0.1:{PORT}/?c={new_code()}')
     srv.serve_forever()
 
