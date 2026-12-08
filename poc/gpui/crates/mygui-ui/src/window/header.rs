@@ -289,6 +289,11 @@ fn connection_menu(win: &Entity<MainWindow>, label: String, p: &Palette) -> impl
                 PopupMenuItem::new("⇩ Importar do DBeaver")
                     .on_click(move |_, _: &mut Window, cx: &mut App| import.update(cx, |w, cx| w.import_dbeaver(cx))),
             );
+            let import = win.clone();
+            let menu = menu
+                .item(PopupMenuItem::new("⇩ Importar do Beekeeper Studio").on_click(
+                    move |_, _: &mut Window, cx: &mut App| import.update(cx, |w, cx| w.import_beekeeper(cx)),
+                ));
             // senhas em texto puro no ~/.myclirc (#22): um clique as leva para o cofre do sistema
             let plain = win.read(cx).plain_passwords();
             let menu = if plain > 0 {
