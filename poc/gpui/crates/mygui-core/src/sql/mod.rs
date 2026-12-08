@@ -27,7 +27,7 @@ pub use explain::{explain_target, explain_target_with_mode};
 pub use format::{Token, TokenKind, format_sql, is_keyword, lex};
 pub use join_links::{JoinLink, SelectItem, join_links, select_items};
 pub use lexer::{is_js_space, trim_js};
-pub use readonly::{is_read_only, is_read_only_command};
+pub use readonly::{allowed_on_read_only, is_read_only, is_read_only_command, is_single_read_only};
 pub use simple_select::{SimpleSelect, simple_select};
 pub use statements::{Statement, statements};
 

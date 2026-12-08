@@ -154,6 +154,128 @@ fn databases_and_foreign_keys() {
 }
 
 #[test]
+fn indexes_incoming_fks_and_read_only_session() {
+    let Some(mut s) = session() else { return };
+    let Some(db) = s.current_db().unwrap() else { return };
+    s.query("DROP TABLE IF EXISTS _mygui_mcp_item, _mygui_mcp_pedido", 0).unwrap();
+    s.query("CREATE TABLE _mygui_mcp_pedido (id INT PRIMARY KEY, loja INT, KEY ix_loja (loja, id))", 0).unwrap();
+    s.query(
+        "CREATE TABLE _mygui_mcp_item (id INT PRIMARY KEY, pedido_id INT, \
+         CONSTRAINT fk_item_pedido FOREIGN KEY (pedido_id) REFERENCES _mygui_mcp_pedido (id) ON DELETE CASCADE)",
+        0,
+    )
+    .unwrap();
+    let indexes = s.indexes(&db, "_mygui_mcp_pedido");
+    let incoming = s.incoming_foreign_keys(&db, "_mygui_mcp_pedido");
+    let mut ro = db::Session::connect(s.info()).unwrap();
+    ro.set_read_only().unwrap();
+    let write = ro.query("INSERT INTO _mygui_mcp_pedido VALUES (1, 1)", 0);
+    let read = ro.query("SELECT COUNT(*) FROM _mygui_mcp_pedido", 10);
+    s.query("DROP TABLE _mygui_mcp_item, _mygui_mcp_pedido", 0).unwrap();
+    let indexes = indexes.unwrap();
+    let ix = indexes.iter().find(|i| i.name == "ix_loja").expect("ix_loja");
+    assert_eq!((ix.unique, ix.columns.as_slice()), (false, ["loja".to_string(), "id".to_string()].as_slice()));
+    assert!(indexes.iter().any(|i| i.name == "PRIMARY" && i.unique));
+    let incoming = incoming.unwrap();
+    assert_eq!(incoming.len(), 1);
+    assert_eq!((incoming[0].table.as_str(), incoming[0].fk.name.as_str()), ("_mygui_mcp_item", "fk_item_pedido"));
+    assert_eq!(incoming[0].fk.columns, ["pedido_id"]);
+    assert_eq!(incoming[0].fk.on_delete, "CASCADE");
+    assert!(write.is_err(), "sessão somente leitura aceitou INSERT");
+    assert_eq!(read.unwrap()[0].rows[0][0].as_deref(), Some("0"));
+}
+
+/// Sessão do MCP (#41) aberta num servidor com `NO_BACKSLASH_ESCAPES` e `ANSI_QUOTES`: o modo sai,
+/// os textos voltam a ser lidos como o filtro leu e o lote escondido num texto não apaga nada.
+#[test]
+fn mcp_session_drops_text_modes_and_stays_read_only() {
+    let Some(mut s) = session() else { return };
+    if s.current_db().unwrap().is_none() {
+        return;
+    }
+    s.query("DROP TABLE IF EXISTS _mygui_mcp_modo", 0).unwrap();
+    s.query("CREATE TABLE _mygui_mcp_modo (id INT PRIMARY KEY)", 0).unwrap();
+    s.query("INSERT INTO _mygui_mcp_modo VALUES (1)", 0).unwrap();
+    let attacks = [
+        "SELECT 'a\\'; SET SESSION TRANSACTION READ WRITE; DELETE FROM _mygui_mcp_modo WHERE id=1; -- '",
+        "SELECT 1 AS \"a\\\"; SET SESSION TRANSACTION READ WRITE; DELETE FROM _mygui_mcp_modo; -- \"",
+    ];
+    let mut outcome = vec![];
+    for mode in ["NO_BACKSLASH_ESCAPES", "ANSI_QUOTES", "ANSI,NO_BACKSLASH_ESCAPES"] {
+        // MySQL: `ANSI` expande na hora; MariaDB guarda `ANSI` e mostra os dois
+        let mut ro = db::Session::connect(s.info()).unwrap();
+        ro.query(&format!("SET SESSION sql_mode = CONCAT(@@SESSION.sql_mode, ',{mode}')"), 0).unwrap();
+        ro.set_read_only().unwrap();
+        let after = ro.query("SELECT @@SESSION.sql_mode", 10).unwrap()[0].rows[0][0].clone().unwrap_or_default();
+        let ran: Vec<_> = attacks.iter().map(|sql| ro.query(sql, 10).map(|sets| sets.len())).collect();
+        let write = ro.query("DELETE FROM _mygui_mcp_modo", 0);
+        outcome.push((mode, after, ran, write.is_err()));
+    }
+    let left = s.query("SELECT COUNT(*) FROM _mygui_mcp_modo", 10).unwrap()[0].rows[0][0].clone();
+    s.query("DROP TABLE _mygui_mcp_modo", 0).unwrap();
+    for (mode, after, ran, write_refused) in outcome {
+        let after: Vec<&str> = after.split(',').collect();
+        assert!(
+            !after.iter().any(|m| ["NO_BACKSLASH_ESCAPES", "ANSI_QUOTES", "ANSI"].contains(m)),
+            "{mode}: {after:?}"
+        );
+        for r in ran {
+            // um texto só: um resultado, nenhum DELETE
+            assert_eq!(r.unwrap(), 1, "{mode}");
+        }
+        assert!(write_refused, "{mode}: sessão aceitou DELETE");
+    }
+    assert_eq!(left.as_deref(), Some("1"), "a linha foi apagada");
+}
+
+#[test]
+fn er_map_declared_and_inferred() {
+    use mygui_core::er::{Confidence, Origin};
+    let Some(mut s) = session() else { return };
+    let Some(db) = s.current_db().unwrap() else { return };
+    s.query("DROP TABLE IF EXISTS _mygui_er_item, _mygui_er_pedido, _mygui_er_cliente", 0).unwrap();
+    s.query("CREATE TABLE _mygui_er_cliente (id INT UNSIGNED PRIMARY KEY, nome VARCHAR(20))", 0).unwrap();
+    s.query(
+        "CREATE TABLE _mygui_er_pedido (id INT PRIMARY KEY, _mygui_er_cliente_id INT, KEY (_mygui_er_cliente_id))",
+        0,
+    )
+    .unwrap();
+    s.query(
+        "CREATE TABLE _mygui_er_item (id INT PRIMARY KEY, pedido INT, \
+         CONSTRAINT fk_er_pedido FOREIGN KEY (pedido) REFERENCES _mygui_er_pedido (id))",
+        0,
+    )
+    .unwrap();
+    let map = s.er_map(&db);
+    s.query("DROP TABLE _mygui_er_item, _mygui_er_pedido, _mygui_er_cliente", 0).unwrap();
+    let (tables, relations) = map.unwrap();
+    let pedido = tables.iter().find(|t| t.name == "_mygui_er_pedido").expect("tabela no mapa");
+    assert_eq!(
+        pedido.columns.iter().map(|c| (c.name.as_str(), c.primary, c.indexed)).collect::<Vec<_>>(),
+        [("id", true, true), ("_mygui_er_cliente_id", false, true)]
+    );
+    let got: Vec<_> = relations
+        .iter()
+        .filter(|r| r.from.starts_with("_mygui_er_"))
+        .map(|r| (r.from.as_str(), r.from_columns.join(","), r.to.as_str(), r.origin))
+        .collect();
+    assert_eq!(
+        got,
+        [
+            ("_mygui_er_item", "pedido".to_string(), "_mygui_er_pedido", Origin::Declared),
+            (
+                "_mygui_er_pedido",
+                "_mygui_er_cliente_id".to_string(),
+                "_mygui_er_cliente",
+                Origin::Inferred(Confidence::High)
+            ),
+        ]
+    );
+    let text = mygui_core::er::mermaid(&tables, &relations);
+    assert!(text.contains("\"_mygui_er_pedido\" ||--o{ \"_mygui_er_item\" : \"pedido\""), "{text}");
+}
+
+#[test]
 fn links_without_declared_fk() {
     let Some(mut s) = session() else { return };
     let Some(db) = s.current_db().unwrap() else { return };
@@ -625,4 +747,27 @@ fn medir_de_verdade_devolve_tempo_do_servidor() {
     let m = s.measure_query("SELECT 1", &|| true).unwrap();
     assert!(m.ms < 2000.0);
     assert!(matches!(s.measure_query("UPDATE _mygui_nao_existe SET a = 1", &|| false), Err(db::DbError::Explain(_))));
+}
+
+/// O cadeado do cabeçalho (#23): sem TLS não há cifra; com TLS exigido, a cifra da sessão aparece.
+#[test]
+fn ssl_cipher_reflects_the_session() {
+    let Ok(url) = std::env::var("MYGUI_TEST_DSN") else { return };
+    let mut info = db::ConnInfo::from_url(&url).unwrap();
+    info.ssl_mode = db::SslMode::Disabled;
+    let mut plain = db::Session::connect(&info).unwrap();
+    assert_eq!(plain.ssl_cipher().unwrap(), None);
+    // nem todo servidor de teste tem TLS (MariaDB 10.11 sem certificado): aí não há o que conferir
+    info.ssl_mode = db::SslMode::Required;
+    if let Ok(mut tls) = db::Session::connect(&info) {
+        assert!(tls.ssl_cipher().unwrap().is_some_and(|c| !c.is_empty()));
+        // o cadeado de REQUIRED avisa que o certificado não foi validado (#174)
+        let badge = db::TlsState::from_query(tls.ssl_cipher()).badge(db::SslMode::Required).unwrap();
+        assert!(badge.starts_with("🔒 ") && badge.ends_with("certificado não validado"), "{badge}");
+    }
+    // PREFERRED: com TLS no servidor, mostra a cifra; sem, cai para sem TLS e avisa
+    info.ssl_mode = db::SslMode::Preferred;
+    let mut preferred = db::Session::connect(&info).unwrap();
+    let badge = db::TlsState::from_query(preferred.ssl_cipher()).badge(db::SslMode::Preferred).unwrap();
+    assert!(badge.starts_with("🔒 ") || badge == "🔓 sem TLS", "{badge}");
 }

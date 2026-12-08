@@ -1,0 +1,368 @@
+//! Mapa do banco (#38): tabelas, colunas e ligações (FKs declaradas e deduzidas pelo nome),
+//! e a exportação em Mermaid (`erDiagram`).
+//!
+//! A dedução cobre os bancos legados (MyISAM, sem FK declarada): `cliente_id` ou `id_cliente`
+//! apontam para a PK de uma coluna de `cliente`/`clientes`. A confiança sobe com o tipo
+//! compatível e com o índice na coluna de origem.
+use std::fmt::Write as _;
+
+/// Coluna de uma tabela do mapa.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ErColumn {
+    pub name: String,
+    /// `column_type` do servidor (`int(10) unsigned`, `varchar(80)`…).
+    pub ty: String,
+    pub primary: bool,
+    /// A coluna é a primeira de algum índice (`column_key` `PRI`, `UNI` ou `MUL`).
+    pub indexed: bool,
+}
+
+/// Tabela (ou view) do mapa.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ErTable {
+    pub name: String,
+    pub columns: Vec<ErColumn>,
+}
+
+impl ErTable {
+    /// A PK, quando é de uma coluna só.
+    fn single_pk(&self) -> Option<&ErColumn> {
+        let mut pk = self.columns.iter().filter(|c| c.primary);
+        match (pk.next(), pk.next()) {
+            (Some(c), None) => Some(c),
+            _ => None,
+        }
+    }
+}
+
+/// Quanto confiar numa ligação deduzida.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Confidence {
+    /// Só o nome bate: os tipos não são compatíveis.
+    Low,
+    /// Nome e tipo batem, sem índice na coluna de origem.
+    Medium,
+    /// Nome, tipo e índice na coluna de origem.
+    High,
+}
+
+impl Confidence {
+    pub fn label(self) -> &'static str {
+        match self {
+            Confidence::Low => "baixa",
+            Confidence::Medium => "média",
+            Confidence::High => "alta",
+        }
+    }
+}
+
+/// De onde vem a ligação.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Origin {
+    /// FK declarada no banco.
+    Declared,
+    /// Deduzida pelo nome da coluna, sem FK no banco.
+    Inferred(Confidence),
+}
+
+/// Ligação `from(from_columns)` → `to(to_columns)`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Relation {
+    pub from: String,
+    pub from_columns: Vec<String>,
+    pub to: String,
+    pub to_columns: Vec<String>,
+    pub origin: Origin,
+}
+
+/// Tabelas que a coluna pode apontar: `cliente_id` e `id_cliente` → `cliente`, `clientes`,
+/// `clientees` e, com `y` no fim, `clienties` (`category_id` → `categories`).
+fn candidate_tables(column: &str) -> Vec<String> {
+    let lower = column.to_ascii_lowercase();
+    let stem = if let Some(s) = lower.strip_suffix("_id") {
+        &column[..s.len()]
+    } else if lower.starts_with("id_") {
+        &column[3..]
+    } else {
+        return vec![];
+    };
+    if stem.is_empty() {
+        return vec![];
+    }
+    let mut out = vec![stem.to_string(), format!("{stem}s"), format!("{stem}es")];
+    if let Some(base) = stem.strip_suffix(['y', 'Y']) {
+        out.push(format!("{base}ies"));
+    }
+    out
+}
+
+/// Tipo base, sem largura, `unsigned` nem `zerofill`: `int(10) unsigned` → `int`.
+fn base_type(ty: &str) -> String {
+    let lower = ty.trim().to_ascii_lowercase();
+    let end = lower.find(['(', ' ']).unwrap_or(lower.len());
+    lower[..end].to_string()
+}
+
+/// Tipos que podem guardar o mesmo valor de chave: inteiros entre si, textos curtos entre si,
+/// os demais só com o mesmo tipo base.
+fn compatible(a: &str, b: &str) -> bool {
+    const INTS: [&str; 6] = ["tinyint", "smallint", "mediumint", "int", "integer", "bigint"];
+    const TEXTS: [&str; 2] = ["char", "varchar"];
+    let (a, b) = (base_type(a), base_type(b));
+    a == b
+        || (INTS.contains(&a.as_str()) && INTS.contains(&b.as_str()))
+        || (TEXTS.contains(&a.as_str()) && TEXTS.contains(&b.as_str()))
+}
+
+/// Ligações deduzidas pelo nome: cada coluna `<nome>_id`/`id_<nome>` fora de uma FK declarada
+/// aponta para a PK de uma coluna da primeira tabela candidata que existe (nome exato antes de
+/// diferença de caixa), nunca para a própria tabela.
+pub fn infer(tables: &[ErTable], declared: &[Relation]) -> Vec<Relation> {
+    let find = |name: &str| {
+        tables.iter().find(|t| t.name == name).or_else(|| tables.iter().find(|t| t.name.eq_ignore_ascii_case(name)))
+    };
+    let mut out = vec![];
+    for table in tables {
+        for column in table.columns.iter().filter(|c| !c.primary || table.single_pk().is_none()) {
+            let covered = declared.iter().any(|r| r.from == table.name && r.from_columns.contains(&column.name));
+            if covered {
+                continue;
+            }
+            let target = candidate_tables(&column.name)
+                .iter()
+                .filter_map(|n| find(n))
+                .find(|t| t.name != table.name && t.single_pk().is_some());
+            let Some(target) = target else { continue };
+            let pk = target.single_pk().expect("filtrada acima");
+            let confidence = match (compatible(&column.ty, &pk.ty), column.indexed) {
+                (false, _) => Confidence::Low,
+                (true, false) => Confidence::Medium,
+                (true, true) => Confidence::High,
+            };
+            out.push(Relation {
+                from: table.name.clone(),
+                from_columns: vec![column.name.clone()],
+                to: target.name.clone(),
+                to_columns: vec![pk.name.clone()],
+                origin: Origin::Inferred(confidence),
+            });
+        }
+    }
+    out
+}
+
+/// Nome de entidade, sempre entre aspas (sem aspas dentro): sem aspas, nomes como `class`,
+/// `style`, `to`, `one`, `u` ou `u-x` são palavras reservadas do `erDiagram` e quebram o
+/// diagrama inteiro.
+fn entity(name: &str) -> String {
+    format!("\"{}\"", name.replace('"', "'"))
+}
+
+/// Palavra para tipo e nome de atributo: o que não for letra, dígito ou `_` vira `_`; começa
+/// com `_` se não começar por letra ou `_`, ou se for `pk`, `fk` ou `uk` (as chaves do
+/// `erDiagram`, em qualquer caixa).
+fn word(text: &str) -> String {
+    let mut out: String = text.chars().map(|c| if c.is_ascii_alphanumeric() || c == '_' { c } else { '_' }).collect();
+    let reserved = ["pk", "fk", "uk"].iter().any(|k| out.eq_ignore_ascii_case(k));
+    if reserved || !out.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_') {
+        out.insert(0, '_');
+    }
+    out
+}
+
+/// O mapa em Mermaid `erDiagram`: cada tabela com as colunas (tipo base, `PK`, `FK`) e cada
+/// ligação do lado referenciado (`||`) para o lado que referencia (`o{`). A linha é contínua
+/// para FK declarada e tracejada para a deduzida, com a confiança no rótulo.
+pub fn mermaid(tables: &[ErTable], relations: &[Relation]) -> String {
+    let mut out = String::from("erDiagram\n");
+    for t in tables {
+        let _ = writeln!(out, "    {} {{", entity(&t.name));
+        for c in &t.columns {
+            let fk = relations.iter().any(|r| r.from == t.name && r.from_columns.contains(&c.name));
+            let keys: Vec<&str> = [(c.primary, "PK"), (fk, "FK")].iter().filter(|k| k.0).map(|k| k.1).collect();
+            let mut ty = base_type(&c.ty);
+            if ty.is_empty() {
+                ty = "unknown".into();
+            }
+            let _ = write!(out, "        {} {}", word(&ty), word(&c.name));
+            if !keys.is_empty() {
+                let _ = write!(out, " {}", keys.join(","));
+            }
+            out.push('\n');
+        }
+        out.push_str("    }\n");
+    }
+    for r in relations {
+        let (line, note) = match r.origin {
+            Origin::Declared => ("--", String::new()),
+            Origin::Inferred(c) => ("..", format!(" (deduzida, {})", c.label())),
+        };
+        let label = format!("{}{note}", r.from_columns.join(", ")).replace('"', "'");
+        let _ = writeln!(out, "    {} ||{line}o{{ {} : \"{label}\"", entity(&r.to), entity(&r.from));
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn col(name: &str, ty: &str, primary: bool, indexed: bool) -> ErColumn {
+        ErColumn { name: name.into(), ty: ty.into(), primary, indexed }
+    }
+
+    fn sample() -> Vec<ErTable> {
+        vec![
+            ErTable {
+                name: "clientes".into(),
+                columns: vec![col("id", "int(10) unsigned", true, true), col("nome", "varchar(80)", false, false)],
+            },
+            ErTable { name: "category".into(), columns: vec![col("id", "bigint", true, true)] },
+            ErTable { name: "pares".into(), columns: vec![col("a", "int", true, true), col("b", "int", true, true)] },
+            ErTable {
+                name: "pedidos".into(),
+                columns: vec![
+                    col("id", "int", true, true),
+                    col("cliente_id", "int(11)", false, true),
+                    col("id_categoria", "int", false, false),
+                    col("category_id", "int", false, false),
+                    col("par_id", "int", false, true),
+                    col("vendedor_id", "int", false, true),
+                    col("pedido_id", "varchar(10)", false, false),
+                ],
+            },
+            ErTable {
+                name: "itens".into(),
+                columns: vec![col("id", "int", true, true), col("pedido_id", "char(8)", false, false)],
+            },
+        ]
+    }
+
+    #[test]
+    fn candidatas_pelo_sufixo_e_pelo_prefixo() {
+        assert_eq!(candidate_tables("cliente_id"), ["cliente", "clientes", "clientees"]);
+        assert_eq!(candidate_tables("id_cliente"), ["cliente", "clientes", "clientees"]);
+        assert_eq!(candidate_tables("category_ID"), ["category", "categorys", "categoryes", "categories"]);
+        for none in ["id", "_id", "id_", "nome", "valid"] {
+            assert!(candidate_tables(none).is_empty(), "{none}");
+        }
+    }
+
+    #[test]
+    fn tipos_compativeis() {
+        assert!(compatible("int(11)", "int(10) unsigned"));
+        assert!(compatible("bigint", "INT"));
+        assert!(compatible("char(8)", "varchar(10)"));
+        assert!(!compatible("varchar(10)", "int"));
+        assert!(compatible("date", "date"));
+        assert!(!compatible("date", "datetime"));
+    }
+
+    #[test]
+    fn deduz_com_confianca_e_respeita_fk_declarada() {
+        let tables = sample();
+        let declared = vec![Relation {
+            from: "pedidos".into(),
+            from_columns: vec!["vendedor_id".into()],
+            to: "clientes".into(),
+            to_columns: vec!["id".into()],
+            origin: Origin::Declared,
+        }];
+        let inferred = infer(&tables, &declared);
+        let got: Vec<(&str, &str, &str, Origin)> =
+            inferred.iter().map(|r| (r.from.as_str(), r.from_columns[0].as_str(), r.to.as_str(), r.origin)).collect();
+        // id_categoria: não há `categoria`; par_id: PK composta; vendedor_id: FK declarada;
+        // pedido_id em pedidos: não aponta para a própria tabela
+        assert_eq!(
+            got,
+            [
+                ("pedidos", "cliente_id", "clientes", Origin::Inferred(Confidence::High)),
+                ("pedidos", "category_id", "category", Origin::Inferred(Confidence::Medium)),
+                ("itens", "pedido_id", "pedidos", Origin::Inferred(Confidence::Low)),
+            ]
+        );
+    }
+
+    #[test]
+    fn nome_exato_antes_da_caixa() {
+        let tables = vec![
+            ErTable { name: "Users".into(), columns: vec![col("id", "int", true, true)] },
+            ErTable { name: "users".into(), columns: vec![col("uid", "int", true, true)] },
+            ErTable { name: "log".into(), columns: vec![col("user_id", "int", false, true)] },
+        ];
+        let r = infer(&tables, &[]);
+        assert_eq!(r.len(), 1);
+        assert_eq!((r[0].to.as_str(), r[0].to_columns[0].as_str()), ("users", "uid"));
+    }
+
+    #[test]
+    fn mermaid_com_declarada_e_deduzida() {
+        let tables = vec![
+            ErTable {
+                name: "clientes".into(),
+                columns: vec![col("id", "int(10) unsigned", true, true), col("nome", "varchar(80)", false, false)],
+            },
+            ErTable {
+                name: "pedidos".into(),
+                columns: vec![
+                    col("id", "int", true, true),
+                    col("cliente_id", "int", false, true),
+                    col("valor total", "decimal(10,2)", false, false),
+                ],
+            },
+            ErTable { name: "log de \"uso\"".into(), columns: vec![] },
+        ];
+        let relations = vec![
+            Relation {
+                from: "pedidos".into(),
+                from_columns: vec!["cliente_id".into()],
+                to: "clientes".into(),
+                to_columns: vec!["id".into()],
+                origin: Origin::Declared,
+            },
+            Relation {
+                from: "pedidos".into(),
+                from_columns: vec!["cliente_id".into()],
+                to: "clientes".into(),
+                to_columns: vec!["id".into()],
+                origin: Origin::Inferred(Confidence::High),
+            },
+        ];
+        assert_eq!(
+            mermaid(&tables, &relations),
+            "erDiagram\n\
+             \x20   \"clientes\" {\n\
+             \x20       int id PK\n\
+             \x20       varchar nome\n\
+             \x20   }\n\
+             \x20   \"pedidos\" {\n\
+             \x20       int id PK\n\
+             \x20       int cliente_id FK\n\
+             \x20       decimal valor_total\n\
+             \x20   }\n\
+             \x20   \"log de 'uso'\" {\n\
+             \x20   }\n\
+             \x20   \"clientes\" ||--o{ \"pedidos\" : \"cliente_id\"\n\
+             \x20   \"clientes\" ||..o{ \"pedidos\" : \"cliente_id (deduzida, alta)\"\n"
+        );
+    }
+
+    #[test]
+    fn palavras_validas_para_o_mermaid() {
+        assert_eq!(word("2fa"), "_2fa");
+        assert_eq!(word("ação"), "a__o");
+        for key in ["pk", "FK", "Uk"] {
+            assert_eq!(word(key), format!("_{key}"));
+        }
+        assert_eq!(word("pk_id"), "pk_id");
+    }
+
+    #[test]
+    fn entidades_reservadas_vao_entre_aspas() {
+        for name in ["class", "STYLE", "classDef", "to", "one", "Many", "u", "accTitle", "accDescr", "u-x", "one-x"] {
+            assert_eq!(entity(name), format!("\"{name}\""));
+        }
+        let tables = vec![ErTable { name: "class".into(), columns: vec![col("PK", "int", true, true)] }];
+        assert_eq!(mermaid(&tables, &[]), "erDiagram\n    \"class\" {\n        int _PK PK\n    }\n");
+    }
+}

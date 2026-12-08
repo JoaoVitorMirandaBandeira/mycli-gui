@@ -14,7 +14,7 @@ use gpui_kit::{
 };
 
 use super::MainWindow;
-use crate::connection::{LIMITS, Status};
+use crate::connection::{LIMITS, Status, limit_label};
 use crate::theme::Palette;
 use crate::update::Phase;
 use crate::widgets::{MenuTrigger, button, kbd, primary, select_box};
@@ -46,7 +46,11 @@ pub(super) fn render(this: &MainWindow, p: &Palette, width: f32, cx: &mut Contex
         Status::Denied(_) => (p.err, "acesso negado: clique para informar a senha".into(), p.err),
     };
     let server = match &connection.status {
-        Status::Connected { version } => format!(" · {version}"),
+        // cadeado com o TLS real da sessão (#23); sem validar o certificado ou sem TLS, avisa (#174)
+        Status::Connected { version, tls } => match tls.badge(connection.info.ssl_mode) {
+            Some(badge) => format!(" · {version} · {badge}"),
+            None => format!(" · {version}"),
+        },
         _ => String::new(),
     };
     let label = connection.label();
@@ -285,6 +289,21 @@ fn connection_menu(win: &Entity<MainWindow>, label: String, p: &Palette) -> impl
                 PopupMenuItem::new("⇩ Importar do DBeaver")
                     .on_click(move |_, _: &mut Window, cx: &mut App| import.update(cx, |w, cx| w.import_dbeaver(cx))),
             );
+            let import = win.clone();
+            let menu = menu
+                .item(PopupMenuItem::new("⇩ Importar do Beekeeper Studio").on_click(
+                    move |_, _: &mut Window, cx: &mut App| import.update(cx, |w, cx| w.import_beekeeper(cx)),
+                ));
+            // senhas em texto puro no ~/.myclirc (#22): um clique as leva para o cofre do sistema
+            let plain = win.read(cx).plain_passwords();
+            let menu = if plain > 0 {
+                let to_vault = win.clone();
+                menu.item(PopupMenuItem::new(format!("🔒 Mover {plain} senha(s) para o cofre do sistema")).on_click(
+                    move |_, _: &mut Window, cx: &mut App| to_vault.update(cx, |w, cx| w.move_passwords_to_vault(cx)),
+                ))
+            } else {
+                menu
+            };
             match exists {
                 Some(alias) => {
                     let (edit_win, del_win, edit_alias, del_alias) =
@@ -388,7 +407,7 @@ fn settings_menu(win: &Entity<MainWindow>, limit: usize, p: &Palette) -> impl In
         LIMITS.iter().fold(menu, |menu, &n| {
             let win = win.clone();
             menu.item(
-                PopupMenuItem::new(n.to_string())
+                PopupMenuItem::new(limit_label(n))
                     .checked(n == limit)
                     .on_click(move |_, _: &mut Window, cx: &mut App| win.update(cx, |w, cx| w.choose_limit(n, cx))),
             )

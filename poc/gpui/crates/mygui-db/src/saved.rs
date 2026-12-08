@@ -137,6 +137,65 @@ pub fn save_many(path: &Path, entries: &[(&str, &ConnInfo)]) -> io::Result<()> {
     write_atomic(path, &text)
 }
 
+/// Tira a senha da URL de `alias` (a senha foi para o cofre, #22) mexendo só nela: parâmetros,
+/// aspas e comentários da linha ficam como estão. Só tira se a conexão no texto ainda é
+/// `expected` (editada por fora no meio do caminho, fica como está); `None` quando não tirou.
+pub fn strip_password_text(text: &str, alias: &str, expected: &ConnInfo) -> Option<String> {
+    if crate::vault::secret(expected).is_none() || !parse(text).iter().any(|s| s.alias == alias && s.info == *expected)
+    {
+        return None;
+    }
+    // a linha que vale é a última do alias na seção (como em `parse`)
+    let mut inside = false;
+    let mut target = None;
+    for (i, raw) in text.split_inclusive('\n').enumerate() {
+        let t = raw.trim();
+        if let Some(rest) = t.strip_prefix('[') {
+            inside = rest.split_once(']').map(|(n, _)| n.trim()) == Some("alias_dsn");
+        } else if inside && t.split_once('=').is_some_and(|(a, _)| a.trim() == alias) {
+            target = Some(i);
+        }
+    }
+    let target = target?;
+    let mut out = String::with_capacity(text.len());
+    for (i, raw) in text.split_inclusive('\n').enumerate() {
+        if i == target {
+            out.push_str(&strip_line_password(raw)?);
+        } else {
+            out.push_str(raw);
+        }
+    }
+    let stripped = crate::vault::without_secret(expected);
+    parse(&out).iter().any(|s| s.alias == alias && s.info == stripped).then_some(out)
+}
+
+/// `alias = mysql://u:senha@h/...` → `alias = mysql://u@h/...`, só no trecho do usuário.
+fn strip_line_password(line: &str) -> Option<String> {
+    let start = line.find("://")? + 3;
+    let rest = &line[start..];
+    let end = rest.find(|c: char| matches!(c, '?' | '#' | '\'' | '"') || c.is_whitespace()).unwrap_or(rest.len());
+    let at = rest[..end].rfind('@')?;
+    let colon = rest[..at].find(':')?;
+    Some(format!("{}{}{}", &line[..start + colon], &rest[at..end], &rest[end..]))
+}
+
+/// Tira as senhas de vários aliases numa única escrita atômica, relendo o arquivo agora; devolve
+/// os aliases que de fato perderam a senha (os editados por fora no meio ficam como estão).
+pub fn strip_passwords(path: &Path, entries: &[(&str, &ConnInfo)]) -> io::Result<Vec<String>> {
+    let mut text = read_for_edit(path)?;
+    let mut done = vec![];
+    for (alias, expected) in entries {
+        if let Some(edited) = strip_password_text(&text, alias, expected) {
+            text = edited;
+            done.push(alias.to_string());
+        }
+    }
+    if !done.is_empty() {
+        write_atomic(path, &text)?;
+    }
+    Ok(done)
+}
+
 /// Apaga `alias` do arquivo; sem o alias, não mexe em nada.
 pub fn delete(path: &Path, alias: &str) -> io::Result<()> {
     let text = read_for_edit(path)?;
@@ -353,6 +412,45 @@ mod tests {
         save(&link, None, "a", &info).unwrap();
         assert!(fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
         assert!(fs::read_to_string(&real).unwrap().contains("a = mysql://u@h:3306/"));
+        _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn tirar_a_senha_preserva_o_resto_da_linha() {
+        let text = "[main]\nx = 1\n[alias_dsn]\n# nota\na = 'mysql://u:p%40ss@h:3307/db?ssl=true&extra=1' # c\nb = mysql://v:q@h/\n";
+        let a = parse(text).remove(0).info;
+        let got = strip_password_text(text, "a", &a).unwrap();
+        assert_eq!(
+            got,
+            "[main]\nx = 1\n[alias_dsn]\n# nota\na = 'mysql://u@h:3307/db?ssl=true&extra=1' # c\nb = mysql://v:q@h/\n"
+        );
+        // a conexão mudou por fora: não mexe
+        let other = ConnInfo::from_url("mysql://u:outra@h:3307/db?ssl=true").unwrap();
+        assert_eq!(strip_password_text(text, "a", &other), None);
+        // sem senha, alias ausente: nada a fazer
+        assert_eq!(strip_password_text(text, "zz", &a), None);
+        let sem = ConnInfo::from_url("mysql://u@h/").unwrap();
+        assert_eq!(strip_password_text("[alias_dsn]\nc = mysql://u@h/\n", "c", &sem), None);
+        // alias repetido: vale (e muda) a última linha
+        let dup = "[alias_dsn]\na = mysql://u:1@h/\na = mysql://u:2@h/\r\n";
+        let last = ConnInfo::from_url("mysql://u:2@h/").unwrap();
+        assert_eq!(
+            strip_password_text(dup, "a", &last).unwrap(),
+            "[alias_dsn]\na = mysql://u:1@h/\na = mysql://u@h/\r\n"
+        );
+    }
+
+    #[test]
+    fn strip_passwords_rele_o_arquivo() {
+        let d = dir("strip");
+        let path = d.join(".myclirc");
+        fs::write(&path, "[alias_dsn]\na = mysql://u:p@h/?x=1\nb = mysql://u:q@h/\n").unwrap();
+        let a = ConnInfo::from_url("mysql://u:p@h/").unwrap();
+        // `b` foi editada por fora depois da leitura: não perde a senha nova
+        let b_velho = ConnInfo::from_url("mysql://u:velha@h/").unwrap();
+        let done = strip_passwords(&path, &[("a", &a), ("b", &b_velho)]).unwrap();
+        assert_eq!(done, ["a"]);
+        assert_eq!(fs::read_to_string(&path).unwrap(), "[alias_dsn]\na = mysql://u@h/?x=1\nb = mysql://u:q@h/\n");
         _ = fs::remove_dir_all(&d);
     }
 }

@@ -28,6 +28,9 @@ pub enum DbError {
     /// Gravação pela grade recusada, com o motivo para o usuário.
     #[error("{0}")]
     Edit(String),
+    /// O túnel SSH não abriu ou caiu (#29), com o que o `ssh` disse.
+    #[error("{0}")]
+    Tunnel(String),
 }
 
 impl From<mysql::Error> for DbError {
@@ -43,7 +46,7 @@ impl DbError {
     /// Erro de transporte/conexão (socket caiu, timeout, TLS ou servidor desconectou).
     pub fn is_connectivity_error(&self) -> bool {
         match self {
-            Self::ConnectionLost(_) => true,
+            Self::ConnectionLost(_) | Self::Tunnel(_) => true,
             Self::Mysql(err) => {
                 err.is_connectivity_error()
                     || matches!(err, mysql::Error::MySqlError(e) if matches!(e.code, 2006 | 2013 | 2055 | 4031))

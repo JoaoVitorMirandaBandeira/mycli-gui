@@ -50,6 +50,8 @@ Linha de comando (`my-gui --help`): `my-gui [ALIAS]` abre a conexão salva no `~
 
 **Instância única.** Rodar de novo com a janela aberta traz a janela para frente e, com ALIAS, abre uma aba nessa conexão (socket Unix em `$XDG_RUNTIME_DIR/my-gui.sock`, ou `~/.cache/my-gui/v2.sock`; sem dependências). Quem abriu com `MYGUI_DSN`/`--dsn-stdin` não participa (a senha não trafega); `--new-instance` assume o lugar em vez de entregar (é o que o atualizador usa ao reabrir). No Wayland o compositor pode só piscar o ícone em vez de focar.
 
+**Modo MCP (#41).** `my-gui --mcp` não abre janela: é um servidor MCP pela entrada/saída padrão para o Claude Code ou Claude Desktop consultar as conexões salvas no `~/.myclirc`, sem copiar a senha para outro lugar. No Claude Code: `claude mcp add my-gui -- my-gui --mcp`. Ferramentas: `list_connections`, `list_databases`, `list_tables`, `describe_table` (colunas, índices, FKs que saem e `referenced_by`, as que chegam) e `query`. Tudo é somente leitura: `query` aceita uma única instrução de leitura e recusa o resto antes de conectar (`mygui_core::sql::is_single_read_only`, validado nos dois modos de barra invertida: sem lote com `;`, `USE`, `DELIMITER`, comentário executável `/*! */`, `SET_VAR`, `SLEEP`/`BENCHMARK`, locks, `LOAD_FILE`, `INTO OUTFILE`, `:=` nem `EXPLAIN ANALYZE`). A sessão tira `NO_BACKSLASH_ESCAPES`/`ANSI_QUOTES` (e combinações como `ANSI`) do `sql_mode`, roda com `SET SESSION TRANSACTION READ ONLY` e tem teto de 30 s por instrução. No máximo 100 linhas por resultado (`max_rows` até 1000) e 200 KB por resposta. Toda chamada vai para o log (uma linha, senha mascarada). O processo sai quando o cliente fecha a entrada.
+
 **Log.** `~/.cache/my-gui/v2.log` (rotaciona em 1 MiB para `v2.log.1`), sem senhas: toda linha passa por `logfile::redact`.
 
 A conexão vem de `MYGUI_DSN`, nunca de um argumento, porque o `ps` mostraria a senha (#21).
@@ -148,6 +150,35 @@ python3 tools/ui-compare/side_by_side.py /tmp/v1 /tmp/v2 /tmp/lado-a-lado
 ## Dependências de execução (Linux)
 
 O binário é um arquivo só. Ele liga direto apenas a `libxkbcommon` e a `libxcb`. Vulkan, EGL e Wayland são carregados na hora, e já vêm em qualquer desktop Linux. **O usuário não precisa de Rust**: ele baixa o executável pronto, como hoje baixa o pacote da v1.
+
+## Pacote para Linux (.deb)
+
+Num Linux Debian/Ubuntu, rode a partir da raiz do repositório:
+
+```sh
+tools/make-linux-deb.sh            # gera dist/my-gui-vX.Y.Z-linux-amd64.deb + .sha256
+```
+
+- Compila o perfil `dist` para `x86_64` (ou usa um binário já compilado com `MYGUI_BIN=<caminho>`).
+- Instala `/usr/bin/my-gui`, o atalho `.desktop` (com `StartupWMClass=my-gui`), o ícone SVG em `hicolor` e os arquivos de licença em `/usr/share/doc/my-gui`, sem sobrescrever o `my` da v1 nem adicionar processos intermediários.
+- Usa `~` na versão Debian para pré-releases (`2.0.0~alpha.N < 2.0.0`), permitindo atualizar da prévia para a versão final via `apt`/`dpkg`.
+- Só precisa do `dpkg-deb` (já vem no Debian/Ubuntu). O workflow `prerelease-v2.yml` gera e publica o `.deb` + `.sha256` junto com o `.tar.xz`.
+- Cópias instaladas em `/usr/bin` não se autossubstituem pelo atualizador interno: para atualizar, instale o `.deb` novo (`sudo apt install ./my-gui-v...deb`).
+
+## SSL/TLS nas conexões (#23, #174)
+
+O formulário oferece os cinco modos do `--ssl-mode` do MySQL. Conexão nova abre em **PREFERRED** (criptografa quando o servidor tem TLS e segue sem quando não tem); uma URL sem `ssl` nem `ssl_mode` continua **DISABLED**, como no mycli. Só **VERIFY_IDENTITY** protege contra intermediário (MITM): PREFERRED e REQUIRED aceitam qualquer certificado, e o formulário avisa disso. O cabeçalho mostra `🔒 <cifra>` (com `⚠ certificado não validado` nos modos que não validam), `🔓 sem TLS` quando PREFERRED caiu para sem TLS e `❔ TLS não confirmado` quando não deu para ler `Ssl_cipher`.
+
+Compatibilidade da URL do `~/.myclirc` com o mycli:
+
+| Modo | Gravado como | No mycli |
+|---|---|---|
+| DISABLED | `?ssl=false` | sem TLS |
+| PREFERRED | `?ssl_mode=preferred` | sem TLS (o mycli não lê `ssl_mode` da URL; use `--ssl-mode auto`) |
+| REQUIRED | `?ssl=true` | TLS |
+| VERIFY_CA / VERIFY_IDENTITY | `?ssl=true&ssl_mode=verify-ca` (ou `verify-identity`) e `ssl_ca=` | TLS; com `ssl_ca`, o mycli valida cadeia **e** host (mesmo em VERIFY_CA, salvo `ssl_verify_server_cert=false`); sem `ssl_ca`, não valida. Os modos `verify-*` são só do my-gui (o mycli conhece `auto`/`on`/`off`) |
+
+`ssl_mode` na URL (`disabled`, `preferred`/`auto`, `required`/`on`, `verify-ca`, `verify-identity`) só é lido pelo my-gui e vence o `ssl`. `ssl_ca`, `ssl_cert` e `ssl_key` (mTLS) valem nos dois.
 
 ## Pré-release (testes)
 

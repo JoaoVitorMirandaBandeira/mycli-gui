@@ -1,6 +1,7 @@
 //! Conexão com o MySQL/MariaDB: consulta com limite de linhas, cancelamento, EXPLAIN, schema e
 //! edição pela grade.
 //! TLS em Rust puro (rustls), para não depender da versão do OpenSSL de cada sistema.
+pub mod beekeeper;
 mod conn_form;
 mod conn_info;
 pub mod dbeaver;
@@ -8,20 +9,24 @@ pub mod edit;
 mod error;
 mod fk;
 mod index;
+mod introspect;
 pub mod migrated;
 mod plan;
 pub mod saved;
 mod schema;
 mod session;
 pub mod state_file;
+pub mod tunnel;
 mod value;
+pub mod vault;
 
 pub use conn_form::ConnDraft;
-pub use conn_info::{ConnInfo, SslMode};
+pub use conn_info::{ConnInfo, SslMode, TlsState};
 pub use edit::{Change, ChangeKind, InsertField, TableEdit};
 pub use error::{DbError, DbResult};
 pub use fk::{ForeignKey, LinkKind};
 pub use index::{NewIndex, create_index, drop_index, drop_index_sql};
+pub use introspect::{IncomingFk, IndexInfo, MCP_STATEMENT_SECS};
 pub use plan::{Measure, PlanReport, ServerInfo, Tabular, Warning};
 pub use saved::SavedConnection;
 pub use schema::{ColumnInfo, Schema, TableInfo};

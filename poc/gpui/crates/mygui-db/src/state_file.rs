@@ -1,5 +1,6 @@
 //! `~/.config/my-gui/state.json`: a sessão da janela, no mesmo arquivo e formato da v1.
 //! Gravação atômica (temporário 0600 + fsync + rename) e `.bak` com a última versão boa.
+use std::collections::HashSet;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -33,6 +34,64 @@ pub fn save_session(path: &Path, session: &Session) -> Result<(), StateError> {
     session.write_into(&mut doc)?;
     save(path, &doc)?;
     Ok(())
+}
+
+/// Conexões marcadas como somente leitura (#30): `connections.<alias>.read_only` no documento.
+/// Fica no `state.json` e não no `~/.myclirc`, que o mycli também lê.
+pub fn read_only_aliases(doc: &Value) -> HashSet<String> {
+    let Some(map) = doc.get("connections").and_then(Value::as_object) else { return HashSet::new() };
+    map.iter()
+        .filter(|(_, v)| v.get("read_only").and_then(Value::as_bool) == Some(true))
+        .map(|(alias, _)| alias.clone())
+        .collect()
+}
+
+/// Liga ou desliga o somente leitura de `alias`. `old` é o nome anterior (conexão renomeada): a
+/// marca dele sai. O resto do documento fica como está.
+pub fn set_read_only(path: &Path, old: Option<&str>, alias: &str, on: bool) -> io::Result<()> {
+    let mut doc = load(path);
+    let root = doc.as_object_mut().expect("load devolve objeto");
+    let map = root.entry("connections").or_insert_with(|| Value::Object(Default::default()));
+    if !map.is_object() {
+        *map = Value::Object(Default::default());
+    }
+    let map = map.as_object_mut().expect("objeto");
+    let mut changed = false;
+    for name in old.into_iter().chain([alias]) {
+        if let Some(entry) = map.get_mut(name).and_then(Value::as_object_mut) {
+            changed |= entry.remove("read_only").is_some();
+        }
+        if map.get(name).and_then(Value::as_object).is_some_and(|e| e.is_empty()) {
+            map.remove(name);
+        }
+    }
+    if on {
+        let entry = map.entry(alias).or_insert_with(|| Value::Object(Default::default()));
+        if !entry.is_object() {
+            *entry = Value::Object(Default::default());
+        }
+        entry.as_object_mut().expect("objeto").insert("read_only".into(), Value::Bool(true));
+        changed = true;
+    }
+    if changed { save(path, &doc) } else { Ok(()) }
+}
+
+/// Preferência da interface ligada ou não: `prefs.<key>` no documento. Fica fora da seção `ui`,
+/// que a sessão regrava inteira. Sem a chave (ou com valor estranho) vale desligada.
+pub fn pref_flag(doc: &Value, key: &str) -> bool {
+    doc.get("prefs").and_then(|p| p.get(key)).and_then(Value::as_bool) == Some(true)
+}
+
+/// Grava `prefs.<key>` e mantém o resto do documento.
+pub fn set_pref_flag(path: &Path, key: &str, on: bool) -> io::Result<()> {
+    let mut doc = load(path);
+    let root = doc.as_object_mut().expect("load devolve objeto");
+    let prefs = root.entry("prefs").or_insert_with(|| Value::Object(Default::default()));
+    if !prefs.is_object() {
+        *prefs = Value::Object(Default::default());
+    }
+    prefs.as_object_mut().expect("objeto").insert(key.into(), Value::Bool(on));
+    save(path, &doc)
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -144,7 +203,8 @@ mod tests {
         save_session(&p, &load_session(&p)).unwrap();
         assert_eq!(load(&p)["hist"][0], old);
         let mut s = load_session(&p);
-        s.hist.insert(0, HistEntry { sql: "novo".into(), alias: "a".into(), db: "d".into(), t: 9 });
+        s.hist
+            .insert(0, HistEntry { sql: "novo".into(), alias: "a".into(), db: "d".into(), t: 9, ..Default::default() });
         save_session(&p, &s).unwrap();
         assert_eq!(load_session(&p).hist.len(), 2);
         assert_eq!(load_session(&p).hist[0].sql, "novo");
@@ -163,5 +223,55 @@ mod tests {
     fn sem_arquivo_da_sessao_vazia() {
         let p = dir("vazio").join("nao-existe.json");
         assert_eq!(load_session(&p), Session::default());
+    }
+
+    #[test]
+    fn somente_leitura_por_conexao() {
+        let p = dir("ro").join("state.json");
+        save_session(&p, &session("x")).unwrap();
+        set_read_only(&p, None, "prod", true).unwrap();
+        set_read_only(&p, None, "local", false).unwrap();
+        assert_eq!(read_only_aliases(&load(&p)), HashSet::from(["prod".to_string()]));
+        // gravar a sessão não perde a marca, e a marca não perde a sessão
+        save_session(&p, &load_session(&p)).unwrap();
+        assert!(read_only_aliases(&load(&p)).contains("prod"));
+        assert_eq!(load_session(&p).tabs[0].sql, "x");
+        // renomear leva a marca; desligar tira
+        set_read_only(&p, Some("prod"), "producao", true).unwrap();
+        assert_eq!(read_only_aliases(&load(&p)), HashSet::from(["producao".to_string()]));
+        set_read_only(&p, None, "producao", false).unwrap();
+        assert!(read_only_aliases(&load(&p)).is_empty());
+        assert_eq!(load(&p)["connections"], serde_json::json!({}));
+    }
+
+    #[test]
+    fn preferencia_sobrevive_a_sessao() {
+        let p = dir("pref").join("state.json");
+        assert!(!pref_flag(&load(&p), "pvInsOpen"));
+        save_session(&p, &session("x")).unwrap();
+        set_pref_flag(&p, "pvInsOpen", true).unwrap();
+        // gravar a sessão regrava `ui`, mas não mexe em `prefs`; e a preferência não perde a sessão
+        save_session(&p, &load_session(&p)).unwrap();
+        assert!(pref_flag(&load(&p), "pvInsOpen"));
+        assert_eq!(load_session(&p).tabs[0].sql, "x");
+        set_pref_flag(&p, "pvInsOpen", false).unwrap();
+        assert!(!pref_flag(&load(&p), "pvInsOpen"));
+    }
+
+    #[test]
+    fn preferencia_ignora_formato_estranho() {
+        assert!(!pref_flag(&serde_json::json!({"prefs": [1]}), "pvInsOpen"));
+        assert!(!pref_flag(&serde_json::json!({"prefs": {"pvInsOpen": "1"}}), "pvInsOpen"));
+        let p = dir("pref-estranho").join("state.json");
+        save(&p, &serde_json::json!({"prefs": 3, "hist": []})).unwrap();
+        set_pref_flag(&p, "pvInsOpen", true).unwrap();
+        assert!(pref_flag(&load(&p), "pvInsOpen"));
+        assert_eq!(load(&p)["hist"], serde_json::json!([]));
+    }
+
+    #[test]
+    fn somente_leitura_ignora_formato_estranho() {
+        assert!(read_only_aliases(&serde_json::json!({"connections": [1]})).is_empty());
+        assert!(read_only_aliases(&serde_json::json!({"connections": {"a": {"read_only": "sim"}}})).is_empty());
     }
 }

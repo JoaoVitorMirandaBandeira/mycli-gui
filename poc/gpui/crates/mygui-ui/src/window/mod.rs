@@ -4,6 +4,7 @@
 //! (alias, banco): duas abas no mesmo banco usam o mesmo schema e o mesmo status. Trocar a
 //! conexão ou o banco na aba ativa troca só o destino dela.
 mod connections;
+mod goto;
 mod header;
 mod help;
 mod history;
@@ -11,6 +12,7 @@ mod password;
 mod shutdown;
 mod sidebar;
 mod tab_bar;
+mod vault;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
@@ -18,9 +20,9 @@ use std::time::Duration;
 
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::{
-    App, AppContext as _, Context, Entity, EntityId, Focusable as _, Global, InteractiveElement, IntoElement,
-    KeyBinding, MouseButton, MouseMoveEvent, ParentElement, Render, Styled, Subscription, Task, Window, actions, div,
-    px,
+    App, AppContext as _, ClipboardItem, Context, Entity, EntityId, Focusable as _, Global, InteractiveElement,
+    IntoElement, KeyBinding, MouseButton, MouseMoveEvent, ParentElement, Render, Styled, Subscription, Task, Window,
+    actions, div, px,
 };
 use mygui_core::history::HistEntry;
 use mygui_core::session::{Session, TabState};
@@ -35,7 +37,7 @@ use crate::tab::{Tab, TabEvent};
 use crate::theme::Palette;
 use crate::update::Updater;
 
-actions!(window, [NewTab, CloseTab, NextTab, PrevTab, OpenHistory, OpenShortcuts, ReopenTab]);
+actions!(window, [NewTab, CloseTab, NextTab, PrevTab, OpenHistory, OpenShortcuts, ReopenTab, OpenGoTo]);
 actions!(window, [GoTab1, GoTab2, GoTab3, GoTab4, GoTab5, GoTab6, GoTab7, GoTab8, GoTab9]);
 
 /// A lateral de tabelas está aberta? (a grade de cada aba precisa saber a própria largura)
@@ -83,7 +85,9 @@ pub(crate) fn bind_keys(cx: &mut App) {
         KeyBinding::new(secondary!("9"), GoTab9, None),
         KeyBinding::new("alt-h", OpenHistory, None),
         KeyBinding::new("f1", OpenShortcuts, None),
+        KeyBinding::new(secondary!("p"), OpenGoTo, None),
     ]);
+    goto::bind_keys(cx);
 }
 
 /// Quanto esperar depois da última mudança antes de gravar a sessão.
@@ -110,10 +114,15 @@ pub struct MainWindow {
     hist: Vec<HistEntry>,
     /// Destinos abertos, por (alias, banco); "" quando não há alias ou banco.
     targets: HashMap<(String, String), Target>,
-    /// Senhas digitadas no pedido de senha, só em memória: alias → (usuário@host:porta, senha).
+    /// Senhas em uso, só em memória (digitadas no pedido, lidas do cofre ou recém-salvas):
+    /// alias → (usuário@host:porta, senha).
     session_passwords: HashMap<String, (String, String)>,
+    /// "Mover senhas para o cofre" em andamento (um segundo clique espera este).
+    moving_to_vault: bool,
     /// Conexões com o pedido de senha aberto (não abrir dois para a mesma).
     prompting: HashSet<String>,
+    /// Conexões salvas marcadas como somente leitura (`connections` do `state.json`, #30).
+    read_only: HashSet<String>,
     handle: gpui_kit::AnyWindowHandle,
     /// Filtro do seletor de bancos do cabeçalho.
     db_filter: Entity<InputState>,
@@ -137,6 +146,8 @@ pub struct MainWindow {
     close_prompt: bool,
     /// Gravação pendente: cada mudança substitui a anterior (debounce).
     _save: Task<()>,
+    /// Leitura do mapa do banco (◫ na lateral); um novo clique substitui o anterior.
+    _er_map: Task<()>,
     _subs: Vec<Subscription>,
 }
 
@@ -168,6 +179,9 @@ impl MainWindow {
         ];
         let state_path = state_file::path();
         let session = state_path.as_deref().map(state_file::load_session).unwrap_or_default();
+        let doc = state_path.as_deref().map(state_file::load).unwrap_or_default();
+        let read_only = state_file::read_only_aliases(&doc);
+        crate::plan_view::set_ribbon_open(state_file::pref_flag(&doc, crate::plan_view::RIBBON_PREF_KEY));
         cx.set_global(SidebarOpen(!session.sidebar_hidden));
         let sidebar_width =
             session.sidebar_width.map_or(SIDEBAR_DEFAULT, |w| (w as f32).clamp(SIDEBAR_MIN, SIDEBAR_MAX));
@@ -179,7 +193,9 @@ impl MainWindow {
             hist: session.hist.clone(),
             targets: HashMap::new(),
             session_passwords: HashMap::new(),
+            moving_to_vault: false,
             prompting: HashSet::new(),
+            read_only,
             handle: window.window_handle(),
             db_filter,
             tabs: Abas::new(),
@@ -195,6 +211,7 @@ impl MainWindow {
             state_path,
             close_prompt: false,
             _save: Task::ready(()),
+            _er_map: Task::ready(()),
             _subs: subs,
         };
         // a sessão anterior volta: cada aba com o próprio alias e banco, e a aba ativa
@@ -272,6 +289,11 @@ impl MainWindow {
         &self.saved
     }
 
+    /// A conexão salva `alias` está marcada como somente leitura?
+    pub fn is_read_only(&self, alias: &str) -> bool {
+        self.read_only.contains(alias)
+    }
+
     pub fn updater(&self) -> &Entity<Updater> {
         &self.updater
     }
@@ -304,7 +326,9 @@ impl MainWindow {
             None => base,
         };
         let info = self.with_session_password(alias.as_deref(), info);
+        let read_only = alias.as_ref().is_some_and(|a| self.read_only.contains(a));
         let conn = cx.new(|cx| Connection::new(info, alias, cx));
+        conn.update(cx, |c, _| c.read_only = read_only);
         let sub = cx.observe(&conn, |this, conn, cx| {
             this.on_connection_changed(&conn, cx);
             cx.notify();
@@ -360,6 +384,7 @@ impl MainWindow {
                 let (alias, db) = (c.alias.clone().unwrap_or_default(), c.info.db.clone().unwrap_or_default());
                 this.record_history(sql.clone(), alias, db, cx);
             }
+            TabEvent::Finished { sql, outcome } => this.finish_history(sql, outcome.clone(), cx),
             // `USE banco` deu certo: só esta aba passa a usar esse banco
             TabEvent::UseDb { db } => {
                 let alias = emitter.read(cx).connection().read(cx).alias.clone();
@@ -393,6 +418,9 @@ impl MainWindow {
         if let Some(path) = mygui_db::saved::myclirc_path() {
             self.saved = mygui_db::saved::load(&path);
         }
+        if let Some(path) = &self.state_path {
+            self.read_only = state_file::read_only_aliases(&state_file::load(path));
+        }
         let keys: Vec<(String, String)> = self.targets.keys().cloned().collect();
         for key in keys {
             if key.0.is_empty() {
@@ -403,7 +431,12 @@ impl MainWindow {
                     let db = (!key.1.is_empty()).then(|| key.1.clone());
                     let info = ConnInfo { db: db.or_else(|| s.info.db.clone()), ..s.info.clone() };
                     let info = self.with_session_password(Some(&key.0), info);
-                    self.targets[&key].conn.update(cx, |c, cx| c.set_info(info, cx));
+                    let read_only = self.read_only.contains(&key.0);
+                    self.targets[&key].conn.update(cx, |c, cx| {
+                        c.read_only = read_only;
+                        cx.notify();
+                        c.set_info(info, cx)
+                    });
                 }
                 None => {
                     self.targets.remove(&key);
@@ -585,6 +618,34 @@ impl MainWindow {
         });
     }
 
+    /// ◫ na lateral (#38): o mapa do banco atual (tabelas, FKs declaradas e as deduzidas pelo
+    /// nome, com a confiança) em Mermaid `erDiagram`, copiado para colar num README, numa issue
+    /// ou no mermaid.live. A leitura é em segundo plano, numa conexão só para ela.
+    pub fn copy_er_map(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let conn = self.active_connection(cx).read(cx);
+        let (info, db) = (conn.info.clone(), conn.schema.db.clone());
+        let tab = self.active_tab().clone();
+        if db.is_empty() {
+            tab.update(cx, |t, cx| t.toast("Escolha um banco para copiar o mapa", window, cx));
+            return;
+        }
+        tab.update(cx, |t, cx| t.toast("Lendo o mapa do banco…", window, cx));
+        let work = cx.background_spawn(async move {
+            let (tables, relations) = mygui_db::Session::connect(&info)?.er_map(&db)?;
+            Ok::<_, mygui_db::DbError>((tables.len(), relations.len(), mygui_core::er::mermaid(&tables, &relations)))
+        });
+        self._er_map = cx.spawn_in(window, async move |_, cx| {
+            let r = work.await;
+            _ = tab.update_in(cx, |t, window, cx| match r {
+                Ok((tables, links, text)) => {
+                    cx.write_to_clipboard(ClipboardItem::new_string(text));
+                    t.toast(format!("Mapa copiado em Mermaid: {tables} tabelas, {links} ligações"), window, cx);
+                }
+                Err(e) => t.toast(format!("Não leu o mapa: {e}"), window, cx),
+            });
+        });
+    }
+
     /// ▶ Executar do cabeçalho: roda na aba ativa, onde quer que esteja o foco.
     pub fn run_active(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.active_tab().clone().update(cx, |t, cx| t.run(false, window, cx));
@@ -755,6 +816,7 @@ impl Render for MainWindow {
             .on_action(cx.listener(|this, _: &GoTab8, window, cx| this.go_to_tab(8, window, cx)))
             .on_action(cx.listener(|this, _: &GoTab9, window, cx| this.go_to_tab(9, window, cx)))
             .on_action(cx.listener(|this, _: &OpenShortcuts, window, cx| this.open_shortcuts(window, cx)))
+            .on_action(cx.listener(|this, _: &OpenGoTo, window, cx| this.open_goto(window, cx)))
             .on_mouse_move(cx.listener(move |this, e: &MouseMoveEvent, _, cx| {
                 if this.resizing_sidebar {
                     if e.pressed_button == Some(MouseButton::Left) {

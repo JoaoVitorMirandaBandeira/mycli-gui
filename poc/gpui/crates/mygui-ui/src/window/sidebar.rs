@@ -185,6 +185,15 @@ pub(super) fn render(
                 .gap_2()
                 .p_2()
                 .child(div().flex_1().child(Input::new(filter)))
+                .child(
+                    button("er-map", p)
+                        .tooltip(|window, cx| {
+                            Tooltip::new("Copiar o mapa do banco (Mermaid erDiagram, com FKs deduzidas)")
+                                .build(window, cx)
+                        })
+                        .on_click(cx.listener(|this, _, window, cx| this.copy_er_map(window, cx)))
+                        .child("◫"),
+                )
                 .child(button("reload", p).on_click(cx.listener(|this, _, _, cx| this.reload_schema(cx))).child("⟳")),
         )
         .child(list)

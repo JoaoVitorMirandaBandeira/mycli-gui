@@ -1,6 +1,12 @@
 //! Os campos do formulário "Nova conexão / Editar conexão" e as regras de validação (as da v1:
 //! nome, host e porta), sem depender da interface.
+use std::path::{Path, PathBuf};
+
 use crate::{ConnInfo, SavedConnection, SslMode, saved};
+
+fn path_text(path: &Option<PathBuf>) -> String {
+    path.as_deref().map(Path::to_string_lossy).unwrap_or_default().into_owned()
+}
 
 /// O que o usuário digitou. Tudo texto, como nos campos.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -12,13 +18,22 @@ pub struct ConnDraft {
     pub password: String,
     /// Não guardar a senha: o app pergunta ao conectar (`ConnInfo.password = None`).
     pub ask_password: bool,
-    pub ssl: bool,
+    /// Modo TLS (`--ssl-mode` do MySQL/mycli, #23).
+    pub ssl_mode: SslMode,
+    /// Caminhos opcionais (texto do campo; em branco = não usar): CA para validar o servidor,
+    /// certificado e chave do cliente (mTLS).
+    pub ssl_ca: String,
+    pub ssl_cert: String,
+    pub ssl_key: String,
+    /// Túnel SSH (#29): host do `~/.ssh/config` ou `usuário@bastion`; em branco = direto.
+    pub ssh_host: String,
 }
 
 impl ConnDraft {
-    /// Conexão nova: porta 3306 e usuário vazio.
+    /// Conexão nova: porta 3306, usuário vazio e PREFERRED (criptografa quando o servidor tem
+    /// TLS, sem quebrar o que não tem; #174). Na URL sem `ssl`, o padrão segue DISABLED como no mycli.
     pub fn new() -> Self {
-        ConnDraft { port: "3306".into(), ..Self::default() }
+        ConnDraft { port: "3306".into(), ssl_mode: SslMode::Preferred, ..Self::default() }
     }
 
     /// Editar: os dados da conexão salva. A senha fica em branco, e em branco significa "manter".
@@ -30,13 +45,17 @@ impl ConnDraft {
             user: saved.info.user.clone(),
             password: String::new(),
             ask_password: saved.info.password.is_none(),
-            ssl: saved.info.ssl(),
+            ssl_mode: saved.info.ssl_mode,
+            ssl_ca: path_text(&saved.info.ssl_ca),
+            ssl_cert: path_text(&saved.info.ssl_cert),
+            ssl_key: path_text(&saved.info.ssl_key),
+            ssh_host: saved.info.ssh_host.clone().unwrap_or_default(),
         }
     }
 
     /// Os dados de conexão, sem olhar o nome (serve para "Testar"). Ao editar, `base` é a conexão
-    /// salva: senha em branco mantém a atual, e banco e o que o TLS tem além de ligado/desligado
-    /// (CA, certificados, modo) ficam como estavam enquanto o interruptor não mudar.
+    /// salva: senha em branco mantém a atual e o banco fica como estava. Sem TLS (`Disabled`), os
+    /// caminhos de CA/certificado/chave são descartados.
     pub fn conn_info(&self, base: Option<&ConnInfo>) -> Result<ConnInfo, String> {
         let host = self.host.trim();
         if host.is_empty() || host.contains(|c: char| c.is_whitespace() || c == '/' || c == '@') {
@@ -58,27 +77,28 @@ impl ConnDraft {
         } else {
             Some(self.password.clone())
         };
-        let mut info = ConnInfo {
+        let tls = self.ssl_mode != SslMode::Disabled;
+        let path = |t: &str| Some(t.trim()).filter(|t| tls && !t.is_empty()).map(PathBuf::from);
+        let (ssl_ca, ssl_cert, ssl_key) = (path(&self.ssl_ca), path(&self.ssl_cert), path(&self.ssl_key));
+        if ssl_cert.is_some() != ssl_key.is_some() {
+            return Err("Certificado e chave do cliente precisam ser informados juntos".into());
+        }
+        let ssh_host = Some(self.ssh_host.trim()).filter(|s| !s.is_empty()).map(str::to_string);
+        if ssh_host.as_deref().is_some_and(|s| !crate::tunnel::valid_dest(s)) {
+            return Err("Host SSH inválido".into());
+        }
+        let info = ConnInfo {
             host: host.to_string(),
             port,
             user: self.user.clone(),
             password,
             db: base.and_then(|b| b.db.clone()),
-            ssl_mode: SslMode::Disabled,
-            ssl_ca: None,
-            ssl_cert: None,
-            ssl_key: None,
+            ssl_mode: self.ssl_mode,
+            ssl_ca,
+            ssl_cert,
+            ssl_key,
+            ssh_host,
         };
-        match base {
-            Some(b) if b.ssl() == self.ssl => {
-                info.ssl_mode = b.ssl_mode;
-                info.ssl_ca = b.ssl_ca.clone();
-                info.ssl_cert = b.ssl_cert.clone();
-                info.ssl_key = b.ssl_key.clone();
-            }
-            _ if self.ssl => info.ssl_mode = SslMode::Required,
-            _ => {}
-        }
         Ok(info)
     }
 
@@ -113,7 +133,7 @@ mod tests {
             user: "root".into(),
             password: "demo".into(),
             ask_password: false,
-            ssl: false,
+            ..ConnDraft::default()
         }
     }
 
@@ -132,6 +152,9 @@ mod tests {
         assert_eq!(info.ssl_mode, SslMode::Disabled);
         assert_eq!(info.db, None);
         assert_eq!(info.to_url(), "mysql://root:demo@127.0.0.1:3398/?ssl=false");
+        // o formulário de conexão nova já abre tentando TLS (#174)
+        assert_eq!(ConnDraft::new().ssl_mode, SslMode::Preferred);
+        assert_eq!((ConnDraft::new().port.as_str(), ConnDraft::new().user.as_str()), ("3306", ""));
     }
 
     #[test]
@@ -164,7 +187,9 @@ mod tests {
         let base =
             ConnInfo::from_url("mysql://root:segredo@h:3306/vendas?ssl_mode=verify-ca&ssl_ca=%2Fetc%2Fca.pem").unwrap();
         let from = ConnDraft::from_saved(&SavedConnection { alias: "p".into(), info: base.clone() });
-        assert!(from.ssl && from.password.is_empty());
+        assert_eq!(from.ssl_mode, SslMode::VerifyCa);
+        assert_eq!(from.ssl_ca, "/etc/ca.pem");
+        assert!(from.password.is_empty());
         // só o host muda: tudo mais continua
         let info = ConnDraft { host: "novo".into(), ..from.clone() }.conn_info(Some(&base)).unwrap();
         assert_eq!(info.password.as_deref(), Some("segredo"));
@@ -177,22 +202,55 @@ mod tests {
         // "perguntar ao conectar" apaga a senha guardada; em branco numa conexão nova é senha vazia
         let asking = ConnDraft { ask_password: true, ..from.clone() }.conn_info(Some(&base)).unwrap();
         assert_eq!(asking.password, None);
-        assert_eq!(asking.to_url(), "mysql://root@h:3306/vendas?ssl_mode=verify-ca&ssl_ca=%2Fetc%2Fca.pem");
+        assert_eq!(asking.to_url(), "mysql://root@h:3306/vendas?ssl=true&ssl_mode=verify-ca&ssl_ca=%2Fetc%2Fca.pem");
         let empty = ConnDraft { password: String::new(), ..draft() }.conn_info(None).unwrap();
         assert_eq!(empty.password.as_deref(), Some(""));
         assert_eq!(empty.to_url(), "mysql://root:@127.0.0.1:3398/?ssl=false");
         assert!(ConnDraft::from_saved(&SavedConnection { alias: "a".into(), info: asking }).ask_password);
         // desligar o TLS limpa os caminhos
-        let info = ConnDraft { ssl: false, ..from.clone() }.conn_info(Some(&base)).unwrap();
-        assert_eq!((info.ssl_mode, info.ssl_ca), (SslMode::Disabled, None));
-        // ligar o TLS numa conexão sem TLS é o modo simples (`?ssl=true`)
-        let plain = ConnInfo::from_url("mysql://u@h/").unwrap();
-        let info = ConnDraft {
-            ssl: true,
-            ..ConnDraft::from_saved(&SavedConnection { alias: "a".into(), info: plain.clone() })
+        let info = ConnDraft { ssl_mode: SslMode::Disabled, ..from.clone() }.conn_info(Some(&base)).unwrap();
+        assert_eq!((info.ssl_mode, info.ssl_ca.clone()), (SslMode::Disabled, None));
+        assert_eq!(info.to_url(), "mysql://root:segredo@h:3306/vendas?ssl=false");
+    }
+
+    #[test]
+    fn tunel_ssh() {
+        let info = ConnDraft { ssh_host: " bastion-prod ".into(), ..draft() }.conn_info(None).unwrap();
+        assert_eq!(info.ssh_host.as_deref(), Some("bastion-prod"));
+        assert_eq!(info.to_url(), "mysql://root:demo@127.0.0.1:3398/?ssl=false&ssh_host=bastion-prod");
+        assert_eq!(info.label(), "root@127.0.0.1:3398 via bastion-prod");
+        let back = ConnDraft::from_saved(&SavedConnection { alias: "p".into(), info });
+        assert_eq!(back.ssh_host, "bastion-prod");
+        assert_eq!(ConnDraft { ssh_host: "  ".into(), ..draft() }.conn_info(None).unwrap().ssh_host, None);
+        for bad in ["-oProxyCommand=x", "a b"] {
+            assert!(ConnDraft { ssh_host: bad.into(), ..draft() }.conn_info(None).is_err(), "{bad}");
         }
-        .conn_info(Some(&plain))
-        .unwrap();
-        assert_eq!(info.ssl_mode, SslMode::Required);
+    }
+
+    #[test]
+    fn modos_tls_e_mtls() {
+        let url = |d: ConnDraft| d.conn_info(None).unwrap().to_url();
+        let base = "mysql://root:demo@127.0.0.1:3398/";
+        // `?ssl=true` continua sendo o modo REQUIRED simples (o que o mycli entende)
+        assert_eq!(url(ConnDraft { ssl_mode: SslMode::Required, ..draft() }), format!("{base}?ssl=true"));
+        for mode in SslMode::ALL {
+            let info = ConnDraft { ssl_mode: mode, ssl_ca: " /ca.pem ".into(), ..draft() }.conn_info(None).unwrap();
+            let back = ConnInfo::from_url(&info.to_url()).unwrap();
+            assert_eq!(back.ssl_mode, mode, "{mode:?}");
+            let ca = (mode != SslMode::Disabled).then(|| PathBuf::from("/ca.pem"));
+            assert_eq!(back.ssl_ca, ca, "{mode:?}");
+        }
+        let mtls = ConnDraft {
+            ssl_mode: SslMode::VerifyIdentity,
+            ssl_cert: "/c.pem".into(),
+            ssl_key: "/k.pem".into(),
+            ..draft()
+        };
+        assert_eq!(
+            url(mtls.clone()),
+            format!("{base}?ssl=true&ssl_mode=verify-identity&ssl_cert=%2Fc.pem&ssl_key=%2Fk.pem")
+        );
+        let err = ConnDraft { ssl_key: " ".into(), ..mtls }.conn_info(None).unwrap_err();
+        assert!(err.contains("juntos"), "{err}");
     }
 }

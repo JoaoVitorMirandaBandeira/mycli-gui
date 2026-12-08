@@ -62,6 +62,8 @@ pub enum TabEvent {
     UseDb { db: String },
     /// Uma instrução saiu para o servidor: a janela a põe no histórico.
     Ran { sql: String },
+    /// A instrução de um `Ran` terminou: a janela grava duração e linhas (ou o erro) no histórico.
+    Finished { sql: String, outcome: mygui_core::history::Outcome },
     /// "Abrir em nova aba" no plano: a aba nova leva o SQL e, com `report`, já mostra o plano.
     OpenPlan { sql: String, report: Option<std::sync::Arc<mygui_db::PlanReport>> },
 }
@@ -396,6 +398,9 @@ impl Tab {
         if self.is_running() {
             return;
         }
+        if !explain && self.refuse_write(&sql, cx) {
+            return;
+        }
         if self.has_pending_edits(cx) {
             self.confirm_discard(move |t, window, cx| t.execute(sql.clone(), explain, window, cx), window, cx);
             return;
@@ -481,12 +486,26 @@ impl Tab {
         &self.connection
     }
 
-    /// "conexão · banco" embaixo do título da aba.
+    /// "conexão · banco" embaixo do título da aba; "🔒" na conexão somente leitura.
     pub fn subtitle(&self, cx: &App) -> SharedString {
         let c = self.connection.read(cx);
         let alias = c.alias.clone().unwrap_or_else(|| c.info.user.clone());
         let db = c.info.db.clone().unwrap_or_else(|| "(sem banco)".into());
-        format!("{alias} · {db}").into()
+        let lock = if c.read_only { "🔒 " } else { "" };
+        format!("{lock}{alias} · {db}").into()
+    }
+
+    /// Conexão somente leitura (#30) e `sql` escreve (ou pode escrever): mostra o erro na aba e
+    /// devolve `true`. Nada vai ao servidor.
+    pub(super) fn refuse_write(&mut self, sql: &str, cx: &mut Context<Self>) -> bool {
+        let c = self.connection.read(cx);
+        if !c.read_only || mygui_core::sql::allowed_on_read_only(sql) {
+            return false;
+        }
+        let alias = c.alias.clone().unwrap_or_default();
+        self.output = Output::Error(read_only_message(&alias).into());
+        cx.notify();
+        true
     }
 
     fn show(&mut self, answer: DbResult<Answer>, started: Instant, window: &mut Window, cx: &mut Context<Self>) {
@@ -496,6 +515,9 @@ impl Tab {
             cx.emit(TabEvent::UseDb { db });
         }
         let ms = started.elapsed().as_secs_f64() * 1000.0;
+        if let Some(outcome) = history_outcome(&answer, ms) {
+            cx.emit(TabEvent::Finished { sql: self.last_raw.clone(), outcome });
+        }
         self.show_with(answer, ms, window, cx);
     }
 
@@ -682,6 +704,26 @@ fn begin_cancel(output: &mut Output, runner: &Runner) -> Option<(Instant, Cancel
 }
 
 /// O trecho a formatar (a seleção ou o documento) e o texto novo; `None` se nada muda.
+/// O que vai para o histórico ao terminar: duração e linhas (as do último conjunto com colunas ou,
+/// sem nenhum, as afetadas) ou a mensagem de erro. Cancelada não conta.
+fn history_outcome(answer: &DbResult<Answer>, ms: f64) -> Option<mygui_core::history::Outcome> {
+    use mygui_core::history::Outcome;
+    let ms = ms.max(0.0).round() as u64;
+    Some(match answer {
+        Err(mygui_db::DbError::Cancelled) => return None,
+        Err(e) => Outcome::Error(e.to_string()),
+        Ok(Answer::Sets(sets, _)) => {
+            let rows = match sets.iter().rfind(|s| !s.columns.is_empty()) {
+                Some(set) => set.rows.len() as u64,
+                None => sets.iter().map(|s| s.affected).sum(),
+            };
+            Outcome::Ok { ms, rows: Some(rows) }
+        }
+        Ok(Answer::Plan(_)) => Outcome::Ok { ms, rows: None },
+        Ok(_) => return None,
+    })
+}
+
 fn format_edit(text: &str, selection: std::ops::Range<usize>) -> Option<(std::ops::Range<usize>, String)> {
     let range = if selection.is_empty() { 0..text.len() } else { selection };
     let formatted = format_sql(&text[range.clone()]);
@@ -851,10 +893,47 @@ fn grid_width(window: &Window, cx: &App, inspector: bool) -> f32 {
 
 impl EventEmitter<TabEvent> for Tab {}
 
+/// O recado de escrita recusada numa conexão somente leitura.
+pub(super) fn read_only_message(alias: &str) -> String {
+    format!(
+        "A conexão “{alias}” está em somente leitura: o comando altera dados ou estrutura e não foi enviado ao \
+         servidor. Para escrever, desmarque “Somente leitura” em Editar conexão."
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use gpui_kit::{KeyContext, Keymap, Keystroke};
+
+    #[test]
+    fn historico_recebe_linhas_duracao_ou_erro() {
+        use mygui_core::history::Outcome;
+        use mygui_db::{DbError, ResultSet};
+        use runner::Editable;
+        let set = |cols: usize, rows: usize, affected| ResultSet {
+            columns: vec!["c".into(); cols],
+            rows: (0..rows).map(|_| Default::default()).collect(),
+            affected,
+            ..Default::default()
+        };
+        let sets = |v| Ok(Answer::Sets(v, Editable::default()));
+        assert_eq!(
+            history_outcome(&sets(vec![set(1, 2, 0), set(1, 5, 0)]), 12.4),
+            Some(Outcome::Ok { ms: 12, rows: Some(5) }),
+            "linhas do último conjunto com colunas"
+        );
+        assert_eq!(
+            history_outcome(&sets(vec![set(0, 0, 3), set(0, 0, 4)]), 1.0),
+            Some(Outcome::Ok { ms: 1, rows: Some(7) }),
+            "sem colunas: as afetadas"
+        );
+        assert_eq!(history_outcome(&Err(DbError::Cancelled), 5.0), None, "cancelada não conta");
+        assert_eq!(
+            history_outcome(&Err(DbError::EmptyPlan), 5.0),
+            Some(Outcome::Error(DbError::EmptyPlan.to_string()))
+        );
+    }
 
     #[test]
     fn ctrl_space_dispatches_show_completions_only_in_editor() {

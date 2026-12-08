@@ -6,12 +6,15 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use gpui_kit::{AppContext as _, Context, SharedString, Task};
-use mygui_db::{ConnInfo, DbError, ForeignKey, Schema, Session};
+use mygui_core::session::UNLIMITED;
+use mygui_db::{ConnInfo, DbError, ForeignKey, Schema, Session, TlsState};
 
 pub enum Status {
     Connecting,
     Connected {
         version: SharedString,
+        /// O TLS da sessão (`Ssl_cipher`); falha ao ler é `Unknown`, não "sem TLS" (#174).
+        tls: TlsState,
     },
     Failed(SharedString),
     /// Senha omitida (`usuário@host`): a janela pergunta antes de conectar.
@@ -27,13 +30,20 @@ impl Status {
     }
 }
 
-/// Opções de "linhas máx." da v1.
-pub const LIMITS: [usize; 4] = [200, 1000, 5000, 20000];
+/// Opções de "linhas máx.": as da v1 e o ilimitado.
+pub const LIMITS: [usize; 5] = [200, 1000, 5000, 20000, UNLIMITED];
+
+/// Rótulo de uma opção de "linhas máx." no menu.
+pub fn limit_label(limit: usize) -> String {
+    if limit == UNLIMITED { "ilimitado".into() } else { limit.to_string() }
+}
 
 pub struct Connection {
     pub info: Arc<ConnInfo>,
     /// Nome da conexão salva em uso (`None` quando veio de `MYGUI_DSN` sem alias).
     pub alias: Option<String>,
+    /// Somente leitura (#30): a aba recusa escrita antes de enviar ao servidor.
+    pub read_only: bool,
     pub schema: Arc<Schema>,
     pub databases: Arc<Vec<String>>,
     pub status: Status,
@@ -54,6 +64,7 @@ impl Connection {
         let mut this = Connection {
             info: Arc::new(info),
             alias,
+            read_only: false,
             schema: Arc::default(),
             databases: Arc::default(),
             status: Status::Connecting,
@@ -105,16 +116,18 @@ impl Connection {
             let mut s = Session::connect(&info)?;
             // se a consulta falhar, fica o rótulo provisório do handshake; a conexão segue
             _ = s.read_server_label();
+            // sem TLS pedido não há o que consultar: poupa uma ida ao servidor
+            let tls = if info.ssl() { TlsState::from_query(s.ssl_cipher()) } else { TlsState::Plain };
             // só a falha ao conectar derruba a conexão; schema e bancos que falham viram aviso
             let (schema, databases) = (s.schema(), s.databases());
-            Ok::<_, DbError>((s.server_label().to_string(), schema, databases))
+            Ok::<_, DbError>((s.server_label().to_string(), tls, schema, databases))
         });
         self._load = cx.spawn(async move |this, cx| {
             let r = work.await;
             _ = this.update(cx, |this, cx| {
                 match r {
-                    Ok((version, schema, databases)) => {
-                        this.status = Status::Connected { version: version.into() };
+                    Ok((version, tls, schema, databases)) => {
+                        this.status = Status::Connected { version: version.into(), tls };
                         let mut errors = vec![];
                         match schema {
                             Ok(schema) => this.schema = Arc::new(schema),
@@ -208,6 +221,6 @@ mod tests {
         assert!(Status::Denied("x".into()).needs_password());
         assert!(!Status::Connecting.needs_password());
         assert!(!Status::Failed("x".into()).needs_password());
-        assert!(!Status::Connected { version: "8".into() }.needs_password());
+        assert!(!Status::Connected { version: "8".into(), tls: TlsState::Plain }.needs_password());
     }
 }

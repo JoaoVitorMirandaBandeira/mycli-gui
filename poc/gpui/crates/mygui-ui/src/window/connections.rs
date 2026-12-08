@@ -1,18 +1,21 @@
 //! Gerenciador de conexões (#71): a janela "Nova conexão" / "Editar conexão" (nome, host, porta,
-//! usuário, senha, SSL e "Testar conexão") e a confirmação de apagar. As regras de validação e a
+//! usuário, senha, modo TLS com CA/certificado/chave (#23) e "Testar conexão") e a confirmação de apagar. As regras de validação e a
 //! gravação atômica do `~/.myclirc` estão em `mygui-db` (`ConnDraft`, `saved::save`).
 use gpui_kit::component::WindowExt as _;
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{Input, InputState};
+use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     App, AppContext as _, Context, Entity, Focusable as _, IntoElement, ParentElement, Render, SharedString,
     StatefulInteractiveElement as _, Styled, Task, WeakEntity, Window, div, px,
 };
-use mygui_db::{ConnDraft, SavedConnection, dbeaver, saved};
+use mygui_db::{ConnDraft, ConnInfo, SavedConnection, SslMode, beekeeper, dbeaver, saved, state_file, vault};
 
 use super::MainWindow;
+use super::vault::{forget_secret, read_secret, unavailable, write_secret};
 use crate::theme::Palette;
-use crate::widgets::{button, primary};
+use crate::widgets::{MenuTrigger, button, primary, select_box};
 
 /// Resultado do "Testar conexão".
 enum Probe {
@@ -31,17 +34,36 @@ pub struct ConnectionForm {
     port: Entity<InputState>,
     user: Entity<InputState>,
     password: Entity<InputState>,
-    ssl: bool,
+    ssl_mode: SslMode,
+    ssl_ca: Entity<InputState>,
+    ssl_cert: Entity<InputState>,
+    ssl_key: Entity<InputState>,
+    ssh_host: Entity<InputState>,
     ask_password: bool,
+    /// Somente leitura (#30): fica no `state.json`, não no `~/.myclirc`.
+    read_only: bool,
     probe: Probe,
     error: Option<SharedString>,
     _probe: Task<()>,
+    /// Gravando (o cofre responde em segundo plano): um segundo "Salvar" espera este.
+    saving: bool,
+    _save: Task<()>,
+    /// Leitura da senha guardada no cofre, ao editar.
+    _vault: Task<()>,
+    /// O que se sabe da senha no cofre. Enquanto a leitura não volta, "Salvar" espera por ela; se
+    /// ela falhar, salvar não apaga nem troca a senha guardada sem uma escolha explícita.
+    lookup: vault::Lookup,
+    /// "Salvar" clicado durante a leitura do cofre: salva quando ela voltar.
+    save_queued: bool,
+    /// O usuário mexeu em "perguntar ao conectar": a leitura do cofre não troca a escolha dele.
+    ask_touched: bool,
 }
 
 impl ConnectionForm {
     fn new(
         win: WeakEntity<MainWindow>,
         editing: Option<SavedConnection>,
+        read_only: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -56,6 +78,46 @@ impl ConnectionForm {
         let user = field(window, cx, &draft.user, "usuário");
         let hint = if editing.is_some() { "em branco mantém a atual" } else { "senha" };
         let password = cx.new(|cx| InputState::new(window, cx).placeholder(hint).masked(true));
+        let ssl_ca = field(window, cx, &draft.ssl_ca, "em branco usa as CAs do sistema");
+        let ssl_cert = field(window, cx, &draft.ssl_cert, "opcional (mTLS)");
+        let ssl_key = field(window, cx, &draft.ssl_key, "opcional (mTLS)");
+        // editar uma conexão sem senha no arquivo: a senha pode estar no cofre (#22); achando,
+        // ela passa a ser a senha atual (em branco mantém) e "perguntar ao conectar" desmarca
+        let vault = editing.as_ref().filter(|s| s.info.password.is_none()).map(|s| {
+            let read = read_secret(&s.alias, s.info.clone(), cx);
+            cx.spawn_in(window, async move |this, cx| {
+                let found = read.await;
+                _ = this.update_in(cx, |f, window, cx| {
+                    f.lookup = match found {
+                        Ok(Some(password)) => {
+                            if let Some(e) = f.editing.as_mut() {
+                                e.info.password = Some(password);
+                            }
+                            if !f.ask_touched {
+                                f.ask_password = false;
+                            }
+                            vault::Lookup::Found
+                        }
+                        Ok(None) => vault::Lookup::Missing,
+                        Err(e) => {
+                            f.error = Some(
+                                format!(
+                                    "Não deu para ler a senha no cofre do sistema ({e}). Salvar mantém a senha \
+                                     guardada; para trocá-la, digite a nova."
+                                )
+                                .into(),
+                            );
+                            vault::Lookup::Failed
+                        }
+                    };
+                    if std::mem::take(&mut f.save_queued) {
+                        f.save(window, cx);
+                    }
+                    cx.notify();
+                });
+            })
+        });
+        let ssh_host = field(window, cx, &draft.ssh_host, "em branco = direto; ex.: bastion-prod do ~/.ssh/config");
         ConnectionForm {
             win,
             editing,
@@ -64,11 +126,22 @@ impl ConnectionForm {
             port,
             user,
             password,
-            ssl: draft.ssl,
+            ssl_mode: draft.ssl_mode,
+            ssl_ca,
+            ssl_cert,
+            ssl_key,
+            ssh_host,
             ask_password: draft.ask_password,
+            read_only,
             probe: Probe::Idle,
             error: None,
             _probe: Task::ready(()),
+            saving: false,
+            _save: Task::ready(()),
+            lookup: if vault.is_some() { vault::Lookup::Loading } else { vault::Lookup::NotNeeded },
+            save_queued: false,
+            ask_touched: false,
+            _vault: vault.unwrap_or_else(|| Task::ready(())),
         }
     }
 
@@ -81,7 +154,11 @@ impl ConnectionForm {
             user: text(&self.user),
             password: text(&self.password),
             ask_password: self.ask_password,
-            ssl: self.ssl,
+            ssl_mode: self.ssl_mode,
+            ssl_ca: text(&self.ssl_ca),
+            ssl_cert: text(&self.ssl_cert),
+            ssl_key: text(&self.ssl_key),
+            ssh_host: text(&self.ssh_host),
         }
     }
 
@@ -111,12 +188,20 @@ impl ConnectionForm {
         cx.notify();
     }
 
-    /// "Salvar": valida, grava no `~/.myclirc` e avisa a janela para recarregar o seletor.
+    /// "Salvar": valida, guarda a senha no cofre do sistema (#22), grava o `~/.myclirc` (sem a
+    /// senha, se o cofre aceitou) e avisa a janela para recarregar o seletor.
     fn save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.saving {
+            return;
+        }
+        if self.lookup == vault::Lookup::Loading {
+            self.save_queued = true;
+            return;
+        }
         let existing = self.win.read_with(cx, |w, _| w.saved().to_vec()).unwrap_or_default();
         let old = self.editing.as_ref().map(|s| s.alias.as_str());
         let draft = self.draft(cx);
-        let (name, info) = match draft.validate(self.editing.as_ref().map(|s| &s.info), &existing, old) {
+        let (name, mut info) = match draft.validate(self.editing.as_ref().map(|s| &s.info), &existing, old) {
             Ok(ok) => ok,
             Err(e) => {
                 self.error = Some(e.into());
@@ -124,18 +209,96 @@ impl ConnectionForm {
                 return;
             }
         };
-        let Some(path) = saved::myclirc_path() else {
+        if saved::myclirc_path().is_none() {
             self.error = Some("Não achei a pasta pessoal (HOME) para gravar o ~/.myclirc.".into());
             cx.notify();
             return;
-        };
-        if let Err(e) = saved::save(&path, old, &name, &info) {
-            self.error = Some(format!("Não deu para gravar {}: {e}", path.display()).into());
+        }
+        let action =
+            vault::on_save(&info, self.lookup, !draft.password.is_empty(), draft.ask_password && self.ask_touched);
+        if action == vault::OnSave::Keep {
+            // a senha do cofre não foi lida: a linha fica `usuário@host` e o cofre como está
+            if old.is_some_and(|o| o != name) {
+                self.error = Some(
+                    "Para renomear sem ler o cofre, digite a senha de novo (ou marque “perguntar ao conectar”).".into(),
+                );
+                cx.notify();
+                return;
+            }
+            info.password = None;
+        }
+        // o que sai do cofre (nome antigo, "perguntar ao conectar") só sai em `finish_save`, depois
+        // de o `~/.myclirc` gravado: se a gravação falhar, nada se perde
+        let write = (action == vault::OnSave::Write).then(|| write_secret(&name, &info, cx));
+        self.saving = true;
+        self._save = cx.spawn_in(window, async move |this, cx| {
+            let stored = match write {
+                Some(w) => w.await.map(|()| true),
+                None => Ok(false),
+            };
+            _ = this.update_in(cx, |f, window, cx| f.finish_save(name, info, action, stored, window, cx));
+        });
+    }
+
+    /// Grava o `~/.myclirc` depois do cofre: com a senha no cofre, a linha fica `usuário@host`;
+    /// sem cofre, a senha vai para o arquivo como antes e a janela avisa.
+    fn finish_save(
+        &mut self,
+        name: String,
+        info: ConnInfo,
+        action: vault::OnSave,
+        stored: Result<bool, String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.saving = false;
+        let old = self.editing.as_ref().map(|s| s.alias.as_str());
+        let file_info = if stored == Ok(true) { vault::without_secret(&info) } else { info.clone() };
+        let written = saved::myclirc_path().ok_or_else(|| "sem HOME".to_string()).and_then(|path| {
+            saved::save(&path, old, &name, &file_info).map_err(|e| format!("{}: {e}", path.display()))
+        });
+        if let Err(e) = written {
+            self.error = Some(format!("Não deu para gravar {e}").into());
+            cx.notify();
+            return;
+        }
+        // gravado: renomeada, a senha do nome antigo sai do cofre (e da memória); sem senha a
+        // guardar ("perguntar ao conectar" ou senha vazia), a do nome atual também
+        let renamed = old.filter(|o| *o != name).map(str::to_string);
+        if let Some(old) = &renamed {
+            forget_secret(old, cx);
+            _ = self.win.update(cx, |w, _| w.forget_password(old));
+        }
+        if action == vault::OnSave::Forget {
+            forget_secret(&name, cx);
+        }
+        // `Keep`: a senha continua no cofre, sem ter sido lida; a da memória (se houver) segue valendo
+        let remember = action != vault::OnSave::Keep;
+        // a marca vai para o `state.json`; falhar aqui não desfaz a conexão já gravada
+        let marked = state_file::path()
+            .ok_or_else(|| "sem HOME".to_string())
+            .and_then(|p| state_file::set_read_only(&p, old, &name, self.read_only).map_err(|e| e.to_string()));
+        if let Err(e) = marked {
+            self.error = Some(format!("Conexão salva, mas não deu para gravar o somente leitura: {e}").into());
+            _ = self.win.update(cx, |w, cx| {
+                if remember {
+                    w.remember_password(&name, &info);
+                }
+                w.saved_changed(None, cx);
+            });
             cx.notify();
             return;
         }
         let is_new = self.editing.is_none();
-        _ = self.win.update(cx, |w, cx| w.saved_changed(is_new.then_some(name), cx));
+        _ = self.win.update(cx, |w, cx| {
+            if remember {
+                w.remember_password(&name, &info);
+            }
+            w.saved_changed(is_new.then_some(name), cx);
+            if let Err(e) = &stored {
+                w.show_connection_error(&unavailable(e), cx);
+            }
+        });
         window.close_dialog(cx);
     }
 }
@@ -153,18 +316,34 @@ impl Render for ConnectionForm {
             Probe::Ok(text) => Some((p.ok, format!("✓ Conectou: {text}"))),
             Probe::Failed(text) => Some((p.err, format!("✗ {text}"))),
         };
-        let ssl = Checkbox::new("conn-ssl")
-            .label("Usar SSL (criptografa, sem validar o certificado)")
-            .checked(self.ssl)
-            .on_click(cx.listener(|this, checked: &bool, _, cx| {
-                this.ssl = *checked;
-                cx.notify();
-            }));
+        let (form, current) = (cx.entity(), self.ssl_mode);
+        let ssl =
+            MenuTrigger::new(select_box("conn-ssl-mode", current.label(), &p)).dropdown_menu(move |menu, _, _| {
+                SslMode::ALL.into_iter().fold(menu, |menu, mode| {
+                    let form = form.clone();
+                    menu.item(PopupMenuItem::new(mode.label()).checked(mode == current).on_click(
+                        move |_, _: &mut Window, cx: &mut App| {
+                            form.update(cx, |f, cx| {
+                                f.ssl_mode = mode;
+                                cx.notify();
+                            })
+                        },
+                    ))
+                })
+            });
         let ask = Checkbox::new("conn-ask-password")
             .label("Perguntar a senha ao conectar (não fica guardada)")
             .checked(self.ask_password)
             .on_click(cx.listener(|this, checked: &bool, _, cx| {
                 this.ask_password = *checked;
+                this.ask_touched = true;
+                cx.notify();
+            }));
+        let read_only = Checkbox::new("conn-read-only")
+            .label("Somente leitura (recusa escrita antes de enviar; o filtro lê o texto do SQL, função armazenada que escreve passa)")
+            .checked(self.read_only)
+            .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                this.read_only = *checked;
                 cx.notify();
             }));
         div()
@@ -182,7 +361,26 @@ impl Render for ConnectionForm {
             .child(row("Usuário", &p, Input::new(&self.user)))
             .child(row("Senha", &p, Input::new(&self.password).mask_toggle()))
             .child(ask)
-            .child(ssl)
+            .when(!self.ask_password, |d| {
+                d.child(
+                    div()
+                        .text_size(px(12.))
+                        .text_color(p.mut_)
+                        .child("A senha vai para o cofre do sistema; sem cofre, fica no ~/.myclirc (com aviso)."),
+                )
+            })
+            .child(row("Túnel SSH (host ou usuário@bastion)", &p, Input::new(&self.ssh_host)))
+            .child(row("SSL/TLS (--ssl-mode)", &p, ssl))
+            .children(self.ssl_mode.risk().map(|risk| {
+                let color = if self.ssl_mode.verifies_cert() { p.mut_ } else { p.warn };
+                div().text_size(px(12.)).text_color(color).child(risk)
+            }))
+            .when(self.ssl_mode != SslMode::Disabled, |d| {
+                d.child(row("CA (arquivo .pem)", &p, Input::new(&self.ssl_ca)))
+                    .child(row("Certificado do cliente", &p, Input::new(&self.ssl_cert)))
+                    .child(row("Chave do cliente", &p, Input::new(&self.ssl_key)))
+            })
+            .child(read_only)
             .children(status.map(|(color, text)| div().text_size(px(13.)).text_color(color).child(text)))
             .children(self.error.clone().map(|e| div().text_size(px(13.)).text_color(p.err).child(e)))
     }
@@ -192,9 +390,10 @@ impl MainWindow {
     /// Abre "Nova conexão" (`None`) ou "Editar conexão" (o nome de uma conexão salva).
     pub fn open_connection_form(&mut self, editing: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
         let current = editing.and_then(|a| self.saved().iter().find(|s| s.alias == a).cloned());
+        let read_only = current.as_ref().is_some_and(|s| self.is_read_only(&s.alias));
         let title = if current.is_some() { "Editar conexão" } else { "Nova conexão" };
         let win = cx.entity().downgrade();
-        let form = cx.new(|cx| ConnectionForm::new(win, current, window, cx));
+        let form = cx.new(|cx| ConnectionForm::new(win, current, read_only, window, cx));
         let first = form.read(cx).name.read(cx).focus_handle(cx);
         window.open_dialog(cx, move |dialog, _, cx| {
             let p = Palette::of(cx);
@@ -237,7 +436,15 @@ impl MainWindow {
     /// Importa as conexões MySQL/MariaDB do DBeaver para o `~/.myclirc`, sem sobrescrever aliases
     /// que já existem, e mostra o resumo.
     pub fn import_dbeaver(&mut self, cx: &mut Context<Self>) {
-        let summary = import_dbeaver_summary();
+        self.show_import(import_dbeaver_summary(), cx);
+    }
+
+    /// Importa as conexões MySQL/MariaDB do Beekeeper Studio, do mesmo jeito que o DBeaver.
+    pub fn import_beekeeper(&mut self, cx: &mut Context<Self>) {
+        self.show_import(import_beekeeper_summary(), cx);
+    }
+
+    fn show_import(&mut self, summary: Result<String, String>, cx: &mut Context<Self>) {
         if summary.is_ok() {
             self.saved_changed(None, cx);
         }
@@ -252,7 +459,7 @@ impl MainWindow {
             alert
                 .title(format!("Apagar a conexão “{alias}”?"))
                 .description(
-                    "A linha sai do ~/.myclirc. As abas abertas nela continuam funcionando até serem fechadas.",
+                    "A linha sai do ~/.myclirc e a senha, do cofre. As abas abertas nela continuam funcionando até serem fechadas.",
                 )
                 .ok_text("Apagar")
                 .cancel_text("Voltar")
@@ -261,8 +468,18 @@ impl MainWindow {
                     let result = saved::myclirc_path()
                         .ok_or_else(|| "sem HOME".to_string())
                         .and_then(|path| saved::delete(&path, &name).map_err(|e| format!("{}: {e}", path.display())));
+                    if result.is_ok()
+                        && let Some(state) = state_file::path()
+                    {
+                        // a marca de somente leitura sai junto (best effort: a conexão já foi)
+                        _ = state_file::set_read_only(&state, None, &name, false);
+                    }
                     _ = win.update(cx, |w, cx| match result {
-                        Ok(()) => w.saved_changed(None, cx),
+                        Ok(()) => {
+                            forget_secret(&name, cx);
+                            w.forget_password(&name);
+                            w.saved_changed(None, cx);
+                        }
                         Err(e) => w.show_connection_error(&format!("Não deu para apagar “{name}”: {e}"), cx),
                     });
                     true
@@ -280,17 +497,34 @@ fn import_dbeaver_summary() -> Result<String, String> {
         return Err("Não achei o data-sources.json do DBeaver (snap, instalação comum ou flatpak).".into());
     };
     let found = dbeaver::read_dir(dir)?;
+    import_summary("DBeaver", &path, &found)
+}
+
+/// Importação do Beekeeper Studio: mesmo resumo e mesma gravação do DBeaver.
+fn import_beekeeper_summary() -> Result<String, String> {
+    let home = std::env::var_os("HOME").map(std::path::PathBuf::from).ok_or("sem HOME")?;
+    let path = saved::myclirc_path().ok_or("sem HOME")?;
+    let dirs = beekeeper::find_dirs(&home);
+    let Some(dir) = dirs.first() else {
+        return Err("Não achei o app.db do Beekeeper Studio (instalação comum, flatpak ou snap).".into());
+    };
+    let found = beekeeper::read_dir(dir)?;
+    import_summary("Beekeeper Studio", &path, &found)
+}
+
+/// Grava as conexões encontradas em `source` sem sobrescrever aliases e monta o resumo.
+fn import_summary(source: &str, path: &std::path::Path, found: &[SavedConnection]) -> Result<String, String> {
     if found.is_empty() {
-        return Err("O DBeaver não tem conexões MySQL/MariaDB para importar.".into());
+        return Err(format!("O {source} não tem conexões MySQL/MariaDB para importar."));
     }
-    let merged = dbeaver::import_into(&path, &found).map_err(|e| format!("{}: {e}", path.display()))?;
+    let merged = dbeaver::import_into(path, found).map_err(|e| format!("{}: {e}", path.display()))?;
     let asking = found.iter().filter(|s| merged.added.contains(&s.alias) && s.info.password.is_none()).count();
-    let mut text = format!("{} conexão(ões) importada(s) do DBeaver.", merged.added.len());
+    let mut text = format!("{} conexão(ões) importada(s) do {source}.", merged.added.len());
     if !merged.kept.is_empty() {
         text.push_str(&format!(" Já existiam e foram mantidas: {}.", merged.kept.join(", ")));
     }
     if asking > 0 {
-        text.push_str(&format!(" {asking} sem senha salva no DBeaver: a senha é pedida ao conectar."));
+        text.push_str(&format!(" {asking} sem senha salva no {source}: a senha é pedida ao conectar."));
     }
     Ok(text)
 }
