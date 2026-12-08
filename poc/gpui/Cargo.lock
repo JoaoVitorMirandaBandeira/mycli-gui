@@ -4253,7 +4253,7 @@ dependencies = [
 
 [[package]]
 name = "mygui-ai"
-version = "2.0.0-alpha.34"
+version = "2.0.0-alpha.36"
 dependencies = [
  "mygui-core",
  "serde_json",
