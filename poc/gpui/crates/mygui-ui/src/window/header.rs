@@ -14,7 +14,7 @@ use gpui_kit::{
 };
 
 use super::MainWindow;
-use crate::connection::{LIMITS, Status};
+use crate::connection::{LIMITS, Status, limit_label};
 use crate::theme::Palette;
 use crate::update::Phase;
 use crate::widgets::{MenuTrigger, button, kbd, primary, select_box};
@@ -402,7 +402,7 @@ fn settings_menu(win: &Entity<MainWindow>, limit: usize, p: &Palette) -> impl In
         LIMITS.iter().fold(menu, |menu, &n| {
             let win = win.clone();
             menu.item(
-                PopupMenuItem::new(n.to_string())
+                PopupMenuItem::new(limit_label(n))
                     .checked(n == limit)
                     .on_click(move |_, _: &mut Window, cx: &mut App| win.update(cx, |w, cx| w.choose_limit(n, cx))),
             )

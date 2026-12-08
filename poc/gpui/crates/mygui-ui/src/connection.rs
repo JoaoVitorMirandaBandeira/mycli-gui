@@ -6,6 +6,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use gpui_kit::{AppContext as _, Context, SharedString, Task};
+use mygui_core::session::UNLIMITED;
 use mygui_db::{ConnInfo, DbError, ForeignKey, Schema, Session, TlsState};
 
 pub enum Status {
@@ -29,8 +30,13 @@ impl Status {
     }
 }
 
-/// Opções de "linhas máx." da v1.
-pub const LIMITS: [usize; 4] = [200, 1000, 5000, 20000];
+/// Opções de "linhas máx.": as da v1 e o ilimitado.
+pub const LIMITS: [usize; 5] = [200, 1000, 5000, 20000, UNLIMITED];
+
+/// Rótulo de uma opção de "linhas máx." no menu.
+pub fn limit_label(limit: usize) -> String {
+    if limit == UNLIMITED { "ilimitado".into() } else { limit.to_string() }
+}
 
 pub struct Connection {
     pub info: Arc<ConnInfo>,
