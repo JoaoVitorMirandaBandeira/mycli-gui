@@ -4241,7 +4241,7 @@ checksum = "743fb55ba31b18fb1ecef6bdc9aa2743314978ac084044301a7eee33fb99a20d"
 
 [[package]]
 name = "mygui"
-version = "2.0.0-alpha.40"
+version = "2.0.0-alpha.41"
 dependencies = [
  "async-channel",
  "gpui-kit",
@@ -4254,7 +4254,7 @@ dependencies = [
 
 [[package]]
 name = "mygui-core"
-version = "2.0.0-alpha.40"
+version = "2.0.0-alpha.41"
 dependencies = [
  "regex",
  "serde_json",
@@ -4263,7 +4263,7 @@ dependencies = [
 
 [[package]]
 name = "mygui-db"
-version = "2.0.0-alpha.40"
+version = "2.0.0-alpha.41"
 dependencies = [
  "mygui-core",
  "mysql",
@@ -4275,7 +4275,7 @@ dependencies = [
 
 [[package]]
 name = "mygui-ui"
-version = "2.0.0-alpha.40"
+version = "2.0.0-alpha.41"
 dependencies = [
  "anyhow",
  "async-channel",
@@ -4290,7 +4290,7 @@ dependencies = [
 
 [[package]]
 name = "mygui-update"
-version = "2.0.0-alpha.40"
+version = "2.0.0-alpha.41"
 dependencies = [
  "liblzma",
  "serde_json",
