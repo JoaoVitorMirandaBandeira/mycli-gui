@@ -30,11 +30,27 @@ pub const CONTROLS_WIDTH: f32 = 100.;
 /// o estado, o limite e o "Executar" vão para uma segunda linha, como na v1.
 const ONE_ROW_MIN: f32 = 1000.;
 
+/// Posição dos botões do sistema no macOS (o semáforo, à esquerda): centralizados na altura do
+/// cabeçalho (cada botão tem ~14 px). O padrão do `TitleBar` (y = 9) serve a uma barra de 34 px.
+pub const MACOS_TRAFFIC_LIGHTS: (f32, f32) = (12., (HEIGHT - 14.) / 2.);
+
+/// Margem esquerda do cabeçalho. No macOS o semáforo fica à esquerda, então o conteúdo começa
+/// depois dele, exceto em tela cheia, quando o sistema o esconde.
+pub fn start_inset(macos: bool, fullscreen: bool) -> f32 {
+    if macos && !fullscreen { 80. } else { 12. }
+}
+
 pub fn one_row(width: f32) -> bool {
     width - CONTROLS_WIDTH >= ONE_ROW_MIN
 }
 
-pub(super) fn render(this: &MainWindow, p: &Palette, width: f32, cx: &mut Context<MainWindow>) -> AnyElement {
+pub(super) fn render(
+    this: &MainWindow,
+    p: &Palette,
+    width: f32,
+    fullscreen: bool,
+    cx: &mut Context<MainWindow>,
+) -> AnyElement {
     let one_row = one_row(width);
     let conn_entity = this.active_connection(cx);
     let connection = conn_entity.read(cx);
@@ -107,44 +123,53 @@ pub(super) fn render(this: &MainWindow, p: &Palette, width: f32, cx: &mut Contex
     };
 
     // primeira linha: a barra de título (arrasta, e os botões do sistema à direita)
-    let bar = TitleBar::new().h(px(HEIGHT)).pl(px(12.)).bg(p.bg2).border_color(p.line).child(
-        // fora do fluxo, até a borda da barra (onde começam os botões do sistema): o conteúdo não empurra os
-        // botões para fora da janela
-        div()
-            .absolute()
-            .top_0()
-            .bottom_0()
-            .left_0()
-            .right(px(0.))
-            .flex()
-            .overflow_hidden()
-            .items_center()
-            .gap_2()
-            .pr_2()
-            .child(button("toggle-side", p).on_click(cx.listener(|this, _, _, cx| this.toggle_sidebar(cx))).child("☰"))
-            .child(div().text_size(px(15.)).font_weight(FontWeight::BOLD).mr_1().child("my"))
-            .child(connection_menu(&win, label, p))
-            .child(database_menu(&win, &this.db_filter, db, database_hint, p))
-            .children(one_row.then(|| status_chip("status").child(div().truncate().child(status.clone()))))
-            .children((!one_row).then(|| status_chip("status")))
-            .child(div().flex_1())
-            .child(version_and_update(this, mono.clone(), &server, true, p, cx))
-            .child(
-                button("history", p)
-                    .on_click(cx.listener(|this, _, window, cx| this.open_history(window, cx)))
-                    .child("Histórico"),
-            )
-            .child(
-                button("shortcuts", p)
-                    .on_click(cx.listener(|this, _, window, cx| this.open_shortcuts(window, cx)))
-                    .child("⌨"),
-            )
-            .child(
-                button("about", p).on_click(cx.listener(|this, _, window, cx| this.open_about(window, cx))).child("ⓘ"),
-            )
-            .child(settings_menu(&win, limit, p))
-            .children(one_row.then(|| run_button(p, true, running, cx))),
-    );
+    let bar = TitleBar::new()
+        .h(px(HEIGHT))
+        .pl(px(start_inset(cfg!(target_os = "macos"), fullscreen)))
+        .bg(p.bg2)
+        .border_color(p.line)
+        .child(
+            // fora do fluxo, até a borda da barra (onde começam os botões do sistema): o conteúdo não empurra os
+            // botões para fora da janela
+            div()
+                .absolute()
+                .top_0()
+                .bottom_0()
+                .left_0()
+                .right(px(0.))
+                .flex()
+                .overflow_hidden()
+                .items_center()
+                .gap_2()
+                .pr_2()
+                .child(
+                    button("toggle-side", p).on_click(cx.listener(|this, _, _, cx| this.toggle_sidebar(cx))).child("☰"),
+                )
+                .child(div().text_size(px(15.)).font_weight(FontWeight::BOLD).mr_1().child("my"))
+                .child(connection_menu(&win, label, p))
+                .child(database_menu(&win, &this.db_filter, db, database_hint, p))
+                .children(one_row.then(|| status_chip("status").child(div().truncate().child(status.clone()))))
+                .children((!one_row).then(|| status_chip("status")))
+                .child(div().flex_1())
+                .child(version_and_update(this, mono.clone(), &server, true, p, cx))
+                .child(
+                    button("history", p)
+                        .on_click(cx.listener(|this, _, window, cx| this.open_history(window, cx)))
+                        .child("Histórico"),
+                )
+                .child(
+                    button("shortcuts", p)
+                        .on_click(cx.listener(|this, _, window, cx| this.open_shortcuts(window, cx)))
+                        .child("⌨"),
+                )
+                .child(
+                    button("about", p)
+                        .on_click(cx.listener(|this, _, window, cx| this.open_about(window, cx)))
+                        .child("ⓘ"),
+                )
+                .child(settings_menu(&win, limit, p))
+                .children(one_row.then(|| run_button(p, true, running, cx))),
+        );
 
     if one_row {
         return bar.into_any_element();
@@ -417,7 +442,15 @@ fn settings_menu(win: &Entity<MainWindow>, limit: usize, p: &Palette) -> impl In
 
 #[cfg(test)]
 mod tests {
-    use super::{CONTROLS_WIDTH, ONE_ROW_MIN, matching_databases, one_row};
+    use super::{CONTROLS_WIDTH, ONE_ROW_MIN, matching_databases, one_row, start_inset};
+
+    #[test]
+    fn no_macos_o_conteudo_comeca_depois_do_semaforo() {
+        assert!(start_inset(true, false) >= 80.);
+        // em tela cheia o sistema esconde os botões; nos outros sistemas eles ficam à direita
+        assert_eq!(start_inset(true, true), 12.);
+        assert_eq!(start_inset(false, false), 12.);
+    }
 
     #[test]
     fn janela_minima_quebra_em_duas_linhas() {
