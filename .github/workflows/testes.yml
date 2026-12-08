@@ -39,7 +39,7 @@ jobs:
       - name: server.py compila
         run: python -m py_compile my-gui/server.py bridge/server.py tools/import_dbeaver.py
       - name: shellcheck
-        run: shellcheck -S warning bin/my bridge/bin/my install.sh tools/release.sh tools/make-bridge.sh tools/demo-db/demo-db.sh
+        run: shellcheck -S warning bin/my bridge/bin/my install.sh tools/release.sh tools/make-bridge.sh tools/make-linux-deb.sh tools/demo-db/demo-db.sh
 
   # Rust v2 em dois jobs paralelos (clippy usa artefatos de `check`, os testes os de `build`).
   # Perfil dev leve (sem otimização/debuginfo), `--locked`; cache salvo só na main.

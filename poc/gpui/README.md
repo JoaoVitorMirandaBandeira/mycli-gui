@@ -149,6 +149,20 @@ python3 tools/ui-compare/side_by_side.py /tmp/v1 /tmp/v2 /tmp/lado-a-lado
 
 O binário é um arquivo só. Ele liga direto apenas a `libxkbcommon` e a `libxcb`. Vulkan, EGL e Wayland são carregados na hora, e já vêm em qualquer desktop Linux. **O usuário não precisa de Rust**: ele baixa o executável pronto, como hoje baixa o pacote da v1.
 
+## Pacote para Linux (.deb)
+
+Num Linux Debian/Ubuntu, rode a partir da raiz do repositório:
+
+```sh
+tools/make-linux-deb.sh            # gera dist/my-gui-vX.Y.Z-linux-amd64.deb + .sha256
+```
+
+- Compila o perfil `dist` para `x86_64` (ou usa um binário já compilado com `MYGUI_BIN=<caminho>`).
+- Instala `/usr/bin/my-gui`, o atalho `.desktop` (com `StartupWMClass=my-gui`), o ícone SVG em `hicolor` e os arquivos de licença em `/usr/share/doc/my-gui`, sem sobrescrever o `my` da v1 nem adicionar processos intermediários.
+- Usa `~` na versão Debian para pré-releases (`2.0.0~alpha.N < 2.0.0`), permitindo atualizar da prévia para a versão final via `apt`/`dpkg`.
+- Só precisa do `dpkg-deb` (já vem no Debian/Ubuntu). O workflow `prerelease-v2.yml` gera e publica o `.deb` + `.sha256` junto com o `.tar.xz`.
+- Cópias instaladas em `/usr/bin` não se autossubstituem pelo atualizador interno: para atualizar, instale o `.deb` novo (`sudo apt install ./my-gui-v...deb`).
+
 ## Pré-release (testes)
 
 Para liberar uma prévia da v2 para testadores sem interferir no atualizador automático da v1 (`/releases/latest` ignora pré-releases), use o workflow manual `.github/workflows/prerelease-v2.yml`:
