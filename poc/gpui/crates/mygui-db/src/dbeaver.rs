@@ -75,7 +75,7 @@ fn decrypt(raw: &[u8]) -> Result<String, String> {
 }
 
 /// Nome de conexão do DBeaver → alias aceito pelo `~/.myclirc` (letras, números, `_ . -`).
-fn alias_of(name: &str, id: &str) -> String {
+pub(crate) fn alias_of(name: &str, id: &str) -> String {
     let alias: String =
         name.chars().map(|c| if c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-') { c } else { '_' }).collect();
     if alias.is_empty() { id.to_string() } else { alias }
