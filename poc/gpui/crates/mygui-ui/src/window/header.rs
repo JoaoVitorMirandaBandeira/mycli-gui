@@ -288,6 +288,16 @@ fn connection_menu(win: &Entity<MainWindow>, label: String, p: &Palette) -> impl
                 PopupMenuItem::new("⇩ Importar do DBeaver")
                     .on_click(move |_, _: &mut Window, cx: &mut App| import.update(cx, |w, cx| w.import_dbeaver(cx))),
             );
+            // senhas em texto puro no ~/.myclirc (#22): um clique as leva para o cofre do sistema
+            let plain = win.read(cx).plain_passwords();
+            let menu = if plain > 0 {
+                let to_vault = win.clone();
+                menu.item(PopupMenuItem::new(format!("🔒 Mover {plain} senha(s) para o cofre do sistema")).on_click(
+                    move |_, _: &mut Window, cx: &mut App| to_vault.update(cx, |w, cx| w.move_passwords_to_vault(cx)),
+                ))
+            } else {
+                menu
+            };
             match exists {
                 Some(alias) => {
                     let (edit_win, del_win, edit_alias, del_alias) =

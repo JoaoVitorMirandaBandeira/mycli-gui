@@ -16,6 +16,7 @@ mod session;
 pub mod state_file;
 pub mod tunnel;
 mod value;
+pub mod vault;
 
 pub use conn_form::ConnDraft;
 pub use conn_info::{ConnInfo, SslMode};
