@@ -154,6 +154,53 @@ fn databases_and_foreign_keys() {
 }
 
 #[test]
+fn er_map_declared_and_inferred() {
+    use mygui_core::er::{Confidence, Origin};
+    let Some(mut s) = session() else { return };
+    let Some(db) = s.current_db().unwrap() else { return };
+    s.query("DROP TABLE IF EXISTS _mygui_er_item, _mygui_er_pedido, _mygui_er_cliente", 0).unwrap();
+    s.query("CREATE TABLE _mygui_er_cliente (id INT UNSIGNED PRIMARY KEY, nome VARCHAR(20))", 0).unwrap();
+    s.query(
+        "CREATE TABLE _mygui_er_pedido (id INT PRIMARY KEY, _mygui_er_cliente_id INT, KEY (_mygui_er_cliente_id))",
+        0,
+    )
+    .unwrap();
+    s.query(
+        "CREATE TABLE _mygui_er_item (id INT PRIMARY KEY, pedido INT, \
+         CONSTRAINT fk_er_pedido FOREIGN KEY (pedido) REFERENCES _mygui_er_pedido (id))",
+        0,
+    )
+    .unwrap();
+    let map = s.er_map(&db);
+    s.query("DROP TABLE _mygui_er_item, _mygui_er_pedido, _mygui_er_cliente", 0).unwrap();
+    let (tables, relations) = map.unwrap();
+    let pedido = tables.iter().find(|t| t.name == "_mygui_er_pedido").expect("tabela no mapa");
+    assert_eq!(
+        pedido.columns.iter().map(|c| (c.name.as_str(), c.primary, c.indexed)).collect::<Vec<_>>(),
+        [("id", true, true), ("_mygui_er_cliente_id", false, true)]
+    );
+    let got: Vec<_> = relations
+        .iter()
+        .filter(|r| r.from.starts_with("_mygui_er_"))
+        .map(|r| (r.from.as_str(), r.from_columns.join(","), r.to.as_str(), r.origin))
+        .collect();
+    assert_eq!(
+        got,
+        [
+            ("_mygui_er_item", "pedido".to_string(), "_mygui_er_pedido", Origin::Declared),
+            (
+                "_mygui_er_pedido",
+                "_mygui_er_cliente_id".to_string(),
+                "_mygui_er_cliente",
+                Origin::Inferred(Confidence::High)
+            ),
+        ]
+    );
+    let text = mygui_core::er::mermaid(&tables, &relations);
+    assert!(text.contains("\"_mygui_er_pedido\" ||--o{ \"_mygui_er_item\" : \"pedido\""), "{text}");
+}
+
+#[test]
 fn links_without_declared_fk() {
     let Some(mut s) = session() else { return };
     let Some(db) = s.current_db().unwrap() else { return };
