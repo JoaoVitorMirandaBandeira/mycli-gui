@@ -16,6 +16,8 @@ import urllib.parse
 from pathlib import Path
 from unittest import mock
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))  # `python -m unittest tests.test_bridge` sem PYTHONPATH
+
 from bridge_support import (BRIDGE_SERVER, BRIDGE_VERSION, MYCLIRC, ROOT, V1_STATE, FakeV1Home, build_bridge_package,
                             load_module, make_tar_xz, sha_line)
 
@@ -230,6 +232,125 @@ class MigrationTest(BridgeCase):
         self.assertTrue(st is None or st[0] == 'Z', f'v2 (pid {pid}) deveria ter sido encerrada no rollback')
         self.assert_v1_untouched()
 
+
+    def _record_phases(self):
+        phases = []
+        orig = self.br.Migration.set
+
+        def rec(mig, phase, message, **kw):
+            phases.append(phase)
+            return orig(mig, phase, message, **kw)
+        patcher = mock.patch.object(self.br.Migration, 'set', autospec=True, side_effect=rec)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        return phases
+
+    def test_done_so_depois_de_fechar_a_janela(self):
+        phases = self._record_phases()
+        seen = {}
+
+        def fake_close(*a, **kw):
+            seen['phases'] = list(phases)
+            return dict(found=[], terminated=[], killed=[], remaining=[])
+        with mock.patch.object(self.br, 'close_window', side_effect=fake_close):
+            mig = self.run_migration(FAKE_V2)
+        self.assertEqual(seen['phases'][-1], 'closing')
+        self.assertNotIn('done', seen['phases'])
+        self.assertEqual(phases[-1], 'done')
+        self.assertTrue(mig.status()['done'])
+
+    def test_close_window_que_falha_nao_deixa_a_janela_presa_em_pronto(self):
+        # a página só para de consultar o status em done/rolledback/failed; se `done` saísse
+        # antes de close_window() e ele falhasse, a janela ficaria em "Pronto!" sem ver a volta
+        phases = self._record_phases()
+        with mock.patch.object(self.br, 'close_window', side_effect=RuntimeError('falhou ao fechar')):
+            mig = self.run_migration(FAKE_V2)
+        self.assertNotIn('done', phases)
+        self.assertEqual(phases[-2:], ['rollingback', 'rolledback'])
+        self.assertEqual(mig.status()['phase'], 'rolledback')
+        self.assert_v1_untouched()
+
+    def test_falha_antes_de_guardar_os_atalhos_nao_apaga_o_atalho_da_v1(self):
+        v1_desktop = (self.apps / 'my-gui.desktop').read_text()
+        v1_chrome = (self.apps / 'chrome-127.0.0.1__-Default.desktop').read_text()
+        with mock.patch.object(self.br, 'migrate_state', side_effect=self.br.MigrationError('estado ruim')):
+            mig = self.run_migration(FAKE_V2)
+        self.assertEqual(mig.status()['phase'], 'rolledback')
+        self.assertEqual((self.apps / 'my-gui.desktop').read_text(), v1_desktop)
+        self.assertEqual((self.apps / 'chrome-127.0.0.1__-Default.desktop').read_text(), v1_chrome)
+        self.assert_v1_untouched()
+
+    def test_falha_ao_trocar_atalho_volta_os_atalhos_da_v1(self):
+        v1_desktop = (self.apps / 'my-gui.desktop').read_text()
+        v1_chrome = (self.apps / 'chrome-127.0.0.1__-Default.desktop').read_text()
+        with mock.patch.object(self.br.shutil, 'which', return_value='/bin/true'), \
+                mock.patch.object(self.br.subprocess, 'run', side_effect=OSError('update-desktop-database')):
+            mig = self.run_migration(FAKE_V2)
+        self.assertEqual(mig.status()['phase'], 'rolledback')
+        self.assertEqual((self.apps / 'my-gui.desktop').read_text(), v1_desktop)
+        self.assertEqual((self.apps / 'chrome-127.0.0.1__-Default.desktop').read_text(), v1_chrome)
+
+    def test_restore_desktop_sem_backup_completo_nao_mexe_em_nada(self):
+        v1_desktop = (self.apps / 'my-gui.desktop').read_text()
+        os.makedirs(self.br.P.desktop_saved)  # backup começado, sem a marca de completo
+        self.assertFalse(self.br.restore_desktop())
+        self.assertEqual((self.apps / 'my-gui.desktop').read_text(), v1_desktop)
+
+
+class TerminateProcTest(unittest.TestCase):
+    """`_terminate_proc()` encerra o grupo inteiro (start_new_session=True), não só o líder."""
+
+    def setUp(self):
+        self.br = load_module('mygui_bridge_term', BRIDGE_SERVER)
+        self.pids = []
+        self.addCleanup(self._cleanup)
+
+    def _cleanup(self):
+        for pid in self.pids:
+            try:
+                os.killpg(pid, signal.SIGKILL)
+            except OSError:
+                pass
+
+    def _spawn_group(self, script):
+        p = subprocess.Popen(['sh', '-c', script], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                             stderr=subprocess.DEVNULL, start_new_session=True, text=True)
+        self.addCleanup(p.stdout.close)
+        self.pids.append(p.pid)
+        child = int(p.stdout.readline().strip())
+        self.assertIsNotNone(self.br._proc_stat(child))
+        return p, child
+
+    def _assert_gone(self, pid):
+        deadline = time.monotonic() + 3
+        while time.monotonic() < deadline:
+            st = self.br._proc_stat(pid)
+            if st is None or st[0] == 'Z':
+                return
+            time.sleep(0.05)
+        self.fail(f'processo {pid} ficou órfão')
+
+    def test_sigterm_no_grupo_encerra_o_neto(self):
+        p, child = self._spawn_group('sleep 60 & echo $!; wait')
+        self.br._terminate_proc(p, wait_secs=2.0)
+        self.assertIsNotNone(p.returncode)
+        self._assert_gone(child)
+        self.assertFalse(self.br._group_alive(p.pid))
+
+    def test_grupo_que_ignora_sigterm_leva_sigkill(self):
+        p, child = self._spawn_group("trap '' TERM; sleep 60 & echo $!; wait")
+        t0 = time.monotonic()
+        self.br._terminate_proc(p, wait_secs=0.3, kill_wait=2.0)
+        self.assertLess(time.monotonic() - t0, 3)
+        self.assertEqual(p.returncode, -signal.SIGKILL)
+        self._assert_gone(child)
+
+    def test_lider_ja_encerrado_nao_faz_nada(self):
+        p = subprocess.Popen(['true'], start_new_session=True)
+        p.wait()
+        with mock.patch.object(self.br.os, 'killpg') as kp:
+            self.br._terminate_proc(p)
+        kp.assert_not_called()
 
 class NormalizeStateTest(unittest.TestCase):
     def setUp(self):
