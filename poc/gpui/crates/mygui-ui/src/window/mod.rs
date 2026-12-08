@@ -384,6 +384,7 @@ impl MainWindow {
                 let (alias, db) = (c.alias.clone().unwrap_or_default(), c.info.db.clone().unwrap_or_default());
                 this.record_history(sql.clone(), alias, db, cx);
             }
+            TabEvent::Finished { sql, outcome } => this.finish_history(sql, outcome.clone(), cx),
             // `USE banco` deu certo: só esta aba passa a usar esse banco
             TabEvent::UseDb { db } => {
                 let alias = emitter.read(cx).connection().read(cx).alias.clone();
