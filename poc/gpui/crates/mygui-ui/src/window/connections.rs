@@ -37,6 +37,7 @@ pub struct ConnectionForm {
     ssl_ca: Entity<InputState>,
     ssl_cert: Entity<InputState>,
     ssl_key: Entity<InputState>,
+    ssh_host: Entity<InputState>,
     ask_password: bool,
     /// Somente leitura (#30): fica no `state.json`, não no `~/.myclirc`.
     read_only: bool,
@@ -67,6 +68,7 @@ impl ConnectionForm {
         let ssl_ca = field(window, cx, &draft.ssl_ca, "em branco usa as CAs do sistema");
         let ssl_cert = field(window, cx, &draft.ssl_cert, "opcional (mTLS)");
         let ssl_key = field(window, cx, &draft.ssl_key, "opcional (mTLS)");
+        let ssh_host = field(window, cx, &draft.ssh_host, "em branco = direto; ex.: bastion-prod do ~/.ssh/config");
         ConnectionForm {
             win,
             editing,
@@ -79,6 +81,7 @@ impl ConnectionForm {
             ssl_ca,
             ssl_cert,
             ssl_key,
+            ssh_host,
             ask_password: draft.ask_password,
             read_only,
             probe: Probe::Idle,
@@ -100,6 +103,7 @@ impl ConnectionForm {
             ssl_ca: text(&self.ssl_ca),
             ssl_cert: text(&self.ssl_cert),
             ssl_key: text(&self.ssl_key),
+            ssh_host: text(&self.ssh_host),
         }
     }
 
@@ -225,6 +229,7 @@ impl Render for ConnectionForm {
             .child(row("Usuário", &p, Input::new(&self.user)))
             .child(row("Senha", &p, Input::new(&self.password).mask_toggle()))
             .child(ask)
+            .child(row("Túnel SSH (host ou usuário@bastion)", &p, Input::new(&self.ssh_host)))
             .child(row("SSL/TLS (--ssl-mode)", &p, ssl))
             .when(self.ssl_mode != SslMode::Disabled, |d| {
                 d.child(row("CA (arquivo .pem)", &p, Input::new(&self.ssl_ca)))

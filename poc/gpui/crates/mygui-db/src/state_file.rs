@@ -76,6 +76,24 @@ pub fn set_read_only(path: &Path, old: Option<&str>, alias: &str, on: bool) -> i
     if changed { save(path, &doc) } else { Ok(()) }
 }
 
+/// Preferência da interface ligada ou não: `prefs.<key>` no documento. Fica fora da seção `ui`,
+/// que a sessão regrava inteira. Sem a chave (ou com valor estranho) vale desligada.
+pub fn pref_flag(doc: &Value, key: &str) -> bool {
+    doc.get("prefs").and_then(|p| p.get(key)).and_then(Value::as_bool) == Some(true)
+}
+
+/// Grava `prefs.<key>` e mantém o resto do documento.
+pub fn set_pref_flag(path: &Path, key: &str, on: bool) -> io::Result<()> {
+    let mut doc = load(path);
+    let root = doc.as_object_mut().expect("load devolve objeto");
+    let prefs = root.entry("prefs").or_insert_with(|| Value::Object(Default::default()));
+    if !prefs.is_object() {
+        *prefs = Value::Object(Default::default());
+    }
+    prefs.as_object_mut().expect("objeto").insert(key.into(), Value::Bool(on));
+    save(path, &doc)
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum StateError {
     #[error(transparent)]
@@ -223,6 +241,31 @@ mod tests {
         set_read_only(&p, None, "producao", false).unwrap();
         assert!(read_only_aliases(&load(&p)).is_empty());
         assert_eq!(load(&p)["connections"], serde_json::json!({}));
+    }
+
+    #[test]
+    fn preferencia_sobrevive_a_sessao() {
+        let p = dir("pref").join("state.json");
+        assert!(!pref_flag(&load(&p), "pvInsOpen"));
+        save_session(&p, &session("x")).unwrap();
+        set_pref_flag(&p, "pvInsOpen", true).unwrap();
+        // gravar a sessão regrava `ui`, mas não mexe em `prefs`; e a preferência não perde a sessão
+        save_session(&p, &load_session(&p)).unwrap();
+        assert!(pref_flag(&load(&p), "pvInsOpen"));
+        assert_eq!(load_session(&p).tabs[0].sql, "x");
+        set_pref_flag(&p, "pvInsOpen", false).unwrap();
+        assert!(!pref_flag(&load(&p), "pvInsOpen"));
+    }
+
+    #[test]
+    fn preferencia_ignora_formato_estranho() {
+        assert!(!pref_flag(&serde_json::json!({"prefs": [1]}), "pvInsOpen"));
+        assert!(!pref_flag(&serde_json::json!({"prefs": {"pvInsOpen": "1"}}), "pvInsOpen"));
+        let p = dir("pref-estranho").join("state.json");
+        save(&p, &serde_json::json!({"prefs": 3, "hist": []})).unwrap();
+        set_pref_flag(&p, "pvInsOpen", true).unwrap();
+        assert!(pref_flag(&load(&p), "pvInsOpen"));
+        assert_eq!(load(&p)["hist"], serde_json::json!([]));
     }
 
     #[test]
