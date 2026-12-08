@@ -1,4 +1,5 @@
 //! Uma aba: editor SQL, a sessão própria da aba e o resultado.
+mod ai;
 mod confirm;
 mod edit;
 mod index;
@@ -178,6 +179,8 @@ pub struct Tab {
     /// O script em execução (Ctrl+Shift+Enter): as instruções que já voltaram.
     script: Option<script::ScriptRun>,
     _subs: Vec<Subscription>,
+    /// "✨ Corrigir com IA": a resposta do assistente ao erro em `output` (#40).
+    ai: Option<ai::AiFix>,
     /// Assinaturas da grade e do filtro do resultado atual: trocadas a cada consulta.
     _grid_subs: Vec<Subscription>,
 }
@@ -241,6 +244,7 @@ impl Tab {
             syntax_error: None,
             script: None,
             _subs: subs,
+            ai: None,
             _grid_subs: Vec::new(),
         };
         tab.apply_folds(cx);
@@ -449,6 +453,7 @@ impl Tab {
         self.inspector = None;
         self.results.clear();
         self.active = 0;
+        self.ai = None;
         let info = self.connection.read(cx).info.clone();
         if !self.runner.uses(&info) {
             self.runner = Runner::new(info); // trocou a conexão ou o banco
@@ -749,6 +754,10 @@ impl Render for Tab {
                 .child("← Voltar")
                 .into_any_element()
         });
+        if matches!(self.output, Output::Error(_)) {
+            extras.actions = self.ai_button(&p, cx);
+            extras.notice = self.ai_panel(&p, cx);
+        }
         let result_tabs = self.render_result_tabs(&p, cx);
         let body = self.output.render(extras, &p, cx);
         let ring = if self.syntax_error.is_some() {

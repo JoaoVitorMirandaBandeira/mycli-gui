@@ -24,6 +24,7 @@ poc/gpui/
     │   └── tests/spec.rs as fixtures de tests/spec/ rodando contra o Rust
     ├── mygui-db/         MySQL/MariaDB: conn_info · session · value · schema · fk · edit · error
     │   └── tests/db.rs   integração (só roda com MYGUI_TEST_DSN)
+    ├── mygui-ai/         assistente de IA (#40): config · contexto só com schema · prompts · HTTPS com streaming
     ├── mygui-ui/         interface GPUI
     │   ├── theme/        paleta da v1, claro e escuro seguindo o sistema
     │   ├── widgets.rs    botões, kbd, select e grupo segmentado no estilo da v1
@@ -53,6 +54,19 @@ Linha de comando (`my-gui --help`): `my-gui [ALIAS]` abre a conexão salva no `~
 **Log.** `~/.cache/my-gui/v2.log` (rotaciona em 1 MiB para `v2.log.1`), sem senhas: toda linha passa por `logfile::redact`.
 
 A conexão vem de `MYGUI_DSN`, nunca de um argumento, porque o `ps` mostraria a senha (#21).
+
+**Assistente de IA (#40).** Desligado até configurar (sem custo de rede nem RAM). Com ele ligado, um erro do servidor (`ERROR 1054 …`) ganha o botão **✨ Corrigir com IA**: vão só o SQL, a mensagem de erro e nomes e tipos das colunas das tabelas citadas, nunca linhas; a resposta chega em streaming e a correção só entra no editor com **Aplicar** (Ctrl+Z desfaz), nada é executado sozinho.
+
+| Variável | Efeito |
+|---|---|
+| `ANTHROPIC_API_KEY` (ou `MYGUI_AI_KEY`) | liga com a API Messages da Anthropic (modelo padrão `claude-opus-5-5`) |
+| `MYGUI_AI_PROVIDER` | `anthropic`, `openai` (endpoint compatível; exige `MYGUI_AI_URL`) ou `ollama` (local, `http://localhost:11434`) |
+| `MYGUI_AI_MODEL` | modelo (obrigatório em `openai` e `ollama`) |
+| `MYGUI_AI_URL` | endpoint completo; só `https://`, ou `http://` para localhost |
+
+```sh
+MYGUI_AI_PROVIDER=ollama MYGUI_AI_MODEL=qwen2.5-coder my-gui ALIAS   # nada sai da máquina
+```
 
 **Atalhos**
 

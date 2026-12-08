@@ -34,9 +34,9 @@ pub struct GridOutput {
 pub struct Extras {
     /// "← Voltar", depois de seguir uma FK.
     pub back: Option<AnyElement>,
-    /// Botões de edição, Vertical e CSV (à direita na barra).
+    /// Botões de edição, Vertical e CSV (à direita na barra); no erro, o "Corrigir com IA".
     pub actions: Option<AnyElement>,
-    /// Aviso abaixo da barra (erro ao gravar).
+    /// Aviso abaixo da barra (erro ao gravar); no erro, a resposta do assistente de IA.
     pub notice: Option<AnyElement>,
     /// No lugar da grade (o modo Vertical).
     pub body: Option<AnyElement>,
@@ -113,16 +113,24 @@ impl Output {
                 .child(div().text_size(px(12.5)).text_color(p.warn).child(meta.clone()))
                 .into_any_element(),
             Output::Error(e) => div()
-                .m_3()
-                .px(px(14.))
-                .py(px(10.))
-                .border_l_4()
-                .border_color(p.err)
-                .bg(p.bg2)
-                .text_color(p.err)
-                .font_family(Palette::mono(cx))
-                .text_size(px(13.))
-                .child(e.clone())
+                .flex()
+                .flex_col()
+                .child(
+                    div()
+                        .m_3()
+                        .px(px(14.))
+                        .py(px(10.))
+                        .border_l_4()
+                        .border_color(p.err)
+                        .bg(p.bg2)
+                        .text_color(p.err)
+                        .font_family(Palette::mono(cx))
+                        .text_size(px(13.))
+                        .child(e.clone()),
+                )
+                // "✨ Corrigir com IA" e a resposta do assistente (#40)
+                .children(extras.actions.map(|a| div().flex().mx_3().mb_3().child(a)))
+                .children(extras.notice)
                 .into_any_element(),
             Output::Done { sql, meta } => result_bar(sql, p, cx)
                 .child(div().text_size(px(12.5)).text_color(p.ok).child(meta.clone()))
