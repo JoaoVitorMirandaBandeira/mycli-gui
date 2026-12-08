@@ -119,44 +119,53 @@ pub(super) fn render(
     };
 
     // primeira linha: a barra de título (arrasta, e os botões do sistema à direita)
-    let bar = TitleBar::new().h(px(HEIGHT)).pl(px(start_inset(cfg!(target_os = "macos"), fullscreen))).bg(p.bg2).border_color(p.line).child(
-        // fora do fluxo, até a borda da barra (onde começam os botões do sistema): o conteúdo não empurra os
-        // botões para fora da janela
-        div()
-            .absolute()
-            .top_0()
-            .bottom_0()
-            .left_0()
-            .right(px(0.))
-            .flex()
-            .overflow_hidden()
-            .items_center()
-            .gap_2()
-            .pr_2()
-            .child(button("toggle-side", p).on_click(cx.listener(|this, _, _, cx| this.toggle_sidebar(cx))).child("☰"))
-            .child(div().text_size(px(15.)).font_weight(FontWeight::BOLD).mr_1().child("my"))
-            .child(connection_menu(&win, label, p))
-            .child(database_menu(&win, &this.db_filter, db, database_hint, p))
-            .children(one_row.then(|| status_chip("status").child(div().truncate().child(status.clone()))))
-            .children((!one_row).then(|| status_chip("status")))
-            .child(div().flex_1())
-            .child(version_and_update(this, mono.clone(), &server, true, p, cx))
-            .child(
-                button("history", p)
-                    .on_click(cx.listener(|this, _, window, cx| this.open_history(window, cx)))
-                    .child("Histórico"),
-            )
-            .child(
-                button("shortcuts", p)
-                    .on_click(cx.listener(|this, _, window, cx| this.open_shortcuts(window, cx)))
-                    .child("⌨"),
-            )
-            .child(
-                button("about", p).on_click(cx.listener(|this, _, window, cx| this.open_about(window, cx))).child("ⓘ"),
-            )
-            .child(settings_menu(&win, limit, p))
-            .children(one_row.then(|| run_button(p, true, running, cx))),
-    );
+    let bar = TitleBar::new()
+        .h(px(HEIGHT))
+        .pl(px(start_inset(cfg!(target_os = "macos"), fullscreen)))
+        .bg(p.bg2)
+        .border_color(p.line)
+        .child(
+            // fora do fluxo, até a borda da barra (onde começam os botões do sistema): o conteúdo não empurra os
+            // botões para fora da janela
+            div()
+                .absolute()
+                .top_0()
+                .bottom_0()
+                .left_0()
+                .right(px(0.))
+                .flex()
+                .overflow_hidden()
+                .items_center()
+                .gap_2()
+                .pr_2()
+                .child(
+                    button("toggle-side", p).on_click(cx.listener(|this, _, _, cx| this.toggle_sidebar(cx))).child("☰"),
+                )
+                .child(div().text_size(px(15.)).font_weight(FontWeight::BOLD).mr_1().child("my"))
+                .child(connection_menu(&win, label, p))
+                .child(database_menu(&win, &this.db_filter, db, database_hint, p))
+                .children(one_row.then(|| status_chip("status").child(div().truncate().child(status.clone()))))
+                .children((!one_row).then(|| status_chip("status")))
+                .child(div().flex_1())
+                .child(version_and_update(this, mono.clone(), &server, true, p, cx))
+                .child(
+                    button("history", p)
+                        .on_click(cx.listener(|this, _, window, cx| this.open_history(window, cx)))
+                        .child("Histórico"),
+                )
+                .child(
+                    button("shortcuts", p)
+                        .on_click(cx.listener(|this, _, window, cx| this.open_shortcuts(window, cx)))
+                        .child("⌨"),
+                )
+                .child(
+                    button("about", p)
+                        .on_click(cx.listener(|this, _, window, cx| this.open_about(window, cx)))
+                        .child("ⓘ"),
+                )
+                .child(settings_menu(&win, limit, p))
+                .children(one_row.then(|| run_button(p, true, running, cx))),
+        );
 
     if one_row {
         return bar.into_any_element();
