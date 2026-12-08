@@ -187,7 +187,23 @@ Para liberar uma prévia da v2 para testadores sem interferir no atualizador aut
 - Não repete fmt, clippy nem testes: o `testes.yml` já roda isso em todo PR e push na `main` (rode a pré-release a partir da `main`).
 - Compila o perfil `dist` em `ubuntu-22.04` (garantindo compatibilidade com Linux `glibc >= 2.35`).
 - Empacota `my-gui`, `LICENSE`, `THIRD-PARTY-NOTICES.md` e `LEIA-ME.txt` em `.tar.xz` + `.sha256`.
+- Em paralelo, num runner `macos-14` (Apple Silicon), gera o `.dmg` + `.sha256` com `tools/make-macos-dmg.sh` (veja abaixo).
+- Só publica se os dois builds passarem: a release sai com os pacotes de Linux e de macOS.
 - Publica no GitHub como `--prerelease` usando a versão de `poc/gpui/Cargo.toml` (que precisa ter sufixo de pré-release, ex.: `2.0.0-alpha.1`).
+
+## Pacote para macOS (.dmg)
+
+Num Mac, rode a partir da raiz do repositório:
+
+```sh
+tools/make-macos-dmg.sh            # gera dist/my-gui-vX.Y.Z-macos-arm64.dmg + .sha256
+```
+
+- Compila o perfil `dist` para Apple Silicon (arm64). Num Mac Intel, rode antes `rustup target add aarch64-apple-darwin`. Para empacotar um binário já compilado, use `MYGUI_BIN=<caminho>`.
+- Monta o `my-gui.app` com `Info.plist` e ícone, desenhado a partir de `my-gui/my-gui.svg` por `tools/macos/render-icon.swift`. O ícone leva ~30 s na 1ª vez e depois fica em cache no `target/`.
+- Só precisa do Xcode Command Line Tools (`xcode-select --install`). Não precisa de Homebrew.
+- A assinatura é ad-hoc, sem conta Apple Developer, e o app não é notarizado. Na 1ª abertura, o macOS avisa que não pode verificar o app. O `LEIA-ME.txt` dentro do `.dmg` explica como liberar (Ajustes → Privacidade e Segurança → "Abrir Mesmo Assim", ou `xattr -dr com.apple.quarantine /Applications/my-gui.app`).
+- O atualizador automático fica desligado no macOS: ele só conhece o pacote `linux-x86_64`. Para atualizar, instale o `.dmg` novo por cima.
 
 ## Roteiro da matriz de máquinas (#43)
 
