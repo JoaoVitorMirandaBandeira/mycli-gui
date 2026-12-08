@@ -374,12 +374,26 @@ StartupWMClass=my-gui
 """
 
 
+DESKTOP_SAVED_MARK = '.complete'
+
+
 def switch_desktop():
-    """Atalho da v2 (StartupWMClass `my-gui`); o do Chrome, que a v2 não usa, sai da frente."""
+    """Atalho da v2 (StartupWMClass `my-gui`); o do Chrome, que a v2 não usa, sai da frente.
+
+    Os atalhos da v1 são copiados para `desktop_saved` e só então a marca `.complete` é
+    gravada; sem ela, `restore_desktop()` não mexe em nada (o backup pode estar incompleto).
+    """
     os.makedirs(P.desktop_saved, exist_ok=True)
+    mark = os.path.join(P.desktop_saved, DESKTOP_SAVED_MARK)
+    if os.path.exists(mark):
+        os.remove(mark)
     for path in (P.desktop, P.chrome_desktop):
+        saved = os.path.join(P.desktop_saved, os.path.basename(path))
         if os.path.isfile(path):
-            shutil.copy2(path, os.path.join(P.desktop_saved, os.path.basename(path)))
+            shutil.copy2(path, saved)
+        elif os.path.exists(saved):
+            os.remove(saved)  # sobra de outra tentativa: a v1 de agora não tem esse atalho
+    write_file(mark, b'', 0o644)
     icon = P.icon if os.path.isfile(P.icon) else os.path.join(P.share, 'my-gui.svg')
     write_file(P.desktop, DESKTOP.format(my=P.my, v2=P.v2_bin, icon=icon).encode('utf-8'), 0o644)
     if os.path.isfile(P.chrome_desktop):
@@ -390,42 +404,82 @@ def switch_desktop():
 
 
 def restore_desktop():
+    """Volta os atalhos da v1, mas só se `switch_desktop()` chegou a guardar o backup completo."""
+    if not os.path.isfile(os.path.join(P.desktop_saved, DESKTOP_SAVED_MARK)):
+        return False
     for name in ('my-gui.desktop', 'chrome-127.0.0.1__-Default.desktop'):
         saved = os.path.join(P.desktop_saved, name)
         if os.path.isfile(saved):
             shutil.copy2(saved, os.path.join(P.apps, name))
     if not os.path.isfile(os.path.join(P.desktop_saved, 'my-gui.desktop')) and os.path.isfile(P.desktop):
         os.remove(P.desktop)  # a v1 não tinha esse atalho
+    return True
 
 
 # -------------------------------------------------------------- processos ---
 _window_procs = []
+_window_procs_lock = threading.Lock()
 
 
 def _reap_window_procs():
-    alive = []
-    for p in _window_procs:
-        if p.poll() is None:
-            alive.append(p)
-    _window_procs[:] = alive
+    with _window_procs_lock:
+        _window_procs[:] = [p for p in _window_procs if p.poll() is None]
 
 
-def _terminate_proc(p, wait_secs=2.0):
-    """Encerra um subprocesso filho (SIGTERM e, se insistir, SIGKILL) sem deixar órfão."""
+def _group_alive(pgid):
+    try:
+        os.killpg(pgid, 0)
+    except ProcessLookupError:
+        return False
+    except OSError:
+        return True  # EPERM: o grupo existe
+    return True
+
+
+def _wait_group(p, pgid, secs):
+    """Espera o líder sair (e ser colhido) e, com `pgid`, o grupo inteiro esvaziar."""
+    deadline = time.monotonic() + max(0.0, secs)
+    while True:
+        leader_gone = p.poll() is not None
+        if leader_gone and (pgid is None or not _group_alive(pgid)):
+            return True
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(0.05)
+
+
+def _terminate_proc(p, wait_secs=2.0, kill_wait=1.0):
+    """Encerra um subprocesso filho e o grupo dele (SIGTERM e, se insistir, SIGKILL) sem deixar órfão.
+
+    Os filhos da ponte sobem com `start_new_session=True`, então `pid == pgid` e os netos
+    (ex.: o `sleep` de um script, os helpers da v2) ficam no mesmo grupo: o sinal vai ao grupo.
+    O grupo só é usado enquanto o líder não foi colhido (o PID dele não pode ter sido reciclado).
+    """
     if p is None or p.poll() is not None:
         return
+    pgid = None
     try:
-        p.terminate()
+        if os.getpgid(p.pid) == p.pid:
+            pgid = p.pid
     except OSError:
-        return
-    try:
-        p.wait(timeout=wait_secs)
-    except subprocess.TimeoutExpired:
+        pass
+
+    def _send(sig):
         try:
-            p.kill()
-            p.wait(timeout=1.0)
-        except (OSError, subprocess.TimeoutExpired):
+            if pgid is not None:
+                os.killpg(pgid, sig)
+            else:
+                p.send_signal(sig)
+        except OSError:
             pass
+
+    _send(signal.SIGTERM)
+    if _wait_group(p, pgid, wait_secs):
+        return
+    if pgid is not None and p.returncode is not None and not _group_alive(pgid):
+        return
+    _send(signal.SIGKILL)
+    _wait_group(p, pgid, kill_wait)
 
 
 def _proc_stat(pid, proc_root='/proc'):
@@ -532,7 +586,9 @@ def _find_chrome_targets(proc_root='/proc'):
             continue
         try:
             with open(os.path.join(proc_root, str(pid), 'cmdline'), 'rb') as f:
-                args = [a for a in f.read().split(b'\0') if a]
+                raw = f.read()
+            # só o NUL final é terminador; argumentos vazios no meio contam (`--user-data-dir ''`)
+            args = raw[:-1].split(b'\0') if raw.endswith(b'\0') else (raw.split(b'\0') if raw else [])
         except OSError:
             continue
         if _cmdline_uses_profile(args, profiles):
@@ -725,13 +781,13 @@ class Migration:
         write_file(P.migrated, marker, 0o644)  # a v2 apaga o backup da v1 depois de 7 dias
         self.set('launching', 'Abrindo a v2…')
         self.v2_proc = launch_v2()
-        # mostra "Pronto!" antes de fechar a janela, mas só marca `finished_at` depois que
-        # `close_window()` confirmar o encerramento, para o watchdog não sair no meio
-        self.set('done', 'Pronto! A v2 está aberta.')
+        # `closing` não é fase final: a janela continua consultando o status, então se
+        # `close_window()` falhar e o rollback rodar ela mostra a volta para a v1 (e não um
+        # "Pronto!" preso). `done` só sai depois que o fechamento deu certo.
+        self.set('closing', 'A v2 está aberta; fechando esta janela…')
         drop_instance()
         close_window()
-        with self.lock:
-            self.finished_at = time.monotonic()
+        self.finish('done', 'Pronto! A v2 está aberta.')
 
     def rollback(self, reason):
         self.set('rollingback', 'A migração falhou; voltando para a v1…', error=reason)
@@ -906,9 +962,9 @@ def open_window(url):
         if exe:
             args = [exe, f'--user-data-dir={P.chrome_profile}', f'--app={url}', '--no-first-run',
                     '--no-default-browser-check', '--password-store=basic']
-            _window_procs.append(
-                subprocess.Popen(args, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
-            )
+            proc = subprocess.Popen(args, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+            with _window_procs_lock:
+                _window_procs.append(proc)
             return
     webbrowser.open(url)
 
