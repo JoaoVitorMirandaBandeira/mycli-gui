@@ -56,6 +56,11 @@ pub fn install(pkg: &Package, current_exe: &Path, relaunch: &Relaunch) -> Result
             "esta cópia parece um build de desenvolvimento; atualize pelo git, não por aqui".into(),
         ));
     }
+    if is_system_package(current_exe) {
+        return Err(Error::Install(
+            "esta cópia foi instalada por pacote do sistema; atualize instalando a nova versão do pacote".into(),
+        ));
+    }
     let work = WorkDir::new()?;
     let archive = work.path().join(&pkg.archive.name);
     net::download(&pkg.archive.url, &archive, net::MAX_ARCHIVE)?;
@@ -76,6 +81,12 @@ pub fn is_dev_build(exe: &Path) -> bool {
             .skip(1)
             .take(4)
             .any(|d| d.join(".git").exists() || d.join(".cargo-lock").exists() || d.join(".rustc_info.json").exists())
+}
+
+/// Um executável instalado pelo gerenciador de pacotes do sistema (ex.: `.deb` em `/usr/bin`)
+/// não deve ser substituído à mão pelo atualizador interno.
+pub fn is_system_package(exe: &Path) -> bool {
+    exe.starts_with("/usr/bin") || exe.starts_with("/bin")
 }
 
 /// Sobe o executável novo com os argumentos antigos e confere que ele se mantém de pé.
@@ -155,7 +166,8 @@ mod tests {
     use std::ffi::OsString;
     use std::path::Path;
 
-    use super::{Relaunch, is_dev_build, testutil::scratch};
+    use super::{Error, Package, Relaunch, Version, install, is_dev_build, is_system_package, testutil::scratch};
+    use crate::release::Asset;
 
     #[test]
     fn relaunch_debug_redacts_dsn() {
@@ -212,5 +224,30 @@ mod tests {
         let worktree = scratch("dev-worktree");
         std::fs::write(worktree.join(".git"), "gitdir: /tmp/main/.git/worktrees/wt\n").unwrap();
         assert!(is_dev_build(&worktree.join("my-gui")));
+    }
+
+    #[test]
+    fn is_system_package_protege_instalacao_deb_sem_bloquear_instalacao_manual() {
+        assert!(is_system_package(Path::new("/usr/bin/my-gui")));
+        assert!(is_system_package(Path::new("/bin/my-gui")));
+        assert!(!is_system_package(Path::new("/usr/local/bin/my-gui")));
+        assert!(!is_system_package(Path::new("/opt/my-gui/my-gui")));
+        assert!(!is_system_package(Path::new("/home/user/.local/bin/my-gui")));
+
+        let pkg = Package {
+            tag: "v2.0.0-alpha.99".into(),
+            version: Version::parse("2.0.0-alpha.99").unwrap(),
+            archive: Asset {
+                name: "my-gui-v2.0.0-alpha.99-linux-x86_64.tar.xz".into(),
+                url: "https://github.com/o/r/releases/download/v2.0.0-alpha.99/a.tar.xz".into(),
+            },
+            checksum: Asset {
+                name: "my-gui-v2.0.0-alpha.99-linux-x86_64.tar.xz.sha256".into(),
+                url: "https://github.com/o/r/releases/download/v2.0.0-alpha.99/a.sha256".into(),
+            },
+        };
+        let err = install(&pkg, Path::new("/usr/bin/my-gui"), &Relaunch { args: vec![], dsn: None }).unwrap_err();
+        assert!(matches!(err, Error::Install(_)), "esperado Error::Install, veio: {err:?}");
+        assert!(err.to_string().contains("pacote do sistema"), "{err}");
     }
 }
