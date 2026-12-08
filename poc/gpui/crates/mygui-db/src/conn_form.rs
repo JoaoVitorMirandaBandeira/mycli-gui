@@ -25,6 +25,8 @@ pub struct ConnDraft {
     pub ssl_ca: String,
     pub ssl_cert: String,
     pub ssl_key: String,
+    /// Túnel SSH (#29): host do `~/.ssh/config` ou `usuário@bastion`; em branco = direto.
+    pub ssh_host: String,
 }
 
 impl ConnDraft {
@@ -46,6 +48,7 @@ impl ConnDraft {
             ssl_ca: path_text(&saved.info.ssl_ca),
             ssl_cert: path_text(&saved.info.ssl_cert),
             ssl_key: path_text(&saved.info.ssl_key),
+            ssh_host: saved.info.ssh_host.clone().unwrap_or_default(),
         }
     }
 
@@ -79,6 +82,10 @@ impl ConnDraft {
         if ssl_cert.is_some() != ssl_key.is_some() {
             return Err("Certificado e chave do cliente precisam ser informados juntos".into());
         }
+        let ssh_host = Some(self.ssh_host.trim()).filter(|s| !s.is_empty()).map(str::to_string);
+        if ssh_host.as_deref().is_some_and(|s| !crate::tunnel::valid_dest(s)) {
+            return Err("Host SSH inválido".into());
+        }
         let info = ConnInfo {
             host: host.to_string(),
             port,
@@ -89,6 +96,7 @@ impl ConnDraft {
             ssl_ca,
             ssl_cert,
             ssl_key,
+            ssh_host,
         };
         Ok(info)
     }
@@ -199,6 +207,20 @@ mod tests {
         let info = ConnDraft { ssl_mode: SslMode::Disabled, ..from.clone() }.conn_info(Some(&base)).unwrap();
         assert_eq!((info.ssl_mode, info.ssl_ca.clone()), (SslMode::Disabled, None));
         assert_eq!(info.to_url(), "mysql://root:segredo@h:3306/vendas?ssl=false");
+    }
+
+    #[test]
+    fn tunel_ssh() {
+        let info = ConnDraft { ssh_host: " bastion-prod ".into(), ..draft() }.conn_info(None).unwrap();
+        assert_eq!(info.ssh_host.as_deref(), Some("bastion-prod"));
+        assert_eq!(info.to_url(), "mysql://root:demo@127.0.0.1:3398/?ssl=false&ssh_host=bastion-prod");
+        assert_eq!(info.label(), "root@127.0.0.1:3398 via bastion-prod");
+        let back = ConnDraft::from_saved(&SavedConnection { alias: "p".into(), info });
+        assert_eq!(back.ssh_host, "bastion-prod");
+        assert_eq!(ConnDraft { ssh_host: "  ".into(), ..draft() }.conn_info(None).unwrap().ssh_host, None);
+        for bad in ["-oProxyCommand=x", "a b"] {
+            assert!(ConnDraft { ssh_host: bad.into(), ..draft() }.conn_info(None).is_err(), "{bad}");
+        }
     }
 
     #[test]

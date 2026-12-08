@@ -276,6 +276,8 @@ fn main() {
                 }
             }
         });
+    // nenhum `ssh` de túnel sobrevive ao app (#29)
+    mygui_db::tunnel::close_all();
     let code = cli::exit_code(opened_ok.get());
     logfile::info(&format!("encerrando (código {code})"));
     if code != 0 {

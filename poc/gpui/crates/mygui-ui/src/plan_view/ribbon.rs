@@ -9,6 +9,7 @@ use gpui_kit::{
     StatefulInteractiveElement as _, Styled as _, div, px,
 };
 use mygui_core::plan::{self, Severity};
+use mygui_db::state_file;
 
 use super::sqlcode::accent_bar;
 use super::suggest::{self, Real};
@@ -16,8 +17,17 @@ use super::{Mode, PlanView};
 use crate::theme::Palette;
 use crate::widgets::button;
 
-/// A faixa lembra se estava aberta enquanto o app roda (a v1 guarda no `localStorage`).
+/// A faixa lembra se estava aberta; entre sessões fica em `prefs.pvInsOpen` do `state.json`
+/// (a v1 guarda a mesma chave no `localStorage`).
 static OPEN: AtomicBool = AtomicBool::new(false);
+
+/// Chave da preferência no `state.json`.
+pub const PREF_KEY: &str = "pvInsOpen";
+
+/// Estado inicial, lido do `state.json` ao abrir a janela.
+pub fn set_open(open: bool) {
+    OPEN.store(open, Ordering::Relaxed);
+}
 
 pub(super) fn is_open() -> bool {
     OPEN.load(Ordering::Relaxed)
@@ -42,7 +52,13 @@ fn icon(sev: Severity) -> &'static str {
 
 impl PlanView {
     fn toggle_ribbon(&mut self, cx: &mut Context<Self>) {
-        OPEN.store(!is_open(), Ordering::Relaxed);
+        let open = !is_open();
+        set_open(open);
+        if let Some(path) = state_file::path()
+            && let Err(e) = state_file::set_pref_flag(&path, PREF_KEY, open)
+        {
+            eprintln!("não foi possível gravar a preferência da faixa: {e}");
+        }
         cx.notify();
     }
 
