@@ -686,5 +686,13 @@ fn ssl_cipher_reflects_the_session() {
     info.ssl_mode = db::SslMode::Required;
     if let Ok(mut tls) = db::Session::connect(&info) {
         assert!(tls.ssl_cipher().unwrap().is_some_and(|c| !c.is_empty()));
+        // o cadeado de REQUIRED avisa que o certificado não foi validado (#174)
+        let badge = db::TlsState::from_query(tls.ssl_cipher()).badge(db::SslMode::Required).unwrap();
+        assert!(badge.starts_with("🔒 ") && badge.ends_with("certificado não validado"), "{badge}");
     }
+    // PREFERRED: com TLS no servidor, mostra a cifra; sem, cai para sem TLS e avisa
+    info.ssl_mode = db::SslMode::Preferred;
+    let mut preferred = db::Session::connect(&info).unwrap();
+    let badge = db::TlsState::from_query(preferred.ssl_cipher()).badge(db::SslMode::Preferred).unwrap();
+    assert!(badge.starts_with("🔒 ") || badge == "🔓 sem TLS", "{badge}");
 }

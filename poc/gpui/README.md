@@ -163,6 +163,21 @@ tools/make-linux-deb.sh            # gera dist/my-gui-vX.Y.Z-linux-amd64.deb + .
 - Só precisa do `dpkg-deb` (já vem no Debian/Ubuntu). O workflow `prerelease-v2.yml` gera e publica o `.deb` + `.sha256` junto com o `.tar.xz`.
 - Cópias instaladas em `/usr/bin` não se autossubstituem pelo atualizador interno: para atualizar, instale o `.deb` novo (`sudo apt install ./my-gui-v...deb`).
 
+## SSL/TLS nas conexões (#23, #174)
+
+O formulário oferece os cinco modos do `--ssl-mode` do MySQL. Conexão nova abre em **PREFERRED** (criptografa quando o servidor tem TLS e segue sem quando não tem); uma URL sem `ssl` nem `ssl_mode` continua **DISABLED**, como no mycli. Só **VERIFY_IDENTITY** protege contra intermediário (MITM): PREFERRED e REQUIRED aceitam qualquer certificado, e o formulário avisa disso. O cabeçalho mostra `🔒 <cifra>` (com `⚠ certificado não validado` nos modos que não validam), `🔓 sem TLS` quando PREFERRED caiu para sem TLS e `❔ TLS não confirmado` quando não deu para ler `Ssl_cipher`.
+
+Compatibilidade da URL do `~/.myclirc` com o mycli:
+
+| Modo | Gravado como | No mycli |
+|---|---|---|
+| DISABLED | `?ssl=false` | sem TLS |
+| PREFERRED | `?ssl_mode=preferred` | sem TLS (o mycli não lê `ssl_mode` da URL; use `--ssl-mode auto`) |
+| REQUIRED | `?ssl=true` | TLS |
+| VERIFY_CA / VERIFY_IDENTITY | `?ssl=true&ssl_mode=verify-ca` (ou `verify-identity`) e `ssl_ca=` | TLS; com `ssl_ca`, o mycli valida cadeia **e** host (mesmo em VERIFY_CA, salvo `ssl_verify_server_cert=false`); sem `ssl_ca`, não valida. Os modos `verify-*` são só do my-gui (o mycli conhece `auto`/`on`/`off`) |
+
+`ssl_mode` na URL (`disabled`, `preferred`/`auto`, `required`/`on`, `verify-ca`, `verify-identity`) só é lido pelo my-gui e vence o `ssl`. `ssl_ca`, `ssl_cert` e `ssl_key` (mTLS) valem nos dois.
+
 ## Pré-release (testes)
 
 Para liberar uma prévia da v2 para testadores sem interferir no atualizador automático da v1 (`/releases/latest` ignora pré-releases), use o workflow manual `.github/workflows/prerelease-v2.yml`:
