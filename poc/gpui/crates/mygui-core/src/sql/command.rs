@@ -1,6 +1,6 @@
 //! O comando normalizado, para o histórico e para agrupar consultas iguais.
 
-use super::lexer::{char_at, directive, directive_body_start, plain, quoted, trivia};
+use super::lexer::{Quotes, char_at, directive, directive_body_start, plain, quoted, trivia};
 
 struct Frame<'a> {
     sql: &'a str,
@@ -16,7 +16,8 @@ pub fn sql_command(sql: &str) -> String {
     sql_command_with_mode(sql, false)
 }
 
-pub(super) fn sql_command_with_mode(sql: &str, no_backslash_escapes: bool) -> String {
+pub(super) fn sql_command_with_mode(sql: &str, mode: impl Into<Quotes>) -> String {
+    let mode: Quotes = mode.into();
     let mut out = String::with_capacity(sql.len());
     let mut frames = vec![Frame { sql, i: 0, has_content: false, in_directive: false }];
     let mut pending_spaces: usize = 0;
@@ -46,7 +47,7 @@ pub(super) fn sql_command_with_mode(sql: &str, no_backslash_escapes: bool) -> St
                 pending_spaces += 1;
             }
             f.i = end;
-        } else if let Some(end) = quoted(s, i, no_backslash_escapes) {
+        } else if let Some(end) = quoted(s, i, mode) {
             if pending_spaces > 0 {
                 out.extend(std::iter::repeat_n(' ', pending_spaces));
                 pending_spaces = 0;
@@ -54,11 +55,9 @@ pub(super) fn sql_command_with_mode(sql: &str, no_backslash_escapes: bool) -> St
             out.push('?');
             f.has_content = true;
             f.i = end;
-        } else if let Some((end, body)) = if f.in_directive {
-            directive_body_start(s, i).map(|j| (s.len(), &s[j..]))
-        } else {
-            directive(s, i, no_backslash_escapes)
-        } {
+        } else if let Some((end, body)) =
+            if f.in_directive { directive_body_start(s, i).map(|j| (s.len(), &s[j..])) } else { directive(s, i, mode) }
+        {
             if !f.has_content && end == s.len() {
                 f.sql = body;
                 f.i = 0;

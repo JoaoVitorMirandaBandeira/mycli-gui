@@ -51,9 +51,44 @@ pub(super) fn trivia(s: &str, i: usize) -> Option<usize> {
     }
 }
 
-/// Texto entre aspas ou crases, aceitando o texto sem fechar até o fim; respeita
-/// `NO_BACKSLASH_ESCAPES` quando `no_backslash_escapes` é `true`.
-pub(super) fn quoted(s: &str, i: usize, no_backslash_escapes: bool) -> Option<usize> {
+/// Como o servidor lê a barra invertida dentro de textos e identificadores entre aspas.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Quotes {
+    /// O padrão: `\` escapa em `'…'` e `"…"`, nunca em crases.
+    Escape,
+    /// `NO_BACKSLASH_ESCAPES`: `\` nunca escapa.
+    NoEscape,
+    /// `ANSI_QUOTES` sem `NO_BACKSLASH_ESCAPES`: `"…"` é identificador (sem escape) e `\` só
+    /// escapa em `'…'`.
+    Ansi,
+}
+
+impl From<bool> for Quotes {
+    fn from(no_backslash_escapes: bool) -> Self {
+        if no_backslash_escapes { Quotes::NoEscape } else { Quotes::Escape }
+    }
+}
+
+impl Quotes {
+    pub(super) const ALL: [Quotes; 3] = [Quotes::Escape, Quotes::NoEscape, Quotes::Ansi];
+
+    fn backslash_escapes(self, q: u8) -> bool {
+        match self {
+            Quotes::Escape => q != b'`',
+            Quotes::NoEscape => false,
+            Quotes::Ansi => q == b'\'',
+        }
+    }
+}
+
+/// Texto entre aspas ou crases, aceitando o texto sem fechar até o fim; a barra invertida segue
+/// `mode`.
+pub(super) fn quoted(s: &str, i: usize, mode: Quotes) -> Option<usize> {
+    quoted_closed(s, i, mode).map(|(end, _)| end)
+}
+
+/// Como [`quoted`], dizendo também se o texto fechou antes do fim.
+pub(super) fn quoted_closed(s: &str, i: usize, mode: Quotes) -> Option<(usize, bool)> {
     let b = s.as_bytes();
     let q = *b.get(i)?;
     if !matches!(q, b'\'' | b'"' | b'`') {
@@ -62,18 +97,17 @@ pub(super) fn quoted(s: &str, i: usize, no_backslash_escapes: bool) -> Option<us
     let mut j = i + 1;
     loop {
         match b.get(j) {
-            None => return Some(j),
+            None => return Some((j, false)),
             Some(&c) if c == q => {
                 if b.get(j + 1) == Some(&q) {
                     j += 2;
                 } else {
-                    return Some(j + 1);
+                    return Some((j + 1, true));
                 }
             }
-            // Barra invertida escapa o próximo caractere, exceto em crases e com `NO_BACKSLASH_ESCAPES`.
-            Some(b'\\') if q != b'`' && !no_backslash_escapes => {
+            Some(b'\\') if mode.backslash_escapes(q) => {
                 if j + 1 >= b.len() {
-                    return Some(j + 1);
+                    return Some((j + 1, false));
                 }
                 j += 1 + char_at(s, j + 1).map_or(1, char::len_utf8);
             }
@@ -99,7 +133,7 @@ pub(super) fn directive_body_start(s: &str, i: usize) -> Option<usize> {
 
 /// Comentário executável (`/*!…*/`, `/*M!…*/`): devolve (fim, conteúdo). O `*/` que fecha a
 /// diretiva é o primeiro fora de textos e crases, como o servidor o lê (ex.: `/*! '*/' */`).
-pub(super) fn directive(s: &str, i: usize, no_backslash_escapes: bool) -> Option<(usize, &str)> {
+pub(super) fn directive(s: &str, i: usize, mode: Quotes) -> Option<(usize, &str)> {
     let j = directive_body_start(s, i)?;
     let b = s.as_bytes();
     let mut k = j;
@@ -107,7 +141,7 @@ pub(super) fn directive(s: &str, i: usize, no_backslash_escapes: bool) -> Option
         match b.get(k) {
             None => return Some((s.len(), &s[j..])),
             Some(b'*') if b.get(k + 1) == Some(&b'/') => return Some((k + 2, &s[j..k])),
-            Some(b'\'' | b'"' | b'`') => k = quoted(s, k, no_backslash_escapes).unwrap_or(s.len()),
+            Some(b'\'' | b'"' | b'`') => k = quoted(s, k, mode).unwrap_or(s.len()),
             Some(_) => k += char_at(s, k).map_or(1, char::len_utf8),
         }
     }
