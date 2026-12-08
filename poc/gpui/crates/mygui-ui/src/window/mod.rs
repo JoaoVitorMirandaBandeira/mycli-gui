@@ -141,6 +141,8 @@ pub struct MainWindow {
     /// Assinaturas de cada aba, soltas quando ela fecha.
     tab_subs: HashMap<EntityId, Vec<Subscription>>,
     updater: Entity<Updater>,
+    /// Contribuintes do "Sobre", buscados no GitHub na primeira abertura.
+    contributors: Option<Entity<help::Contributors>>,
     /// `state.json` da sessão; `None` sem `HOME`.
     state_path: Option<PathBuf>,
     /// O aviso de fechar a janela com edições pendentes já está na tela.
@@ -209,6 +211,7 @@ impl MainWindow {
             sidebar_target: None,
             tab_subs: HashMap::new(),
             updater,
+            contributors: None,
             state_path,
             close_prompt: false,
             _save: Task::ready(()),
