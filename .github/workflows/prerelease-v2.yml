@@ -81,6 +81,9 @@ jobs:
           (cd dist && sha256sum "$pkg" > "$pkg.sha256")
           cat "dist/$pkg.sha256"
 
+      - name: Empacotar (.deb + .sha256)
+        run: MYGUI_BIN=poc/gpui/target/dist/my-gui tools/make-linux-deb.sh dist
+
       - uses: actions/upload-artifact@v4
         with:
           name: my-gui-${{ steps.meta.outputs.tag }}-linux-x86_64
@@ -94,6 +97,7 @@ jobs:
           EXTRA_NOTES: ${{ inputs.notes }}
         run: |
           pkg="my-gui-${TAG}-linux-x86_64.tar.xz"
+          deb="my-gui-${TAG}-linux-amd64.deb"
           if gh release view "$TAG" >/dev/null 2>&1 || [ -n "$(git ls-remote --tags origin "refs/tags/$TAG")" ]; then
             echo "A release ou tag $TAG já existe; atualize a versão em poc/gpui/Cargo.toml antes de gerar nova pré-release."
             exit 1
@@ -108,6 +112,12 @@ jobs:
             "" \
             "### Como testar" \
             '```sh' \
+            "# Debian/Ubuntu (.deb):" \
+            "sha256sum -c ${deb}.sha256" \
+            "sudo apt install ./${deb}" \
+            "my-gui" \
+            "" \
+            "# Binário portátil (.tar.xz):" \
             "sha256sum -c ${pkg}.sha256" \
             "tar -xf ${pkg}" \
             "cd my-gui-${TAG}" \
@@ -124,6 +134,8 @@ jobs:
             "$TAG"
             "dist/$pkg"
             "dist/$pkg.sha256"
+            "dist/$deb"
+            "dist/$deb.sha256"
             --target "${{ github.sha }}"
             --prerelease
             --title "my-gui $TAG (prévia v2)"
