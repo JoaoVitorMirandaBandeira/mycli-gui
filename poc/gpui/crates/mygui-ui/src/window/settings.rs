@@ -204,10 +204,11 @@ fn cli_spec(provider: Provider) -> Option<&'static CliSpec> {
     CLI_SPECS.iter().find(|s| s.provider == provider)
 }
 
-const AI_PRIVACY_BULLETS: [&str; 3] = [
-    "• Ajuda somente em erros do servidor (botão “✨ Corrigir com IA”).",
-    "• Nunca consulta nem envia dados do banco (linhas ou senhas) — envia no máximo o SQL, a mensagem de erro e o schema (nomes e tipos das colunas das tabelas citadas).",
-    "• Nunca executa consultas sozinha: a sugestão só vai para o editor se você clicar em “Aplicar no editor”.",
+const AI_PRIVACY_BULLETS: [&str; 4] = [
+    "• Corrigir com IA envia o SQL, o erro do servidor e os nomes e tipos das colunas das tabelas citadas.",
+    "• Analisar com IA (Ctrl+E) usa Claude local sem ferramentas, provedores por API ou Ollama. Envia o SQL original, estimativas e diagnósticos do plano aberto, códigos de aviso, colunas, tipos e índices.",
+    "• A análise lê apenas metadados do catálogo. Nenhum resultado de tabela ou credencial da conexão é enviado.",
+    "• Você pode revisar as sugestões no editor antes de executá-las.",
 ];
 
 pub struct SettingsDialog {
@@ -669,6 +670,8 @@ impl SettingsDialog {
         let limit = self.limit;
         let mut rt = cx.try_global::<AiRuntime>().cloned().unwrap_or_default();
         let prev_provider = rt.ui.as_ref().map(|u| u.provider);
+        let plan_settings_changed =
+            rt.ui.as_ref() != Some(&settings) || matches!(&key_action, KeyAction::Write(_) | KeyAction::Delete);
         if let Some(p) = settings.provider.as_provider().filter(|p| p.uses_api_key()) {
             match key_action {
                 KeyAction::Write(k) => rt.record_vault_key(p, Some(k)),
@@ -687,7 +690,7 @@ impl SettingsDialog {
 
         _ = self.win.update(cx, |w, cx| {
             w.choose_limit(limit, cx);
-            w.refresh_ai_tabs(clear_active, cx);
+            w.refresh_ai_tabs(clear_active, plan_settings_changed, cx);
         });
         window.close_dialog(cx);
     }
@@ -1089,12 +1092,13 @@ impl MainWindow {
     }
 
     /// Atualiza as abas abertas após alterar o Assistente de IA nas Configurações.
-    pub(super) fn refresh_ai_tabs(&mut self, clear_active: bool, cx: &mut Context<Self>) {
+    pub(super) fn refresh_ai_tabs(&mut self, clear_active: bool, plan_settings_changed: bool, cx: &mut Context<Self>) {
         for tab in self.tabs().to_vec() {
             tab.update(cx, |t, cx| {
                 if clear_active {
                     t.cancel_ai(cx);
                 } else {
+                    t.refresh_plan_ai(plan_settings_changed, cx);
                     cx.notify();
                 }
             });

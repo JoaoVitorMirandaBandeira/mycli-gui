@@ -84,6 +84,22 @@ fn agent() -> ureq::Agent {
         .build()
 }
 
+/// No plano, provedores CLI só entram quando há um modo dedicado sem ferramentas.
+pub fn stream_plan(
+    cfg: &Config,
+    prompt: &Prompt,
+    cancel: &Cancel,
+    on_text: impl FnMut(&str),
+) -> Result<String, AiError> {
+    match cfg.provider {
+        Provider::ClaudeCli => stream_cli(cfg, prompt, cancel, true, on_text),
+        Provider::GeminiCli | Provider::CodexCli => {
+            Err(AiError::Server("Selecione Claude local, um provedor por API ou Ollama para analisar o plano.".into()))
+        }
+        _ => stream(cfg, prompt, cancel, on_text),
+    }
+}
+
 /// Envia `prompt` e chama `on_text` a cada pedaço da resposta. Devolve o texto inteiro.
 pub fn stream(
     cfg: &Config,
@@ -95,7 +111,7 @@ pub fn stream(
         return Err(AiError::Cancelled);
     }
     if cfg.provider.is_cli() {
-        return stream_cli(cfg, prompt, cancel, on_text);
+        return stream_cli(cfg, prompt, cancel, false, on_text);
     }
     let mut req = agent().post(&cfg.url).set("content-type", "application/json").set("accept", "text/event-stream");
     match cfg.provider {
