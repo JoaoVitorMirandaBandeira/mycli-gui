@@ -3,7 +3,7 @@
 //! O prompt vai sempre via `stdin` (nunca em argumentos de linha de comando, para não aparecer no
 //! `ps`) e o processo filho é encerrado imediatamente em qualquer cancelamento ou fechamento
 //! (`Cancel` ou [`close_all`]), garantindo zero processos órfãos.
-use std::io::{BufRead as _, BufReader, Read as _, Write as _};
+use std::io::{BufRead, BufReader, Read as _, Write};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
