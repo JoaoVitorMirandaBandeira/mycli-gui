@@ -12,6 +12,7 @@ anyhow.workspace = true
 async-channel.workspace = true
 gpui-kit.workspace = true
 lsp-types.workspace = true
+mygui-ai.workspace = true
 mygui-core.workspace = true
 mygui-db.workspace = true
 mygui-update.workspace = true

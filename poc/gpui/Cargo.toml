@@ -12,6 +12,7 @@ publish = false
 
 [workspace.dependencies]
 # crates do próprio workspace
+mygui-ai = { path = "crates/mygui-ai" }
 mygui-core = { path = "crates/mygui-core" }
 mygui-db = { path = "crates/mygui-db" }
 mygui-ui = { path = "crates/mygui-ui" }

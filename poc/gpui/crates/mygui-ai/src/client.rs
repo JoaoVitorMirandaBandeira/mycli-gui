@@ -1,0 +1,272 @@
+//! A chamada HTTPS com streaming, numa thread de fundo de quem chama. Cancelar (`cancel`)
+//! fecha a conexão no próximo pedaço recebido; nada fica rodando depois.
+use std::io::{BufRead as _, BufReader, Read as _};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+use serde_json::{Value, json};
+
+use crate::sse::{Event, parse_data};
+use crate::{Config, Prompt, Provider};
+
+/// Versão da API Messages enviada no cabeçalho `anthropic-version`.
+const ANTHROPIC_VERSION: &str = "2026-10-21";
+/// Recusa por política no modelo principal: a própria API refaz com o modelo reserva.
+const FALLBACK_BETA: &str = "server-side-fallback-2026-07-01";
+const MAX_TOKENS: u32 = 16_000;
+/// Teto do texto recebido (uma resposta normal tem poucos KB).
+const MAX_TEXT: usize = 256 * 1024;
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum AiError {
+    #[error("o servidor de IA respondeu HTTP {0}: {1}")]
+    Http(u16, String),
+    #[error("sem conexão com o servidor de IA: {0}")]
+    Network(String),
+    #[error("o modelo recusou o pedido")]
+    Refused,
+    #[error("cancelado")]
+    Cancelled,
+    #[error("{0}")]
+    Server(String),
+    #[error("a resposta passou do tamanho máximo")]
+    TooLarge,
+}
+
+/// Modelos atuais da Anthropic que aceitam `fallbacks: "default"` e `output_config.effort`.
+fn modern_claude(model: &str) -> bool {
+    matches!(model, "claude-opus-5-5" | "claude-opus-5" | "claude-sonnet-5-5") || model.starts_with("claude-fable-5")
+}
+
+/// O corpo do pedido, já com `stream: true`.
+pub fn request_body(cfg: &Config, prompt: &Prompt) -> Value {
+    match cfg.provider {
+        Provider::Anthropic => {
+            let mut body = json!({
+                "model": cfg.model,
+                "max_tokens": MAX_TOKENS,
+                "stream": true,
+                "system": prompt.system,
+                "messages": [{"role": "user", "content": prompt.user}],
+            });
+            if modern_claude(&cfg.model) {
+                // corrigir um erro de SQL é tarefa curta: esforço baixo responde mais rápido
+                body["output_config"] = json!({"effort": "low"});
+                if cfg.is_official_anthropic() {
+                    body["fallbacks"] = json!("default");
+                }
+            }
+            body
+        }
+        Provider::OpenAi | Provider::Ollama => json!({
+            "model": cfg.model,
+            "stream": true,
+            "messages": [
+                {"role": "system", "content": prompt.system},
+                {"role": "user", "content": prompt.user},
+            ],
+        }),
+    }
+}
+
+fn agent() -> ureq::Agent {
+    ureq::AgentBuilder::new()
+        .timeout_connect(Duration::from_secs(10))
+        // entre um pedaço e outro do stream
+        .timeout_read(Duration::from_secs(120))
+        .timeout_write(Duration::from_secs(30))
+        // a chave não segue redirecionamento para outro host
+        .redirects(0)
+        .build()
+}
+
+/// Envia `prompt` e chama `on_text` a cada pedaço da resposta. Devolve o texto inteiro.
+pub fn stream(
+    cfg: &Config,
+    prompt: &Prompt,
+    cancel: &AtomicBool,
+    mut on_text: impl FnMut(&str),
+) -> Result<String, AiError> {
+    let mut req = agent().post(&cfg.url).set("content-type", "application/json").set("accept", "text/event-stream");
+    match cfg.provider {
+        Provider::Anthropic => {
+            req = req.set("anthropic-version", ANTHROPIC_VERSION);
+            if let Some(key) = cfg.key() {
+                req = req.set("x-api-key", key);
+            }
+            if cfg.is_official_anthropic() && modern_claude(&cfg.model) {
+                req = req.set("anthropic-beta", FALLBACK_BETA);
+            }
+        }
+        Provider::OpenAi | Provider::Ollama => {
+            if let Some(key) = cfg.key() {
+                req = req.set("authorization", &format!("Bearer {key}"));
+            }
+        }
+    }
+    let resp = match req.send_string(&request_body(cfg, prompt).to_string()) {
+        Ok(r) => r,
+        Err(ureq::Error::Status(code, r)) => return Err(AiError::Http(code, error_message(r))),
+        Err(ureq::Error::Transport(t)) => return Err(AiError::Network(t.to_string())),
+    };
+    let mut text = String::new();
+    let reader = BufReader::new(resp.into_reader());
+    for line in reader.lines() {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(AiError::Cancelled);
+        }
+        let line = line.map_err(|e| AiError::Network(e.to_string()))?;
+        let Some(data) = line.strip_prefix("data:") else { continue };
+        match parse_data(cfg.provider, data) {
+            Event::Text(t) => {
+                if text.len() + t.len() > MAX_TEXT {
+                    return Err(AiError::TooLarge);
+                }
+                text.push_str(&t);
+                on_text(&t);
+            }
+            Event::Done => break,
+            Event::Refusal => return Err(AiError::Refused),
+            Event::Error(e) => return Err(AiError::Server(e)),
+            Event::Ignore => {}
+        }
+    }
+    if cancel.load(Ordering::Relaxed) {
+        return Err(AiError::Cancelled);
+    }
+    Ok(text)
+}
+
+/// A mensagem de um erro HTTP (`error.message` no JSON), sem ler mais que 8 KB.
+fn error_message(resp: ureq::Response) -> String {
+    let mut body = String::new();
+    _ = resp.into_reader().take(8 * 1024).read_to_string(&mut body);
+    let parsed: Option<Value> = serde_json::from_str(&body).ok();
+    let msg = parsed.as_ref().and_then(|v| {
+        let e = &v["error"];
+        e["message"].as_str().or_else(|| e.as_str()).map(str::to_string)
+    });
+    msg.unwrap_or_else(|| body.chars().take(300).collect::<String>().trim().to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Write as _;
+    use std::net::TcpListener;
+    use std::thread;
+
+    use super::*;
+
+    fn cfg(pairs: &[(&str, &str)]) -> Config {
+        let pairs: Vec<(String, String)> = pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+        Config::from_vars(|k| pairs.iter().find(|(n, _)| n == k).map(|(_, v)| v.clone())).unwrap().unwrap()
+    }
+
+    /// Servidor HTTP de uma conexão só: devolve o pedido recebido (cabeçalhos e corpo).
+    fn serve(status: &str, body: &str) -> (String, thread::JoinHandle<String>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://127.0.0.1:{}/v1/x", listener.local_addr().unwrap().port());
+        let (status, body) = (status.to_string(), body.to_string());
+        let handle = thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(s.try_clone().unwrap());
+            let mut head = String::new();
+            let mut len = 0;
+            loop {
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                    len = v.trim().parse().unwrap();
+                }
+                head.push_str(&line);
+                if line == "\r\n" {
+                    break;
+                }
+            }
+            let mut req = vec![0; len];
+            reader.read_exact(&mut req).unwrap();
+            let resp = format!(
+                "HTTP/1.1 {status}\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            s.write_all(resp.as_bytes()).unwrap();
+            head + &String::from_utf8(req).unwrap()
+        });
+        (url, handle)
+    }
+
+    fn prompt() -> Prompt {
+        Prompt { system: "sis".into(), user: "usr".into() }
+    }
+
+    #[test]
+    fn corpo_da_anthropic_oficial_tem_fallback_e_esforco() {
+        let c = cfg(&[("ANTHROPIC_API_KEY", "k")]);
+        let b = request_body(&c, &prompt());
+        assert_eq!(b["model"], "claude-opus-5-5");
+        assert_eq!(b["stream"], true);
+        assert_eq!(b["system"], "sis");
+        assert_eq!(b["messages"][0]["content"], "usr");
+        assert_eq!(b["fallbacks"], "default");
+        assert_eq!(b["output_config"]["effort"], "low");
+        let c = cfg(&[("ANTHROPIC_API_KEY", "k"), ("MYGUI_AI_MODEL", "claude-haiku-4-5")]);
+        let b = request_body(&c, &prompt());
+        assert!(b.get("fallbacks").is_none() && b.get("output_config").is_none());
+    }
+
+    #[test]
+    fn stream_da_anthropic() {
+        let sse = "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{}}\n\n\
+            event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"Falta \"}}\n\n\
+            event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"o T.\"}}\n\n\
+            event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n";
+        let (url, server) = serve("200 OK", sse);
+        let c = cfg(&[("ANTHROPIC_API_KEY", "chave-teste"), ("MYGUI_AI_URL", &url)]);
+        let mut parts = vec![];
+        let text = stream(&c, &prompt(), &AtomicBool::new(false), |t| parts.push(t.to_string())).unwrap();
+        assert_eq!(text, "Falta o T.");
+        assert_eq!(parts, ["Falta ", "o T."]);
+        let req = server.join().unwrap().to_ascii_lowercase();
+        assert!(req.contains("x-api-key: chave-teste"));
+        assert!(req.contains("anthropic-version: 2026-10-21"));
+        // endpoint que não é o oficial: sem o beta nem o campo de fallback
+        assert!(!req.contains("anthropic-beta") && !req.contains("fallbacks"));
+    }
+
+    #[test]
+    fn stream_do_ollama_sem_chave() {
+        let sse = "data: {\"choices\":[{\"delta\":{\"content\":\"SELECT \"}}]}\n\n\
+            data: {\"choices\":[{\"delta\":{\"content\":\"1\"}}]}\n\ndata: [DONE]\n\n";
+        let (url, server) = serve("200 OK", sse);
+        let c = cfg(&[("MYGUI_AI_PROVIDER", "ollama"), ("MYGUI_AI_MODEL", "m"), ("MYGUI_AI_URL", &url)]);
+        assert_eq!(stream(&c, &prompt(), &AtomicBool::new(false), |_| {}).unwrap(), "SELECT 1");
+        let req = server.join().unwrap().to_ascii_lowercase();
+        assert!(!req.contains("authorization") && !req.contains("x-api-key"));
+        assert!(req.contains("\"role\":\"system\""));
+    }
+
+    #[test]
+    fn erros_http_recusa_e_cancelamento() {
+        let (url, server) = serve(
+            "401 Unauthorized",
+            r#"{"type":"error","error":{"type":"authentication_error","message":"invalid x-api-key"}}"#,
+        );
+        let c = cfg(&[("ANTHROPIC_API_KEY", "k"), ("MYGUI_AI_URL", &url)]);
+        assert_eq!(
+            stream(&c, &prompt(), &AtomicBool::new(false), |_| {}),
+            Err(AiError::Http(401, "invalid x-api-key".into()))
+        );
+        server.join().unwrap();
+
+        let (url, server) =
+            serve("200 OK", "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"refusal\"}}\n\n");
+        let c = cfg(&[("ANTHROPIC_API_KEY", "k"), ("MYGUI_AI_URL", &url)]);
+        assert_eq!(stream(&c, &prompt(), &AtomicBool::new(false), |_| {}), Err(AiError::Refused));
+        server.join().unwrap();
+
+        let (url, server) = serve("200 OK", "data: {\"type\":\"message_stop\"}\n\n");
+        let c = cfg(&[("ANTHROPIC_API_KEY", "k"), ("MYGUI_AI_URL", &url)]);
+        assert_eq!(stream(&c, &prompt(), &AtomicBool::new(true), |_| {}), Err(AiError::Cancelled));
+        server.join().unwrap();
+    }
+}
