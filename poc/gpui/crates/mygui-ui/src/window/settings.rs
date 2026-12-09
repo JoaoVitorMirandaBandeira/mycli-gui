@@ -151,6 +151,12 @@ enum Probe {
     Failed(String),
 }
 
+const AI_PRIVACY_BULLETS: [&str; 3] = [
+    "• Ajuda somente em erros do servidor (botão “✨ Corrigir com IA”).",
+    "• Nunca consulta nem envia dados do banco (linhas ou senhas) — envia no máximo o SQL, a mensagem de erro e o schema (nomes e tipos das colunas das tabelas citadas).",
+    "• Nunca executa consultas sozinha: a sugestão só vai para o editor se você clicar em “Aplicar no editor”.",
+];
+
 pub struct SettingsDialog {
     win: WeakEntity<MainWindow>,
     tab_title: SharedString,
@@ -994,12 +1000,24 @@ impl Render for SettingsDialog {
                         div()
                             .px(px(10.))
                             .py(px(8.))
+                            .flex()
+                            .flex_col()
+                            .gap(px(4.))
                             .bg(p.bg2)
-                            .border_l_2()
+                            .border_l_4()
                             .border_color(p.acc)
-                            .text_size(px(12.))
-                            .text_color(p.mut_)
-                            .child("Privacidade: só vão o SQL, a mensagem de erro e nomes/tipos das colunas das tabelas citadas; nunca linhas de dados nem senhas."),
+                            .child(
+                                div()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_size(px(12.))
+                                    .text_color(p.fg)
+                                    .child("🔒 Privacidade e escopo"),
+                            )
+                            .children(
+                                AI_PRIVACY_BULLETS
+                                    .iter()
+                                    .map(|line| div().text_size(px(12.)).text_color(p.mut_).child(*line)),
+                            ),
                     ),
             )
             .children(self.error.clone().map(|e| div().text_size(px(13.)).text_color(p.err).child(e)))
