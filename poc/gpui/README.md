@@ -57,16 +57,18 @@ Linha de comando (`my-gui --help`): `my-gui [ALIAS]` abre a conexão salva no `~
 
 A conexão vem de `MYGUI_DSN`, nunca de um argumento, porque o `ps` mostraria a senha (#21).
 
-**Assistente de IA (#40).** Desligado até configurar (sem custo de rede nem RAM). Com ele ligado, um erro do servidor (`ERROR 1054 …`) ganha o botão **✨ Corrigir com IA**: vão só o SQL, a mensagem de erro e nomes e tipos das colunas das tabelas citadas, nunca linhas; a resposta chega em streaming e a correção só entra no editor com **Aplicar** (Ctrl+Z desfaz), nada é executado sozinho.
+**Assistente de IA (#40, #209).** Desligado até configurar (sem custo de rede, processo nem RAM). Configure pelo botão **⚙** (Configurações → **✨ Assistente de IA** — chaves de API ficam só no cofre do sistema) ou pelas variáveis de ambiente abaixo. Com ele ligado, um erro do servidor (`ERROR 1054 …`) ganha o botão **✨ Corrigir com IA**: vão só o SQL, a mensagem de erro e nomes e tipos das colunas das tabelas citadas, nunca linhas; a resposta chega em streaming e a correção só entra no editor com **Aplicar** (Ctrl+Z desfaz), nada é executado sozinho.
 
 | Variável | Efeito |
 |---|---|
 | `ANTHROPIC_API_KEY` (ou `MYGUI_AI_KEY`) | liga com a API Messages da Anthropic (modelo padrão `claude-opus-5-5`) |
-| `MYGUI_AI_PROVIDER` | `anthropic`, `openai` (endpoint compatível; exige `MYGUI_AI_URL`) ou `ollama` (local, `http://localhost:11434`) |
-| `MYGUI_AI_MODEL` | modelo (obrigatório em `openai` e `ollama`) |
+| `MYGUI_AI_PROVIDER` | `off`, `claude-cli` (`claude` local autenticado), `anthropic`, `openai` (compatível; exige `MYGUI_AI_URL`) ou `ollama` (local, `http://localhost:11434`) |
+| `MYGUI_AI_MODEL` | modelo (obrigatório em `openai` e `ollama`; opcional em `claude-cli`, ex.: `sonnet`, `opus`) |
 | `MYGUI_AI_URL` | endpoint completo; só `https://`, ou `http://` para localhost |
+| `MYGUI_AI_CLI` | caminho personalizado do executável `claude` quando `claude-cli` (padrão: `PATH` / `~/.local/bin/claude`) |
 
 ```sh
+MYGUI_AI_PROVIDER=claude-cli my-gui ALIAS                             # usa o Claude Code CLI local
 MYGUI_AI_PROVIDER=ollama MYGUI_AI_MODEL=qwen2.5-coder my-gui ALIAS   # nada sai da máquina
 ```
 

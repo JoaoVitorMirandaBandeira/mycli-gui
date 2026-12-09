@@ -3,19 +3,18 @@
 //! Vai ao modelo só o SQL que falhou, a mensagem do servidor e os nomes e tipos das colunas das
 //! tabelas citadas; linhas nunca. A resposta chega em streaming abaixo do erro e a instrução
 //! corrigida só entra no editor quando o usuário clica em "Aplicar" (Ctrl+Z desfaz): nada é
-//! executado sozinho. Sem configuração (`MYGUI_AI_*`, `ANTHROPIC_API_KEY`) não há botão.
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+//! executado sozinho. A configuração vem do popup ⚙ (`AiRuntime`) ou de variáveis de ambiente
+//! (`MYGUI_AI_*`, `ANTHROPIC_API_KEY`).
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, AppContext as _, ClipboardItem, Context, FontWeight, InteractiveElement as _, IntoElement,
+    AnyElement, App, AppContext as _, ClipboardItem, Context, FontWeight, InteractiveElement as _, IntoElement,
     ParentElement, SharedString, StatefulInteractiveElement as _, Styled, Task, Window, div, px,
 };
 use mygui_ai::{
-    Config, ConfigError, MAX_SCHEMA_BYTES, TableSchema, cited_tables, extract_sql, fix_error, schema_text,
-    server_error_code,
+    Cancel, Config, MAX_SCHEMA_BYTES, TableSchema, cited_tables, extract_sql, fix_error, schema_text, server_error_code,
 };
 use mygui_db::Session;
 
@@ -24,19 +23,17 @@ use super::output::Output;
 use crate::connection::Status;
 use crate::theme::Palette;
 use crate::widgets::button;
+use crate::window::{AiRuntime, read_ai_secret};
 
 /// Quantas tabelas citadas entram no contexto.
 const MAX_TABLES: usize = 20;
 
-/// Lida uma vez por processo: sem variável, o recurso não existe (nem rede nem RAM).
-fn config() -> &'static Result<Option<Config>, ConfigError> {
-    static CONFIG: OnceLock<Result<Option<Config>, ConfigError>> = OnceLock::new();
-    CONFIG.get_or_init(Config::from_env)
-}
-
-/// O assistente foi configurado (mesmo que errado: o clique mostra o que falta).
-pub(super) fn enabled() -> bool {
-    !matches!(config(), Ok(None))
+/// O assistente está ligado no momento (lê o estado vivo do `AiRuntime`, sem cache estático)?
+pub(super) fn enabled(cx: &App) -> bool {
+    match cx.try_global::<AiRuntime>() {
+        Some(rt) => rt.is_enabled(),
+        None => !matches!(Config::from_env(), Ok(None)),
+    }
 }
 
 enum State {
@@ -53,15 +50,15 @@ pub(super) struct AiFix {
     sent: SharedString,
     text: Arc<Mutex<String>>,
     state: State,
-    cancel: Arc<AtomicBool>,
+    cancel: Arc<Cancel>,
     _task: Task<()>,
     _tick: Task<()>,
 }
 
 impl Drop for AiFix {
-    /// Painel fechado ou trocado: a thread da chamada para no próximo pedaço recebido.
+    /// Painel fechado ou trocado: encerra a chamada (ou mata o processo do CLI local) na hora.
     fn drop(&mut self) {
-        self.cancel.store(true, Ordering::Relaxed);
+        self.cancel.cancel();
     }
 }
 
@@ -84,15 +81,76 @@ impl Tab {
     pub(super) fn fix_with_ai(&mut self, cx: &mut Context<Self>) {
         let Output::Error(error) = &self.output else { return };
         let error = error.clone();
-        let cfg = match config() {
-            Ok(Some(cfg)) => cfg.clone(),
-            Ok(None) => return,
+        let runtime = cx.try_global::<AiRuntime>().cloned().unwrap_or_default();
+        if !runtime.is_enabled() {
+            return;
+        }
+        if let Some(provider) = runtime.vault_lookup_needed() {
+            let text: Arc<Mutex<String>> = Arc::default();
+            let cancel = Arc::new(Cancel::new());
+            let read = read_ai_secret(provider, cx);
+            let err_copy = error.clone();
+            let task = cx.spawn(async move |this, cx| {
+                let res = read.await;
+                _ = this.update(cx, |this, cx| {
+                    let Some(ai) = this.ai.as_mut() else { return };
+                    match res {
+                        Ok(key) => {
+                            let mut rt = cx.try_global::<AiRuntime>().cloned().unwrap_or_default();
+                            rt.record_vault_key(provider, key);
+                            cx.set_global(rt.clone());
+                            this.start_ai_stream(err_copy, rt, cx);
+                        }
+                        Err(e) => {
+                            let mut rt = cx.try_global::<AiRuntime>().cloned().unwrap_or_default();
+                            rt.vault_checked.insert(provider);
+                            cx.set_global(rt.clone());
+                            match rt.resolve_config() {
+                                Ok(Some(cfg)) => this.start_ai_stream_with_cfg(err_copy, cfg, cx),
+                                _ => {
+                                    ai.state = State::Failed(
+                                        format!("Não deu para ler a chave da IA no cofre do sistema ({e}).").into(),
+                                    );
+                                    cx.notify();
+                                }
+                            }
+                        }
+                    }
+                });
+            });
+            self.ai = Some(AiFix {
+                error,
+                sent: SharedString::default(),
+                text,
+                state: State::Running,
+                cancel,
+                _task: task,
+                _tick: Task::ready(()),
+            });
+            cx.notify();
+            return;
+        }
+        self.start_ai_stream(error, runtime, cx);
+    }
+
+    fn start_ai_stream(&mut self, error: SharedString, runtime: AiRuntime, cx: &mut Context<Self>) {
+        let cfg = match runtime.resolve_config() {
+            Ok(Some(cfg)) => cfg,
+            Ok(None) => {
+                self.ai = None;
+                cx.notify();
+                return;
+            }
             Err(e) => {
                 self.ai = Some(AiFix::failed(error, e.to_string()));
                 cx.notify();
                 return;
             }
         };
+        self.start_ai_stream_with_cfg(error, cfg, cx);
+    }
+
+    fn start_ai_stream_with_cfg(&mut self, error: SharedString, cfg: Config, cx: &mut Context<Self>) {
         let sql = self.last_raw.clone();
         let connection = self.connection.read(cx);
         let schema = connection.schema.clone();
@@ -107,12 +165,12 @@ impl Tab {
             "Enviado a {} ({}, {}): o SQL, a mensagem de erro e nomes e tipos das colunas de {} tabela(s){}. Nenhuma linha de dados.",
             cfg.host(),
             cfg.provider.label(),
-            cfg.model,
+            cfg.model_label(),
             cited.len(),
             if cited.is_empty() { String::new() } else { format!(" ({})", cited.join(", ")) },
         );
         let text: Arc<Mutex<String>> = Arc::default();
-        let cancel: Arc<AtomicBool> = Arc::default();
+        let cancel = Arc::new(Cancel::new());
         let work = {
             let (text, cancel, error) = (text.clone(), cancel.clone(), error.to_string());
             cx.background_spawn(async move {
@@ -176,7 +234,7 @@ impl Tab {
         cx.notify();
     }
 
-    fn cancel_ai(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn cancel_ai(&mut self, cx: &mut Context<Self>) {
         self.ai = None;
         cx.notify();
     }
@@ -204,7 +262,7 @@ impl Tab {
 
     /// O botão ao lado do erro, quando o assistente está configurado.
     pub(super) fn ai_button(&self, p: &Palette, cx: &mut Context<Self>) -> Option<AnyElement> {
-        if !enabled() || self.last_raw.trim().is_empty() || self.ai_panel_visible() {
+        if !enabled(cx) || self.last_raw.trim().is_empty() || self.ai_panel_visible() {
             return None;
         }
         let Output::Error(e) = &self.output else { return None };

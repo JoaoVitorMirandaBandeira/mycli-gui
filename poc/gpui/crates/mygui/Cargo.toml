@@ -22,6 +22,7 @@ harness = []
 [dependencies]
 async-channel.workspace = true
 gpui-kit.workspace = true
+mygui-ai.workspace = true
 mygui-core.workspace = true
 mygui-db.workspace = true
 mygui-ui.workspace = true

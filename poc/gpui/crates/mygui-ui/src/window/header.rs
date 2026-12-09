@@ -14,7 +14,7 @@ use gpui_kit::{
 };
 
 use super::MainWindow;
-use crate::connection::{LIMITS, Status, limit_label};
+use crate::connection::Status;
 use crate::theme::Palette;
 use crate::update::Phase;
 use crate::widgets::{MenuTrigger, button, kbd, primary, select_box};
@@ -82,7 +82,6 @@ pub(super) fn render(
     };
     let warning = connection.warning.clone();
     let database_hint = database_hint(connection);
-    let limit = this.active_tab().read(cx).limit;
     let running = this.active_tab().read(cx).is_running();
     let mono = Palette::mono(cx);
     let win = cx.entity();
@@ -172,7 +171,11 @@ pub(super) fn render(
                         .on_click(cx.listener(|this, _, window, cx| this.open_about(window, cx)))
                         .child("ⓘ"),
                 )
-                .child(settings_menu(&win, limit, p))
+                .child(
+                    button("settings", p)
+                        .on_click(cx.listener(|this, _, window, cx| this.open_settings(window, cx)))
+                        .child("⚙"),
+                )
                 .children(one_row.then(|| run_button(p, true, running, cx))),
         );
 
@@ -438,22 +441,6 @@ fn database_menu(
             let _ = state;
             div().w(px(260.)).flex().flex_col().gap(px(6.)).child(Input::new(&filter).xsmall()).child(list)
         })
-}
-
-/// ⚙ no cabeçalho: o menu de configurações da aba. Hoje tem "linhas máx.", que sai da barra.
-fn settings_menu(win: &Entity<MainWindow>, limit: usize, p: &Palette) -> impl IntoElement {
-    let win = win.clone();
-    MenuTrigger::new(button("settings", p).child("⚙")).dropdown_menu(move |menu, _, _| {
-        let menu = menu.item(PopupMenuItem::label("linhas máx. por resultado"));
-        LIMITS.iter().fold(menu, |menu, &n| {
-            let win = win.clone();
-            menu.item(
-                PopupMenuItem::new(limit_label(n))
-                    .checked(n == limit)
-                    .on_click(move |_, _: &mut Window, cx: &mut App| win.update(cx, |w, cx| w.choose_limit(n, cx))),
-            )
-        })
-    })
 }
 
 #[cfg(test)]

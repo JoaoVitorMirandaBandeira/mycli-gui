@@ -36,6 +36,15 @@ pub(super) fn read_secret(alias: &str, info: ConnInfo, cx: &App) -> Task<Result<
 pub(super) fn write_secret(alias: &str, info: &ConnInfo, cx: &App) -> impl Future<Output = Result<(), String>> + use<> {
     let (key, who) = (vault::key(alias), vault::account(info));
     let secret = vault::secret(info).unwrap_or_default().as_bytes().to_vec();
+    write_vault_entry(key, who, secret, cx)
+}
+
+fn write_vault_entry(
+    key: String,
+    who: String,
+    secret: Vec<u8>,
+    cx: &App,
+) -> impl Future<Output = Result<(), String>> + use<> {
     let (tx, rx) = async_channel::bounded(1);
     cx.spawn(async move |cx| {
         let current = cx.update(|cx| cx.read_credentials(&key)).await;
@@ -47,6 +56,78 @@ pub(super) fn write_secret(alias: &str, info: &ConnInfo, cx: &App) -> impl Futur
     })
     .detach();
     async move { rx.recv().await.unwrap_or_else(|_| Err("gravação no cofre interrompida".into())) }
+}
+
+const AI_VAULT_ACCOUNT: &str = "api-key";
+
+/// Chave do segredo de cada provedor de IA no cofre do sistema (#209).
+pub(super) fn ai_vault_target(provider: mygui_ai::Provider) -> Option<&'static str> {
+    match provider {
+        mygui_ai::Provider::Anthropic => Some("my-gui://ai/anthropic"),
+        mygui_ai::Provider::OpenAi => Some("my-gui://ai/openai"),
+        mygui_ai::Provider::ClaudeCli | mygui_ai::Provider::Ollama => None,
+    }
+}
+
+/// Lê a chave da API deste provedor no cofre do sistema (`Ok(None)` quando não existe).
+pub(crate) fn read_ai_secret(provider: mygui_ai::Provider, cx: &App) -> Task<Result<Option<String>, String>> {
+    let Some(target) = ai_vault_target(provider) else {
+        return Task::ready(Ok(None));
+    };
+    let read = cx.read_credentials(target);
+    cx.background_executor().spawn(async move {
+        match read.await {
+            Ok(Some((_, secret))) => {
+                let s = String::from_utf8(secret).ok().map(|v| v.trim().to_string()).filter(|v| !v.is_empty());
+                Ok(s)
+            }
+            Ok(None) => Ok(None),
+            Err(e) => Err(e.to_string()),
+        }
+    })
+}
+
+/// Grava a chave da API no cofre do sistema (nunca em arquivo texto).
+pub(super) fn write_ai_secret(
+    provider: mygui_ai::Provider,
+    secret: &str,
+    cx: &App,
+) -> impl Future<Output = Result<(), String>> + use<> {
+    let write = ai_vault_target(provider)
+        .map(|t| write_vault_entry(t.to_string(), AI_VAULT_ACCOUNT.to_string(), secret.trim().as_bytes().to_vec(), cx));
+    async move {
+        match write {
+            Some(fut) => fut.await,
+            None => Ok(()),
+        }
+    }
+}
+
+/// Remove a chave da API do cofre do sistema, se houver uma gravada.
+pub(super) fn delete_ai_secret(
+    provider: mygui_ai::Provider,
+    cx: &App,
+) -> impl Future<Output = Result<(), String>> + use<> {
+    let rx = ai_vault_target(provider).map(|t| {
+        let target = t.to_string();
+        let (tx, rx) = async_channel::bounded(1);
+        cx.spawn(async move |cx| {
+            let r = match cx.update(|cx| cx.read_credentials(&target)).await {
+                Ok(None) => Ok(()),
+                Ok(Some(_)) => cx.update(|cx| cx.delete_credentials(&target)).await.map_err(|e| e.to_string()),
+                Err(e) => Err(e.to_string()),
+            };
+            _ = tx.send(r).await;
+        })
+        .detach();
+        rx
+    });
+    async move {
+        match rx {
+            Some(rx) => rx.recv().await.unwrap_or_else(|_| Err("remoção no cofre interrompida".into())),
+            None => Ok(()),
+        }
+    }
 }
 
 /// Tira a senha da conexão do cofre (apagar, renomear, "perguntar ao conectar"). Sem cofre ou sem

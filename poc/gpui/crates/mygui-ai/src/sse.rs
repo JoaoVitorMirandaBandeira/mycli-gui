@@ -17,6 +17,22 @@ pub enum Event {
     Ignore,
 }
 
+/// Interpreta um objeto JSON no formato de eventos da API Messages da Anthropic.
+pub(crate) fn parse_anthropic_value(v: &Value) -> Event {
+    if let Some(err) = v.get("error") {
+        let msg = err.get("message").and_then(Value::as_str).map_or_else(|| err.to_string(), str::to_string);
+        return Event::Error(msg);
+    }
+    match v["type"].as_str() {
+        Some("content_block_delta") if v["delta"]["type"] == "text_delta" => {
+            Event::Text(v["delta"]["text"].as_str().unwrap_or_default().to_string())
+        }
+        Some("message_delta") if v["delta"]["stop_reason"] == "refusal" => Event::Refusal,
+        Some("message_stop") => Event::Done,
+        _ => Event::Ignore,
+    }
+}
+
 /// Interpreta o conteúdo de uma linha `data:`.
 pub fn parse_data(provider: Provider, data: &str) -> Event {
     let data = data.trim();
@@ -29,18 +45,12 @@ pub fn parse_data(provider: Provider, data: &str) -> Event {
         return Event::Error(msg);
     }
     match provider {
-        Provider::Anthropic => match v["type"].as_str() {
-            Some("content_block_delta") if v["delta"]["type"] == "text_delta" => {
-                Event::Text(v["delta"]["text"].as_str().unwrap_or_default().to_string())
-            }
-            Some("message_delta") if v["delta"]["stop_reason"] == "refusal" => Event::Refusal,
-            Some("message_stop") => Event::Done,
-            _ => Event::Ignore,
-        },
+        Provider::Anthropic => parse_anthropic_value(&v),
         Provider::OpenAi | Provider::Ollama => match v["choices"][0]["delta"]["content"].as_str() {
             Some(t) if !t.is_empty() => Event::Text(t.to_string()),
             _ => Event::Ignore,
         },
+        Provider::ClaudeCli => Event::Ignore,
     }
 }
 

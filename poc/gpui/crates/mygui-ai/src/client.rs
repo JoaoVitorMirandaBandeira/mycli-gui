@@ -1,11 +1,12 @@
-//! A chamada HTTPS com streaming, numa thread de fundo de quem chama. Cancelar (`cancel`)
-//! fecha a conexão no próximo pedaço recebido; nada fica rodando depois.
+//! A chamada de IA com streaming (HTTPS direto ou Claude CLI local), numa thread de fundo de
+//! quem chama. Cancelar (`cancel`) fecha a conexão ou encerra o processo filho na hora; nada fica
+//! órfão.
 use std::io::{BufRead as _, BufReader, Read as _};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use serde_json::{Value, json};
 
+use crate::cli::{Cancel, stream_cli};
 use crate::sse::{Event, parse_data};
 use crate::{Config, Prompt, Provider};
 
@@ -15,7 +16,7 @@ const ANTHROPIC_VERSION: &str = "2026-10-21";
 const FALLBACK_BETA: &str = "server-side-fallback-2026-07-01";
 const MAX_TOKENS: u32 = 16_000;
 /// Teto do texto recebido (uma resposta normal tem poucos KB).
-const MAX_TEXT: usize = 256 * 1024;
+pub(crate) const MAX_TEXT: usize = 256 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum AiError {
@@ -23,6 +24,8 @@ pub enum AiError {
     Http(u16, String),
     #[error("sem conexão com o servidor de IA: {0}")]
     Network(String),
+    #[error("falha no Claude CLI: {0}")]
+    Cli(String),
     #[error("o modelo recusou o pedido")]
     Refused,
     #[error("cancelado")]
@@ -38,7 +41,7 @@ fn modern_claude(model: &str) -> bool {
     matches!(model, "claude-opus-5-5" | "claude-opus-5" | "claude-sonnet-5-5") || model.starts_with("claude-fable-5")
 }
 
-/// O corpo do pedido, já com `stream: true`.
+/// O corpo do pedido, já com `stream: true` (para provedores HTTP).
 pub fn request_body(cfg: &Config, prompt: &Prompt) -> Value {
     match cfg.provider {
         Provider::Anthropic => {
@@ -66,6 +69,7 @@ pub fn request_body(cfg: &Config, prompt: &Prompt) -> Value {
                 {"role": "user", "content": prompt.user},
             ],
         }),
+        Provider::ClaudeCli => Value::Null,
     }
 }
 
@@ -84,9 +88,15 @@ fn agent() -> ureq::Agent {
 pub fn stream(
     cfg: &Config,
     prompt: &Prompt,
-    cancel: &AtomicBool,
+    cancel: &Cancel,
     mut on_text: impl FnMut(&str),
 ) -> Result<String, AiError> {
+    if cancel.is_cancelled() {
+        return Err(AiError::Cancelled);
+    }
+    if cfg.provider == Provider::ClaudeCli {
+        return stream_cli(cfg, prompt, cancel, on_text);
+    }
     let mut req = agent().post(&cfg.url).set("content-type", "application/json").set("accept", "text/event-stream");
     match cfg.provider {
         Provider::Anthropic => {
@@ -103,6 +113,7 @@ pub fn stream(
                 req = req.set("authorization", &format!("Bearer {key}"));
             }
         }
+        Provider::ClaudeCli => unreachable!(),
     }
     let resp = match req.send_string(&request_body(cfg, prompt).to_string()) {
         Ok(r) => r,
@@ -112,7 +123,7 @@ pub fn stream(
     let mut text = String::new();
     let reader = BufReader::new(resp.into_reader());
     for line in reader.lines() {
-        if cancel.load(Ordering::Relaxed) {
+        if cancel.is_cancelled() {
             return Err(AiError::Cancelled);
         }
         let line = line.map_err(|e| AiError::Network(e.to_string()))?;
@@ -131,7 +142,7 @@ pub fn stream(
             Event::Ignore => {}
         }
     }
-    if cancel.load(Ordering::Relaxed) {
+    if cancel.is_cancelled() {
         return Err(AiError::Cancelled);
     }
     Ok(text)
@@ -223,7 +234,7 @@ mod tests {
         let (url, server) = serve("200 OK", sse);
         let c = cfg(&[("ANTHROPIC_API_KEY", "chave-teste"), ("MYGUI_AI_URL", &url)]);
         let mut parts = vec![];
-        let text = stream(&c, &prompt(), &AtomicBool::new(false), |t| parts.push(t.to_string())).unwrap();
+        let text = stream(&c, &prompt(), &Cancel::new(), |t| parts.push(t.to_string())).unwrap();
         assert_eq!(text, "Falta o T.");
         assert_eq!(parts, ["Falta ", "o T."]);
         let req = server.join().unwrap().to_ascii_lowercase();
@@ -239,10 +250,26 @@ mod tests {
             data: {\"choices\":[{\"delta\":{\"content\":\"1\"}}]}\n\ndata: [DONE]\n\n";
         let (url, server) = serve("200 OK", sse);
         let c = cfg(&[("MYGUI_AI_PROVIDER", "ollama"), ("MYGUI_AI_MODEL", "m"), ("MYGUI_AI_URL", &url)]);
-        assert_eq!(stream(&c, &prompt(), &AtomicBool::new(false), |_| {}).unwrap(), "SELECT 1");
+        assert_eq!(stream(&c, &prompt(), &Cancel::new(), |_| {}).unwrap(), "SELECT 1");
         let req = server.join().unwrap().to_ascii_lowercase();
         assert!(!req.contains("authorization") && !req.contains("x-api-key"));
         assert!(req.contains("\"role\":\"system\""));
+    }
+
+    #[test]
+    fn stream_do_openai_com_chave_opcional() {
+        let sse = "data: {\"choices\":[{\"delta\":{\"content\":\"SELECT 2\"}}]}\n\ndata: [DONE]\n\n";
+        let (url, server) = serve("200 OK", sse);
+        let c = cfg(&[
+            ("MYGUI_AI_PROVIDER", "openai"),
+            ("MYGUI_AI_MODEL", "gpt-4o-mini"),
+            ("MYGUI_AI_URL", &url),
+            ("MYGUI_AI_KEY", "sk-openai-segredo"),
+        ]);
+        assert!(!format!("{c:?}").contains("sk-openai-segredo"));
+        assert_eq!(stream(&c, &prompt(), &Cancel::new(), |_| {}).unwrap(), "SELECT 2");
+        let req = server.join().unwrap().to_ascii_lowercase();
+        assert!(req.contains("authorization: bearer sk-openai-segredo"));
     }
 
     #[test]
@@ -252,21 +279,29 @@ mod tests {
             r#"{"type":"error","error":{"type":"authentication_error","message":"invalid x-api-key"}}"#,
         );
         let c = cfg(&[("ANTHROPIC_API_KEY", "k"), ("MYGUI_AI_URL", &url)]);
-        assert_eq!(
-            stream(&c, &prompt(), &AtomicBool::new(false), |_| {}),
-            Err(AiError::Http(401, "invalid x-api-key".into()))
-        );
+        assert_eq!(stream(&c, &prompt(), &Cancel::new(), |_| {}), Err(AiError::Http(401, "invalid x-api-key".into())));
         server.join().unwrap();
 
         let (url, server) =
             serve("200 OK", "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"refusal\"}}\n\n");
         let c = cfg(&[("ANTHROPIC_API_KEY", "k"), ("MYGUI_AI_URL", &url)]);
-        assert_eq!(stream(&c, &prompt(), &AtomicBool::new(false), |_| {}), Err(AiError::Refused));
+        assert_eq!(stream(&c, &prompt(), &Cancel::new(), |_| {}), Err(AiError::Refused));
         server.join().unwrap();
 
-        let (url, server) = serve("200 OK", "data: {\"type\":\"message_stop\"}\n\n");
+        // cancelado antes de começar: não abre rede
+        let pre = Cancel::new();
+        pre.cancel();
+        assert_eq!(stream(&c, &prompt(), &pre, |_| {}), Err(AiError::Cancelled));
+
+        // cancelado no meio do stream
+        let (url, server) = serve(
+            "200 OK",
+            "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"A\"}}\n\n\
+             data: {\"type\":\"message_stop\"}\n\n",
+        );
         let c = cfg(&[("ANTHROPIC_API_KEY", "k"), ("MYGUI_AI_URL", &url)]);
-        assert_eq!(stream(&c, &prompt(), &AtomicBool::new(true), |_| {}), Err(AiError::Cancelled));
+        let mid = Cancel::new();
+        assert_eq!(stream(&c, &prompt(), &mid, |_| mid.cancel()), Err(AiError::Cancelled));
         server.join().unwrap();
     }
 }
