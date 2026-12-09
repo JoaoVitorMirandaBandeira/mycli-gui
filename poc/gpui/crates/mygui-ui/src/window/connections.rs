@@ -10,7 +10,7 @@ use gpui_kit::{
     App, AppContext as _, Context, Entity, Focusable as _, IntoElement, ParentElement, Render, SharedString,
     StatefulInteractiveElement as _, Styled, Task, WeakEntity, Window, div, px,
 };
-use mygui_db::{ConnDraft, ConnInfo, SavedConnection, SslMode, dbeaver, saved, state_file, vault};
+use mygui_db::{ConnDraft, ConnInfo, SavedConnection, SslMode, beekeeper, dbeaver, saved, state_file, vault};
 
 use super::MainWindow;
 use super::vault::{forget_secret, read_secret, unavailable, write_secret};
@@ -371,6 +371,10 @@ impl Render for ConnectionForm {
             })
             .child(row("Túnel SSH (host ou usuário@bastion)", &p, Input::new(&self.ssh_host)))
             .child(row("SSL/TLS (--ssl-mode)", &p, ssl))
+            .children(self.ssl_mode.risk().map(|risk| {
+                let color = if self.ssl_mode.verifies_cert() { p.mut_ } else { p.warn };
+                div().text_size(px(12.)).text_color(color).child(risk)
+            }))
             .when(self.ssl_mode != SslMode::Disabled, |d| {
                 d.child(row("CA (arquivo .pem)", &p, Input::new(&self.ssl_ca)))
                     .child(row("Certificado do cliente", &p, Input::new(&self.ssl_cert)))
@@ -432,7 +436,15 @@ impl MainWindow {
     /// Importa as conexões MySQL/MariaDB do DBeaver para o `~/.myclirc`, sem sobrescrever aliases
     /// que já existem, e mostra o resumo.
     pub fn import_dbeaver(&mut self, cx: &mut Context<Self>) {
-        let summary = import_dbeaver_summary();
+        self.show_import(import_dbeaver_summary(), cx);
+    }
+
+    /// Importa as conexões MySQL/MariaDB do Beekeeper Studio, do mesmo jeito que o DBeaver.
+    pub fn import_beekeeper(&mut self, cx: &mut Context<Self>) {
+        self.show_import(import_beekeeper_summary(), cx);
+    }
+
+    fn show_import(&mut self, summary: Result<String, String>, cx: &mut Context<Self>) {
         if summary.is_ok() {
             self.saved_changed(None, cx);
         }
@@ -485,17 +497,34 @@ fn import_dbeaver_summary() -> Result<String, String> {
         return Err("Não achei o data-sources.json do DBeaver (snap, instalação comum ou flatpak).".into());
     };
     let found = dbeaver::read_dir(dir)?;
+    import_summary("DBeaver", &path, &found)
+}
+
+/// Importação do Beekeeper Studio: mesmo resumo e mesma gravação do DBeaver.
+fn import_beekeeper_summary() -> Result<String, String> {
+    let home = std::env::var_os("HOME").map(std::path::PathBuf::from).ok_or("sem HOME")?;
+    let path = saved::myclirc_path().ok_or("sem HOME")?;
+    let dirs = beekeeper::find_dirs(&home);
+    let Some(dir) = dirs.first() else {
+        return Err("Não achei o app.db do Beekeeper Studio (instalação comum, flatpak ou snap).".into());
+    };
+    let found = beekeeper::read_dir(dir)?;
+    import_summary("Beekeeper Studio", &path, &found)
+}
+
+/// Grava as conexões encontradas em `source` sem sobrescrever aliases e monta o resumo.
+fn import_summary(source: &str, path: &std::path::Path, found: &[SavedConnection]) -> Result<String, String> {
     if found.is_empty() {
-        return Err("O DBeaver não tem conexões MySQL/MariaDB para importar.".into());
+        return Err(format!("O {source} não tem conexões MySQL/MariaDB para importar."));
     }
-    let merged = dbeaver::import_into(&path, &found).map_err(|e| format!("{}: {e}", path.display()))?;
+    let merged = dbeaver::import_into(path, found).map_err(|e| format!("{}: {e}", path.display()))?;
     let asking = found.iter().filter(|s| merged.added.contains(&s.alias) && s.info.password.is_none()).count();
-    let mut text = format!("{} conexão(ões) importada(s) do DBeaver.", merged.added.len());
+    let mut text = format!("{} conexão(ões) importada(s) do {source}.", merged.added.len());
     if !merged.kept.is_empty() {
         text.push_str(&format!(" Já existiam e foram mantidas: {}.", merged.kept.join(", ")));
     }
     if asking > 0 {
-        text.push_str(&format!(" {asking} sem senha salva no DBeaver: a senha é pedida ao conectar."));
+        text.push_str(&format!(" {asking} sem senha salva no {source}: a senha é pedida ao conectar."));
     }
     Ok(text)
 }

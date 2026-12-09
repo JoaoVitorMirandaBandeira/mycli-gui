@@ -7,14 +7,19 @@ import os
 import signal
 import stat
 import subprocess
+import sys
+import tempfile
 import threading
 import time
 import unittest
+import urllib.parse
 from pathlib import Path
 from unittest import mock
 
-from bridge_support import (BRIDGE_SERVER, BRIDGE_VERSION, MYCLIRC, ROOT, V1_STATE, FakeV1Home, load_module,
-                            make_tar_xz, sha_line)
+sys.path.insert(0, str(Path(__file__).resolve().parent))  # `python -m unittest tests.test_bridge` sem PYTHONPATH
+
+from bridge_support import (BRIDGE_SERVER, BRIDGE_VERSION, MYCLIRC, ROOT, V1_STATE, FakeV1Home, build_bridge_package,
+                            load_module, make_tar_xz, sha_line)
 
 FAKE_V2 = b'#!/bin/sh\necho $$ > "$0.pid"\nexec sleep 30\n'
 CRASHING_V2 = b'#!/bin/sh\necho "libgpui.so: not found" >&2\nexit 3\n'
@@ -215,6 +220,137 @@ class MigrationTest(BridgeCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assert_v1_untouched()
 
+    def test_rollback_encerra_v2_se_falhar_depois_de_abrir(self):
+        # Se algo falhar depois do launch_v2() subir a v2, o rollback não pode deixá-la órfã
+        with mock.patch.object(self.br, 'close_window', side_effect=RuntimeError('erro inesperado')):
+            mig = self.run_migration(FAKE_V2)
+        self.assertEqual(mig.status()['phase'], 'rolledback')
+        pid_file = Path(str(self.bin / 'my-gui-v2') + '.pid')
+        self.assertTrue(pid_file.exists())
+        pid = int(pid_file.read_text().strip())
+        st = self.br._proc_stat(pid)
+        self.assertTrue(st is None or st[0] == 'Z', f'v2 (pid {pid}) deveria ter sido encerrada no rollback')
+        self.assert_v1_untouched()
+
+
+    def _record_phases(self):
+        phases = []
+        orig = self.br.Migration.set
+
+        def rec(mig, phase, message, **kw):
+            phases.append(phase)
+            return orig(mig, phase, message, **kw)
+        patcher = mock.patch.object(self.br.Migration, 'set', autospec=True, side_effect=rec)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        return phases
+
+    def test_done_so_depois_de_fechar_a_janela(self):
+        phases = self._record_phases()
+        seen = {}
+
+        def fake_close(*a, **kw):
+            seen['phases'] = list(phases)
+            return dict(found=[], terminated=[], killed=[], remaining=[])
+        with mock.patch.object(self.br, 'close_window', side_effect=fake_close):
+            mig = self.run_migration(FAKE_V2)
+        self.assertEqual(seen['phases'][-1], 'closing')
+        self.assertNotIn('done', seen['phases'])
+        self.assertEqual(phases[-1], 'done')
+        self.assertTrue(mig.status()['done'])
+
+    def test_close_window_que_falha_nao_deixa_a_janela_presa_em_pronto(self):
+        # a página só para de consultar o status em done/rolledback/failed; se `done` saísse
+        # antes de close_window() e ele falhasse, a janela ficaria em "Pronto!" sem ver a volta
+        phases = self._record_phases()
+        with mock.patch.object(self.br, 'close_window', side_effect=RuntimeError('falhou ao fechar')):
+            mig = self.run_migration(FAKE_V2)
+        self.assertNotIn('done', phases)
+        self.assertEqual(phases[-2:], ['rollingback', 'rolledback'])
+        self.assertEqual(mig.status()['phase'], 'rolledback')
+        self.assert_v1_untouched()
+
+    def test_falha_antes_de_guardar_os_atalhos_nao_apaga_o_atalho_da_v1(self):
+        v1_desktop = (self.apps / 'my-gui.desktop').read_text()
+        v1_chrome = (self.apps / 'chrome-127.0.0.1__-Default.desktop').read_text()
+        with mock.patch.object(self.br, 'migrate_state', side_effect=self.br.MigrationError('estado ruim')):
+            mig = self.run_migration(FAKE_V2)
+        self.assertEqual(mig.status()['phase'], 'rolledback')
+        self.assertEqual((self.apps / 'my-gui.desktop').read_text(), v1_desktop)
+        self.assertEqual((self.apps / 'chrome-127.0.0.1__-Default.desktop').read_text(), v1_chrome)
+        self.assert_v1_untouched()
+
+    def test_falha_ao_trocar_atalho_volta_os_atalhos_da_v1(self):
+        v1_desktop = (self.apps / 'my-gui.desktop').read_text()
+        v1_chrome = (self.apps / 'chrome-127.0.0.1__-Default.desktop').read_text()
+        with mock.patch.object(self.br.shutil, 'which', return_value='/bin/true'), \
+                mock.patch.object(self.br.subprocess, 'run', side_effect=OSError('update-desktop-database')):
+            mig = self.run_migration(FAKE_V2)
+        self.assertEqual(mig.status()['phase'], 'rolledback')
+        self.assertEqual((self.apps / 'my-gui.desktop').read_text(), v1_desktop)
+        self.assertEqual((self.apps / 'chrome-127.0.0.1__-Default.desktop').read_text(), v1_chrome)
+
+    def test_restore_desktop_sem_backup_completo_nao_mexe_em_nada(self):
+        v1_desktop = (self.apps / 'my-gui.desktop').read_text()
+        os.makedirs(self.br.P.desktop_saved)  # backup começado, sem a marca de completo
+        self.assertFalse(self.br.restore_desktop())
+        self.assertEqual((self.apps / 'my-gui.desktop').read_text(), v1_desktop)
+
+
+class TerminateProcTest(unittest.TestCase):
+    """`_terminate_proc()` encerra o grupo inteiro (start_new_session=True), não só o líder."""
+
+    def setUp(self):
+        self.br = load_module('mygui_bridge_term', BRIDGE_SERVER)
+        self.pids = []
+        self.addCleanup(self._cleanup)
+
+    def _cleanup(self):
+        for pid in self.pids:
+            try:
+                os.killpg(pid, signal.SIGKILL)
+            except OSError:
+                pass
+
+    def _spawn_group(self, script):
+        p = subprocess.Popen(['sh', '-c', script], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                             stderr=subprocess.DEVNULL, start_new_session=True, text=True)
+        self.addCleanup(p.stdout.close)
+        self.pids.append(p.pid)
+        child = int(p.stdout.readline().strip())
+        self.assertIsNotNone(self.br._proc_stat(child))
+        return p, child
+
+    def _assert_gone(self, pid):
+        deadline = time.monotonic() + 3
+        while time.monotonic() < deadline:
+            st = self.br._proc_stat(pid)
+            if st is None or st[0] == 'Z':
+                return
+            time.sleep(0.05)
+        self.fail(f'processo {pid} ficou órfão')
+
+    def test_sigterm_no_grupo_encerra_o_neto(self):
+        p, child = self._spawn_group('sleep 60 & echo $!; wait')
+        self.br._terminate_proc(p, wait_secs=2.0)
+        self.assertIsNotNone(p.returncode)
+        self._assert_gone(child)
+        self.assertFalse(self.br._group_alive(p.pid))
+
+    def test_grupo_que_ignora_sigterm_leva_sigkill(self):
+        p, child = self._spawn_group("trap '' TERM; sleep 60 & echo $!; wait")
+        t0 = time.monotonic()
+        self.br._terminate_proc(p, wait_secs=0.3, kill_wait=2.0)
+        self.assertLess(time.monotonic() - t0, 3)
+        self.assertEqual(p.returncode, -signal.SIGKILL)
+        self._assert_gone(child)
+
+    def test_lider_ja_encerrado_nao_faz_nada(self):
+        p = subprocess.Popen(['true'], start_new_session=True)
+        p.wait()
+        with mock.patch.object(self.br.os, 'killpg') as kp:
+            self.br._terminate_proc(p)
+        kp.assert_not_called()
 
 class NormalizeStateTest(unittest.TestCase):
     def setUp(self):
@@ -387,6 +523,386 @@ class BinMyBridgeTest(unittest.TestCase):
         top = lambda s: s[s.index('cfg='):s.index('# my / my -g')]  # noqa: E731
         self.assertEqual(top(v1), top(bridge))
 
+
+
+class CloseWindowTest(unittest.TestCase):
+    """Testes dedicados de `close_window()`: encerramento verificado, escalada para SIGKILL e zero órfãos."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.home = Path(self.tmp.name) / 'home'
+        self.share = self.home / '.local' / 'share' / 'my-gui'
+        self.profile = self.home / '.config' / 'my-gui' / 'chrome'
+        self.profile.mkdir(parents=True)
+        self.share.mkdir(parents=True)
+        self.br = load_module('mygui_bridge_close', BRIDGE_SERVER)
+        self.br.P = self.br.Paths(str(self.home), str(self.share))
+        quiet = mock.patch('sys.stderr', io.StringIO())
+        quiet.start()
+        self.addCleanup(quiet.stop)
+        self._procs = []
+        self._extra_pids = []
+        self.addCleanup(self._cleanup_procs)
+
+    def _cleanup_procs(self):
+        for pid in self._extra_pids:
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except OSError:
+                pass
+        for p in self._procs:
+            if p.poll() is None:
+                try:
+                    p.kill()
+                except OSError:
+                    pass
+            try:
+                p.wait(timeout=2)
+            except subprocess.SubprocessError:
+                pass
+            for stream in (p.stdout, p.stderr):
+                if stream is not None:
+                    stream.close()
+
+    def _spawn_sleeper(self, extra_args, code='import sys, time; print("ok", flush=True); time.sleep(60)'):
+        p = subprocess.Popen(
+            [sys.executable, '-I', '-c', code, *extra_args],
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
+        )
+        self._procs.append(p)
+        line = p.stdout.readline().strip()
+        self.assertTrue(line, f'processo de teste não inicializou: {extra_args}')
+        return p, line
+
+    def test_fecha_chrome_do_perfil_por_sigterm_e_poupa_outros(self):
+        chrome, _ = self._spawn_sleeper([f'--user-data-dir={self.profile}'])
+        other_profile = Path(self.tmp.name) / 'outro-perfil'
+        other, _ = self._spawn_sleeper([f'--user-data-dir={other_profile}'])
+
+        res = self.br.close_window(timeout=2.0, kill_wait=1.0)
+        self.assertIn(chrome.pid, res['found'])
+        self.assertIn(chrome.pid, res['terminated'])
+        self.assertEqual(res['killed'], [])
+        self.assertEqual(res['remaining'], [])
+        self.assertNotIn(other.pid, res['found'])
+        self.assertEqual(chrome.wait(timeout=2), -signal.SIGTERM)
+        self.assertIsNone(other.poll(), 'processo de outro perfil não pode ser encerrado')
+
+    def test_aceita_flag_separada_barra_final_e_symlink(self):
+        link = Path(self.tmp.name) / 'chrome-link'
+        link.symlink_to(self.profile)
+        p_sep, _ = self._spawn_sleeper(['--user-data-dir', f'{self.profile}/'])
+        p_link, _ = self._spawn_sleeper([f'--user-data-dir={link}'])
+
+        res = self.br.close_window(timeout=2.0, kill_wait=1.0)
+        self.assertEqual(set(res['found']), {p_sep.pid, p_link.pid})
+        self.assertEqual(res['remaining'], [])
+        self.assertEqual(p_sep.wait(timeout=2), -signal.SIGTERM)
+        self.assertEqual(p_link.wait(timeout=2), -signal.SIGTERM)
+
+    def test_escala_para_sigkill_quando_ignora_sigterm(self):
+        code = 'import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); print("ok", flush=True); time.sleep(60)'
+        stubborn, _ = self._spawn_sleeper([f'--user-data-dir={self.profile}'], code=code)
+
+        res = self.br.close_window(timeout=0.25, kill_wait=2.0)
+        self.assertIn(stubborn.pid, res['found'])
+        self.assertIn(stubborn.pid, res['killed'])
+        self.assertEqual(res['remaining'], [])
+        self.assertEqual(stubborn.wait(timeout=2), -signal.SIGKILL)
+        self.assertIn('forçando encerramento', Path(self.br.P.log).read_text())
+
+    def test_encerra_filho_sem_flag_sem_deixar_orfao(self):
+        # Pai com --user-data-dir abre um filho sem a flag que ignora SIGTERM (como um helper preso)
+        child_code = 'import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(60)'
+        parent_code = (
+            'import subprocess, sys, time; '
+            f'c = subprocess.Popen([sys.executable, "-I", "-c", {child_code!r}]); '
+            'print(c.pid, flush=True); time.sleep(60)'
+        )
+        parent, child_pid_txt = self._spawn_sleeper([f'--user-data-dir={self.profile}'], code=parent_code)
+        child_pid = int(child_pid_txt)
+        self._extra_pids.append(child_pid)
+
+        res = self.br.close_window(timeout=0.3, kill_wait=2.0)
+        self.assertTrue({parent.pid, child_pid}.issubset(set(res['found'])))
+        self.assertEqual(res['remaining'], [])
+        parent.wait(timeout=2)
+        st = self.br._proc_stat(child_pid)
+        self.assertTrue(st is None or st[0] == 'Z', f'filho {child_pid} ficou órfão após close_window')
+
+    def test_nao_mata_pid_reciclado_nem_ancestral_em_proc_falso(self):
+        fake_proc = Path(self.tmp.name) / 'proc'
+
+        def make_entry(pid, ppid, starttime, cmdline, state='S'):
+            d = fake_proc / str(pid)
+            d.mkdir(parents=True, exist_ok=True)
+            fields = ['0'] * 17 + [str(starttime)]
+            (d / 'stat').write_text(f'{pid} (chrome helper) {state} {ppid} ' + ' '.join(fields) + '\n')
+            (d / 'cmdline').write_bytes(b'\0'.join(cmdline) + b'\0')
+
+        me = os.getpid()
+        parent = os.getppid()
+        flag = f'--user-data-dir={self.profile}'.encode()
+        make_entry(parent, 1, '100', [b'runner', flag])
+        make_entry(me, parent, '101', [b'python3', flag])
+        make_entry(99901, 1, '55555', [b'chrome', flag])
+        make_entry(99902, 1, '55556', [b'chrome', flag], state='Z')  # zumbi ignorado
+
+        calls = []
+
+        def fake_kill(pid, sig):
+            calls.append((pid, sig))
+            if pid == 99901 and sig == signal.SIGTERM:
+                # Simula o processo original saindo e o kernel reciclando o PID 99901 para outro app
+                make_entry(99901, 1, '77777', [b'unrelated-app'])
+
+        with mock.patch('os.kill', side_effect=fake_kill):
+            res = self.br.close_window(timeout=0.2, kill_wait=0.2, proc_root=str(fake_proc))
+
+        self.assertEqual(calls, [(99901, signal.SIGTERM)])
+        self.assertEqual(res['found'], [99901])
+        self.assertEqual(res['terminated'], [99901])
+        self.assertEqual(res['killed'], [])
+        self.assertEqual(res['remaining'], [])
+
+
+class HandoffEndToEndTest(FakeV1Home):
+    """Handoff ponta a ponta com processos reais (sem GUI): v1 → ponte → v2 e volta automática."""
+
+    def setUp(self):
+        super().setUp()
+        self.v1.HOME = str(self.home)
+        self.v1.STATE_DIR = str(self.home / '.cache' / 'my-gui')
+        self.v1.STATE_FILE = str(self.home / '.cache' / 'my-gui' / 'instance.json')
+        self.v1.CONF_DIR = str(self.home / '.config' / 'my-gui')
+        self.v1.STATE_JSON = str(self.state)
+        self._pids_to_kill = []
+        self._procs_to_close = []
+        self.addCleanup(self._cleanup_all)
+
+    def _cleanup_all(self):
+        pid_file = Path(str(self.bin / 'my-gui-v2') + '.pid')
+        if pid_file.exists():
+            try:
+                self._pids_to_kill.append(int(pid_file.read_text().strip()))
+            except (OSError, ValueError):
+                pass
+        for pid in self._pids_to_kill:
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except OSError:
+                pass
+        for p in self._procs_to_close:
+            if p.poll() is None:
+                try:
+                    p.kill()
+                except OSError:
+                    pass
+            try:
+                p.wait(timeout=2)
+            except subprocess.SubprocessError:
+                pass
+            for stream in (p.stdout, p.stderr):
+                if stream is not None:
+                    stream.close()
+
+    def _http_get(self, port, path, headers=None):
+        c = http.client.HTTPConnection('127.0.0.1', port, timeout=5)
+        try:
+            c.request('GET', path, headers=headers or {})
+            r = c.getresponse()
+            return r.status, r.read()
+        finally:
+            c.close()
+
+    def test_handoff_real_da_v1_para_ponte_e_volta_para_v1_sem_orfaos(self):
+        # update_apply() + _handoff() + _spawn_server() reais da v1 subindo bridge/server.py sem alterações;
+        # https_proxy inválido faz o download da v2 falhar na hora sem rede externa e dispara rollback real.
+        pkg_dir = Path(self.tmp.name) / 'pkg'
+        blob, sha = build_bridge_package(pkg_dir, BRIDGE_VERSION)
+        self.v1.UPD['latest'] = dict(version=BRIDGE_VERSION, notes='')
+
+        def fake_fetch(url, limit, etag=None):
+            return (sha.encode() if url.endswith('.sha256') else blob), None
+
+        fake_env = {
+            **os.environ,
+            'HOME': str(self.home),
+            'https_proxy': 'http://127.0.0.1:1',
+            'HTTPS_PROXY': 'http://127.0.0.1:1',
+            'no_proxy': '127.0.0.1,localhost',
+            'NO_PROXY': '127.0.0.1,localhost',
+        }
+        fake_timer = mock.Mock()
+        spawned_bridge = {}
+        real_spawn = self.v1._spawn_server
+
+        def spy_spawn():
+            st_spawn = real_spawn()
+            if st_spawn:
+                spawned_bridge.update(st_spawn)
+            return st_spawn
+
+        with mock.patch.dict(os.environ, fake_env, clear=True), \
+                mock.patch.object(self.v1, 'can_update', return_value=True), \
+                mock.patch.object(self.v1, 'update_check_safe'), \
+                mock.patch.object(self.v1, 'fetch', side_effect=fake_fetch), \
+                mock.patch.object(self.v1, '_spawn_server', side_effect=spy_spawn), \
+                mock.patch.object(self.v1.threading, 'Timer', return_value=fake_timer):
+            res = self.v1.update_apply()
+
+        self.assertTrue(res['ok'], res)
+        bridge_pid = spawned_bridge.get('pid')
+        self.assertIsNotNone(bridge_pid, 'ponte não registrou pid no instance.json')
+        self._pids_to_kill.append(bridge_pid)
+        bridge_url = urllib.parse.urlparse(res['url'])
+        bridge_tok = urllib.parse.parse_qs(bridge_url.query)['t'][0]
+
+        code, html = self._http_get(bridge_url.port, f'/?t={bridge_tok}')
+        self.assertEqual(code, 200)
+        self.assertIn(b'Migrando para a v2', html)
+        self.assertIn(bridge_tok.encode(), html)
+        self.assertEqual(self._http_get(bridge_url.port, '/icon.svg')[0], 200)
+
+        # Acompanha /api/status real até a ponte restaurar a v1 e subir o servidor real da v1
+        st = None
+        deadline = time.monotonic() + 20.0
+        while time.monotonic() < deadline:
+            code, body = self._http_get(bridge_url.port, '/api/status', {'X-Token': bridge_tok})
+            self.assertEqual(code, 200)
+            st = json.loads(body)
+            if st.get('done'):
+                break
+            time.sleep(0.1)
+        self.assertIsNotNone(st)
+        self.assertEqual(st['phase'], 'rolledback', st)
+        self.assertTrue(st['url'], st)
+
+        # O servidor restaurado da v1 está de pé e respondendo no URL devolvido pela ponte
+        v1_inst = json.loads((self.home / '.cache' / 'my-gui' / 'instance.json').read_text())
+        self._pids_to_kill.append(v1_inst['pid'])
+        self.assertNotEqual(v1_inst['pid'], bridge_pid)
+        v1_url = urllib.parse.urlparse(st['url'])
+        v1_tok = urllib.parse.parse_qs(v1_url.query)['t'][0]
+        self.assertEqual(self._http_get(v1_url.port, '/api/ping', {'X-Token': v1_tok})[0], 200)
+        self.assertEqual(self._http_get(v1_url.port, f'/?t={v1_tok}')[0], 200)
+
+        # Arquivos da v1, conexões e estado voltaram intactos
+        for name, data in self.originals.items():
+            path = (self.bin / 'my') if name == 'bin/my' else (self.share / name)
+            self.assertEqual(path.read_bytes(), data, f'{name} não voltou ao original da v1')
+        self.assertEqual(json.loads(self.state.read_text()), V1_STATE)
+        self.assertEqual((self.home / '.myclirc').read_text(), MYCLIRC)
+
+    def test_handoff_ponta_a_ponta_v1_ponte_v2_fecha_chrome_e_sai_sem_orfaos(self):
+        # 1. A v1 instala a ponte e cria o backup real
+        self.assertTrue(self.v1_update_to_bridge()['ok'])
+        profile = self.home / '.config' / 'my-gui' / 'chrome'
+        profile.mkdir(parents=True, exist_ok=True)
+
+        # 2. Simula o Chrome da v1 aberto com um processo filho sem a flag que ignora SIGTERM
+        child_code = 'import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(60)'
+        parent_code = (
+            'import subprocess, sys, time; '
+            f'c = subprocess.Popen([sys.executable, "-I", "-c", {child_code!r}]); '
+            'print(c.pid, flush=True); time.sleep(60)'
+        )
+        fake_chrome = subprocess.Popen(
+            [sys.executable, '-I', '-c', parent_code, f'--user-data-dir={profile}'],
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
+        )
+        self._procs_to_close.append(fake_chrome)
+        chrome_child_pid = int(fake_chrome.stdout.readline().strip())
+        self._pids_to_kill.append(chrome_child_pid)
+
+        # 3. Prepara o pacote nativo .tar.xz com um binário falso da v2 e sobe bridge/server.py real
+        pkg = make_tar_xz([(f'my-gui-v{BRIDGE_VERSION}/my-gui', FAKE_V2)])
+        pkg_path = Path(self.tmp.name) / 'native.tar.xz'
+        sha_path = Path(self.tmp.name) / 'native.tar.xz.sha256'
+        pkg_path.write_bytes(pkg)
+        sha_path.write_bytes(sha_line(pkg, f'my-gui-v{BRIDGE_VERSION}-linux-x86_64.tar.xz'))
+
+        runner = Path(self.tmp.name) / 'run_bridge.py'
+        runner.write_text(
+            'import importlib.util, pathlib\n'
+            f'spec = importlib.util.spec_from_file_location("bridge_srv", {str(self.share / "server.py")!r})\n'
+            'br = importlib.util.module_from_spec(spec)\n'
+            'spec.loader.exec_module(br)\n'
+            'br.PROBE_SECONDS = 0.4\n'
+            'br.CLOSE_WAIT_SECONDS = 0.25\n'
+            'br.CLOSE_KILL_WAIT = 1.5\n'
+            'br.LINGER_SECONDS = 0.2\n'
+            'br.native_supported = lambda: True\n'
+            f'pkg = pathlib.Path({str(pkg_path)!r}).read_bytes()\n'
+            f'sha = pathlib.Path({str(sha_path)!r}).read_bytes()\n'
+            'br.fetch = lambda url, limit: sha if url.endswith(".sha256") else pkg\n'
+            'br.main()\n'
+        )
+        env = {**os.environ, 'HOME': str(self.home), 'MY_GUI_NO_OPEN': '1'}
+        bridge_proc = subprocess.Popen(
+            [sys.executable, '-I', str(runner)],
+            env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        )
+        self._procs_to_close.append(bridge_proc)
+
+        # 4. Contrato HTTP da ponte: instance.json, /api/ping, página e /api/status até done
+        inst_path = self.home / '.cache' / 'my-gui' / 'instance.json'
+        inst = None
+        deadline = time.monotonic() + 10.0
+        while time.monotonic() < deadline and bridge_proc.poll() is None:
+            if inst_path.exists():
+                try:
+                    data = json.loads(inst_path.read_text())
+                    if data.get('pid') == bridge_proc.pid:
+                        if self._http_get(data['port'], '/api/ping', {'X-Token': data['token']})[0] == 200:
+                            inst = data
+                            break
+                except (OSError, ValueError):
+                    pass
+            time.sleep(0.05)
+        self.assertIsNotNone(inst, 'ponte não subiu o servidor HTTP')
+
+        code, html = self._http_get(inst['port'], f"/?t={inst['token']}")
+        self.assertEqual(code, 200)
+        self.assertIn(b'Migrando para a v2', html)
+
+        st = None
+        deadline = time.monotonic() + 15.0
+        while time.monotonic() < deadline:
+            try:
+                code, body = self._http_get(inst['port'], '/api/status', {'X-Token': inst['token']})
+                if code == 200:
+                    st = json.loads(body)
+                    if st.get('done'):
+                        break
+            except OSError:
+                break
+            time.sleep(0.05)
+        self.assertIsNotNone(st)
+        self.assertEqual(st['phase'], 'done', st)
+
+        # 5. A ponte fecha o Chrome (pai + filho) e o próprio servidor da ponte sai sem ficar órfão
+        self.assertEqual(bridge_proc.wait(timeout=5), 0)
+        self.assertFalse(inst_path.exists(), 'instance.json da ponte deveria ter sido removido')
+        fake_chrome.wait(timeout=3)
+        br = load_module('mygui_bridge_e2e_chk', BRIDGE_SERVER)
+        child_stat = br._proc_stat(chrome_child_pid)
+        self.assertTrue(child_stat is None or child_stat[0] == 'Z', 'filho do Chrome ficou órfão')
+
+        # 6. A v2 foi instalada, está de pé, e estado/conexões/v1 guardada estão intactos
+        v2_pid = int(Path(str(self.bin / 'my-gui-v2') + '.pid').read_text().strip())
+        self.assertIsNotNone(br._proc_stat(v2_pid), 'v2 deveria continuar rodando após a migração')
+        self.assertTrue((self.home / '.config' / 'my-gui' / 'use-v2').exists())
+        self.assertTrue((self.home / '.config' / 'my-gui' / 'migrated.json').exists())
+        self.assertEqual(json.loads(self.state.read_text()), V1_STATE)
+        self.assertEqual(json.loads((self.home / '.config' / 'my-gui' / 'state.v1.json').read_text()), V1_STATE)
+        self.assertEqual((self.home / '.myclirc').read_text(), MYCLIRC)
+        self.assertTrue((self.home / '.local' / 'share' / 'my-gui-v1' / '.git').is_dir())
+        self.assertFalse((self.apps / 'chrome-127.0.0.1__-Default.desktop').exists())
+        r = subprocess.run(['bash', str(self.bin / 'my'), '-l'], env=env, capture_output=True, text=True, timeout=10)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stdout.split(), ['local', 'prod'])
 
 
 class ReleaseWorkflowTest(unittest.TestCase):

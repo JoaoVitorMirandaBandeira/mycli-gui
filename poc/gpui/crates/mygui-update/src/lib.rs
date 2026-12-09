@@ -1,6 +1,7 @@
 //! Atualizador da v2 (#91): consulta as releases do GitHub, escolhe a versão do canal certo,
 //! baixa o `.tar.xz`, confere o SHA-256 antes de extrair e troca o executável com rollback.
 //! Sem interface: o `mygui-ui` chama daqui em segundo plano.
+pub mod contributors;
 pub mod net;
 pub mod release;
 pub mod replace;

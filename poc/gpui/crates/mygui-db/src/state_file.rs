@@ -203,7 +203,8 @@ mod tests {
         save_session(&p, &load_session(&p)).unwrap();
         assert_eq!(load(&p)["hist"][0], old);
         let mut s = load_session(&p);
-        s.hist.insert(0, HistEntry { sql: "novo".into(), alias: "a".into(), db: "d".into(), t: 9 });
+        s.hist
+            .insert(0, HistEntry { sql: "novo".into(), alias: "a".into(), db: "d".into(), t: 9, ..Default::default() });
         save_session(&p, &s).unwrap();
         assert_eq!(load_session(&p).hist.len(), 2);
         assert_eq!(load_session(&p).hist[0].sql, "novo");

@@ -4,7 +4,7 @@ members = ["crates/*"]
 default-members = ["crates/mygui"]
 
 [workspace.package]
-version = "2.0.0-alpha.39"
+version = "2.0.0-alpha.46"
 edition = "2024"
 rust-version = "1.88"
 license = "GPL-3.0-only"
@@ -24,6 +24,7 @@ liblzma = { version = "0.4", features = ["static"] }
 lsp-types = { version = "0.97.0", features = ["proposed"] }
 mysql = { version = "28.0.4", default-features = false, features = ["minimal-rust", "rustls-tls-ring"] }
 regex = "1"
+rusqlite = { version = "0.40.2", features = ["bundled"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 sha2 = "0.10"
 tar = "0.4"

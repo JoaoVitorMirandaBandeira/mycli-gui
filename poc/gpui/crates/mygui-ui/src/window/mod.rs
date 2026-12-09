@@ -6,6 +6,7 @@
 mod connections;
 mod goto;
 mod header;
+pub use header::MACOS_TRAFFIC_LIGHTS;
 mod help;
 mod history;
 mod password;
@@ -140,6 +141,8 @@ pub struct MainWindow {
     /// Assinaturas de cada aba, soltas quando ela fecha.
     tab_subs: HashMap<EntityId, Vec<Subscription>>,
     updater: Entity<Updater>,
+    /// Contribuintes do "Sobre", buscados no GitHub na primeira abertura.
+    contributors: Option<Entity<help::Contributors>>,
     /// `state.json` da sessão; `None` sem `HOME`.
     state_path: Option<PathBuf>,
     /// O aviso de fechar a janela com edições pendentes já está na tela.
@@ -208,6 +211,7 @@ impl MainWindow {
             sidebar_target: None,
             tab_subs: HashMap::new(),
             updater,
+            contributors: None,
             state_path,
             close_prompt: false,
             _save: Task::ready(()),
@@ -384,6 +388,7 @@ impl MainWindow {
                 let (alias, db) = (c.alias.clone().unwrap_or_default(), c.info.db.clone().unwrap_or_default());
                 this.record_history(sql.clone(), alias, db, cx);
             }
+            TabEvent::Finished { sql, outcome } => this.finish_history(sql, outcome.clone(), cx),
             // `USE banco` deu certo: só esta aba passa a usar esse banco
             TabEvent::UseDb { db } => {
                 let alias = emitter.read(cx).connection().read(cx).alias.clone();
@@ -466,6 +471,11 @@ impl MainWindow {
         let db = self.last_db.get(alias).cloned();
         let tab = self.active_tab().clone();
         self.retarget(&tab, Some(alias.to_string()), db, cx);
+        // Escolher de novo uma conexão desconectada no seletor reconecta.
+        let conn = self.active_connection(cx);
+        if conn.read(cx).is_disconnected() {
+            conn.update(cx, |c, cx| c.reload(cx));
+        }
     }
 
     /// Seletor de banco do cabeçalho: a aba ativa passa para o banco, na mesma conexão.
@@ -577,6 +587,25 @@ impl MainWindow {
             self.open_tables.insert(table.to_string());
             let conn = self.active_connection(cx);
             conn.update(cx, |c, cx| c.ensure_columns([table], cx));
+        }
+        cx.notify();
+    }
+
+    /// "Desconectar" do menu de conexões: fecha as sessões de todas as abas na conexão da aba
+    /// ativa (em qualquer banco) e deixa cada destino dela desconectado.
+    pub fn disconnect(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let active = self.active_connection(cx);
+        let conns: Vec<Entity<Connection>> = match active.read(cx).alias.clone() {
+            Some(alias) => self.targets.iter().filter(|(k, _)| k.0 == alias).map(|(_, t)| t.conn.clone()).collect(),
+            None => vec![active],
+        };
+        for tab in self.tabs.itens().to_vec() {
+            if conns.iter().any(|c| c == tab.read(cx).connection()) {
+                tab.update(cx, |t, cx| t.drop_session(window, cx));
+            }
+        }
+        for conn in conns {
+            conn.update(cx, |c, cx| c.disconnect(cx));
         }
         cx.notify();
     }
@@ -790,7 +819,7 @@ impl Render for MainWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = Palette::of(cx);
         let width = f32::from(window.viewport_size().width);
-        let header = header::render(self, &p, width, cx);
+        let header = header::render(self, &p, width, window.is_fullscreen(), cx);
         let schema = self.active_connection(cx).read(cx).schema.clone();
         let sidebar = self.sidebar.then(|| {
             sidebar::render(&self.filter.clone(), &schema, &self.open_tables.clone(), self.sidebar_width, &p, cx)

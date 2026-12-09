@@ -30,9 +30,10 @@ pub struct ConnDraft {
 }
 
 impl ConnDraft {
-    /// Conexão nova: porta 3306 e usuário vazio.
+    /// Conexão nova: porta 3306, usuário vazio e PREFERRED (criptografa quando o servidor tem
+    /// TLS, sem quebrar o que não tem; #174). Na URL sem `ssl`, o padrão segue DISABLED como no mycli.
     pub fn new() -> Self {
-        ConnDraft { port: "3306".into(), ..Self::default() }
+        ConnDraft { port: "3306".into(), ssl_mode: SslMode::Preferred, ..Self::default() }
     }
 
     /// Editar: os dados da conexão salva. A senha fica em branco, e em branco significa "manter".
@@ -151,6 +152,9 @@ mod tests {
         assert_eq!(info.ssl_mode, SslMode::Disabled);
         assert_eq!(info.db, None);
         assert_eq!(info.to_url(), "mysql://root:demo@127.0.0.1:3398/?ssl=false");
+        // o formulário de conexão nova já abre tentando TLS (#174)
+        assert_eq!(ConnDraft::new().ssl_mode, SslMode::Preferred);
+        assert_eq!((ConnDraft::new().port.as_str(), ConnDraft::new().user.as_str()), ("3306", ""));
     }
 
     #[test]
@@ -198,7 +202,7 @@ mod tests {
         // "perguntar ao conectar" apaga a senha guardada; em branco numa conexão nova é senha vazia
         let asking = ConnDraft { ask_password: true, ..from.clone() }.conn_info(Some(&base)).unwrap();
         assert_eq!(asking.password, None);
-        assert_eq!(asking.to_url(), "mysql://root@h:3306/vendas?ssl_mode=verify-ca&ssl_ca=%2Fetc%2Fca.pem");
+        assert_eq!(asking.to_url(), "mysql://root@h:3306/vendas?ssl=true&ssl_mode=verify-ca&ssl_ca=%2Fetc%2Fca.pem");
         let empty = ConnDraft { password: String::new(), ..draft() }.conn_info(None).unwrap();
         assert_eq!(empty.password.as_deref(), Some(""));
         assert_eq!(empty.to_url(), "mysql://root:@127.0.0.1:3398/?ssl=false");
@@ -242,7 +246,10 @@ mod tests {
             ssl_key: "/k.pem".into(),
             ..draft()
         };
-        assert_eq!(url(mtls.clone()), format!("{base}?ssl_mode=verify-identity&ssl_cert=%2Fc.pem&ssl_key=%2Fk.pem"));
+        assert_eq!(
+            url(mtls.clone()),
+            format!("{base}?ssl=true&ssl_mode=verify-identity&ssl_cert=%2Fc.pem&ssl_key=%2Fk.pem")
+        );
         let err = ConnDraft { ssl_key: " ".into(), ..mtls }.conn_info(None).unwrap_err();
         assert!(err.contains("juntos"), "{err}");
     }
