@@ -60,6 +60,7 @@ pub(super) fn render(
         Status::Failed(e) => (p.err, e.clone(), p.err),
         Status::NeedsPassword => (p.err, "senha necessária: clique para informar".into(), p.err),
         Status::Denied(_) => (p.err, "acesso negado: clique para informar a senha".into(), p.err),
+        Status::Disconnected => (p.mut_, "desconectado: clique para conectar".into(), p.mut_),
     };
     let server = match &connection.status {
         // cadeado com o TLS real da sessão (#23); sem validar o certificado ou sem TLS, avisa (#174)
@@ -71,7 +72,9 @@ pub(super) fn render(
     };
     let label = connection.label();
     let db = connection.info.db.clone().unwrap_or_else(|| "(sem banco)".into());
-    let failed = matches!(connection.status, Status::Failed(_));
+    // falhou ou foi desconectada: o clique no estado (re)conecta
+    let failed = matches!(connection.status, Status::Failed(_) | Status::Disconnected);
+    let disconnected = connection.is_disconnected();
     let ask_password = connection.status.needs_password();
     let denied_detail = match &connection.status {
         Status::Denied(e) => Some(e.clone()),
@@ -86,7 +89,9 @@ pub(super) fn render(
 
     // Falha de conexão: o texto inteiro vai no tooltip e o clique tenta de novo. Aviso de
     // schema/bancos que falharam aparece no tooltip do ponto.
-    let hint: Option<SharedString> = if failed {
+    let hint: Option<SharedString> = if disconnected {
+        Some("Desconectado. Clique para conectar de novo (rodar uma consulta também conecta).".into())
+    } else if failed {
         Some(format!("{status}\n\nClique para tentar de novo.").into())
     } else if let Some(detail) = denied_detail {
         Some(format!("{detail}\n\nClique para informar a senha de novo (ela fica só na memória).").into())
@@ -217,6 +222,7 @@ fn database_hint(c: &crate::connection::Connection) -> SharedString {
     match (&c.status, &c.warning) {
         (Status::Connecting, _) => "carregando bancos…".into(),
         (Status::Failed(_), _) => "sem conexão: clique no estado para tentar de novo".into(),
+        (Status::Disconnected, _) => "desconectado: clique no estado para conectar".into(),
         (Status::NeedsPassword | Status::Denied(_), _) => {
             "informe a senha (clique no estado) para listar os bancos".into()
         }
@@ -302,6 +308,16 @@ fn connection_menu(win: &Entity<MainWindow>, label: String, p: &Palette) -> impl
                         move |_, _: &mut Window, cx: &mut App| win.update(cx, |w, cx| w.choose_alias(&alias, cx)),
                     ))
                 })
+            };
+            let connected =
+                matches!(w.active_connection(cx).read(cx).status, Status::Connected { .. } | Status::Connecting);
+            let menu = if connected {
+                let off = win.clone();
+                menu.separator().item(PopupMenuItem::new("⏏ Desconectar").on_click(
+                    move |_, window: &mut Window, cx: &mut App| off.update(cx, |w, cx| w.disconnect(window, cx)),
+                ))
+            } else {
+                menu
             };
             let new = win.clone();
             let menu = menu.separator().item(PopupMenuItem::new("＋ Nova conexão…").on_click(
