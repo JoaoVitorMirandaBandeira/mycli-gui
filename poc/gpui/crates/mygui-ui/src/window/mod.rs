@@ -467,6 +467,11 @@ impl MainWindow {
         let db = self.last_db.get(alias).cloned();
         let tab = self.active_tab().clone();
         self.retarget(&tab, Some(alias.to_string()), db, cx);
+        // Escolher de novo uma conexão desconectada no seletor reconecta.
+        let conn = self.active_connection(cx);
+        if conn.read(cx).is_disconnected() {
+            conn.update(cx, |c, cx| c.reload(cx));
+        }
     }
 
     /// Seletor de banco do cabeçalho: a aba ativa passa para o banco, na mesma conexão.

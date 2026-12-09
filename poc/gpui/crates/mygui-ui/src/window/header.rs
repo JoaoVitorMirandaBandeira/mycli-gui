@@ -284,7 +284,8 @@ fn connection_menu(win: &Entity<MainWindow>, label: String, p: &Palette) -> impl
                     ))
                 })
             };
-            let connected = !w.active_connection(cx).read(cx).is_disconnected();
+            let connected =
+                matches!(w.active_connection(cx).read(cx).status, Status::Connected { .. } | Status::Connecting);
             let menu = if connected {
                 let off = win.clone();
                 menu.separator().item(PopupMenuItem::new("⏏ Desconectar").on_click(
