@@ -84,6 +84,17 @@ pub(crate) fn ident(name: &str) -> String {
     format!("`{}`", name.replace('`', "``"))
 }
 
+/// Condição `WHERE` de uma célula da grade ("Copiar como WHERE", #33): `` `col` = valor ``, ou
+/// `` `col` IS NULL ``. Número finito numa coluna numérica vai como está; o resto, como texto
+/// escapado por [`quote`] (nunca com barra invertida). Só monta o texto; não executa nada.
+pub fn where_equals(column: &str, value: Option<&str>, numeric: bool) -> String {
+    match value {
+        None => format!("{} IS NULL", ident(column)),
+        Some(v) if numeric && v.parse::<f64>().is_ok_and(f64::is_finite) => format!("{} = {v}", ident(column)),
+        Some(v) => format!("{} = {}", ident(column), quote(v)),
+    }
+}
+
 /// Literal de texto SQL seguro em qualquer `sql_mode` (inclusive `NO_BACKSLASH_ESCAPES`) e com
 /// bytes nulos: sem `\` nem `\0`, usa `'...'` com `'` dobrado; com `\` ou `\0`, monta com
 /// `CHAR(... USING ascii)` e `CONCAT(...)` para nunca emitir barra invertida nem byte nulo cru.
@@ -584,6 +595,15 @@ mod tests {
             insert_sql("a", "t", &[("n".into(), Some("x".into())), ("m".into(), None)]),
             "INSERT INTO `a`.`t` (`n`, `m`) VALUES ('x', NULL)"
         );
+    }
+
+    #[test]
+    fn where_equals_escapa_e_trata_null() {
+        assert_eq!(where_equals("id", Some("42"), true), "`id` = 42");
+        assert_eq!(where_equals("id", Some("4e2x"), true), "`id` = '4e2x'");
+        assert_eq!(where_equals("nome", Some("O'Neil"), false), "`nome` = 'O''Neil'");
+        assert_eq!(where_equals("a`b", None, false), "`a``b` IS NULL");
+        assert!(!where_equals("c", Some("a\\b"), false).contains('\\'));
     }
 
     #[test]

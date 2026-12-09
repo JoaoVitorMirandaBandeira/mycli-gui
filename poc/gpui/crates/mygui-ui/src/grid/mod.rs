@@ -20,6 +20,7 @@ use gpui_kit::{
     AnyElement, App, ClickEvent, ClipboardItem, Context, Div, FontWeight, InteractiveElement, IntoElement,
     KeyDownEvent, MouseButton, ParentElement, SharedString, StatefulInteractiveElement, Styled, Window, div, px,
 };
+use mygui_core::value_filter::ValueFilter;
 use mygui_db::{ForeignKey, LinkKind, ResultSet};
 
 pub(crate) use edit::remap_target;
@@ -91,6 +92,8 @@ pub struct ResultGrid {
     names: Vec<String>,
     numeric: Vec<bool>,
     filter: String,
+    /// Filtros por valor do menu da célula ("Filtrar por este valor"), só no que está em tela.
+    value_filters: Vec<ValueFilter>,
     /// Linhas que passam no filtro, na ordem mostrada (`None` = todas, na ordem do banco).
     visible: Option<Vec<usize>>,
     /// Quantas das linhas que passam no filtro estão carregadas na grade (carga progressiva).
@@ -167,6 +170,7 @@ impl ResultGrid {
             names,
             numeric,
             filter: String::new(),
+            value_filters: Vec::new(),
             visible: None,
             shown_limit: FIRST_ROWS,
             sort: None,
@@ -427,6 +431,9 @@ impl ResultGrid {
         let mut label =
             if matching == total { format!("{total}{plus}") } else { format!("{matching} de {total}{plus}") };
         label.push_str(" linha(s)");
+        if !self.value_filters.is_empty() {
+            label.push_str(&format!(" · {} filtro(s) por valor", self.value_filters.len()));
+        }
         if self.has_unshown() {
             label.push_str(&format!(" · mostrando {}", self.rows()));
         }
@@ -442,6 +449,36 @@ impl ResultGrid {
     pub fn set_filter(&mut self, text: &str) {
         self.filter = text.to_string();
         self.rebuild_view();
+    }
+
+    /// "Filtrar por este valor" / "Excluir este valor" na célula `(row, col)` da fonte.
+    pub fn filter_by_value(&mut self, row: usize, col: usize, exclude: bool) {
+        if row >= self.total() || col >= self.numeric.len() {
+            return;
+        }
+        let value = self.raw_cell(row, col).map(|s| s.to_string());
+        mygui_core::value_filter::add(&mut self.value_filters, ValueFilter { col, value, exclude });
+        self.rebuild_view();
+    }
+
+    /// Tira todos os filtros por valor.
+    pub fn clear_value_filters(&mut self) {
+        self.value_filters.clear();
+        self.rebuild_view();
+    }
+
+    /// Quantos filtros por valor estão ativos na grade.
+    pub fn value_filter_count(&self) -> usize {
+        self.value_filters.len()
+    }
+
+    /// "Copiar como WHERE": a condição da célula `(row, col)` da fonte, só o texto.
+    fn where_text(&self, row: usize, col: usize) -> Option<String> {
+        if row >= self.total() || col >= self.numeric.len() {
+            return None;
+        }
+        let value = self.raw_cell(row, col);
+        Some(mygui_db::edit::where_equals(&self.names[col], value.as_deref(), self.numeric[col]))
     }
 
     /// Clique no cabeçalho da coluna `col`: crescente, depois decrescente, depois sem ordem.
@@ -462,11 +499,12 @@ impl ResultGrid {
         // outro filtro ou ordem: a carga progressiva recomeça do início, como a v1
         self.shown_limit = FIRST_ROWS;
         let needle = self.filter.trim().to_lowercase();
-        if needle.is_empty() && self.sort.is_none() {
+        if needle.is_empty() && self.sort.is_none() && self.value_filters.is_empty() {
             self.visible = None;
             return;
         }
         let mut rows: Vec<usize> = (0..self.total())
+            .filter(|&r| self.value_filters.iter().all(|f| f.keeps(self.raw_cell(r, f.col).as_deref())))
             .filter(|&r| {
                 needle.is_empty()
                     || (0..self.numeric.len())
@@ -1067,6 +1105,38 @@ impl TableDelegate for ResultGrid {
                 }
             }
         }));
+        if let Some(text) = self.where_text(row, col) {
+            let toast = self.toast.clone();
+            let label = mygui_core::value_filter::where_menu_label(&self.names[col]);
+            menu = menu.item(PopupMenuItem::new(label).on_click(move |_, window, cx| {
+                copy(toast.clone(), text.clone(), window, cx);
+            }));
+        }
+        if col < self.numeric.len() {
+            let value = self.raw_cell(row, col);
+            for exclude in [false, true] {
+                let view = view.clone();
+                let label = mygui_core::value_filter::menu_label(&self.names[col], value.as_deref(), exclude);
+                menu = menu.item(PopupMenuItem::new(label).on_click(move |_, _, cx| {
+                    view.update(cx, |s, cx| {
+                        s.delegate_mut().filter_by_value(row, col, exclude);
+                        s.refresh(cx);
+                        cx.notify();
+                    });
+                }));
+            }
+        }
+        if !self.value_filters.is_empty() {
+            let view = view.clone();
+            let label = format!("Limpar filtros por valor ({})", self.value_filters.len());
+            menu = menu.item(PopupMenuItem::new(label).on_click(move |_, _, cx| {
+                view.update(cx, |s, cx| {
+                    s.delegate_mut().clear_value_filters();
+                    s.refresh(cx);
+                    cx.notify();
+                });
+            }));
+        }
         if let Some(inspect) = self.inspect.clone() {
             menu = menu.item(PopupMenuItem::new("Inspecionar valor (Espaço)").on_click(move |_, window, cx| {
                 inspect(target, false, window, cx);
@@ -1178,6 +1248,48 @@ mod tests {
         assert_eq!(order(&grid), [0, 2]);
         grid.toggle_sort(1);
         assert_eq!(order(&grid), [2, 0]);
+    }
+
+    #[test]
+    fn value_filters_narrow_the_view_and_copy_as_where() {
+        let mut grid = big_grid(14);
+        grid.filter_by_value(3, 1, false);
+        assert_eq!(grid.matching(), 2, "n3 nas linhas 3 e 10");
+        assert_eq!(grid.count_label(false), "2 de 14 linha(s) · 1 filtro(s) por valor");
+        grid.filter_by_value(3, 1, true);
+        assert_eq!(grid.matching(), 12, "a última escolha no mesmo valor vale");
+        grid.filter_by_value(0, 0, true);
+        assert_eq!(grid.matching(), 11);
+        grid.set_filter("n5");
+        assert_eq!(grid.matching(), 2);
+        grid.clear_value_filters();
+        grid.set_filter("");
+        assert!(grid.visible.is_none());
+        assert_eq!(grid.where_text(3, 1).as_deref(), Some("`nome` = 'n3'"));
+        assert_eq!(grid.where_text(3, 0).as_deref(), Some("`id` = 3"));
+        assert_eq!(grid.where_text(99, 0), None);
+    }
+
+    #[test]
+    fn excluding_the_only_value_leaves_zero_rows_and_clear_restores_all() {
+        let row = |cells: &[Option<&str>]| cells.iter().map(|c| c.map(Into::into)).collect();
+        let set = ResultSet {
+            columns: vec!["id".into(), "status".into()],
+            numeric: vec![true, false],
+            rows: vec![row(&[Some("1"), Some("ativo")]), row(&[Some("2"), Some("ativo")])],
+            ..Default::default()
+        };
+        let mut grid = ResultGrid::new(Source::Result(set), 800.0);
+        assert_eq!(grid.value_filter_count(), 0);
+        grid.filter_by_value(0, 1, true);
+        assert_eq!(grid.matching(), 0);
+        assert_eq!(grid.rows(), 0);
+        assert_eq!(grid.value_filter_count(), 1);
+        assert_eq!(grid.count_label(false), "0 de 2 linha(s) · 1 filtro(s) por valor");
+        grid.clear_value_filters();
+        assert_eq!(grid.matching(), 2);
+        assert_eq!(grid.rows(), 2);
+        assert_eq!(grid.value_filter_count(), 0);
     }
 
     fn big_grid(n: usize) -> ResultGrid {
