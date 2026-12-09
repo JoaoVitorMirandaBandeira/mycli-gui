@@ -64,8 +64,12 @@ const AI_VAULT_ACCOUNT: &str = "api-key";
 pub(super) fn ai_vault_target(provider: mygui_ai::Provider) -> Option<&'static str> {
     match provider {
         mygui_ai::Provider::Anthropic => Some("my-gui://ai/anthropic"),
+        mygui_ai::Provider::Gemini => Some("my-gui://ai/gemini"),
         mygui_ai::Provider::OpenAi => Some("my-gui://ai/openai"),
-        mygui_ai::Provider::ClaudeCli | mygui_ai::Provider::Ollama => None,
+        mygui_ai::Provider::ClaudeCli
+        | mygui_ai::Provider::GeminiCli
+        | mygui_ai::Provider::CodexCli
+        | mygui_ai::Provider::Ollama => None,
     }
 }
 

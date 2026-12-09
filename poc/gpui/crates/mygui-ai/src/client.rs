@@ -24,7 +24,7 @@ pub enum AiError {
     Http(u16, String),
     #[error("sem conexão com o servidor de IA: {0}")]
     Network(String),
-    #[error("falha no Claude CLI: {0}")]
+    #[error("falha no CLI de IA: {0}")]
     Cli(String),
     #[error("o modelo recusou o pedido")]
     Refused,
@@ -61,7 +61,7 @@ pub fn request_body(cfg: &Config, prompt: &Prompt) -> Value {
             }
             body
         }
-        Provider::OpenAi | Provider::Ollama => json!({
+        Provider::OpenAi | Provider::Ollama | Provider::Gemini => json!({
             "model": cfg.model,
             "stream": true,
             "messages": [
@@ -69,7 +69,7 @@ pub fn request_body(cfg: &Config, prompt: &Prompt) -> Value {
                 {"role": "user", "content": prompt.user},
             ],
         }),
-        Provider::ClaudeCli => Value::Null,
+        Provider::ClaudeCli | Provider::GeminiCli | Provider::CodexCli => Value::Null,
     }
 }
 
@@ -94,7 +94,7 @@ pub fn stream(
     if cancel.is_cancelled() {
         return Err(AiError::Cancelled);
     }
-    if cfg.provider == Provider::ClaudeCli {
+    if cfg.provider.is_cli() {
         return stream_cli(cfg, prompt, cancel, on_text);
     }
     let mut req = agent().post(&cfg.url).set("content-type", "application/json").set("accept", "text/event-stream");
@@ -108,12 +108,12 @@ pub fn stream(
                 req = req.set("anthropic-beta", FALLBACK_BETA);
             }
         }
-        Provider::OpenAi | Provider::Ollama => {
+        Provider::OpenAi | Provider::Ollama | Provider::Gemini => {
             if let Some(key) = cfg.key() {
                 req = req.set("authorization", &format!("Bearer {key}"));
             }
         }
-        Provider::ClaudeCli => unreachable!(),
+        Provider::ClaudeCli | Provider::GeminiCli | Provider::CodexCli => unreachable!(),
     }
     let resp = match req.send_string(&request_body(cfg, prompt).to_string()) {
         Ok(r) => r,
@@ -270,6 +270,19 @@ mod tests {
         assert_eq!(stream(&c, &prompt(), &Cancel::new(), |_| {}).unwrap(), "SELECT 2");
         let req = server.join().unwrap().to_ascii_lowercase();
         assert!(req.contains("authorization: bearer sk-openai-segredo"));
+    }
+
+    #[test]
+    fn stream_do_gemini_com_chave() {
+        let sse = "data: {\"choices\":[{\"delta\":{\"content\":\"SELECT \"}}]}\n\n\
+            data: {\"choices\":[{\"delta\":{\"content\":\"9\"}}]}\n\ndata: [DONE]\n\n";
+        let (url, server) = serve("200 OK", sse);
+        let c = cfg(&[("GEMINI_API_KEY", "AIza-segredo"), ("MYGUI_AI_URL", &url)]);
+        assert_eq!(c.provider, Provider::Gemini);
+        assert!(!format!("{c:?}").contains("AIza-segredo"));
+        assert_eq!(stream(&c, &prompt(), &Cancel::new(), |_| {}).unwrap(), "SELECT 9");
+        let req = server.join().unwrap().to_ascii_lowercase();
+        assert!(req.contains("authorization: bearer aiza-segredo"));
     }
 
     #[test]

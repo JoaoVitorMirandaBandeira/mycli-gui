@@ -1,8 +1,8 @@
 //! Popup de Configurações (botão ⚙ no cabeçalho, #209):
 //! - "Linhas máx. por resultado" da aba ativa (migrado do dropdown anterior);
-//! - "✨ Assistente de IA" (#40): Desligado, Claude local (CLI), Anthropic (API Key),
-//!   OpenAI compatível e Ollama (local), com botão "Testar", aviso de privacidade e
-//!   armazenamento exclusivo de chaves no cofre do sistema (#22).
+//! - "✨ Assistente de IA" (#40): Desligado, CLIs locais (Claude, Gemini, OpenAI/Codex),
+//!   Anthropic (API Key), Gemini (API Key), OpenAI compatível e Ollama (local), com botão
+//!   "Testar", aviso de privacidade e armazenamento exclusivo de chaves no cofre do sistema (#22).
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -18,8 +18,8 @@ use gpui_kit::{
     Window, div, px,
 };
 use mygui_ai::{
-    ANTHROPIC_MODEL, ANTHROPIC_URL, AiError, AiSettings, Cancel, Config, ConfigError, OLLAMA_URL, Prompt, Provider,
-    ProviderChoice, allowed_url, detect_claude_cli, stream,
+    ANTHROPIC_MODEL, ANTHROPIC_URL, AiError, AiSettings, Cancel, Config, ConfigError, GEMINI_MODEL, GEMINI_URL,
+    OLLAMA_URL, Prompt, Provider, ProviderChoice, allowed_url, detect_cli, stream,
 };
 use mygui_db::state_file;
 use serde_json::Value;
@@ -151,6 +151,59 @@ enum Probe {
     Failed(String),
 }
 
+struct CliFields {
+    path: Entity<InputState>,
+    model: Entity<InputState>,
+    detected: Option<PathBuf>,
+}
+
+struct VaultSlot {
+    key: Entity<InputState>,
+    state: VaultKeyState,
+    clear_key: bool,
+}
+
+struct HttpFields {
+    url: Entity<InputState>,
+    model: Entity<InputState>,
+}
+
+struct CliSpec {
+    provider: Provider,
+    bin: &'static str,
+    model_hint: &'static str,
+    presets: [(&'static str, &'static str); 3],
+    note: &'static str,
+}
+
+const CLI_SPECS: [CliSpec; 3] = [
+    CliSpec {
+        provider: Provider::ClaudeCli,
+        bin: "claude",
+        model_hint: "padrão do CLI (ou ex.: sonnet, opus)",
+        presets: [("padrão", ""), ("sonnet", "sonnet"), ("opus", "opus")],
+        note: "Usa a conta autenticada do Claude Code CLI, sem API Key. Prompt via stdin, --tools \"\" e sem histórico de sessão.",
+    },
+    CliSpec {
+        provider: Provider::GeminiCli,
+        bin: "gemini",
+        model_hint: "padrão do CLI (ou ex.: flash, pro)",
+        presets: [("padrão", ""), ("flash", "flash"), ("pro", "pro")],
+        note: "Usa a conta autenticada do Gemini CLI, sem API Key no app. Prompt via stdin em streaming (--output-format stream-json).",
+    },
+    CliSpec {
+        provider: Provider::CodexCli,
+        bin: "codex",
+        model_hint: "padrão do CLI (ou ex.: gpt-5-codex, o4-mini)",
+        presets: [("padrão", ""), ("gpt-5-codex", "gpt-5-codex"), ("o4-mini", "o4-mini")],
+        note: "Usa a conta autenticada do Codex CLI (OpenAI), sem API Key no app. Prompt via stdin com --sandbox read-only e --ephemeral.",
+    },
+];
+
+fn cli_spec(provider: Provider) -> Option<&'static CliSpec> {
+    CLI_SPECS.iter().find(|s| s.provider == provider)
+}
+
 const AI_PRIVACY_BULLETS: [&str; 3] = [
     "• Ajuda somente em erros do servidor (botão “✨ Corrigir com IA”).",
     "• Nunca consulta nem envia dados do banco (linhas ou senhas) — envia no máximo o SQL, a mensagem de erro e o schema (nomes e tipos das colunas das tabelas citadas).",
@@ -163,21 +216,9 @@ pub struct SettingsDialog {
     limit: usize,
     provider: ProviderChoice,
     env_notice: Option<SharedString>,
-    cli_path: Entity<InputState>,
-    cli_model: Entity<InputState>,
-    cli_detected: Option<PathBuf>,
-    anthropic_key: Entity<InputState>,
-    anthropic_model: Entity<InputState>,
-    anthropic_url: Entity<InputState>,
-    openai_url: Entity<InputState>,
-    openai_model: Entity<InputState>,
-    openai_key: Entity<InputState>,
-    ollama_url: Entity<InputState>,
-    ollama_model: Entity<InputState>,
-    anthropic_vault: VaultKeyState,
-    openai_vault: VaultKeyState,
-    anthropic_clear_key: bool,
-    openai_clear_key: bool,
+    cli_fields: HashMap<Provider, CliFields>,
+    http_fields: HashMap<Provider, HttpFields>,
+    vault_slots: HashMap<Provider, VaultSlot>,
     probe: Probe,
     error: Option<SharedString>,
     saving: bool,
@@ -204,19 +245,19 @@ impl SettingsDialog {
     ) -> Self {
         let runtime = cx.try_global::<AiRuntime>().cloned().unwrap_or_default();
         let env_cfg = Config::from_env().ok().flatten();
-        let env_provider =
-            std::env::var("MYGUI_AI_PROVIDER").ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
-        let env_has_anthropic = std::env::var("ANTHROPIC_API_KEY").ok().is_some_and(|s| !s.trim().is_empty())
-            || std::env::var("MYGUI_AI_KEY").ok().is_some_and(|s| !s.trim().is_empty());
+        let env_provider = env_var("MYGUI_AI_PROVIDER");
+        let env_has_anthropic = env_var("ANTHROPIC_API_KEY").is_some() || env_var("MYGUI_AI_KEY").is_some();
+        let env_has_gemini = env_var("GEMINI_API_KEY").is_some() || env_var("GOOGLE_API_KEY").is_some();
 
         let env_notice = if !runtime.ui_session_override && env_provider.is_some() {
             Some(SharedString::from(
                 "Variável MYGUI_AI_PROVIDER ativa no ambiente; salvar aqui passa a usar a configuração da janela.",
             ))
-        } else if runtime.ui.is_none() && env_has_anthropic {
-            Some(SharedString::from(
-                "Ativo no momento por chave de ambiente (ANTHROPIC_API_KEY). Salvar aqui passa a controlar pela interface.",
-            ))
+        } else if runtime.ui.is_none() && (env_has_anthropic || env_has_gemini) {
+            let var_name = if env_has_anthropic { "ANTHROPIC_API_KEY" } else { "GEMINI_API_KEY" };
+            Some(SharedString::from(format!(
+                "Ativo no momento por chave de ambiente ({var_name}). Salvar aqui passa a controlar pela interface."
+            )))
         } else {
             None
         };
@@ -226,11 +267,7 @@ impl SettingsDialog {
                 provider: ProviderChoice::from_provider(c.provider),
                 model: c.model.clone(),
                 url: c.url.clone(),
-                cli_path: if std::env::var("MYGUI_AI_CLI").ok().is_some_and(|s| !s.trim().is_empty()) {
-                    c.cli_path.clone()
-                } else {
-                    String::new()
-                },
+                cli_path: if env_var("MYGUI_AI_CLI").is_some() { c.cli_path.clone() } else { String::new() },
             })
         } else {
             runtime.ui.clone()
@@ -254,57 +291,66 @@ impl SettingsDialog {
             cx.new(|cx| InputState::new(window, cx).placeholder(hint).masked(true))
         };
 
-        let cli_path_val = initial_for(ProviderChoice::ClaudeCli).map(|s| s.cli_path.as_str()).unwrap_or("");
-        let cli_model_val = initial_for(ProviderChoice::ClaudeCli).map(|s| s.model.as_str()).unwrap_or("");
-        let cli_path = field(window, cx, cli_path_val, "automático (PATH ou ~/.local/bin/claude)");
-        let cli_model = field(window, cx, cli_model_val, "padrão do CLI (ou ex.: sonnet, opus)");
-
-        let ant_model_val = initial_for(ProviderChoice::Anthropic)
-            .map(|s| s.model.as_str())
-            .filter(|s| !s.is_empty())
-            .unwrap_or(ANTHROPIC_MODEL);
-        let ant_url_val = initial_for(ProviderChoice::Anthropic)
-            .map(|s| s.url.as_str())
-            .filter(|s| !s.is_empty())
-            .unwrap_or(ANTHROPIC_URL);
-        let anthropic_key = secret_field(window, cx, "sk-ant-…");
-        let anthropic_model = field(window, cx, ant_model_val, ANTHROPIC_MODEL);
-        let anthropic_url = field(window, cx, ant_url_val, ANTHROPIC_URL);
-
-        let oai_url_val = initial_for(ProviderChoice::OpenAi).map(|s| s.url.as_str()).unwrap_or("");
-        let oai_model_val = initial_for(ProviderChoice::OpenAi).map(|s| s.model.as_str()).unwrap_or("");
-        let openai_url = field(window, cx, oai_url_val, "https://api.openai.com/v1/chat/completions");
-        let openai_model = field(window, cx, oai_model_val, "ex.: gpt-4o-mini");
-        let openai_key = secret_field(window, cx, "opcional (salva no cofre)");
-
-        let oll_url_val =
-            initial_for(ProviderChoice::Ollama).map(|s| s.url.as_str()).filter(|s| !s.is_empty()).unwrap_or(OLLAMA_URL);
-        let oll_model_val = initial_for(ProviderChoice::Ollama).map(|s| s.model.as_str()).unwrap_or("");
-        let ollama_url = field(window, cx, oll_url_val, OLLAMA_URL);
-        let ollama_model = field(window, cx, oll_model_val, "ex.: qwen2.5-coder");
-
-        let cli_detected = detect_claude_cli(Some(cli_path_val).filter(|s| !s.trim().is_empty()));
-
-        let subs = vec![
-            cx.subscribe(&cli_path, |this, _, e: &InputEvent, cx| {
+        let mut subs = Vec::new();
+        let mut cli_fields = HashMap::new();
+        for spec in CLI_SPECS {
+            let choice = ProviderChoice::from_provider(spec.provider);
+            let path_val = initial_for(choice).map(|s| s.cli_path.as_str()).unwrap_or("");
+            let model_val = initial_for(choice).map(|s| s.model.as_str()).unwrap_or("");
+            let path_hint = format!("automático (PATH ou ~/.local/bin/{})", spec.bin);
+            let path_input = field(window, cx, path_val, &path_hint);
+            let model_input = field(window, cx, model_val, spec.model_hint);
+            let detected = detect_cli(spec.bin, Some(path_val).filter(|s| !s.trim().is_empty()));
+            let prov = spec.provider;
+            subs.push(cx.subscribe(&path_input, move |this, _, e: &InputEvent, cx| {
                 if matches!(e, InputEvent::Change) {
-                    this.refresh_cli_detection(cx);
+                    this.refresh_cli_detection(prov, cx);
                     cx.notify();
                 }
-            }),
-            cx.subscribe(&anthropic_key, |this, _, e: &InputEvent, cx| {
-                if matches!(e, InputEvent::Change) && !this.anthropic_key.read(cx).value().trim().is_empty() {
-                    this.anthropic_clear_key = false;
-                    cx.notify();
-                }
-            }),
-            cx.subscribe(&openai_key, |this, _, e: &InputEvent, cx| {
-                if matches!(e, InputEvent::Change) && !this.openai_key.read(cx).value().trim().is_empty() {
-                    this.openai_clear_key = false;
-                    cx.notify();
-                }
-            }),
+            }));
+            cli_fields.insert(spec.provider, CliFields { path: path_input, model: model_input, detected });
+        }
+
+        let mut http_fields = HashMap::new();
+        let http_defaults: [(Provider, &str, &str, &str, &str); 4] = [
+            (Provider::Anthropic, ANTHROPIC_URL, ANTHROPIC_MODEL, ANTHROPIC_URL, ANTHROPIC_MODEL),
+            (Provider::Gemini, GEMINI_URL, GEMINI_MODEL, GEMINI_URL, GEMINI_MODEL),
+            (Provider::OpenAi, "", "", "https://api.openai.com/v1/chat/completions", "ex.: gpt-4o-mini"),
+            (Provider::Ollama, OLLAMA_URL, "", OLLAMA_URL, "ex.: qwen2.5-coder"),
         ];
+        for (prov, def_url, def_model, url_hint, model_hint) in http_defaults {
+            let choice = ProviderChoice::from_provider(prov);
+            let url_val = initial_for(choice).map(|s| s.url.as_str()).filter(|s| !s.is_empty()).unwrap_or(def_url);
+            let model_val =
+                initial_for(choice).map(|s| s.model.as_str()).filter(|s| !s.is_empty()).unwrap_or(def_model);
+            http_fields.insert(
+                prov,
+                HttpFields {
+                    url: field(window, cx, url_val, url_hint),
+                    model: field(window, cx, model_val, model_hint),
+                },
+            );
+        }
+
+        let mut vault_slots = HashMap::new();
+        for (prov, hint) in [
+            (Provider::Anthropic, "sk-ant-…"),
+            (Provider::Gemini, "AIza…"),
+            (Provider::OpenAi, "opcional (salva no cofre)"),
+        ] {
+            let key_input = secret_field(window, cx, hint);
+            let key_obs = key_input.clone();
+            subs.push(cx.subscribe(&key_input, move |this, _, e: &InputEvent, cx| {
+                if matches!(e, InputEvent::Change)
+                    && !key_obs.read(cx).value().trim().is_empty()
+                    && let Some(slot) = this.vault_slots.get_mut(&prov)
+                {
+                    slot.clear_key = false;
+                    cx.notify();
+                }
+            }));
+            vault_slots.insert(prov, VaultSlot { key: key_input, state: VaultKeyState::Idle, clear_key: false });
+        }
 
         let mut dialog = SettingsDialog {
             win,
@@ -312,21 +358,9 @@ impl SettingsDialog {
             limit,
             provider,
             env_notice,
-            cli_path,
-            cli_model,
-            cli_detected,
-            anthropic_key,
-            anthropic_model,
-            anthropic_url,
-            openai_url,
-            openai_model,
-            openai_key,
-            ollama_url,
-            ollama_model,
-            anthropic_vault: VaultKeyState::Idle,
-            openai_vault: VaultKeyState::Idle,
-            anthropic_clear_key: false,
-            openai_clear_key: false,
+            cli_fields,
+            http_fields,
+            vault_slots,
             probe: Probe::Idle,
             error: None,
             saving: false,
@@ -344,10 +378,12 @@ impl SettingsDialog {
         dialog
     }
 
-    fn refresh_cli_detection(&mut self, cx: &App) {
-        let raw = self.cli_path.read(cx).value().to_string();
+    fn refresh_cli_detection(&mut self, provider: Provider, cx: &App) {
+        let Some(spec) = cli_spec(provider) else { return };
+        let Some(fields) = self.cli_fields.get_mut(&provider) else { return };
+        let raw = fields.path.read(cx).value().to_string();
         let custom = (!raw.trim().is_empty()).then_some(raw.as_str());
-        self.cli_detected = detect_claude_cli(custom);
+        fields.detected = detect_cli(spec.bin, custom);
     }
 
     fn cancel_probe(&mut self) {
@@ -358,27 +394,12 @@ impl SettingsDialog {
         self._probe = Task::ready(());
     }
 
-    fn vault_state_mut(&mut self, provider: Provider) -> Option<&mut VaultKeyState> {
-        match provider {
-            Provider::Anthropic => Some(&mut self.anthropic_vault),
-            Provider::OpenAi => Some(&mut self.openai_vault),
-            Provider::ClaudeCli | Provider::Ollama => None,
-        }
-    }
-
     fn vault_state(&self, provider: Provider) -> &VaultKeyState {
-        match provider {
-            Provider::Anthropic => &self.anthropic_vault,
-            Provider::OpenAi => &self.openai_vault,
-            Provider::ClaudeCli | Provider::Ollama => &VaultKeyState::Idle,
-        }
+        self.vault_slots.get(&provider).map_or(&VaultKeyState::Idle, |s| &s.state)
     }
 
     fn ensure_vault(&mut self, provider: Provider, window: &mut Window, cx: &mut Context<Self>) {
-        if !provider.uses_api_key() {
-            return;
-        }
-        if !matches!(self.vault_state(provider), VaultKeyState::Idle) {
+        if !provider.uses_api_key() || !matches!(self.vault_state(provider), VaultKeyState::Idle) {
             return;
         }
         if let Some(runtime) = cx.try_global::<AiRuntime>()
@@ -388,13 +409,13 @@ impl SettingsDialog {
                 Some(k) => VaultKeyState::Found(k.clone()),
                 None => VaultKeyState::Missing,
             };
-            if let Some(slot) = self.vault_state_mut(provider) {
-                *slot = next;
+            if let Some(slot) = self.vault_slots.get_mut(&provider) {
+                slot.state = next;
             }
             return;
         }
-        if let Some(slot) = self.vault_state_mut(provider) {
-            *slot = VaultKeyState::Loading;
+        if let Some(slot) = self.vault_slots.get_mut(&provider) {
+            slot.state = VaultKeyState::Loading;
         }
         let read = read_ai_secret(provider, cx);
         let task = cx.spawn_in(window, async move |this, cx| {
@@ -405,8 +426,8 @@ impl SettingsDialog {
                     Ok(None) => VaultKeyState::Missing,
                     Err(e) => VaultKeyState::Failed(e.clone()),
                 };
-                if let Some(slot) = d.vault_state_mut(provider) {
-                    *slot = next;
+                if let Some(slot) = d.vault_slots.get_mut(&provider) {
+                    slot.state = next;
                 }
                 if let Ok(found) = &res
                     && let Some(rt) = cx.try_global::<AiRuntime>().cloned()
@@ -426,51 +447,34 @@ impl SettingsDialog {
 
     fn current_settings(&self, cx: &App) -> AiSettings {
         let val = |e: &Entity<InputState>| e.read(cx).value().trim().to_string();
-        match self.provider {
-            ProviderChoice::Off => AiSettings { provider: ProviderChoice::Off, ..Default::default() },
-            ProviderChoice::ClaudeCli => AiSettings {
-                provider: ProviderChoice::ClaudeCli,
-                model: val(&self.cli_model),
+        let Some(provider) = self.provider.as_provider() else {
+            return AiSettings { provider: ProviderChoice::Off, ..Default::default() };
+        };
+        if provider.is_cli() {
+            let Some(cli) = self.cli_fields.get(&provider) else {
+                return AiSettings { provider: self.provider, ..Default::default() };
+            };
+            return AiSettings {
+                provider: self.provider,
+                model: val(&cli.model),
                 url: String::new(),
-                cli_path: val(&self.cli_path),
-            },
-            ProviderChoice::Anthropic => AiSettings {
-                provider: ProviderChoice::Anthropic,
-                model: val(&self.anthropic_model),
-                url: val(&self.anthropic_url),
-                cli_path: String::new(),
-            },
-            ProviderChoice::OpenAi => AiSettings {
-                provider: ProviderChoice::OpenAi,
-                model: val(&self.openai_model),
-                url: val(&self.openai_url),
-                cli_path: String::new(),
-            },
-            ProviderChoice::Ollama => AiSettings {
-                provider: ProviderChoice::Ollama,
-                model: val(&self.ollama_model),
-                url: val(&self.ollama_url),
-                cli_path: String::new(),
-            },
+                cli_path: val(&cli.path),
+            };
         }
+        let Some(http) = self.http_fields.get(&provider) else {
+            return AiSettings { provider: self.provider, ..Default::default() };
+        };
+        AiSettings { provider: self.provider, model: val(&http.model), url: val(&http.url), cli_path: String::new() }
     }
 
     fn typed_key(&self, provider: Provider, cx: &App) -> Option<String> {
-        let entity = match provider {
-            Provider::Anthropic => &self.anthropic_key,
-            Provider::OpenAi => &self.openai_key,
-            Provider::ClaudeCli | Provider::Ollama => return None,
-        };
-        let v = entity.read(cx).value().trim().to_string();
+        let slot = self.vault_slots.get(&provider)?;
+        let v = slot.key.read(cx).value().trim().to_string();
         (!v.is_empty()).then_some(v)
     }
 
     fn clear_key_flag(&self, provider: Provider) -> bool {
-        match provider {
-            Provider::Anthropic => self.anthropic_clear_key,
-            Provider::OpenAi => self.openai_clear_key,
-            Provider::ClaudeCli | Provider::Ollama => false,
-        }
+        self.vault_slots.get(&provider).is_some_and(|s| s.clear_key)
     }
 
     /// Monta um `Config` para validação / botão "Testar" sem gravar nada em disco ou cofre.
@@ -495,8 +499,8 @@ impl SettingsDialog {
         } else {
             None
         };
-        if provider == Provider::Anthropic && key.is_none() && env_anthropic_key().is_none() {
-            return Err("Informe a chave de API da Anthropic.".into());
+        if let Some(err) = missing_required_key_error(provider, key.is_some()) {
+            return Err(err);
         }
         Config::from_settings(&settings, key, |k| std::env::var(k).ok()).map_err(|e| e.to_string())
     }
@@ -581,8 +585,8 @@ impl SettingsDialog {
             if let Some(k) = typed {
                 KeyAction::Write(k)
             } else if clear {
-                if provider == Provider::Anthropic && env_anthropic_key().is_none() {
-                    self.error = Some("A Anthropic precisa de uma chave de API (ou escolha outro provedor).".into());
+                if let Some(err) = missing_required_key_error(provider, false) {
+                    self.error = Some(err.into());
                     cx.notify();
                     return;
                 }
@@ -591,16 +595,15 @@ impl SettingsDialog {
                 match self.vault_state(provider) {
                     VaultKeyState::Found(k) => KeyAction::Keep(Some(k.clone())),
                     VaultKeyState::Missing | VaultKeyState::Idle | VaultKeyState::Loading => {
-                        if provider == Provider::Anthropic && env_anthropic_key().is_none() {
-                            self.error =
-                                Some("Informe a chave de API da Anthropic (vai só para o cofre do sistema).".into());
+                        if let Some(err) = missing_required_key_error(provider, false) {
+                            self.error = Some(err.into());
                             cx.notify();
                             return;
                         }
                         KeyAction::Keep(None)
                     }
                     VaultKeyState::Failed(e) => {
-                        if provider == Provider::Anthropic && env_anthropic_key().is_none() {
+                        if missing_required_key_error(provider, false).is_some() {
                             self.error = Some(
                                 format!(
                                     "Cofre do sistema indisponível ({e}). Digite a chave ou configure uma variável de ambiente."
@@ -689,16 +692,62 @@ impl SettingsDialog {
         window.close_dialog(cx);
     }
 
-    fn render_vault_row(
-        &self,
-        provider: Provider,
-        key_input: &Entity<InputState>,
-        clear_flag: bool,
-        p: &Palette,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let state = self.vault_state(provider);
-        let hint = match state {
+    fn render_cli_fields(&self, provider: Provider, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
+        let Some(spec) = cli_spec(provider) else { return div().into_any_element() };
+        let Some(fields) = self.cli_fields.get(&provider) else { return div().into_any_element() };
+        let custom_entered = !fields.path.read(cx).value().trim().is_empty();
+        let (det_color, det_text) = match &fields.detected {
+            Some(path) => (p.ok, format!("✓ Detectado em {}", path.display())),
+            None if custom_entered => {
+                (p.err, "✗ Executável não encontrado ou sem permissão no caminho informado.".into())
+            }
+            None => (p.warn, format!("⚠ “{}” não encontrado no PATH nem em ~/.local/bin/{}.", spec.bin, spec.bin)),
+        };
+        let current_model = fields.model.read(cx).value().trim().to_string();
+        let model_entity = fields.model.clone();
+        let chips = spec.presets.into_iter().enumerate().map(|(i, (label, value))| {
+            let active = current_model == value;
+            let model_entity = model_entity.clone();
+            button(("cli-model-preset", (provider as usize) * 8 + i), p)
+                .py(px(2.))
+                .px(px(8.))
+                .text_size(px(12.))
+                .when(active, |b| b.border_color(p.acc).text_color(p.acc))
+                .on_click(cx.listener(move |_, _, window, cx| {
+                    model_entity.update(cx, |m, cx| m.set_value(value, window, cx));
+                    cx.notify();
+                }))
+                .child(label)
+        });
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(8.))
+            .child(div().text_size(px(12.5)).text_color(det_color).child(det_text))
+            .child(row("Caminho do CLI (opcional)", p, Input::new(&fields.path)))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.))
+                    .child(row("Modelo (opcional)", p, Input::new(&fields.model)))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .child(div().text_size(px(12.)).text_color(p.mut_).child("Atalhos:"))
+                            .children(chips),
+                    ),
+            )
+            .child(div().text_size(px(12.)).text_color(p.mut_).child(spec.note))
+            .into_any_element()
+    }
+
+    fn render_vault_row(&self, provider: Provider, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
+        let Some(slot) = self.vault_slots.get(&provider) else { return div().into_any_element() };
+        let clear_flag = slot.clear_key;
+        let hint = match &slot.state {
             VaultKeyState::Loading => Some((p.mut_, "Consultando o cofre do sistema…".to_string())),
             VaultKeyState::Found(_) if clear_flag => {
                 Some((p.warn, "A chave do cofre será removida ao salvar.".to_string()))
@@ -709,28 +758,26 @@ impl SettingsDialog {
             VaultKeyState::Failed(e) => Some((p.warn, format!("Cofre indisponível ({e})."))),
             VaultKeyState::Idle | VaultKeyState::Missing => None,
         };
-        let clear_btn = matches!(state, VaultKeyState::Found(_)).then(|| {
+        let clear_btn = matches!(slot.state, VaultKeyState::Found(_)).then(|| {
             let label = if clear_flag { "Manter chave" } else { "Remover chave" };
             button(("settings-ai-clear-key", provider as usize), p)
                 .py(px(2.))
                 .px(px(8.))
                 .text_size(px(12.))
                 .on_click(cx.listener(move |d, _, _, cx| {
-                    match provider {
-                        Provider::Anthropic => d.anthropic_clear_key = !d.anthropic_clear_key,
-                        Provider::OpenAi => d.openai_clear_key = !d.openai_clear_key,
-                        _ => {}
+                    if let Some(s) = d.vault_slots.get_mut(&provider) {
+                        s.clear_key = !s.clear_key;
                     }
                     cx.notify();
                 }))
                 .child(label)
         });
-        let field_label = if provider == Provider::Anthropic { "Chave de API" } else { "Chave de API (opcional)" };
+        let field_label = if provider == Provider::OpenAi { "Chave de API (opcional)" } else { "Chave de API" };
         div()
             .flex()
             .flex_col()
             .gap(px(4.))
-            .child(row(field_label, p, Input::new(key_input).mask_toggle()))
+            .child(row(field_label, p, Input::new(&slot.key).mask_toggle()))
             .when(hint.is_some() || clear_btn.is_some(), |d| {
                 d.child(
                     div()
@@ -757,10 +804,29 @@ enum EitherVault<F1, F2> {
     Delete(F2),
 }
 
-fn env_anthropic_key() -> Option<String> {
-    ["MYGUI_AI_KEY", "ANTHROPIC_API_KEY"]
-        .into_iter()
-        .find_map(|k| std::env::var(k).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()))
+fn env_var(name: &str) -> Option<String> {
+    std::env::var(name).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+}
+
+fn env_key_for(provider: Provider) -> Option<String> {
+    let vars: &[&str] = match provider {
+        Provider::Anthropic => &["MYGUI_AI_KEY", "ANTHROPIC_API_KEY"],
+        Provider::Gemini => &["MYGUI_AI_KEY", "GEMINI_API_KEY", "GOOGLE_API_KEY"],
+        Provider::OpenAi => &["MYGUI_AI_KEY"],
+        Provider::ClaudeCli | Provider::GeminiCli | Provider::CodexCli | Provider::Ollama => &[],
+    };
+    vars.iter().find_map(|k| env_var(k))
+}
+
+fn missing_required_key_error(provider: Provider, has_explicit_key: bool) -> Option<String> {
+    if has_explicit_key || env_key_for(provider).is_some() {
+        return None;
+    }
+    match provider {
+        Provider::Anthropic => Some("Informe a chave de API da Anthropic (vai só para o cofre do sistema).".into()),
+        Provider::Gemini => Some("Informe a chave de API do Gemini (vai só para o cofre do sistema).".into()),
+        _ => None,
+    }
 }
 
 fn validate_http_fields(url: &str, model: &str, missing_url: &str, missing_model: &str) -> Result<(), String> {
@@ -777,32 +843,41 @@ fn validate_http_fields(url: &str, model: &str, missing_url: &str, missing_model
 }
 
 fn validate_draft_fields(settings: &AiSettings) -> Result<(), String> {
-    match settings.provider {
-        ProviderChoice::Off => Ok(()),
-        ProviderChoice::ClaudeCli => {
-            if !settings.cli_path.is_empty() && detect_claude_cli(Some(&settings.cli_path)).is_none() {
-                return Err(format!("Executável do Claude CLI não encontrado em “{}”.", settings.cli_path));
-            }
-            Ok(())
+    let Some(provider) = settings.provider.as_provider() else {
+        return Ok(());
+    };
+    if let Some(bin) = provider.cli_binary() {
+        if !settings.cli_path.is_empty() && detect_cli(bin, Some(&settings.cli_path)).is_none() {
+            return Err(format!("Executável ({bin}) não encontrado em “{}”.", settings.cli_path));
         }
-        ProviderChoice::Anthropic => validate_http_fields(
+        return Ok(());
+    }
+    match provider {
+        Provider::Anthropic => validate_http_fields(
             &settings.url,
             &settings.model,
             "Informe a URL da API da Anthropic.",
             "Informe o modelo da Anthropic.",
         ),
-        ProviderChoice::OpenAi => validate_http_fields(
+        Provider::Gemini => validate_http_fields(
+            &settings.url,
+            &settings.model,
+            "Informe a URL da API do Gemini.",
+            "Informe o modelo do Gemini (ex.: gemini-2.5-flash).",
+        ),
+        Provider::OpenAi => validate_http_fields(
             &settings.url,
             &settings.model,
             "Informe a URL do endpoint compatível.",
             "Informe o modelo.",
         ),
-        ProviderChoice::Ollama => validate_http_fields(
+        Provider::Ollama => validate_http_fields(
             &settings.url,
             &settings.model,
             "Informe a URL do Ollama.",
             "Informe o modelo do Ollama (ex.: qwen2.5-coder).",
         ),
+        Provider::ClaudeCli | Provider::GeminiCli | Provider::CodexCli => unreachable!(),
     }
 }
 
@@ -833,13 +908,13 @@ impl Render for SettingsDialog {
                                 this.provider = choice;
                                 this.error = None;
                                 this.cancel_probe();
-                                if choice == ProviderChoice::ClaudeCli {
-                                    this.refresh_cli_detection(cx);
-                                }
-                                if let Some(prov) = choice.as_provider()
-                                    && prov.uses_api_key()
-                                {
-                                    this.ensure_vault(prov, window, cx);
+                                if let Some(prov) = choice.as_provider() {
+                                    if prov.is_cli() {
+                                        this.refresh_cli_detection(prov, cx);
+                                    }
+                                    if prov.uses_api_key() {
+                                        this.ensure_vault(prov, window, cx);
+                                    }
                                 }
                                 cx.notify();
                             });
@@ -848,99 +923,48 @@ impl Render for SettingsDialog {
                 })
             });
 
-        let provider_fields: AnyElement = match self.provider {
-            ProviderChoice::Off => div()
+        let provider_fields: AnyElement = match self.provider.as_provider() {
+            None => div()
                 .text_size(px(12.5))
                 .text_color(p.mut_)
                 .child("Desligado por padrão: nenhum processo, rede ou memória usados pelo assistente.")
                 .into_any_element(),
-            ProviderChoice::ClaudeCli => {
-                let custom_entered = !self.cli_path.read(cx).value().trim().is_empty();
-                let (det_color, det_text) = match &self.cli_detected {
-                    Some(path) => (p.ok, format!("✓ Detectado em {}", path.display())),
-                    None if custom_entered => {
-                        (p.err, "✗ Executável não encontrado ou sem permissão no caminho informado.".into())
-                    }
-                    None => (p.warn, "⚠ “claude” não encontrado no PATH nem em ~/.local/bin/claude.".into()),
-                };
-                let current_model = self.cli_model.read(cx).value().trim().to_string();
-                let preset_chip =
-                    |id: &'static str, label: &'static str, value: &'static str, cx: &mut Context<Self>| {
-                        let active = current_model == value;
-                        button(id, &p)
-                            .py(px(2.))
-                            .px(px(8.))
-                            .text_size(px(12.))
-                            .when(active, |b| b.border_color(p.acc).text_color(p.acc))
-                            .on_click(cx.listener(move |d, _, window, cx| {
-                                d.cli_model.update(cx, |m, cx| m.set_value(value, window, cx));
-                                cx.notify();
-                            }))
-                            .child(label)
-                    };
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(8.))
-                    .child(div().text_size(px(12.5)).text_color(det_color).child(det_text))
-                    .child(row("Caminho do CLI (opcional)", &p, Input::new(&self.cli_path)))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(4.))
-                            .child(row("Modelo (opcional)", &p, Input::new(&self.cli_model)))
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(6.))
-                                    .child(div().text_size(px(12.)).text_color(p.mut_).child("Atalhos:"))
-                                    .child(preset_chip("cli-model-default", "padrão", "", cx))
-                                    .child(preset_chip("cli-model-sonnet", "sonnet", "sonnet", cx))
-                                    .child(preset_chip("cli-model-opus", "opus", "opus", cx)),
-                            ),
-                    )
-                    .child(div().text_size(px(12.)).text_color(p.mut_).child(
-                        "Usa a conta autenticada do Claude Code CLI, sem API Key. Prompt via stdin, --tools \"\" e sem histórico de sessão.",
-                    ))
-                    .into_any_element()
+            Some(prov) if prov.is_cli() => self.render_cli_fields(prov, &p, cx),
+            Some(prov) => {
+                let http = &self.http_fields[&prov];
+                match prov {
+                    Provider::Anthropic | Provider::Gemini => div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(8.))
+                        .child(self.render_vault_row(prov, &p, cx))
+                        .child(row("Modelo", &p, Input::new(&http.model)))
+                        .child(row("URL da API", &p, Input::new(&http.url)))
+                        .into_any_element(),
+                    Provider::OpenAi => div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(8.))
+                        .child(row("URL do endpoint (/v1/chat/completions)", &p, Input::new(&http.url)))
+                        .child(row("Modelo", &p, Input::new(&http.model)))
+                        .child(self.render_vault_row(prov, &p, cx))
+                        .into_any_element(),
+                    Provider::Ollama => div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(8.))
+                        .child(row("URL do Ollama", &p, Input::new(&http.url)))
+                        .child(row("Modelo", &p, Input::new(&http.model)))
+                        .child(
+                            div()
+                                .text_size(px(12.))
+                                .text_color(p.mut_)
+                                .child("Executa localmente pelo Ollama: nada sai da máquina e não usa chave."),
+                        )
+                        .into_any_element(),
+                    Provider::ClaudeCli | Provider::GeminiCli | Provider::CodexCli => unreachable!(),
+                }
             }
-            ProviderChoice::Anthropic => div()
-                .flex()
-                .flex_col()
-                .gap(px(8.))
-                .child(self.render_vault_row(
-                    Provider::Anthropic,
-                    &self.anthropic_key,
-                    self.anthropic_clear_key,
-                    &p,
-                    cx,
-                ))
-                .child(row("Modelo", &p, Input::new(&self.anthropic_model)))
-                .child(row("URL da API", &p, Input::new(&self.anthropic_url)))
-                .into_any_element(),
-            ProviderChoice::OpenAi => div()
-                .flex()
-                .flex_col()
-                .gap(px(8.))
-                .child(row("URL do endpoint (/v1/chat/completions)", &p, Input::new(&self.openai_url)))
-                .child(row("Modelo", &p, Input::new(&self.openai_model)))
-                .child(self.render_vault_row(Provider::OpenAi, &self.openai_key, self.openai_clear_key, &p, cx))
-                .into_any_element(),
-            ProviderChoice::Ollama => div()
-                .flex()
-                .flex_col()
-                .gap(px(8.))
-                .child(row("URL do Ollama", &p, Input::new(&self.ollama_url)))
-                .child(row("Modelo", &p, Input::new(&self.ollama_model)))
-                .child(
-                    div()
-                        .text_size(px(12.))
-                        .text_color(p.mut_)
-                        .child("Executa localmente pelo Ollama: nada sai da máquina e não usa chave."),
-                )
-                .into_any_element(),
         };
 
         let probe_row =
@@ -1102,16 +1126,23 @@ mod tests {
 
     #[test]
     fn runtime_solicita_cofre_apenas_quando_provedor_usa_chave() {
-        let rt_cli = AiRuntime::from_doc(&json!({ "ai": { "provider": "claude-cli" } }));
-        assert_eq!(rt_cli.vault_lookup_needed_with(vars(&[])), None);
+        for cli_prov in ["claude-cli", "gemini-cli", "codex-cli"] {
+            let rt_cli = AiRuntime::from_doc(&json!({ "ai": { "provider": cli_prov } }));
+            assert_eq!(rt_cli.vault_lookup_needed_with(vars(&[])), None);
+        }
 
-        let mut rt_ant = AiRuntime::from_doc(&json!({ "ai": { "provider": "anthropic" } }));
-        assert!(rt_ant.is_enabled_with(vars(&[])));
-        assert_eq!(rt_ant.vault_lookup_needed_with(vars(&[])), Some(Provider::Anthropic));
-        rt_ant.record_vault_key(Provider::Anthropic, Some("sk-vault".into()));
-        assert_eq!(rt_ant.vault_lookup_needed_with(vars(&[])), None);
-        let cfg = rt_ant.resolve_config_with(vars(&[])).unwrap().unwrap();
-        assert_eq!(cfg.key(), Some("sk-vault"));
+        for (id, prov, secret) in
+            [("anthropic", Provider::Anthropic, "sk-vault"), ("gemini", Provider::Gemini, "AIza-vault")]
+        {
+            let mut rt = AiRuntime::from_doc(&json!({ "ai": { "provider": id } }));
+            assert!(rt.is_enabled_with(vars(&[])));
+            assert_eq!(rt.vault_lookup_needed_with(vars(&[])), Some(prov));
+            rt.record_vault_key(prov, Some(secret.into()));
+            assert_eq!(rt.vault_lookup_needed_with(vars(&[])), None);
+            let cfg = rt.resolve_config_with(vars(&[])).unwrap().unwrap();
+            assert_eq!(cfg.provider, prov);
+            assert_eq!(cfg.key(), Some(secret));
+        }
     }
 
     #[test]
@@ -1132,7 +1163,23 @@ mod tests {
         };
         assert!(validate_draft_fields(&missing_model).is_err());
 
-        let good_cli = AiSettings { provider: ProviderChoice::ClaudeCli, ..Default::default() };
-        assert!(validate_draft_fields(&good_cli).is_ok());
+        let bad_gemini_url = AiSettings {
+            provider: ProviderChoice::Gemini,
+            url: "http://generativelanguage.googleapis.com/v1beta/openai/chat/completions".into(),
+            model: GEMINI_MODEL.into(),
+            cli_path: String::new(),
+        };
+        assert!(validate_draft_fields(&bad_gemini_url).is_err());
+
+        for cli_choice in [ProviderChoice::ClaudeCli, ProviderChoice::GeminiCli, ProviderChoice::CodexCli] {
+            let good = AiSettings { provider: cli_choice, ..Default::default() };
+            assert!(validate_draft_fields(&good).is_ok());
+            let bad_path = AiSettings {
+                provider: cli_choice,
+                cli_path: "/caminho/inexistente/cli-que-nao-existe".into(),
+                ..Default::default()
+            };
+            assert!(validate_draft_fields(&bad_path).is_err());
+        }
     }
 }

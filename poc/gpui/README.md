@@ -62,13 +62,16 @@ A conexão vem de `MYGUI_DSN`, nunca de um argumento, porque o `ps` mostraria a 
 | Variável | Efeito |
 |---|---|
 | `ANTHROPIC_API_KEY` (ou `MYGUI_AI_KEY`) | liga com a API Messages da Anthropic (modelo padrão `claude-opus-5-5`) |
-| `MYGUI_AI_PROVIDER` | `off`, `claude-cli` (`claude` local autenticado), `anthropic`, `openai` (compatível; exige `MYGUI_AI_URL`) ou `ollama` (local, `http://localhost:11434`) |
-| `MYGUI_AI_MODEL` | modelo (obrigatório em `openai` e `ollama`; opcional em `claude-cli`, ex.: `sonnet`, `opus`) |
+| `GEMINI_API_KEY` (ou `GOOGLE_API_KEY`) | liga com o Gemini via endpoint compatível (modelo padrão `gemini-2.5-flash`) |
+| `MYGUI_AI_PROVIDER` | `off`, `claude-cli`, `gemini-cli`, `codex-cli`, `anthropic`, `gemini`, `openai` (compatível; exige `MYGUI_AI_URL`) ou `ollama` (local, `http://localhost:11434`) |
+| `MYGUI_AI_MODEL` | modelo (obrigatório em `openai` e `ollama`; opcional nos CLIs, ex.: `sonnet`, `flash`, `gpt-5-codex`) |
 | `MYGUI_AI_URL` | endpoint completo; só `https://`, ou `http://` para localhost |
-| `MYGUI_AI_CLI` | caminho personalizado do executável `claude` quando `claude-cli` (padrão: `PATH` / `~/.local/bin/claude`) |
+| `MYGUI_AI_CLI` | caminho personalizado do executável (`claude`, `gemini` ou `codex`; padrão: `PATH` / `~/.local/bin/<cli>`) |
 
 ```sh
 MYGUI_AI_PROVIDER=claude-cli my-gui ALIAS                             # usa o Claude Code CLI local
+MYGUI_AI_PROVIDER=gemini-cli my-gui ALIAS                             # usa o Gemini CLI local
+MYGUI_AI_PROVIDER=codex-cli my-gui ALIAS                              # usa o Codex CLI (OpenAI) local
 MYGUI_AI_PROVIDER=ollama MYGUI_AI_MODEL=qwen2.5-coder my-gui ALIAS   # nada sai da máquina
 ```
 

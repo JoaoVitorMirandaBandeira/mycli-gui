@@ -46,11 +46,11 @@ pub fn parse_data(provider: Provider, data: &str) -> Event {
     }
     match provider {
         Provider::Anthropic => parse_anthropic_value(&v),
-        Provider::OpenAi | Provider::Ollama => match v["choices"][0]["delta"]["content"].as_str() {
+        Provider::OpenAi | Provider::Ollama | Provider::Gemini => match v["choices"][0]["delta"]["content"].as_str() {
             Some(t) if !t.is_empty() => Event::Text(t.to_string()),
             _ => Event::Ignore,
         },
-        Provider::ClaudeCli => Event::Ignore,
+        Provider::ClaudeCli | Provider::GeminiCli | Provider::CodexCli => Event::Ignore,
     }
 }
 
