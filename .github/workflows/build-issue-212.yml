@@ -1,0 +1,40 @@
+name: Build de validação da issue 212
+on:
+  push:
+    branches: [ci/v2-issue-212-build]
+permissions:
+  contents: read
+jobs:
+  build:
+    name: Build dist (${{ matrix.platform }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-22.04
+            platform: linux-x86_64
+          - runner: macos-15
+            platform: macos-arm64
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/deps-gpui
+        if: runner.os == 'Linux'
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: poc/gpui
+          shared-key: issue-212-dist
+      - name: Compilar e verificar o binário
+        working-directory: poc/gpui
+        run: |
+          cargo build --locked --profile dist -p mygui --bin my-gui
+          file target/dist/my-gui
+          target/dist/my-gui --version
+          tar -czf "$GITHUB_WORKSPACE/my-gui-${{ matrix.platform }}.tar.gz" -C target/dist my-gui
+      - uses: actions/upload-artifact@v4
+        with:
+          name: my-gui-${{ matrix.platform }}
+          path: my-gui-${{ matrix.platform }}.tar.gz
+          if-no-files-found: error
