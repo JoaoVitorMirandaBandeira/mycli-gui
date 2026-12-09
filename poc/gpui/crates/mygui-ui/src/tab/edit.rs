@@ -4,12 +4,14 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use gpui_kit::component::WindowExt as _;
+use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::table::TableState;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, App, AppContext as _, ClipboardItem, Context, Entity, InteractiveElement, IntoElement, ParentElement,
     SharedString, StatefulInteractiveElement, Styled, Window, div, px,
 };
+use mygui_core::export;
 use mygui_db::edit;
 
 use super::GridView;
@@ -17,7 +19,7 @@ use super::Tab;
 use super::output::{GridOutput, Output};
 use crate::grid::{GRID_HEADER, ROW_HEIGHT, ResultGrid, Step, Target};
 use crate::theme::Palette;
-use crate::widgets::{button, primary};
+use crate::widgets::{MenuTrigger, button, primary};
 
 /// Quanto tempo o aviso fica na tela (o `toast` da v1).
 const TOAST: Duration = Duration::from_millis(1100);
@@ -348,6 +350,23 @@ impl Tab {
         });
     }
 
+    /// "Copiar como" (#32): as linhas mostradas em `format` para a área de transferência. O
+    /// `INSERT` usa a tabela do resultado quando se sabe qual é (senão `tabela`).
+    pub fn copy_as(&mut self, format: export::Format, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(table) = self.grid() else { return };
+        let grid = table.read(cx).delegate();
+        let editable = &grid.edit().editable;
+        let name = editable
+            .table
+            .as_ref()
+            .map(|t| format!("{}.{}", t.db, t.table))
+            .or_else(|| editable.insert.as_ref().map(|(db, t)| format!("{db}.{t}")))
+            .unwrap_or_else(|| "tabela".into());
+        let text = grid.export_as(format, &name);
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
+        self.toast(format!("Copiado como {}", format.label()), window, cx);
+    }
+
     pub fn copy_cell(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let text = self.grid().and_then(|t| t.read(cx).delegate().current_text());
         if let Some(text) = text {
@@ -467,7 +486,21 @@ impl Tab {
                 .on_click(cx.listener(|this, _, window, cx| this.export_csv(window, cx)))
                 .child("CSV"),
         )
+        .child(self.copy_as_menu(compact(button("copy-as", p)).child("Copiar como ▾"), cx))
         .into_any_element()
+    }
+
+    /// Menu "Copiar como": TSV, JSON, NDJSON, Markdown, INSERT e lista IN.
+    fn copy_as_menu(&self, base: gpui_kit::Stateful<gpui_kit::Div>, cx: &mut Context<Self>) -> impl IntoElement {
+        let tab = cx.entity().downgrade();
+        MenuTrigger::new(base).dropdown_menu(move |menu, _, _| {
+            export::Format::ALL.iter().fold(menu, |menu, &format| {
+                let tab = tab.clone();
+                menu.item(PopupMenuItem::new(format.label()).on_click(move |_, window: &mut Window, cx: &mut App| {
+                    _ = tab.update(cx, |t, cx| t.copy_as(format, window, cx));
+                }))
+            })
+        })
     }
 
     /// Erro ao gravar, abaixo da barra (o `.err` da v1).

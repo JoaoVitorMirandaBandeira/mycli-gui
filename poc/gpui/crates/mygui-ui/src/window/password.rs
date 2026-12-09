@@ -1,7 +1,7 @@
 //! Senha sob demanda (#71): conexão salva sem senha (`usuário@host`) ou recusada pelo servidor
-//! (`1045`) abre este pedido. A senha digitada vale só nesta janela, em memória: não vai para o
-//! `~/.myclirc`, para o log nem para o estado da sessão. No 1045 a senha em memória é descartada
-//! e o pedido volta.
+//! (`1045`) abre este pedido. Antes de perguntar, a senha é procurada no cofre do sistema (#22).
+//! A senha digitada vale só nesta janela, em memória: não vai para o `~/.myclirc`, para o log nem
+//! para o estado da sessão. No 1045 a senha em memória é descartada e o pedido volta.
 use gpui_kit::component::WindowExt as _;
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::{
@@ -11,6 +11,7 @@ use gpui_kit::{
 use mygui_db::ConnInfo;
 
 use super::MainWindow;
+use super::vault::read_secret;
 use crate::connection::{Connection, Status};
 use crate::theme::Palette;
 use crate::widgets::{button, primary};
@@ -98,9 +99,20 @@ impl MainWindow {
             Status::Denied(e) => Some(SharedString::from(format!("Acesso negado: {e}"))),
             _ => None,
         };
+        // conexão salva sem senha no arquivo: a senha pode estar no cofre (#22). Só na primeira
+        // vez: senha recusada (1045) ou pedido refeito pelo usuário vão direto ao pedido
+        let vault = (!force && matches!(c.status, Status::NeedsPassword))
+            .then(|| c.alias.as_deref().map(|a| read_secret(a, (*c.info).clone(), cx)))
+            .flatten();
         // fora desta atualização: abrir diálogo é atualizar a janela, e ela já está em uso aqui
         let handle = self.handle;
         cx.spawn(async move |this, cx| {
+            if let Some(read) = vault
+                && let Ok(Some(password)) = read.await
+            {
+                _ = this.update(cx, |w, cx| w.set_session_password(&key, password, cx));
+                return;
+            }
             cx.update(|cx| {
                 _ = handle.update(cx, |_, window, cx| {
                     _ = this.update(cx, |w, cx| w.open_password_prompt(key, who, reason, window, cx));

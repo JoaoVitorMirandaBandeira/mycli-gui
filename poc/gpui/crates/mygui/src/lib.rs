@@ -3,3 +3,4 @@ pub mod dsn;
 #[cfg(unix)]
 pub mod instance;
 pub mod logfile;
+pub mod mcp;

@@ -6,12 +6,14 @@
 mod connections;
 mod goto;
 mod header;
+pub use header::MACOS_TRAFFIC_LIGHTS;
 mod help;
 mod history;
 mod password;
 mod shutdown;
 mod sidebar;
 mod tab_bar;
+mod vault;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
@@ -19,9 +21,9 @@ use std::time::Duration;
 
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::{
-    App, AppContext as _, Context, Entity, EntityId, Focusable as _, Global, InteractiveElement, IntoElement,
-    KeyBinding, MouseButton, MouseMoveEvent, ParentElement, Render, Styled, Subscription, Task, Window, actions, div,
-    px,
+    App, AppContext as _, ClipboardItem, Context, Entity, EntityId, Focusable as _, Global, InteractiveElement,
+    IntoElement, KeyBinding, MouseButton, MouseMoveEvent, ParentElement, Render, Styled, Subscription, Task, Window,
+    actions, div, px,
 };
 use mygui_core::history::HistEntry;
 use mygui_core::session::{Session, TabState};
@@ -113,8 +115,11 @@ pub struct MainWindow {
     hist: Vec<HistEntry>,
     /// Destinos abertos, por (alias, banco); "" quando não há alias ou banco.
     targets: HashMap<(String, String), Target>,
-    /// Senhas digitadas no pedido de senha, só em memória: alias → (usuário@host:porta, senha).
+    /// Senhas em uso, só em memória (digitadas no pedido, lidas do cofre ou recém-salvas):
+    /// alias → (usuário@host:porta, senha).
     session_passwords: HashMap<String, (String, String)>,
+    /// "Mover senhas para o cofre" em andamento (um segundo clique espera este).
+    moving_to_vault: bool,
     /// Conexões com o pedido de senha aberto (não abrir dois para a mesma).
     prompting: HashSet<String>,
     /// Conexões salvas marcadas como somente leitura (`connections` do `state.json`, #30).
@@ -136,12 +141,16 @@ pub struct MainWindow {
     /// Assinaturas de cada aba, soltas quando ela fecha.
     tab_subs: HashMap<EntityId, Vec<Subscription>>,
     updater: Entity<Updater>,
+    /// Contribuintes do "Sobre", buscados no GitHub na primeira abertura.
+    contributors: Option<Entity<help::Contributors>>,
     /// `state.json` da sessão; `None` sem `HOME`.
     state_path: Option<PathBuf>,
     /// O aviso de fechar a janela com edições pendentes já está na tela.
     close_prompt: bool,
     /// Gravação pendente: cada mudança substitui a anterior (debounce).
     _save: Task<()>,
+    /// Leitura do mapa do banco (◫ na lateral); um novo clique substitui o anterior.
+    _er_map: Task<()>,
     _subs: Vec<Subscription>,
 }
 
@@ -187,6 +196,7 @@ impl MainWindow {
             hist: session.hist.clone(),
             targets: HashMap::new(),
             session_passwords: HashMap::new(),
+            moving_to_vault: false,
             prompting: HashSet::new(),
             read_only,
             handle: window.window_handle(),
@@ -201,9 +211,11 @@ impl MainWindow {
             sidebar_target: None,
             tab_subs: HashMap::new(),
             updater,
+            contributors: None,
             state_path,
             close_prompt: false,
             _save: Task::ready(()),
+            _er_map: Task::ready(()),
             _subs: subs,
         };
         // a sessão anterior volta: cada aba com o próprio alias e banco, e a aba ativa
@@ -376,6 +388,7 @@ impl MainWindow {
                 let (alias, db) = (c.alias.clone().unwrap_or_default(), c.info.db.clone().unwrap_or_default());
                 this.record_history(sql.clone(), alias, db, cx);
             }
+            TabEvent::Finished { sql, outcome } => this.finish_history(sql, outcome.clone(), cx),
             // `USE banco` deu certo: só esta aba passa a usar esse banco
             TabEvent::UseDb { db } => {
                 let alias = emitter.read(cx).connection().read(cx).alias.clone();
@@ -458,6 +471,11 @@ impl MainWindow {
         let db = self.last_db.get(alias).cloned();
         let tab = self.active_tab().clone();
         self.retarget(&tab, Some(alias.to_string()), db, cx);
+        // Escolher de novo uma conexão desconectada no seletor reconecta.
+        let conn = self.active_connection(cx);
+        if conn.read(cx).is_disconnected() {
+            conn.update(cx, |c, cx| c.reload(cx));
+        }
     }
 
     /// Seletor de banco do cabeçalho: a aba ativa passa para o banco, na mesma conexão.
@@ -573,6 +591,25 @@ impl MainWindow {
         cx.notify();
     }
 
+    /// "Desconectar" do menu de conexões: fecha as sessões de todas as abas na conexão da aba
+    /// ativa (em qualquer banco) e deixa cada destino dela desconectado.
+    pub fn disconnect(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let active = self.active_connection(cx);
+        let conns: Vec<Entity<Connection>> = match active.read(cx).alias.clone() {
+            Some(alias) => self.targets.iter().filter(|(k, _)| k.0 == alias).map(|(_, t)| t.conn.clone()).collect(),
+            None => vec![active],
+        };
+        for tab in self.tabs.itens().to_vec() {
+            if conns.iter().any(|c| c == tab.read(cx).connection()) {
+                tab.update(cx, |t, cx| t.drop_session(window, cx));
+            }
+        }
+        for conn in conns {
+            conn.update(cx, |c, cx| c.disconnect(cx));
+        }
+        cx.notify();
+    }
+
     /// ⟳ na lateral: relê tabelas e colunas do destino da aba ativa.
     pub fn reload_schema(&mut self, cx: &mut Context<Self>) {
         let conn = self.active_connection(cx);
@@ -606,6 +643,34 @@ impl MainWindow {
         tab.update(cx, |t, cx| {
             t.set_index_target(db, table.to_string());
             t.run(false, window, cx);
+        });
+    }
+
+    /// ◫ na lateral (#38): o mapa do banco atual (tabelas, FKs declaradas e as deduzidas pelo
+    /// nome, com a confiança) em Mermaid `erDiagram`, copiado para colar num README, numa issue
+    /// ou no mermaid.live. A leitura é em segundo plano, numa conexão só para ela.
+    pub fn copy_er_map(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let conn = self.active_connection(cx).read(cx);
+        let (info, db) = (conn.info.clone(), conn.schema.db.clone());
+        let tab = self.active_tab().clone();
+        if db.is_empty() {
+            tab.update(cx, |t, cx| t.toast("Escolha um banco para copiar o mapa", window, cx));
+            return;
+        }
+        tab.update(cx, |t, cx| t.toast("Lendo o mapa do banco…", window, cx));
+        let work = cx.background_spawn(async move {
+            let (tables, relations) = mygui_db::Session::connect(&info)?.er_map(&db)?;
+            Ok::<_, mygui_db::DbError>((tables.len(), relations.len(), mygui_core::er::mermaid(&tables, &relations)))
+        });
+        self._er_map = cx.spawn_in(window, async move |_, cx| {
+            let r = work.await;
+            _ = tab.update_in(cx, |t, window, cx| match r {
+                Ok((tables, links, text)) => {
+                    cx.write_to_clipboard(ClipboardItem::new_string(text));
+                    t.toast(format!("Mapa copiado em Mermaid: {tables} tabelas, {links} ligações"), window, cx);
+                }
+                Err(e) => t.toast(format!("Não leu o mapa: {e}"), window, cx),
+            });
         });
     }
 
@@ -754,7 +819,7 @@ impl Render for MainWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = Palette::of(cx);
         let width = f32::from(window.viewport_size().width);
-        let header = header::render(self, &p, width, cx);
+        let header = header::render(self, &p, width, window.is_fullscreen(), cx);
         let schema = self.active_connection(cx).read(cx).schema.clone();
         let sidebar = self.sidebar.then(|| {
             sidebar::render(&self.filter.clone(), &schema, &self.open_tables.clone(), self.sidebar_width, &p, cx)

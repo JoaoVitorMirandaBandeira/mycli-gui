@@ -16,6 +16,19 @@ const DEFAULT_TITLE: &str = "consulta";
 /// "linhas máx." de uma aba que não tem o campo (documentos da v1 e sessões antigas).
 pub const DEFAULT_LIMIT: usize = 1000;
 
+/// "linhas máx." ilimitado: a consulta traz o resultado inteiro. No `state.json` vira `0`.
+pub const UNLIMITED: usize = usize::MAX;
+
+/// `limit` do `state.json` → "linhas máx." da aba (`0` é ilimitado).
+fn limit_from_doc(n: u64) -> usize {
+    if n == 0 { UNLIMITED } else { usize::try_from(n).unwrap_or(UNLIMITED) }
+}
+
+/// "linhas máx." da aba → `limit` do `state.json` (ilimitado grava `0`).
+fn limit_to_doc(limit: usize) -> u64 {
+    if limit == UNLIMITED { 0 } else { limit as u64 }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TabState {
     pub title: String,
@@ -76,7 +89,7 @@ impl Session {
                     pinned: t.get("pinned").and_then(Value::as_bool).unwrap_or(false),
                     alias: text(t, "alias"),
                     db: text(t, "db"),
-                    limit: t.get("limit").and_then(Value::as_u64).map_or(DEFAULT_LIMIT, |n| n as usize),
+                    limit: t.get("limit").and_then(Value::as_u64).map_or(DEFAULT_LIMIT, limit_from_doc),
                 })
             })
             .collect();
@@ -108,7 +121,8 @@ impl Session {
             .tabs
             .iter()
             .map(|t| {
-                json!({"title": t.title, "sql": t.sql, "pinned": t.pinned, "alias": t.alias, "db": t.db, "limit": t.limit})
+                let limit = limit_to_doc(t.limit);
+                json!({"title": t.title, "sql": t.sql, "pinned": t.pinned, "alias": t.alias, "db": t.db, "limit": limit})
             })
             .collect();
         let mut ui =
@@ -181,6 +195,25 @@ mod tests {
         let back = Session::from_doc(&doc);
         assert_eq!(back.tabs[0].limit, 20000);
         assert!(back.sidebar_hidden);
+    }
+
+    #[test]
+    fn limite_ilimitado_grava_zero_e_volta_ilimitado() {
+        let mut doc = json!({});
+        let s = Session {
+            tabs: vec![TabState {
+                title: "consulta".into(),
+                sql: "select 1".into(),
+                pinned: false,
+                alias: "local".into(),
+                db: "demo".into(),
+                limit: UNLIMITED,
+            }],
+            ..Session::default()
+        };
+        s.write_into(&mut doc).unwrap();
+        assert_eq!(doc.pointer("/ui/tabs/0/limit"), Some(&json!(0)));
+        assert_eq!(Session::from_doc(&doc).tabs[0].limit, UNLIMITED);
     }
 
     #[test]

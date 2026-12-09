@@ -63,6 +63,8 @@ pub enum TabEvent {
     UseDb { db: String },
     /// Uma instrução saiu para o servidor: a janela a põe no histórico.
     Ran { sql: String },
+    /// A instrução de um `Ran` terminou: a janela grava duração e linhas (ou o erro) no histórico.
+    Finished { sql: String, outcome: mygui_core::history::Outcome },
     /// "Abrir em nova aba" no plano: a aba nova leva o SQL e, com `report`, já mostra o plano.
     OpenPlan { sql: String, report: Option<std::sync::Arc<mygui_db::PlanReport>> },
 }
@@ -458,6 +460,22 @@ impl Tab {
         if !self.runner.uses(&info) {
             self.runner = Runner::new(info); // trocou a conexão ou o banco
         }
+        // desconectada pelo menu: a consulta reconecta (a aba abre a sessão dela no `execute`)
+        self.connection.update(cx, |c, cx| {
+            if c.is_disconnected() {
+                c.reload(cx);
+            }
+        });
+    }
+
+    /// Fecha a sessão da aba com o servidor (o "Desconectar" da janela): cancela o que estiver
+    /// rodando e troca o runner; soltar o antigo fecha o socket. A próxima consulta reabre.
+    pub fn drop_session(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_running() {
+            self.cancel(window, cx);
+        }
+        let info = self.runner.info().clone();
+        self.runner = Runner::new(info);
     }
 
     /// Redesenha o cronômetro a cada 0,1 s enquanto a consulta roda.
@@ -518,6 +536,9 @@ impl Tab {
             cx.emit(TabEvent::UseDb { db });
         }
         let ms = started.elapsed().as_secs_f64() * 1000.0;
+        if let Some(outcome) = history_outcome(&answer, ms) {
+            cx.emit(TabEvent::Finished { sql: self.last_raw.clone(), outcome });
+        }
         self.show_with(answer, ms, window, cx);
     }
 
@@ -704,6 +725,26 @@ fn begin_cancel(output: &mut Output, runner: &Runner) -> Option<(Instant, Cancel
 }
 
 /// O trecho a formatar (a seleção ou o documento) e o texto novo; `None` se nada muda.
+/// O que vai para o histórico ao terminar: duração e linhas (as do último conjunto com colunas ou,
+/// sem nenhum, as afetadas) ou a mensagem de erro. Cancelada não conta.
+fn history_outcome(answer: &DbResult<Answer>, ms: f64) -> Option<mygui_core::history::Outcome> {
+    use mygui_core::history::Outcome;
+    let ms = ms.max(0.0).round() as u64;
+    Some(match answer {
+        Err(mygui_db::DbError::Cancelled) => return None,
+        Err(e) => Outcome::Error(e.to_string()),
+        Ok(Answer::Sets(sets, _)) => {
+            let rows = match sets.iter().rfind(|s| !s.columns.is_empty()) {
+                Some(set) => set.rows.len() as u64,
+                None => sets.iter().map(|s| s.affected).sum(),
+            };
+            Outcome::Ok { ms, rows: Some(rows) }
+        }
+        Ok(Answer::Plan(_)) => Outcome::Ok { ms, rows: None },
+        Ok(_) => return None,
+    })
+}
+
 fn format_edit(text: &str, selection: std::ops::Range<usize>) -> Option<(std::ops::Range<usize>, String)> {
     let range = if selection.is_empty() { 0..text.len() } else { selection };
     let formatted = format_sql(&text[range.clone()]);
@@ -889,6 +930,35 @@ pub(super) fn read_only_message(alias: &str) -> String {
 mod tests {
     use super::*;
     use gpui_kit::{KeyContext, Keymap, Keystroke};
+
+    #[test]
+    fn historico_recebe_linhas_duracao_ou_erro() {
+        use mygui_core::history::Outcome;
+        use mygui_db::{DbError, ResultSet};
+        use runner::Editable;
+        let set = |cols: usize, rows: usize, affected| ResultSet {
+            columns: vec!["c".into(); cols],
+            rows: (0..rows).map(|_| Default::default()).collect(),
+            affected,
+            ..Default::default()
+        };
+        let sets = |v| Ok(Answer::Sets(v, Editable::default()));
+        assert_eq!(
+            history_outcome(&sets(vec![set(1, 2, 0), set(1, 5, 0)]), 12.4),
+            Some(Outcome::Ok { ms: 12, rows: Some(5) }),
+            "linhas do último conjunto com colunas"
+        );
+        assert_eq!(
+            history_outcome(&sets(vec![set(0, 0, 3), set(0, 0, 4)]), 1.0),
+            Some(Outcome::Ok { ms: 1, rows: Some(7) }),
+            "sem colunas: as afetadas"
+        );
+        assert_eq!(history_outcome(&Err(DbError::Cancelled), 5.0), None, "cancelada não conta");
+        assert_eq!(
+            history_outcome(&Err(DbError::EmptyPlan), 5.0),
+            Some(Outcome::Error(DbError::EmptyPlan.to_string()))
+        );
+    }
 
     #[test]
     fn ctrl_space_dispatches_show_completions_only_in_editor() {

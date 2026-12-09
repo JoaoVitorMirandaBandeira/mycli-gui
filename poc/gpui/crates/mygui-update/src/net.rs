@@ -112,7 +112,7 @@ pub fn fetch_text(url: &str, limit: u64) -> Result<String, Error> {
 }
 
 /// GET de uma URL permitida; a origem final também é conferida.
-fn get(url: &str) -> Result<ureq::Response, Error> {
+pub(crate) fn get(url: &str) -> Result<ureq::Response, Error> {
     if !allowed_url(url) {
         return Err(Error::Origin(url.to_string()));
     }
