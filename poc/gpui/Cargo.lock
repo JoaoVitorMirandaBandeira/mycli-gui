@@ -4277,6 +4277,7 @@ version = "2.0.0-alpha.47"
 dependencies = [
  "async-channel",
  "gpui-kit",
+ "mygui-ai",
  "mygui-core",
  "mygui-db",
  "mygui-ui",

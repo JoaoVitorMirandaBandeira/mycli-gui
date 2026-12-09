@@ -285,7 +285,8 @@ fn main() {
                 }
             }
         });
-    // nenhum `ssh` de túnel sobrevive ao app (#29)
+    // nenhum `ssh` de túnel ou CLI de IA sobrevive ao app (#29, #209)
+    mygui_ai::close_all();
     mygui_db::tunnel::close_all();
     let code = cli::exit_code(opened_ok.get());
     logfile::info(&format!("encerrando (código {code})"));

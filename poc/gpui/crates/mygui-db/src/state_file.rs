@@ -94,6 +94,14 @@ pub fn set_pref_flag(path: &Path, key: &str, on: bool) -> io::Result<()> {
     save(path, &doc)
 }
 
+/// Grava uma seção de topo (`<key>`) no `state.json` de forma atômica, mantendo `ui`, `hist` e o resto.
+pub fn set_section(path: &Path, key: &str, value: Value) -> io::Result<()> {
+    let mut doc = load(path);
+    let root = doc.as_object_mut().expect("load devolve objeto");
+    root.insert(key.into(), value);
+    save(path, &doc)
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum StateError {
     #[error(transparent)]
@@ -273,5 +281,16 @@ mod tests {
     fn somente_leitura_ignora_formato_estranho() {
         assert!(read_only_aliases(&serde_json::json!({"connections": [1]})).is_empty());
         assert!(read_only_aliases(&serde_json::json!({"connections": {"a": {"read_only": "sim"}}})).is_empty());
+    }
+
+    #[test]
+    fn secao_ai_sobrevive_a_sessao() {
+        let p = dir("ai-sec").join("state.json");
+        save_session(&p, &session("select 1")).unwrap();
+        let ai = serde_json::json!({"provider": "claude-cli", "model": "sonnet"});
+        set_section(&p, "ai", ai.clone()).unwrap();
+        save_session(&p, &load_session(&p)).unwrap();
+        assert_eq!(load(&p)["ai"], ai);
+        assert_eq!(load_session(&p).tabs[0].sql, "select 1");
     }
 }

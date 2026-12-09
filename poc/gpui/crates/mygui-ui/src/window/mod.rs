@@ -10,10 +10,13 @@ pub use header::MACOS_TRAFFIC_LIGHTS;
 mod help;
 mod history;
 mod password;
+mod settings;
+pub(crate) use settings::AiRuntime;
 mod shutdown;
 mod sidebar;
 mod tab_bar;
 mod vault;
+pub(crate) use vault::read_ai_secret;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
@@ -185,6 +188,7 @@ impl MainWindow {
         let doc = state_path.as_deref().map(state_file::load).unwrap_or_default();
         let read_only = state_file::read_only_aliases(&doc);
         crate::plan_view::set_ribbon_open(state_file::pref_flag(&doc, crate::plan_view::RIBBON_PREF_KEY));
+        cx.set_global(AiRuntime::from_doc(&doc));
         cx.set_global(SidebarOpen(!session.sidebar_hidden));
         let sidebar_width =
             session.sidebar_width.map_or(SIDEBAR_DEFAULT, |w| (w as f32).clamp(SIDEBAR_MIN, SIDEBAR_MAX));
@@ -725,6 +729,7 @@ impl MainWindow {
             let closed = self.tab_state(&tab, cx);
             self.closed.push(closed);
         }
+        tab.update(cx, |t, cx| t.cancel_ai(cx));
         if tab.read(cx).is_running() {
             tab.update(cx, |t, cx| t.cancel(window, cx));
         }
@@ -742,6 +747,10 @@ impl MainWindow {
         self.save_now(cx);
         let pending = self.tabs.itens().iter().filter(|t| t.read(cx).has_pending_edits(cx)).count();
         if pending == 0 {
+            for t in self.tabs.itens().to_vec() {
+                t.update(cx, |t, cx| t.cancel_ai(cx));
+            }
+            mygui_ai::close_all();
             self.kill_running_queries(cx);
             return true;
         }
@@ -765,6 +774,10 @@ impl MainWindow {
                     // a sessão (abas e SQL) já foi gravada acima; só as edições da grade se perdem
                     _ = this.update(cx, |w, cx| {
                         w.close_prompt = false;
+                        for t in w.tabs.itens().to_vec() {
+                            t.update(cx, |t, cx| t.cancel_ai(cx));
+                        }
+                        mygui_ai::close_all();
                         w.kill_running_queries(cx);
                     });
                     window.remove_window();
