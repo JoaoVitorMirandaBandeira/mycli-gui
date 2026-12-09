@@ -467,6 +467,11 @@ impl ResultGrid {
         self.rebuild_view();
     }
 
+    /// Quantos filtros por valor estão ativos na grade.
+    pub fn value_filter_count(&self) -> usize {
+        self.value_filters.len()
+    }
+
     /// "Copiar como WHERE": a condição da célula `(row, col)` da fonte, só o texto.
     fn where_text(&self, row: usize, col: usize) -> Option<String> {
         if row >= self.total() || col >= self.numeric.len() {
@@ -1102,13 +1107,16 @@ impl TableDelegate for ResultGrid {
         }));
         if let Some(text) = self.where_text(row, col) {
             let toast = self.toast.clone();
-            menu = menu.item(PopupMenuItem::new("Copiar como WHERE").on_click(move |_, window, cx| {
+            let label = mygui_core::value_filter::where_menu_label(&self.names[col]);
+            menu = menu.item(PopupMenuItem::new(label).on_click(move |_, window, cx| {
                 copy(toast.clone(), text.clone(), window, cx);
             }));
         }
         if col < self.numeric.len() {
-            for (label, exclude) in [("Filtrar por este valor", false), ("Excluir este valor", true)] {
+            let value = self.raw_cell(row, col);
+            for exclude in [false, true] {
                 let view = view.clone();
+                let label = mygui_core::value_filter::menu_label(&self.names[col], value.as_deref(), exclude);
                 menu = menu.item(PopupMenuItem::new(label).on_click(move |_, _, cx| {
                     view.update(cx, |s, cx| {
                         s.delegate_mut().filter_by_value(row, col, exclude);
@@ -1260,6 +1268,28 @@ mod tests {
         assert_eq!(grid.where_text(3, 1).as_deref(), Some("`nome` = 'n3'"));
         assert_eq!(grid.where_text(3, 0).as_deref(), Some("`id` = 3"));
         assert_eq!(grid.where_text(99, 0), None);
+    }
+
+    #[test]
+    fn excluding_the_only_value_leaves_zero_rows_and_clear_restores_all() {
+        let row = |cells: &[Option<&str>]| cells.iter().map(|c| c.map(Into::into)).collect();
+        let set = ResultSet {
+            columns: vec!["id".into(), "status".into()],
+            numeric: vec![true, false],
+            rows: vec![row(&[Some("1"), Some("ativo")]), row(&[Some("2"), Some("ativo")])],
+            ..Default::default()
+        };
+        let mut grid = ResultGrid::new(Source::Result(set), 800.0);
+        assert_eq!(grid.value_filter_count(), 0);
+        grid.filter_by_value(0, 1, true);
+        assert_eq!(grid.matching(), 0);
+        assert_eq!(grid.rows(), 0);
+        assert_eq!(grid.value_filter_count(), 1);
+        assert_eq!(grid.count_label(false), "0 de 2 linha(s) · 1 filtro(s) por valor");
+        grid.clear_value_filters();
+        assert_eq!(grid.matching(), 2);
+        assert_eq!(grid.rows(), 2);
+        assert_eq!(grid.value_filter_count(), 0);
     }
 
     fn big_grid(n: usize) -> ResultGrid {

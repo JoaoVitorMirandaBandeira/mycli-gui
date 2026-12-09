@@ -127,94 +127,116 @@ impl Output {
             Output::Done { sql, meta } => result_bar(sql, p, cx)
                 .child(div().text_size(px(12.5)).text_color(p.ok).child(meta.clone()))
                 .into_any_element(),
-            Output::Grid(g) => div()
-                .flex()
-                .flex_col()
-                .size_full()
-                .child(
-                    div()
-                        .flex()
-                        .flex_none()
-                        .flex_wrap()
-                        .items_center()
-                        .gap_2()
-                        .px_3()
-                        .py(px(6.))
-                        .bg(p.bg2)
-                        .border_b_1()
-                        .border_color(p.line)
-                        .children(extras.back)
-                        .child(
-                            div()
-                                .max_w(relative(0.45))
-                                .min_w_0()
-                                .truncate()
+            Output::Grid(g) => {
+                let value_filters = g.table.read(cx).delegate().value_filter_count();
+                div()
+                    .flex()
+                    .flex_col()
+                    .size_full()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_none()
+                            .flex_wrap()
+                            .items_center()
+                            .gap_2()
+                            .px_3()
+                            .py(px(6.))
+                            .bg(p.bg2)
+                            .border_b_1()
+                            .border_color(p.line)
+                            .children(extras.back)
+                            .child(
+                                div()
+                                    .max_w(relative(0.45))
+                                    .min_w_0()
+                                    .truncate()
+                                    .font_family(Palette::mono(cx))
+                                    .text_size(px(13.))
+                                    .text_color(p.mut_)
+                                    .child(g.sql.clone()),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_none()
+                                    .text_size(px(12.5))
+                                    .text_color(p.mut_)
+                                    .child(format!(
+                                        "{}{}",
+                                        g.table.read(cx).delegate().count_label(g.warn.is_some()),
+                                        g.tail
+                                    ))
+                                    .when_some(g.warn.clone(), |d, w| {
+                                        d.child(" · ")
+                                            .child(div().font_weight(FontWeight::BOLD).text_color(p.warn).child(w))
+                                    }),
+                            )
+                            .when(value_filters > 0, |d| {
+                                let table = g.table.clone();
+                                d.child(
+                                    crate::widgets::button("clear-value-filters", p)
+                                        .py(px(2.))
+                                        .px(px(8.))
+                                        .border_color(p.acc)
+                                        .text_color(p.acc)
+                                        .text_size(px(12.))
+                                        .on_click(move |_, _, cx| {
+                                            table.update(cx, |s, cx| {
+                                                s.delegate_mut().clear_value_filters();
+                                                s.refresh(cx);
+                                                cx.notify();
+                                            });
+                                        })
+                                        .child(format!("Limpar filtros ({value_filters}) ×")),
+                                )
+                            })
+                            .child(div().flex_1())
+                            .child(div().w(px(170.)).flex_none().child(Input::new(&g.filter).small()))
+                            .children(extras.actions),
+                    )
+                    .children(extras.notice)
+                    .child(match extras.body {
+                        Some(body) => body,
+                        None => {
+                            let mut grid_div = div()
+                                .id("grid-area")
+                                .size_full()
                                 .font_family(Palette::mono(cx))
                                 .text_size(px(13.))
-                                .text_color(p.mut_)
-                                .child(g.sql.clone()),
-                        )
-                        .child(
+                                .child(
+                                    DataTable::new(&g.table)
+                                        .stripe(true)
+                                        .bordered(false)
+                                        .with_size(Size::Size(px(ROW_HEIGHT)))
+                                        .header_row_height(px(GRID_HEADER)),
+                                );
+                            if let Some(area) = extras.area {
+                                let store = area.bounds.clone();
+                                grid_div = grid_div
+                                    .on_prepaint(move |bounds, _, _| store.set(bounds))
+                                    .on_click(move |e: &ClickEvent, window, cx| {
+                                        if e.click_count() >= 2 {
+                                            let top = area.bounds.get().origin.y;
+                                            (area.on_double_click)(f32::from(e.position().y - top), window, cx);
+                                        }
+                                    });
+                            }
                             div()
-                                .flex()
-                                .flex_none()
-                                .text_size(px(12.5))
-                                .text_color(p.mut_)
-                                .child(format!(
-                                    "{}{}",
-                                    g.table.read(cx).delegate().count_label(g.warn.is_some()),
-                                    g.tail
-                                ))
-                                .when_some(g.warn.clone(), |d, w| {
-                                    d.child(" · ")
-                                        .child(div().font_weight(FontWeight::BOLD).text_color(p.warn).child(w))
-                                }),
-                        )
-                        .child(div().flex_1())
-                        .child(div().w(px(170.)).flex_none().child(Input::new(&g.filter).small()))
-                        .children(extras.actions),
-                )
-                .children(extras.notice)
-                .child(match extras.body {
-                    Some(body) => body,
-                    None => {
-                        let mut grid_div = div()
-                            .id("grid-area")
-                            .size_full()
-                            .font_family(Palette::mono(cx))
-                            .text_size(px(13.))
-                            .child(
-                                DataTable::new(&g.table)
-                                    .stripe(true)
-                                    .bordered(false)
-                                    .with_size(Size::Size(px(ROW_HEIGHT)))
-                                    .header_row_height(px(GRID_HEADER)),
-                            );
-                        if let Some(area) = extras.area {
-                            let store = area.bounds.clone();
-                            grid_div = grid_div
-                                .on_prepaint(move |bounds, _, _| store.set(bounds))
-                                .on_click(move |e: &ClickEvent, window, cx| {
-                                    if e.click_count() >= 2 {
-                                        let top = area.bounds.get().origin.y;
-                                        (area.on_double_click)(f32::from(e.position().y - top), window, cx);
-                                    }
-                                });
+                                .flex_1()
+                                .min_h_0()
+                                .child(match extras.side {
+                                    Some(side) => h_resizable("grid-split")
+                                        .child(resizable_panel().size_range(px(280.)..px(4000.)).child(grid_div))
+                                        .child(resizable_panel().size(px(460.)).size_range(px(260.)..px(1200.)).child(side))
+                                        .into_any_element(),
+                                    None => grid_div.into_any_element(),
+                                })
+                                .into_any_element()
                         }
-                        div()
-                            .flex_1()
-                            .min_h_0()
-                            .child(match extras.side {
-                                Some(side) => h_resizable("grid-split")
-                                    .child(resizable_panel().size_range(px(280.)..px(4000.)).child(grid_div))
-                                    .child(resizable_panel().size(px(460.)).size_range(px(260.)..px(1200.)).child(side))
-                                    .into_any_element(),
-                                None => grid_div.into_any_element(),
-                            })
-                            .into_any_element()
-                    }
-                })
-                .into_any_element(),
+                    })
+                    .into_any_element()
+            }
             Output::Plan(view) => view.clone().into_any_element(),
         }
     }
