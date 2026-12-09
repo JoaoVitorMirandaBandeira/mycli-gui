@@ -53,6 +53,9 @@ async function poll(){
     $('m').className='done';$('title').textContent='Pronto!';
     return;
   }
+  // `closing`: a v2 abriu e a ponte está fechando esta janela. Não é final: se o fechamento
+  // falhar, a ponte volta para a v1 e o polling precisa continuar para mostrar isso.
+  if(s.phase==='closing'){$('title').textContent='Abrindo a v2…'}
   if(s.phase==='rolledback'||s.phase==='failed'){
     $('m').className='fail';
     $('title').textContent=s.phase==='rolledback'?'Continuamos na v1':'A migração falhou';
