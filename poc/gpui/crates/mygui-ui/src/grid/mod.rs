@@ -234,6 +234,12 @@ impl ResultGrid {
         true
     }
 
+    /// As colunas roláveis ultrapassam a largura ajustada da grade (precisa de barra horizontal)?
+    pub fn has_horizontal_overflow(&self) -> bool {
+        let scrollable: f32 = self.columns.iter().skip(1).map(|c| f32::from(c.width)).sum();
+        self.fitted > 0.0 && scrollable + self.index_w > self.fitted
+    }
+
     pub fn set_toast(&mut self, toast: Toast) {
         self.toast = Some(toast);
     }
@@ -910,6 +916,10 @@ impl TableDelegate for ResultGrid {
         self.columns[col_ix].clone()
     }
 
+    fn render_last_empty_col(&mut self, _: &mut Window, _: &mut Context<TableState<Self>>) -> impl IntoElement {
+        div()
+    }
+
     fn render_th(&mut self, col_ix: usize, _: &mut Window, cx: &mut Context<TableState<Self>>) -> impl IntoElement {
         let p = Palette::of(cx);
         let sorted = col_ix.checked_sub(1).and_then(|c| self.sort.filter(|&(s, _)| s == c)).map(|(_, asc)| asc);
@@ -919,20 +929,25 @@ impl TableDelegate for ResultGrid {
         let badge = link.map(|l| l.fk.badge());
         div()
             .id(("th", col_ix))
-            .size_full()
+            .h_full()
             .flex()
             .items_center()
-            .px(px(12.))
             .font_weight(FontWeight::SEMIBOLD)
-            .border_r_1()
-            .border_color(p.line)
             .when_some(fk_title, |d, title| d.tooltip(move |window, cx| Tooltip::new(title.clone()).build(window, cx)))
-            .when(col_ix == 0, |d| d.bg(p.bg2).justify_end().text_color(p.mut_))
+            .when(col_ix == 0, |d| {
+                // TableState::render_th soma pr(8) em colunas com .p_0(); largura explícita cobre a célula toda
+                // e mantém `#` alinhado aos números das linhas. A borda direita vem de `fixed_cols_border`.
+                d.w(self.columns[0].width).flex_shrink_0().px(px(12.)).bg(p.bg2).justify_end().text_color(p.mut_)
+            })
             .when(col_ix > 0, |d| {
-                d.cursor_pointer().on_click(cx.listener(move |state, _: &ClickEvent, _, cx| {
-                    state.delegate_mut().toggle_sort(col_ix - 1);
-                    state.refresh(cx);
-                }))
+                // A divisória direita vem do resize handle da TableState (alinhada ao corpo),
+                // e TableState::render_th já soma 8 px de padding direito (4 + 8 = 12 px).
+                d.w_full().pl(px(12.)).pr(px(4.)).cursor_pointer().on_click(cx.listener(
+                    move |state, _: &ClickEvent, _, cx| {
+                        state.delegate_mut().toggle_sort(col_ix - 1);
+                        state.refresh(cx);
+                    },
+                ))
             })
             .child(self.columns[col_ix].name.clone())
             .when_some(sorted, |d, asc| {
@@ -1626,5 +1641,29 @@ mod tests {
         assert_eq!(remap_target(Target::Row(3, 1), &gone, 2), Some(Target::Row(1, 1)));
         assert_eq!(remap_target(Target::Row(5, 1), &gone, 2), None);
         assert_eq!(remap_target(Target::New(0), &gone, 2), Some(Target::New(0)));
+    }
+
+    #[test]
+    fn horizontal_overflow_tracks_column_widths_and_extra_new_row_columns() {
+        let mut grid = insertable_grid();
+        assert!(!grid.has_horizontal_overflow(), "duas colunas cabem em 800 px");
+
+        assert!(grid.fit(120.0));
+        assert!(grid.has_horizontal_overflow(), "janela estreita precisa de barra horizontal");
+
+        assert!(grid.fit(800.0));
+        assert!(!grid.has_horizontal_overflow(), "ao alargar de volta, cabe sem barra");
+
+        assert!(grid.open_new_row(None));
+        let extra: Vec<mygui_db::InsertField> = (0..8)
+            .map(|i| mygui_db::InsertField {
+                name: format!("coluna_extra_{i}"),
+                ty: "varchar(50)".into(),
+                nullable: true,
+                required: false,
+            })
+            .collect();
+        grid.set_new_fields(extra);
+        assert!(grid.has_horizontal_overflow(), "colunas extras da linha nova passam da largura");
     }
 }

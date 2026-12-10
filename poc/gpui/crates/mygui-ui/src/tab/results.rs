@@ -14,7 +14,7 @@ use mygui_core::plan;
 use mygui_core::sql::{join_links, select_items};
 use mygui_db::{DbError, DbResult, ForeignKey, LinkKind, PlanReport, ResultSet};
 
-use super::output::{GridOutput, Output};
+use super::output::{GridOutput, GridScrollbar, Output};
 use super::runner::{Answer, Editable, Request};
 use super::{Tab, TabEvent, grid_width};
 use crate::grid::{FollowFk, InspectCell, ResultGrid, Source, Toast};
@@ -354,7 +354,9 @@ impl Tab {
                 });
             }
         }));
-        Output::Grid(GridOutput { table, filter, sql: sql.clone(), tail, warn })
+        let h_scrollbar = cx.new(|cx| GridScrollbar::horizontal(table.clone(), cx));
+        let v_scrollbar = cx.new(|cx| GridScrollbar::vertical(table.clone(), cx));
+        Output::Grid(GridOutput { table, h_scrollbar, v_scrollbar, filter, sql: sql.clone(), tail, warn })
     }
 
     /// Liga o ↗ nas células com as FKs das tabelas de onde vêm as colunas do resultado (`SELECT *`

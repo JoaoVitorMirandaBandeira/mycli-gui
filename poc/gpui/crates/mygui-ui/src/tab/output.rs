@@ -7,12 +7,14 @@ use std::time::Instant;
 use gpui_kit::base::ElementExt as _;
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::resizable::{h_resizable, resizable_panel};
-use gpui_kit::component::table::{DataTable, TableState};
+use gpui_kit::component::scroll::{ScrollableMask, Scrollbar, ScrollbarHandle as _, ScrollbarMode};
+use gpui_kit::component::table::{DataTable, TableDelegate as _, TableState};
 use gpui_kit::component::{Sizable as _, Size};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, App, Bounds, ClickEvent, Div, Entity, FontWeight, InteractiveElement as _, IntoElement, ParentElement,
-    Pixels, SharedString, StatefulInteractiveElement as _, Styled, Window, div, px, relative,
+    AnyElement, App, Axis, Bounds, ClickEvent, Context, Div, Entity, FontWeight, InteractiveElement as _, IntoElement,
+    ParentElement, Pixels, Render, SharedString, StatefulInteractiveElement as _, Styled, Subscription, Window, div,
+    px, relative,
 };
 
 use crate::grid::{GRID_HEADER, ROW_HEIGHT, ResultGrid};
@@ -21,12 +23,211 @@ use crate::theme::Palette;
 
 pub struct GridOutput {
     pub table: Entity<TableState<ResultGrid>>,
+    pub h_scrollbar: Entity<GridScrollbar>,
+    pub v_scrollbar: Entity<GridScrollbar>,
     pub filter: Entity<InputState>,
     pub sql: SharedString,
     /// O que vem depois da contagem de linhas na barra (` · 12 ms`); a contagem sai da grade.
     pub tail: SharedString,
     /// "cortado no máximo de linhas", em destaque.
     pub warn: Option<SharedString>,
+}
+
+/// Barra de rolagem (horizontal ou vertical) acoplada fora da `DataTable`, evitando que
+/// sobreponha a última linha ou a última coluna e intercepte cliques/edições.
+pub struct GridScrollbar {
+    table: Entity<TableState<ResultGrid>>,
+    axis: Axis,
+    last_offset: Pixels,
+    visible: bool,
+    /// Para a barra horizontal: reserva o canto inferior direito quando a barra vertical aparece.
+    corner: bool,
+    _subs: Vec<Subscription>,
+}
+
+impl GridScrollbar {
+    pub fn horizontal(table: Entity<TableState<ResultGrid>>, cx: &mut Context<Self>) -> Self {
+        Self::new(table, Axis::Horizontal, cx)
+    }
+
+    pub fn vertical(table: Entity<TableState<ResultGrid>>, cx: &mut Context<Self>) -> Self {
+        Self::new(table, Axis::Vertical, cx)
+    }
+
+    fn new(table: Entity<TableState<ResultGrid>>, axis: Axis, cx: &mut Context<Self>) -> Self {
+        let (last_offset, visible, corner) = {
+            let state = table.read(cx);
+            (
+                axis_offset(state, axis),
+                has_overflow(state, axis, cx),
+                axis == Axis::Horizontal && has_vertical_overflow(state, cx),
+            )
+        };
+        let mut _subs = Vec::with_capacity(2);
+        // Quando a tabela muda (rolagem via teclado/roda, filtro, resize de coluna), acompanha o offset.
+        _subs.push(cx.observe(&table, move |this, table, cx| {
+            let state = table.read(cx);
+            this.last_offset = axis_offset(state, axis);
+            this.visible = has_overflow(state, axis, cx);
+            this.corner = axis == Axis::Horizontal && has_vertical_overflow(state, cx);
+            cx.notify();
+        }));
+        // Quando o usuário arrasta/clica na barra, propaga a notificação para a tabela redesenhar no mesmo quadro.
+        _subs.push(cx.observe_self(move |this, cx| {
+            let offset = axis_offset(this.table.read(cx), axis);
+            if offset != this.last_offset {
+                this.last_offset = offset;
+                this.table.update(cx, |_, cx| cx.notify());
+            }
+        }));
+        Self { table, axis, last_offset, visible, corner, _subs }
+    }
+}
+
+fn axis_offset(state: &TableState<ResultGrid>, axis: Axis) -> Pixels {
+    match axis {
+        Axis::Horizontal => state.horizontal_scroll_handle.offset().x,
+        Axis::Vertical => state.vertical_scroll_handle.offset().y,
+    }
+}
+
+fn has_horizontal_overflow(state: &TableState<ResultGrid>) -> bool {
+    let handle = &state.horizontal_scroll_handle;
+    let viewport = handle.bounds().size.width;
+    if viewport > px(0.) { handle.content_size().width > viewport } else { state.delegate().has_horizontal_overflow() }
+}
+
+fn has_vertical_overflow(state: &TableState<ResultGrid>, cx: &App) -> bool {
+    if state.delegate().rows_count(cx) == 0 {
+        return false;
+    }
+    let handle = &state.vertical_scroll_handle;
+    let viewport = handle.viewport_bounds().size.height;
+    viewport > px(0.) && handle.content_size().height > viewport
+}
+
+fn has_overflow(state: &TableState<ResultGrid>, axis: Axis, cx: &App) -> bool {
+    match axis {
+        Axis::Horizontal => has_horizontal_overflow(state),
+        Axis::Vertical => has_vertical_overflow(state, cx),
+    }
+}
+
+impl Render for GridScrollbar {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = Palette::of(cx);
+        let state = self.table.read(cx);
+        let axis = self.axis;
+        let bar = cx.entity().downgrade();
+        let check_table = self.table.clone();
+        // Como a barra é irmão seguinte da DataTable, seu `on_prepaint` roda depois do prepaint
+        // da tabela (quando `bounds()` e `content_size()` dos scroll handles já estão frescos).
+        let check_overflow = move |_: Bounds<Pixels>, window: &mut Window, cx: &mut App| {
+            let state = check_table.read(cx);
+            let overflow = has_overflow(state, axis, cx);
+            let corner = axis == Axis::Horizontal && has_vertical_overflow(state, cx);
+            if bar.read_with(cx, |this, _| (this.visible, this.corner)).ok() != Some((overflow, corner)) {
+                let bar = bar.clone();
+                window.defer(cx, move |_, cx| {
+                    _ = bar.update(cx, |this, cx| {
+                        if this.visible != overflow || this.corner != corner {
+                            this.visible = overflow;
+                            this.corner = corner;
+                            cx.notify();
+                        }
+                    });
+                });
+            }
+        };
+        match axis {
+            Axis::Horizontal => {
+                if !self.visible {
+                    return div()
+                        .id("grid-h-scrollbar")
+                        .flex_none()
+                        .h_0()
+                        .w_full()
+                        .on_prepaint(check_overflow)
+                        .into_any_element();
+                }
+                let handle = state.horizontal_scroll_handle.clone();
+                let fixed_left = state.col_width(0).unwrap_or(px(0.));
+                div()
+                    .id("grid-h-scrollbar")
+                    .flex()
+                    .flex_none()
+                    .w_full()
+                    .h(Scrollbar::width() + px(1.))
+                    .bg(p.bg)
+                    .border_t_1()
+                    .border_color(p.line)
+                    .on_prepaint(check_overflow)
+                    .when(fixed_left > px(0.), |d| {
+                        d.child(div().flex_none().w(fixed_left).h_full().bg(p.bg2).border_r_1().border_color(p.line))
+                    })
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .h_full()
+                            .relative()
+                            .child(ScrollableMask::new(Axis::Horizontal, &handle))
+                            .child(Scrollbar::horizontal(&handle).viewport_from_layout().mode(ScrollbarMode::Always)),
+                    )
+                    .when(self.corner, |d| {
+                        d.child(
+                            div()
+                                .flex_none()
+                                .w(Scrollbar::width() + px(1.))
+                                .h_full()
+                                .bg(p.bg2)
+                                .border_l_1()
+                                .border_color(p.line),
+                        )
+                    })
+                    .into_any_element()
+            }
+            Axis::Vertical => {
+                if !self.visible {
+                    return div()
+                        .id("grid-v-scrollbar")
+                        .flex_none()
+                        .w_0()
+                        .h_full()
+                        .on_prepaint(check_overflow)
+                        .into_any_element();
+                }
+                let handle = state.vertical_scroll_handle.clone();
+                div()
+                    .id("grid-v-scrollbar")
+                    .flex()
+                    .flex_col()
+                    .flex_none()
+                    .w(Scrollbar::width() + px(1.))
+                    .h_full()
+                    .bg(p.bg)
+                    .border_l_1()
+                    .border_color(p.line)
+                    .on_prepaint(check_overflow)
+                    .child(div().flex_none().w_full().h(px(GRID_HEADER)).bg(p.bg3).border_b_1().border_color(p.line))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_h_0()
+                            .w_full()
+                            .relative()
+                            .child(ScrollableMask::new(Axis::Vertical, &handle))
+                            .child(
+                                Scrollbar::vertical(&handle)
+                                    .viewport_from_layout()
+                                    .mode(ScrollbarMode::Always)
+                                    .max_fps(60),
+                            ),
+                    )
+                    .into_any_element()
+            }
+        }
+    }
 }
 
 /// O que a aba acrescenta ao resultado.
@@ -209,21 +410,24 @@ impl Output {
                     .child(match extras.body {
                         Some(body) => body,
                         None => {
-                            let mut grid_div = div()
+                            let mut table_area = div()
                                 .id("grid-area")
-                                .size_full()
+                                .flex_1()
+                                .min_w_0()
+                                .h_full()
                                 .font_family(Palette::mono(cx))
                                 .text_size(px(13.))
                                 .child(
                                     DataTable::new(&g.table)
                                         .stripe(true)
                                         .bordered(false)
+                                        .scrollbar_visible(false, false)
                                         .with_size(Size::Size(px(ROW_HEIGHT)))
                                         .header_row_height(px(GRID_HEADER)),
                                 );
                             if let Some(area) = extras.area {
                                 let store = area.bounds.clone();
-                                grid_div = grid_div
+                                table_area = table_area
                                     .on_prepaint(move |bounds, _, _| store.set(bounds))
                                     .on_click(move |e: &ClickEvent, window, cx| {
                                         if e.click_count() >= 2 {
@@ -232,6 +436,20 @@ impl Output {
                                         }
                                     });
                             }
+                            let grid_div = div()
+                                .flex()
+                                .flex_col()
+                                .size_full()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_1()
+                                        .min_h_0()
+                                        .w_full()
+                                        .child(table_area)
+                                        .child(g.v_scrollbar.clone()),
+                                )
+                                .child(g.h_scrollbar.clone());
                             div()
                                 .flex_1()
                                 .min_h_0()

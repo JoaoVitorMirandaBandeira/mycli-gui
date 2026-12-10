@@ -34,7 +34,7 @@ use crate::grid::{ResultGrid, Source, Step};
 use crate::theme::Palette;
 pub(crate) use edit::downloads_dir;
 pub use index::show_index_sql;
-use output::{Extras, GridOutput, Output};
+use output::{Extras, GridOutput, GridScrollbar, Output};
 pub use runner::Editable;
 use runner::{Answer, CancelAction, Request, Runner};
 
@@ -753,9 +753,13 @@ impl Tab {
                 cx,
             )
         });
+        let h_scrollbar = cx.new(|cx| GridScrollbar::horizontal(table.clone(), cx));
+        let v_scrollbar = cx.new(|cx| GridScrollbar::vertical(table.clone(), cx));
         let filter = cx.new(|cx| InputState::new(window, cx).placeholder("filtrar resultado…"));
         self.output = Output::Grid(GridOutput {
             table: table.clone(),
+            h_scrollbar,
+            v_scrollbar,
             filter,
             sql: "grade sintética".into(),
             tail: format!(" × {cols} colunas").into(),
@@ -975,7 +979,7 @@ fn grid_width(window: &Window, cx: &App, inspector: bool) -> f32 {
     let shadow = window.client_inset().map_or(0.0, f32::from) * 2.0;
     let sidebar = crate::window::sidebar_extent(cx);
     let panel = if inspector { 460.0 } else { 0.0 };
-    f32::from(window.viewport_size().width) - shadow - sidebar - panel - 14.0
+    f32::from(window.viewport_size().width) - shadow - sidebar - panel - 18.0
 }
 
 impl EventEmitter<TabEvent> for Tab {}
