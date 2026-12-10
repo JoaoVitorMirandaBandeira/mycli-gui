@@ -5,6 +5,7 @@ mod edit;
 mod index;
 mod inspector;
 pub mod output;
+mod paging;
 pub(crate) mod protection;
 mod record;
 mod results;
@@ -135,6 +136,7 @@ pub struct Tab {
     pub title: SharedString,
     pub editor: Entity<EditorState>,
     runner: Runner,
+    opening_page: Option<mygui_db::paging::PagedQuery>,
     manual_override: Option<bool>,
     tx_busy: bool,
     connection_sub: Subscription,
@@ -223,6 +225,7 @@ impl Tab {
             title: title_of(&sql_title),
             editor,
             runner: Self::runner_for(connection.read(cx), None),
+            opening_page: None,
             manual_override: None,
             tx_busy: false,
             connection_sub: Self::observe_protection(connection, cx),
@@ -454,9 +457,17 @@ impl Tab {
         if self.is_running() || !self.sync_runner(cx) || (!explain && self.refuse_write(&sql, cx)) {
             return;
         }
+        if !explain
+            && self.limit == crate::connection::PAGED
+            && mygui_db::paging::can_page(&sql)
+            && !self.runner.policy().1
+        {
+            self.start_paged(sql, window, cx);
+            return;
+        }
         self.begin_execution(&sql, cx);
         cx.emit(TabEvent::Ran { sql: sql.clone() });
-        let limit = self.limit;
+        let limit = self.query_limit();
         let request = if explain { Request::Explain { sql } } else { Request::Query { sql, limit } };
         let run_id = self.runner.begin_run();
         let runner = self.runner.clone();
@@ -474,6 +485,7 @@ impl Tab {
     /// O que toda execução faz antes de mandar ao servidor: guarda o SQL (para a barra do
     /// resultado, o "Gravar" e as FKs) e confere se a sessão ainda é da conexão atual.
     pub(super) fn begin_execution(&mut self, sql: &str, cx: &mut Context<Self>) {
+        self.stop_grid_paging(cx);
         self.last_sql = sql.split_whitespace().collect::<Vec<_>>().join(" ").into();
         self.last_raw = sql.to_string();
         self.inspector = None;
@@ -492,6 +504,7 @@ impl Tab {
     /// rodando e troca o runner; soltar o antigo fecha o socket. A próxima consulta reabre.
     pub fn drop_session(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.cancel_ai(cx);
+        self.stop_grid_paging(cx);
         if self.is_running() {
             self.cancel(window, cx);
         }
@@ -523,6 +536,11 @@ impl Tab {
         if self.connection.read(cx).alias != connection.read(cx).alias {
             self.manual_override = None;
         }
+        if self.opening_page.take().is_some() {
+            self.task = Task::ready(());
+            self.output = Output::Empty;
+        }
+        self.stop_grid_paging(cx);
         self.connection_sub = Self::observe_protection(&connection, cx);
         self.connection = connection;
         self.revoke_grid_editing(cx);
@@ -676,6 +694,13 @@ impl Tab {
     }
 
     pub fn cancel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.opening_page.take().is_some() {
+            self.task = Task::ready(());
+            self.output = Output::Cancelled { sql: self.last_sql.clone(), meta: "Consulta cancelada".into() };
+            cx.notify();
+            return;
+        }
+
         // a marca vem antes do pedido ao servidor: ver `script::run_step`
         if let Some(script) = &self.script {
             script.cancel.store(true, std::sync::atomic::Ordering::SeqCst);

@@ -39,6 +39,27 @@ pub struct ResultSet {
     pub elapsed: Duration,
 }
 
+impl ResultSet {
+    pub(crate) fn from_columns(cols: &[mysql::Column]) -> Self {
+        Self {
+            columns: cols.iter().map(|c| c.name_str().into_owned()).collect(),
+            numeric: cols.iter().map(|c| is_numeric(c.column_type())).collect(),
+            json: cols.iter().map(|c| c.column_type() == ColumnType::MYSQL_TYPE_JSON).collect(),
+            origins: cols
+                .iter()
+                .map(|c| Origin {
+                    db: c.schema_str().into_owned(),
+                    table: c.table_str().into_owned(),
+                    org_table: c.org_table_str().into_owned(),
+                    name: c.name_str().into_owned(),
+                    org_name: c.org_name_str().into_owned(),
+                })
+                .collect(),
+            ..Self::default()
+        }
+    }
+}
+
 fn is_numeric(t: ColumnType) -> bool {
     use ColumnType::*;
     matches!(
@@ -145,22 +166,7 @@ impl Session {
             let conn = self.conn()?;
             let mut result = conn.query_iter(sql)?;
             while let Some(mut set) = result.iter() {
-                let columns = set.columns().as_ref().iter().map(|c| c.name_str().into_owned()).collect();
-                let numeric = set.columns().as_ref().iter().map(|c| is_numeric(c.column_type())).collect();
-                let json =
-                    set.columns().as_ref().iter().map(|c| c.column_type() == ColumnType::MYSQL_TYPE_JSON).collect();
-                let origins = set
-                    .columns()
-                    .as_ref()
-                    .iter()
-                    .map(|c| Origin {
-                        db: c.schema_str().into_owned(),
-                        table: c.table_str().into_owned(),
-                        org_table: c.org_table_str().into_owned(),
-                        name: c.name_str().into_owned(),
-                        org_name: c.org_name_str().into_owned(),
-                    })
-                    .collect();
+                let mut meta = ResultSet::from_columns(set.columns().as_ref());
                 let affected = set.affected_rows();
                 let mut rows = Vec::new();
                 let mut truncated = false;
@@ -175,16 +181,11 @@ impl Session {
                     }
                     rows.push(row_cells(row));
                 }
-                out.push(ResultSet {
-                    columns,
-                    origins,
-                    numeric,
-                    json,
-                    rows,
-                    truncated,
-                    affected,
-                    elapsed: start.elapsed(),
-                });
+                meta.rows = rows;
+                meta.truncated = truncated;
+                meta.affected = affected;
+                meta.elapsed = start.elapsed();
+                out.push(meta);
                 if truncated && !keep_session {
                     // `ResultSet::drop` e `QueryResult::drop` drenam todos os pacotes restantes
                     // do socket. Esquecer ambos (contêm apenas `&mut Conn` e metadados das

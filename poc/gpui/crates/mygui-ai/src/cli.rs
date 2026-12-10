@@ -423,10 +423,12 @@ fn verify_claude_plan(input: &mut impl Write, output: &mut impl BufRead, cancel:
         if result["subtype"] != "success" {
             return Err(unverifiable());
         }
+        // CLIs a partir da 2.1.3xx não enviam mais `served_settings_state`; sem o campo, as
+        // configurações já vêm resolvidas e a decisão fica com `sources`/`effective`.
         match settings["served_settings_state"].as_str() {
             Some("pending") => thread::sleep(std::time::Duration::from_millis(250)),
-            Some("ok") if claude_plan_settings_allowed(settings) => return Ok(()),
-            Some("ok") => return Err(AiError::Cli(
+            Some("ok") | None if claude_plan_settings_allowed(settings) => return Ok(()),
+            Some("ok") | None => return Err(AiError::Cli(
                 "A política do Claude CLI não permite verificar uma sessão sem hooks gerenciados. Use um provedor por API.".into()
             )),
             _ => return Err(unverifiable()),
@@ -667,6 +669,32 @@ mod tests {
         let message: Value = serde_json::from_slice(&input).unwrap();
         assert_eq!(message["request"]["subtype"], "get_settings");
         assert!(message.get("message").is_none());
+    }
+
+    #[test]
+    fn cli_sem_served_settings_state_decide_pelas_fontes() {
+        let response = |source| {
+            serde_json::json!({
+                "type": "control_response",
+                "response": {
+                    "request_id": "mygui-plan-settings", "subtype": "success",
+                    "response": {
+                        "effective": {"disableAllHooks": true, "disableClaudeAiConnectors": true},
+                        "sources": [{"source": source}, {"source": "flagSettings"}],
+                        "applied": {"model": "sonnet"},
+                    },
+                },
+            })
+            .to_string()
+                + "\n"
+        };
+        let mut input = Vec::new();
+        assert!(verify_claude_plan(&mut input, &mut response("userSettings").as_bytes(), &Cancel::new()).is_ok());
+        let err = verify_claude_plan(&mut input, &mut response("policySettings").as_bytes(), &Cancel::new());
+        assert!(matches!(err, Err(AiError::Cli(m)) if m.contains("não permite")));
+        let unknown =
+            response("userSettings").replace("\"effective\"", "\"served_settings_state\":\"loading\",\"effective\"");
+        assert!(verify_claude_plan(&mut input, &mut unknown.as_bytes(), &Cancel::new()).is_err());
     }
 
     #[test]

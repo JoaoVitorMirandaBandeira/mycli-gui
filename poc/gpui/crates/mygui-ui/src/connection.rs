@@ -33,11 +33,16 @@ impl Status {
 }
 
 /// Opções de "linhas máx.": as da v1 e o ilimitado.
-pub const LIMITS: [usize; 5] = [200, 1000, 5000, 20000, UNLIMITED];
+pub const PAGED: usize = i32::MAX as usize;
+pub const LIMITS: [usize; 6] = [200, 1000, 5000, 20000, PAGED, UNLIMITED];
 
 /// Rótulo de uma opção de "linhas máx." no menu.
 pub fn limit_label(limit: usize) -> String {
-    if limit == UNLIMITED { "ilimitado".into() } else { limit.to_string() }
+    match limit {
+        PAGED => "sob demanda".into(),
+        UNLIMITED => "ilimitado".into(),
+        _ => limit.to_string(),
+    }
 }
 
 pub struct Connection {

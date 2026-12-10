@@ -294,7 +294,7 @@ impl Tab {
         )
     }
 
-    fn grid_output(
+    pub(super) fn grid_output(
         &mut self,
         set: ResultSet,
         editable: Editable,

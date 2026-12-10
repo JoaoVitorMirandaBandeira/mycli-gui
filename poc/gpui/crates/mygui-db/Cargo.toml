@@ -8,6 +8,8 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+async-channel.workspace = true
+tempfile = "3"
 mygui-core.workspace = true
 mysql.workspace = true
 rusqlite.workspace = true

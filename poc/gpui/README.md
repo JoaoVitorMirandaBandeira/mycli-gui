@@ -245,3 +245,43 @@ Faça o teste em cada máquina da matriz, com o mesmo binário. Leva uns 10 minu
 **Anote também:** sistema e versão, GPU, se é VM ou acesso remoto (RDP/VNC/X11) e Wayland ou X11 (`echo $XDG_SESSION_TYPE`).
 
 **Eliminatório:** se o app não abrir, ficar ilegível ou travar em qualquer item da matriz, o GPUI não passa.
+
+### Medição da grade com MySQL local (#25 e #173)
+
+No seletor **Linhas máx.**, use **sob demanda** para executar um `SELECT` em uma sessão
+separada de somente leitura. Role até o fim para ver mais linhas ou use **Carregar mais**
+ou **Carregar tudo**. O arquivo temporário guarda as linhas já recebidas. A grade mostra
+até 2 KB por célula e o painel do registro abre o valor completo. Filtros e ordenação da
+grade operam sobre as linhas já carregadas. A contagem opcional roda em outra sessão,
+com cancelamento próprio. Pode refletir dados mais recentes que os do cursor aberto.
+Comandos dependentes da sessão, scripts e transações manuais usam a execução da aba.
+
+Em um banco descartável, monte o fixture abaixo. O harness gera as outras 49 colunas
+projetadas a partir do identificador.
+
+```sql
+CREATE TABLE mygui_grid_bench (id INT NOT NULL PRIMARY KEY) ENGINE=InnoDB;
+INSERT INTO mygui_grid_bench
+WITH RECURSIVE digits(n) AS (SELECT 0 UNION ALL SELECT n+1 FROM digits WHERE n<9)
+SELECT 1+a.n+10*b.n+100*c.n+1000*d.n+10000*e.n
+FROM digits a CROSS JOIN digits b CROSS JOIN digits c CROSS JOIN digits d CROSS JOIN digits e;
+```
+
+Compile com `cargo build --locked --profile dist -p mygui --features harness`.
+Execute o binário com `--dsn-stdin --new-instance` e a DSN do fixture pela entrada
+padrão. Use `MYGUI_MEASURE=grid-db-small-baseline` e `grid-db-small` para comparar
+a abertura de 200 linhas. Use `grid-db` para carregar 100 mil linhas e medir 240
+quadros navegando pela grade. O JSON inclui tempo até o primeiro quadro, RAM do
+processo e percentis dos intervalos entre quadros. Use RSS e PSS do Linux para
+comparar execuções feitas na mesma máquina e com o mesmo perfil de build.
+
+| MySQL 8.0.46 local, Linux, Intel i5-12450H, perfil dist | Primeiro quadro | RSS | PSS |
+| --- | ---: | ---: | ---: |
+| 200 × 50, execução comum | 104,3 ms | 158,8 MiB | 150,7 MiB |
+| 200 × 50, sob demanda | 86,8 ms | 159,2 MiB | 150,9 MiB |
+| 100.000 × 50, sob demanda | 99,7 ms | 170,4 MiB | 162,2 MiB |
+
+Na amostra acima, a grade grande acrescentou 11,6 MiB de RSS em relação à execução
+comum. O processo completo ficou acima de 150 MB tanto na consulta pequena quanto na
+grande. A navegação na grade grande registrou p50 de 32,6 ms e p95 de 46,3 ms por
+quadro. A meta de rolagem a 60 fps fica pendente neste ambiente.

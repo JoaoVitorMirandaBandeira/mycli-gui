@@ -11,6 +11,7 @@ mod fk;
 mod index;
 mod introspect;
 pub mod migrated;
+pub mod paging;
 mod palette;
 mod plan;
 mod protection;
