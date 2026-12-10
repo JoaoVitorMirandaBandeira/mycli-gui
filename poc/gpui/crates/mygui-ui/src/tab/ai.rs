@@ -236,7 +236,19 @@ impl Tab {
 
     pub(crate) fn cancel_ai(&mut self, cx: &mut Context<Self>) {
         self.ai = None;
+        self.refresh_plan_ai(true, cx);
         cx.notify();
+    }
+
+    pub(crate) fn refresh_plan_ai(&self, clear: bool, cx: &mut Context<Self>) {
+        if let Output::Plan(view) = &self.output {
+            view.update(cx, |view, cx| {
+                if clear {
+                    view.close_plan_ai(cx);
+                }
+                cx.notify();
+            });
+        }
     }
 
     /// "Aplicar no editor": troca a instrução que falhou pela corrigida, selecionada (Ctrl+Z

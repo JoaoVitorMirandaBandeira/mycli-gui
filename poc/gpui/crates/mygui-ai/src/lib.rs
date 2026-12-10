@@ -10,6 +10,7 @@ mod cli;
 mod client;
 mod config;
 mod context;
+mod plan;
 mod prompt;
 mod sse;
 
@@ -17,11 +18,12 @@ pub use cli::{
     Cancel, CliEvent, claude_args, cli_args, close_all, codex_args, gemini_args, parse_codex_stream_json_line,
     parse_gemini_stream_json_line, parse_stream_json_line,
 };
-pub use client::{AiError, request_body, stream};
+pub use client::{AiError, request_body, stream, stream_plan};
 pub use config::{
     ANTHROPIC_MODEL, ANTHROPIC_URL, AiSettings, Config, ConfigError, GEMINI_MODEL, GEMINI_URL, OLLAMA_URL, Provider,
     ProviderChoice, allowed_url, detect_claude_cli, detect_claude_cli_with, detect_cli, detect_cli_with,
 };
 pub use context::{MAX_SCHEMA_BYTES, TableSchema, cited_tables, schema_text};
+pub use plan::{MAX_PLAN_SQL_BYTES, PlanAdvice, analyze_plan, plan_advice, plan_tables};
 pub use prompt::{Prompt, extract_sql, fix_error, server_error_code};
 pub use sse::{Event, parse_data};

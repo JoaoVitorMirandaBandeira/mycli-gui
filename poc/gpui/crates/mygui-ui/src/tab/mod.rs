@@ -471,7 +471,7 @@ impl Tab {
     /// Fecha a sessão da aba com o servidor (o "Desconectar" da janela): cancela o que estiver
     /// rodando e troca o runner; soltar o antigo fecha o socket. A próxima consulta reabre.
     pub fn drop_session(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.ai = None;
+        self.cancel_ai(cx);
         if self.is_running() {
             self.cancel(window, cx);
         }

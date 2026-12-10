@@ -237,6 +237,7 @@ impl Tab {
         if index == self.active || index >= self.results.len() {
             return;
         }
+        self.refresh_plan_ai(true, cx);
         let leaving = std::mem::replace(&mut self.output, Output::Empty);
         self.results[self.active].output = leaving;
         self.output = std::mem::replace(&mut self.results[index].output, Output::Empty);

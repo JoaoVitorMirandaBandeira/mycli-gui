@@ -1,6 +1,7 @@
 //! Diagrama do plano de execução, no visual da v1: barra com a consulta e os controles, o
 //! diagrama de baixo para cima (zoom com a roda, arrastar, F ajusta), legenda e painel de
 //! detalhes do nó selecionado. O modo JSON mostra o EXPLAIN formatado.
+mod ai;
 mod details;
 mod minimap;
 mod node;
@@ -19,6 +20,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use gpui_kit::component::input::{Editor, EditorState};
+use gpui_kit::component::resizable::{h_resizable, resizable_panel};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, App, AppContext as _, Bounds, ClickEvent, ClipboardItem, Context, Div, Entity, EventEmitter,
@@ -103,7 +105,7 @@ pub struct PlanInit {
 }
 
 pub struct PlanView {
-    plan: Plan,
+    plan: Arc<Plan>,
     report: Arc<PlanReport>,
     json: SharedString,
     aliases: HashMap<String, String>,
@@ -142,6 +144,7 @@ pub struct PlanView {
     stop_measure: bool,
     _validate: Task<()>,
     _measure: Task<()>,
+    ai: Option<ai::PlanAi>,
 }
 
 impl EventEmitter<PlanEvent> for PlanView {}
@@ -163,7 +166,7 @@ impl PlanView {
         let rewritten = report.rewritten.as_deref().map(|r| plan::rewritten_for_display(r, db.as_deref()));
         let mut view = PlanView {
             scene: Rc::new(Scene::build(&plan)),
-            plan,
+            plan: Arc::new(plan),
             json: serde_json::to_string_pretty(&report.plan).unwrap_or_default().into(),
             report,
             aliases,
@@ -192,6 +195,7 @@ impl PlanView {
             stop_measure: false,
             _validate: Task::ready(()),
             _measure: Task::ready(()),
+            ai: None,
         };
         view.start_validation(cx);
         view
@@ -403,6 +407,7 @@ impl PlanView {
                     .child(self.meta.clone()),
             )
             .child(segmented("pv-mode", &modes, self.mode, p, pick_mode))
+            .children(self.plan_ai_button(p, cx))
             .when(self.mode == Mode::Json, |d| {
                 d.child(button("pv-copy-json", p).px(px(8.)).py(px(3.)).child("Copiar JSON").on_click(
                     cx.listener(|v, _, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(v.json.to_string()))),
@@ -787,12 +792,19 @@ impl Render for PlanView {
                 .child(self.suggestions(&p, cx))
                 .into_any_element(),
         };
-        let body = div()
-            .flex()
-            .flex_1()
-            .min_h_0()
-            .child(main)
-            .when(self.mode.shows_details(self.selected.is_some()), |d| d.child(self.details(&p, cx)));
+        let body = if let Some(analysis) = self.plan_ai_panel(&p, cx) {
+            h_resizable("pv-analysis-split")
+                .child(resizable_panel().size_range(px(240.)..px(4000.)).child(main))
+                .child(resizable_panel().size(px(460.)).size_range(px(280.)..px(1600.)).child(analysis))
+                .into_any_element()
+        } else {
+            div()
+                .size_full()
+                .flex()
+                .child(main)
+                .when(self.mode.shows_details(self.selected.is_some()), |d| d.child(self.details(&p, cx)))
+                .into_any_element()
+        };
         div()
             .key_context("PlanView")
             .track_focus(&self.focus)
@@ -809,6 +821,6 @@ impl Render for PlanView {
             .flex_col()
             .child(self.toolbar(&p, cx))
             .children(ribbon)
-            .child(body)
+            .child(div().flex_1().min_w_0().min_h_0().child(body))
     }
 }

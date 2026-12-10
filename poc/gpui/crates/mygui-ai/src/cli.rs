@@ -3,7 +3,7 @@
 //! O prompt vai sempre via `stdin` (nunca em argumentos de linha de comando, para não aparecer no
 //! `ps`) e o processo filho é encerrado imediatamente em qualquer cancelamento ou fechamento
 //! (`Cancel` ou [`close_all`]), garantindo zero processos órfãos.
-use std::io::{BufRead as _, BufReader, Read as _, Write as _};
+use std::io::{BufRead, BufReader, Read as _, Write};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
@@ -128,6 +128,29 @@ pub fn claude_args(model: &str) -> Vec<String> {
         args.push("--model".into());
         args.push(model.to_string());
     }
+    args
+}
+
+/// Preserva a autenticação existente e desativa as extensões do Claude nesta análise.
+fn claude_plan_args(model: &str) -> Vec<String> {
+    let mut args = claude_args(model);
+    args.extend(
+        [
+            "--safe-mode",
+            "--input-format",
+            "stream-json",
+            "--strict-mcp-config",
+            "--mcp-config",
+            r#"{"mcpServers":{}}"#,
+            "--disallowedTools",
+            "mcp__*",
+            "--no-chrome",
+            "--settings",
+            r#"{"disableAllHooks":true,"disableClaudeAiConnectors":true}"#,
+        ]
+        .into_iter()
+        .map(str::to_owned),
+    );
     args
 }
 
@@ -368,25 +391,84 @@ fn extract_error(v: &Value) -> Option<String> {
     )
 }
 
+// O modo seguro e as flags do CLI não desativam todos os hooks gerenciados. Verificamos
+// a política no mesmo processo, antes de escrever o primeiro evento que contém a consulta.
+fn verify_claude_plan(input: &mut impl Write, output: &mut impl BufRead, cancel: &Cancel) -> Result<(), AiError> {
+    let unverifiable = || {
+        AiError::Cli(
+            "Não foi possível confirmar a política do Claude CLI. Atualize o CLI ou use um provedor por API.".into(),
+        )
+    };
+    let request = b"{\"type\":\"control_request\",\"request_id\":\"mygui-plan-settings\",\"request\":{\"subtype\":\"get_settings\"}}\n";
+    for _ in 0..20 {
+        if cancel.is_cancelled() {
+            return Err(AiError::Cancelled);
+        }
+        input.write_all(request).and_then(|_| input.flush()).map_err(|_| unverifiable())?;
+        let mut line = String::new();
+        let response = loop {
+            line.clear();
+            if (&mut *output).take(MAX_TEXT as u64).read_line(&mut line).map_err(|_| unverifiable())? == 0
+                || !line.ends_with('\n')
+            {
+                return Err(unverifiable());
+            }
+            let event: Value = serde_json::from_str(&line).map_err(|_| unverifiable())?;
+            if event["type"] == "control_response" && event["response"]["request_id"] == "mygui-plan-settings" {
+                break event;
+            }
+        };
+        let result = &response["response"];
+        let settings = &result["response"];
+        if result["subtype"] != "success" {
+            return Err(unverifiable());
+        }
+        match settings["served_settings_state"].as_str() {
+            Some("pending") => thread::sleep(std::time::Duration::from_millis(250)),
+            Some("ok") if claude_plan_settings_allowed(settings) => return Ok(()),
+            Some("ok") => return Err(AiError::Cli(
+                "A política do Claude CLI não permite verificar uma sessão sem hooks gerenciados. Use um provedor por API.".into()
+            )),
+            _ => return Err(unverifiable()),
+        }
+    }
+    Err(unverifiable())
+}
+
+fn claude_plan_settings_allowed(settings: &Value) -> bool {
+    let Some(sources) = settings["sources"].as_array() else { return false };
+    sources.iter().any(|s| s["source"] == "flagSettings")
+        && sources.iter().all(|s| matches!(s["source"].as_str(), Some("userSettings" | "flagSettings")))
+        && settings["effective"]["disableAllHooks"] == true
+        && settings["effective"]["disableClaudeAiConnectors"] == true
+}
+
 /// Executa `cfg.cli_path` com o prompt em `stdin` e repassa cada pedaço via `on_text`.
 pub(crate) fn stream_cli(
     cfg: &Config,
     prompt: &Prompt,
     cancel: &Cancel,
+    plan_analysis: bool,
     mut on_text: impl FnMut(&str),
 ) -> Result<String, AiError> {
     if cancel.is_cancelled() {
         return Err(AiError::Cancelled);
     }
     let mut cmd = Command::new(&cfg.cli_path);
-    cmd.args(cli_args(cfg.provider, &cfg.model))
+    let args = if plan_analysis {
+        assert_eq!(cfg.provider, Provider::ClaudeCli);
+        claude_plan_args(&cfg.model)
+    } else {
+        cli_args(cfg.provider, &cfg.model)
+    };
+    cmd.args(args)
         .current_dir(std::env::temp_dir())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     let mut child =
         cmd.spawn().map_err(|e| AiError::Cli(format!("não foi possível iniciar “{}”: {e}", cfg.cli_path)))?;
-    let stdin = child.stdin.take();
+    let mut stdin = child.stdin.take();
     let stdout = child.stdout.take().ok_or_else(|| AiError::Cli("sem saída padrão no processo".into()))?;
     let stderr = child.stderr.take();
 
@@ -398,13 +480,6 @@ pub(crate) fn stream_cli(
         return Err(AiError::Cancelled);
     }
 
-    let payload = format_prompt(prompt);
-    let stdin_thread = thread::spawn(move || {
-        if let Some(mut pipe) = stdin {
-            _ = pipe.write_all(payload.as_bytes());
-            _ = pipe.flush();
-        }
-    });
     let stderr_thread = thread::spawn(move || {
         let mut buf = String::new();
         if let Some(err) = stderr {
@@ -418,6 +493,30 @@ pub(crate) fn stream_cli(
     let mut saw_assistant = false;
     let mut outcome: Result<(), AiError> = Ok(());
     let mut reader = BufReader::new(stdout);
+    let payload = format_prompt(prompt);
+    let payload = if plan_analysis {
+        let input = stdin.as_mut().ok_or_else(|| AiError::Cli("sem entrada padrão no Claude CLI".into()))?;
+        if let Err(error) = verify_claude_plan(input, &mut reader, cancel) {
+            return Err(if cancel.is_cancelled() { AiError::Cancelled } else { error });
+        }
+        format!(
+            "{}\n",
+            serde_json::json!({
+                "type": "user",
+                "message": {"role": "user", "content": payload},
+                "parent_tool_use_id": null,
+            })
+        )
+    } else {
+        payload
+    };
+    let stdin_thread = thread::spawn(move || {
+        if let Some(mut pipe) = stdin {
+            _ = pipe.write_all(payload.as_bytes());
+            _ = pipe.flush();
+        }
+    });
+
     let mut raw = Vec::new();
     loop {
         if cancel.is_cancelled() {
@@ -542,6 +641,49 @@ mod tests {
         )
         .unwrap()
         .unwrap()
+    }
+
+    #[test]
+    fn politica_gerenciada_impede_analise_antes_do_envio() {
+        let mut input = Vec::new();
+        let response = |source| {
+            serde_json::json!({
+                "type": "control_response",
+                "response": {
+                    "request_id": "mygui-plan-settings", "subtype": "success",
+                    "response": {
+                        "served_settings_state": "ok",
+                        "effective": {"disableAllHooks": true, "disableClaudeAiConnectors": true},
+                        "sources": [{"source": "flagSettings"}, {"source": source}],
+                    },
+                },
+            })
+            .to_string()
+                + "\n"
+        };
+        assert!(verify_claude_plan(&mut input, &mut response("userSettings").as_bytes(), &Cancel::new()).is_ok());
+        input.clear();
+        assert!(verify_claude_plan(&mut input, &mut response("policySettings").as_bytes(), &Cancel::new()).is_err());
+        let message: Value = serde_json::from_slice(&input).unwrap();
+        assert_eq!(message["request"]["subtype"], "get_settings");
+        assert!(message.get("message").is_none());
+    }
+
+    #[test]
+    fn analise_do_plano_desativa_ferramentas_e_extensoes_do_claude() {
+        let args = claude_plan_args("sonnet");
+        for flag in ["--safe-mode", "--strict-mcp-config", "--no-chrome", "--no-session-persistence"] {
+            assert!(args.iter().any(|arg| arg == flag));
+        }
+        for (flag, value) in [
+            ("--tools", ""),
+            ("--mcp-config", r#"{"mcpServers":{}}"#),
+            ("--disallowedTools", "mcp__*"),
+            ("--settings", r#"{"disableAllHooks":true,"disableClaudeAiConnectors":true}"#),
+            ("--model", "sonnet"),
+        ] {
+            assert!(args.windows(2).any(|pair| pair[0] == flag && pair[1] == value));
+        }
     }
 
     #[test]
@@ -711,7 +853,7 @@ mod tests {
         assert_eq!(cfg.provider, Provider::ClaudeCli);
         let prompt = Prompt { system: "SIS_SECRETO".into(), user: "SELECT * FROM segredo_sql".into() };
         let mut parts = vec![];
-        let text = stream_cli(&cfg, &prompt, &Cancel::new(), |t| parts.push(t.to_string())).unwrap();
+        let text = stream_cli(&cfg, &prompt, &Cancel::new(), false, |t| parts.push(t.to_string())).unwrap();
         assert_eq!(text, "Corrigido: SELECT 1");
         assert_eq!(parts, ["Corrigido: ", "SELECT 1"]);
 
@@ -729,8 +871,8 @@ mod tests {
         let _guard = CLI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let script = write_fake_script("err.sh", "echo 'falha de auth' >&2; exit 2");
         let cfg = cli_cfg(&script.to_string_lossy(), "");
-        let err =
-            stream_cli(&cfg, &Prompt { system: "s".into(), user: "u".into() }, &Cancel::new(), |_| {}).unwrap_err();
+        let err = stream_cli(&cfg, &Prompt { system: "s".into(), user: "u".into() }, &Cancel::new(), false, |_| {})
+            .unwrap_err();
         assert!(matches!(err, AiError::Cli(ref m) if m.contains("falha de auth")), "{err:?}");
 
         let refused = write_fake_script(
@@ -739,7 +881,7 @@ mod tests {
         );
         let cfg_ref = cli_cfg(&refused.to_string_lossy(), "");
         assert_eq!(
-            stream_cli(&cfg_ref, &Prompt { system: "s".into(), user: "u".into() }, &Cancel::new(), |_| {}),
+            stream_cli(&cfg_ref, &Prompt { system: "s".into(), user: "u".into() }, &Cancel::new(), false, |_| {}),
             Err(AiError::Refused)
         );
 
@@ -749,7 +891,7 @@ mod tests {
         );
         let cfg_api = cli_cfg(&api_err.to_string_lossy(), "");
         assert_eq!(
-            stream_cli(&cfg_api, &Prompt { system: "s".into(), user: "u".into() }, &Cancel::new(), |_| {}),
+            stream_cli(&cfg_api, &Prompt { system: "s".into(), user: "u".into() }, &Cancel::new(), false, |_| {}),
             Err(AiError::Server("modelo indisponivel".into()))
         );
     }
@@ -798,7 +940,7 @@ mod tests {
         let (tx, rx) = mpsc::channel();
         let handle = thread::spawn(move || {
             let started = Instant::now();
-            let res = stream_cli(&cfg, &Prompt { system: "s".into(), user: "u".into() }, &cancel_bg, |_| {});
+            let res = stream_cli(&cfg, &Prompt { system: "s".into(), user: "u".into() }, &cancel_bg, false, |_| {});
             _ = tx.send((res, started.elapsed()));
         });
         let pid = wait_pid(&pid_file);
@@ -816,7 +958,7 @@ mod tests {
         let hang = write_fake_script("hang_close.sh", &format!("echo $$ > '{}'\nexec sleep 30", pid_file2.display()));
         let cfg2 = cli_cfg(&hang.to_string_lossy(), "");
         let handle2 = thread::spawn(move || {
-            _ = stream_cli(&cfg2, &Prompt { system: "s".into(), user: "u".into() }, &Cancel::new(), |_| {});
+            _ = stream_cli(&cfg2, &Prompt { system: "s".into(), user: "u".into() }, &Cancel::new(), false, |_| {});
         });
         let pid2 = wait_pid(&pid_file2);
         close_all();
@@ -837,7 +979,7 @@ mod tests {
         );
         let cfg = cli_cfg(&script.to_string_lossy(), "");
         let mut parts = vec![];
-        let text = stream_cli(&cfg, &Prompt { system: "s".into(), user: "u".into() }, &Cancel::new(), |t| {
+        let text = stream_cli(&cfg, &Prompt { system: "s".into(), user: "u".into() }, &Cancel::new(), false, |t| {
             parts.push(t.to_string());
         })
         .unwrap();
@@ -871,7 +1013,7 @@ mod tests {
         let gem_cfg = cli_cfg_for("gemini-cli", &gem_script.to_string_lossy(), "flash");
         let mut gem_parts = vec![];
         let prompt = Prompt { system: "SIS".into(), user: "SELEC 10 segredo_gem".into() };
-        let gem_text = stream_cli(&gem_cfg, &prompt, &Cancel::new(), |t| gem_parts.push(t.to_string())).unwrap();
+        let gem_text = stream_cli(&gem_cfg, &prompt, &Cancel::new(), false, |t| gem_parts.push(t.to_string())).unwrap();
         assert_eq!(gem_text, "SELECT 10;");
         assert_eq!(gem_parts, ["SELECT ", "10;"]);
         let gem_args = std::fs::read_to_string(&gem_args_f).unwrap();
@@ -896,7 +1038,7 @@ mod tests {
         );
         let cdx_cfg = cli_cfg_for("codex-cli", &cdx_script.to_string_lossy(), "o4-mini");
         let prompt2 = Prompt { system: "SIS".into(), user: "SELEC 20 segredo_cdx".into() };
-        let cdx_text = stream_cli(&cdx_cfg, &prompt2, &Cancel::new(), |_| {}).unwrap();
+        let cdx_text = stream_cli(&cdx_cfg, &prompt2, &Cancel::new(), false, |_| {}).unwrap();
         assert_eq!(cdx_text, "SELECT 20;");
         let cdx_args = std::fs::read_to_string(&cdx_args_f).unwrap();
         assert!(cdx_args.contains("--sandbox\nread-only") && cdx_args.contains("--ephemeral"));
@@ -911,7 +1053,7 @@ mod tests {
         );
         let cdx_err_cfg = cli_cfg_for("codex-cli", &cdx_err.to_string_lossy(), "");
         assert_eq!(
-            stream_cli(&cdx_err_cfg, &prompt2, &Cancel::new(), |_| {}),
+            stream_cli(&cdx_err_cfg, &prompt2, &Cancel::new(), false, |_| {}),
             Err(AiError::Server("login expirado".into()))
         );
     }
