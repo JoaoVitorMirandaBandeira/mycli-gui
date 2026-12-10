@@ -144,10 +144,10 @@ jobs:
           pkg="my-gui-${TAG}-linux-x86_64.tar.xz"
           deb="my-gui-${TAG}-linux-amd64.deb"
           dmg="my-gui-${TAG}-macos-arm64.dmg"
-          assets=("$pkg" "$pkg.sha256" "$deb" "$deb.sha256" "$dmg" "$dmg.sha256")
+          assets=("dist/$pkg" "dist/$pkg.sha256" "dist/$deb" "dist/$deb.sha256" "dist/$dmg" "dist/$dmg.sha256")
           (cd dist && sha256sum -c "$pkg.sha256" "$deb.sha256" "$dmg.sha256")
           for asset in "${assets[@]}"; do
-            test -s "dist/$asset"
+            test -s "$asset"
           done
           notes_file="$(mktemp)"
           trap 'rm -f "$notes_file"' EXIT
@@ -202,18 +202,18 @@ jobs:
           fi
 
           for asset in "${assets[@]}"; do
-            size="$(stat -c %s "dist/$asset")"
-            if ! jq -e --arg name "$asset" --argjson size "$size" \
+            size="$(stat -c %s "$asset")"
+            if ! jq -e --arg name "${asset##*/}" --argjson size "$size" \
               '.assets[] | select(.name == $name and .size == $size and .state == "uploaded")' \
               <<< "$release" >/dev/null; then
-              gh release upload "$TAG" "dist/$asset" --clobber
+              gh release upload "$TAG" "$asset" --clobber
             fi
           done
 
           release="$(release_json)"
           for asset in "${assets[@]}"; do
-            size="$(stat -c %s "dist/$asset")"
-            jq -e --arg name "$asset" --argjson size "$size" \
+            size="$(stat -c %s "$asset")"
+            jq -e --arg name "${asset##*/}" --argjson size "$size" \
               '.assets[] | select(.name == $name and .size == $size and .state == "uploaded")' \
               <<< "$release" >/dev/null
           done
