@@ -9,6 +9,45 @@ fn session() -> Option<db::Session> {
 }
 
 #[test]
+fn palette_catalog_finds_objects_across_databases() {
+    use db::CatalogKind::*;
+    let Some(mut s) = session() else { return };
+    let commands = [
+        "CREATE DATABASE IF NOT EXISTS _mygui_palette_176_a",
+        "CREATE DATABASE IF NOT EXISTS _mygui_palette_176_b",
+        "CREATE TABLE _mygui_palette_176_a.`order` (id INT PRIMARY KEY)",
+        "CREATE VIEW _mygui_palette_176_b.v_pedidos AS SELECT id FROM _mygui_palette_176_a.`order`",
+        "CREATE PROCEDURE _mygui_palette_176_a.processar() SELECT 1",
+        "CREATE FUNCTION _mygui_palette_176_b.calcular() RETURNS INT DETERMINISTIC RETURN 1",
+        "CREATE TRIGGER _mygui_palette_176_a.trg BEFORE INSERT ON _mygui_palette_176_a.`order` FOR EACH ROW SET NEW.id = 1",
+    ];
+    for sql in commands {
+        s.query(sql, 0).unwrap();
+    }
+    let objects = s.palette_catalog();
+    s.query("DROP DATABASE _mygui_palette_176_b", 0).unwrap();
+    s.query("DROP DATABASE _mygui_palette_176_a", 0).unwrap();
+    let objects = objects.unwrap();
+    for (db, table, name, kind) in [
+        ("a", "", "_mygui_palette_176_a", Database),
+        ("a", "", "order", Table),
+        ("b", "", "v_pedidos", View),
+        ("a", "order", "id", Column),
+        ("a", "", "processar", Procedure),
+        ("b", "", "calcular", Function),
+        ("a", "order", "trg", Trigger),
+    ] {
+        assert!(
+            objects.iter().any(|o| o.db == format!("_mygui_palette_176_{db}")
+                && o.table == table
+                && o.name == name
+                && o.kind == kind),
+            "{kind:?} {name}"
+        );
+    }
+}
+
+#[test]
 fn query_with_limit_and_types() {
     let Some(mut s) = session() else { return };
     let id_before = s.connection_id();

@@ -3,6 +3,7 @@
 //! Cada aba tem o seu destino (conexão salva + banco). Os destinos são compartilhados por
 //! (alias, banco): duas abas no mesmo banco usam o mesmo schema e o mesmo status. Trocar a
 //! conexão ou o banco na aba ativa troca só o destino dela.
+mod commands;
 mod connections;
 mod goto;
 mod header;
@@ -41,7 +42,21 @@ use crate::tab::{Tab, TabEvent};
 use crate::theme::Palette;
 use crate::update::Updater;
 
-actions!(window, [NewTab, CloseTab, NextTab, PrevTab, OpenHistory, OpenShortcuts, ReopenTab, OpenGoTo]);
+actions!(
+    window,
+    [
+        NewTab,
+        CloseTab,
+        NextTab,
+        PrevTab,
+        OpenHistory,
+        OpenShortcuts,
+        ReopenTab,
+        OpenGoTo,
+        OpenCommands,
+        OpenFuzzyHistory
+    ]
+);
 actions!(window, [GoTab1, GoTab2, GoTab3, GoTab4, GoTab5, GoTab6, GoTab7, GoTab8, GoTab9]);
 
 /// A lateral de tabelas está aberta? (a grade de cada aba precisa saber a própria largura)
@@ -90,6 +105,8 @@ pub(crate) fn bind_keys(cx: &mut App) {
         KeyBinding::new("alt-h", OpenHistory, None),
         KeyBinding::new("f1", OpenShortcuts, None),
         KeyBinding::new(secondary!("p"), OpenGoTo, None),
+        KeyBinding::new(secondary!("shift-p"), OpenCommands, None),
+        KeyBinding::new(secondary!("r"), OpenFuzzyHistory, None),
     ]);
     goto::bind_keys(cx);
 }
@@ -858,6 +875,8 @@ impl Render for MainWindow {
             .on_action(cx.listener(|this, _: &GoTab9, window, cx| this.go_to_tab(9, window, cx)))
             .on_action(cx.listener(|this, _: &OpenShortcuts, window, cx| this.open_shortcuts(window, cx)))
             .on_action(cx.listener(|this, _: &OpenGoTo, window, cx| this.open_goto(window, cx)))
+            .on_action(cx.listener(|this, _: &OpenCommands, window, cx| this.open_command_palette(window, cx)))
+            .on_action(cx.listener(|this, _: &OpenFuzzyHistory, window, cx| this.open_fuzzy_history(window, cx)))
             .on_mouse_move(cx.listener(move |this, e: &MouseMoveEvent, _, cx| {
                 if this.resizing_sidebar {
                     if e.pressed_button == Some(MouseButton::Left) {

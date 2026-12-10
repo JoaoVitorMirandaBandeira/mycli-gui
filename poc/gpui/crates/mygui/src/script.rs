@@ -7,7 +7,8 @@
 //! `{"resize": [w, h]}` (tamanho da janela em px, para testar o cabeçalho estreito),
 //! `{"click": [x, y]}` (com `"count": 2` para duplo clique, `"mods": "ctrl"` e
 //! `"button": "right"`), `{"move": [x, y]}` (passa o mouse por cima),
-//! `{"connection_form": ""}` (abre "Nova conexão"; com o nome de uma conexão salva, "Editar").
+//! `{"connection_form": ""}` (abre "Nova conexão"; com o nome de uma conexão salva, "Editar"),
+//! `{"expect_sql": "…"}` e `{"expect_db": "…"}` (validam editor e banco da aba ativa).
 use std::time::Duration;
 
 use gpui_kit::{
@@ -90,6 +91,11 @@ fn apply(step: &Value, main: &Entity<MainWindow>, window: &mut Window, cx: &mut 
             _ = window.dispatch_keystroke(keystroke, cx);
         }
         window.refresh();
+    } else if let Some(expected) = step.get("expect_sql").and_then(Value::as_str) {
+        assert_eq!(editor.read(cx).value(), expected, "SQL no editor");
+    } else if let Some(expected) = step.get("expect_db").and_then(Value::as_str) {
+        let conn = main.read(cx).active_connection(cx);
+        assert_eq!(conn.read(cx).info.db.as_deref(), Some(expected), "banco da aba ativa");
     } else if let Some(key) = step.get("key").and_then(Value::as_str) {
         match Keystroke::parse_with_os(key, cx.platform_info().os) {
             Ok(k) => {
