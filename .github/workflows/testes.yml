@@ -140,4 +140,6 @@ jobs:
         working-directory: poc/gpui
         env:
           MYGUI_TEST_DSN: mysql://root:it@127.0.0.1:3306/mygui_it_v2
-        run: cargo test --locked -p mygui-db --test db
+        run: |
+          cargo test --locked -p mygui-db --test db
+          cargo test --locked -p mygui-db --lib paging::tests

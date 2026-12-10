@@ -131,6 +131,9 @@ impl ResultGrid {
 
     /// Valor mostrado numa célula da fonte: o rascunho, se houver.
     pub(super) fn shown(&self, row: usize, col: usize) -> Option<String> {
+        if let Some(paged) = &self.paged {
+            return paged.cell(row, col, str::to_owned);
+        }
         self.shown_str(row, col).map(str::to_string)
     }
 

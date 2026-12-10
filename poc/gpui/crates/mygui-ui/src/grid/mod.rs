@@ -5,6 +5,7 @@
 //! no fim, e Ctrl+clique copia o valor, como na v1.
 mod edit;
 mod nav;
+pub(crate) mod paging;
 
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -87,6 +88,7 @@ struct FkLink {
 
 pub struct ResultGrid {
     source: Source,
+    paged: Option<paging::PagedGrid>,
     columns: Vec<Column>,
     /// Nomes das colunas (as do resultado e, com a linha nova aberta, as que faltam da tabela).
     names: Vec<String>,
@@ -166,6 +168,7 @@ impl ResultGrid {
         };
         let mut grid = ResultGrid {
             source,
+            paged: None,
             columns: vec![],
             names,
             numeric,
@@ -389,19 +392,22 @@ impl ResultGrid {
     }
 
     fn total(&self) -> usize {
+        if let Some(paged) = &self.paged {
+            return paged.len();
+        }
         match &self.source {
             Source::Result(r) => r.rows.len(),
             Source::Synthetic { rows, .. } => *rows,
         }
     }
 
-    pub(crate) fn total_rows(&self) -> usize {
+    pub fn total_rows(&self) -> usize {
         self.total()
     }
 
     /// Linhas mostradas (depois do filtro), sem a linha nova.
     pub fn rows(&self) -> usize {
-        self.matching().min(self.shown_limit)
+        if self.paged.is_some() { self.matching() } else { self.matching().min(self.shown_limit) }
     }
 
     /// Linhas que passam no filtro, carregadas ou não na grade.
@@ -430,7 +436,7 @@ impl ResultGrid {
         let plus = if truncated { "+" } else { "" };
         let mut label =
             if matching == total { format!("{total}{plus}") } else { format!("{matching} de {total}{plus}") };
-        label.push_str(" linha(s)");
+        label.push_str(if self.paged.is_some() { " linha(s) carregada(s)" } else { " linha(s)" });
         if !self.value_filters.is_empty() {
             label.push_str(&format!(" · {} filtro(s) por valor", self.value_filters.len()));
         }
@@ -495,6 +501,10 @@ impl ResultGrid {
     }
 
     /// Recalcula as linhas mostradas: o filtro e depois a ordenação (estável).
+    pub(super) fn refresh_paged_view(&mut self) {
+        self.rebuild_view();
+    }
+
     fn rebuild_view(&mut self) {
         // outro filtro ou ordem: a carga progressiva recomeça do início, como a v1
         self.shown_limit = FIRST_ROWS;
@@ -527,6 +537,9 @@ impl ResultGrid {
 
     /// Texto que o filtro procura: o valor inteiro, não só o que a grade desenha.
     fn filter_text(&self, row: usize, col: usize) -> Option<SharedString> {
+        if let Some(paged) = &self.paged {
+            return paged.cell(row, col, |s| s.replace('\n', "⏎").into());
+        }
         match &self.source {
             Source::Result(_) => self.shown_str(row, col).map(|s| SharedString::from(s.replace('\n', "⏎"))),
             Source::Synthetic { .. } => self.cell(row, col),
@@ -535,6 +548,9 @@ impl ResultGrid {
 
     /// Valor original, como veio do banco.
     fn raw_cell(&self, row: usize, col: usize) -> Option<SharedString> {
+        if let Some(paged) = &self.paged {
+            return paged.cell(row, col, |s| s.to_string().into());
+        }
         match &self.source {
             Source::Result(r) => r.rows.get(row)?.get(col)?.as_deref().map(|s| SharedString::from(s.to_string())),
             Source::Synthetic { .. } => self.cell(row, col),
@@ -544,6 +560,9 @@ impl ResultGrid {
     /// Texto da célula na grade (com o rascunho; quebra de linha vira ⏎; cortado em
     /// [`mygui_core::cell::GRID_PREVIEW_BYTES`]).
     fn cell(&self, row: usize, col: usize) -> Option<SharedString> {
+        if let Some(paged) = &self.paged {
+            return paged.cell(row, col, |s| mygui_core::cell::grid_preview(s).into());
+        }
         match &self.source {
             Source::Result(_) => {
                 self.shown_str(row, col).map(|s| SharedString::from(mygui_core::cell::grid_preview(s)))
@@ -870,15 +889,19 @@ impl TableDelegate for ResultGrid {
     }
 
     fn rows_count(&self, _: &App) -> usize {
-        self.rows() + usize::from(self.edit.new_row.is_some()) + usize::from(self.has_unshown())
+        self.rows()
+            + usize::from(self.edit.new_row.is_some())
+            + usize::from(self.has_unshown() || self.paging_status().is_some_and(|s| !s.is_empty()))
     }
 
     fn has_more(&self, _: &App) -> bool {
-        self.has_unshown()
+        self.has_unshown() || (self.can_fetch() && self.filter.trim().is_empty() && self.value_filters.is_empty())
     }
 
     fn load_more(&mut self, _: &mut Window, cx: &mut Context<TableState<Self>>) {
-        if self.show_more() {
+        if self.paged.is_some() {
+            self.fetch(false, cx);
+        } else if self.show_more() {
             cx.notify();
         }
     }
@@ -942,9 +965,12 @@ impl TableDelegate for ResultGrid {
         let p = Palette::of(cx);
         let cell = div().size_full().relative().flex().items_center().px(px(12.)).border_r_1().border_color(p.line);
         // última linha: aviso de que há mais por carregar (a carga vem ao rolar até aqui)
-        if self.has_unshown() && row_ix == self.rows() + usize::from(self.edit.new_row.is_some()) {
-            let note = (col_ix == 1)
-                .then(|| format!("Mostrando {} de {} — role para carregar mais…", self.rows(), self.matching()));
+        if row_ix == self.rows() + usize::from(self.edit.new_row.is_some()) {
+            let note = (col_ix == 1).then(|| {
+                self.paging_status().map(str::to_owned).unwrap_or_else(|| {
+                    format!("Mostrando {} de {} — role para carregar mais…", self.rows(), self.matching())
+                })
+            });
             return cell
                 .text_color(p.mut_)
                 .italic()

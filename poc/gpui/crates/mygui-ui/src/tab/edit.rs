@@ -25,7 +25,7 @@ use crate::widgets::{MenuTrigger, button, primary};
 const TOAST: Duration = Duration::from_millis(1100);
 
 impl Tab {
-    pub(super) fn grid(&self) -> Option<&Entity<TableState<ResultGrid>>> {
+    pub fn grid(&self) -> Option<&Entity<TableState<ResultGrid>>> {
         match &self.output {
             Output::Grid(g) => Some(&g.table),
             _ => None,

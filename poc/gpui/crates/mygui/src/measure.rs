@@ -17,6 +17,7 @@ pub enum Probe {
     Startup(Instant),
     Idle,
     Grid,
+    DatabaseGrid { paged: bool, rows: usize },
     Editor,
 }
 
@@ -26,9 +27,14 @@ impl Probe {
             Ok("startup") => Probe::Startup(started),
             Ok("idle") => Probe::Idle,
             Ok("grid") => Probe::Grid,
+            Ok("grid-db") => Probe::DatabaseGrid { paged: true, rows: 100_000 },
+            Ok("grid-db-small") => Probe::DatabaseGrid { paged: true, rows: 200 },
+            Ok("grid-db-small-baseline") => Probe::DatabaseGrid { paged: false, rows: 200 },
             Ok("editor") => Probe::Editor,
             Ok(other) => {
-                eprintln!("MYGUI_MEASURE desconhecido: {other} (startup, idle, grid, editor)");
+                eprintln!(
+                    "MYGUI_MEASURE desconhecido: {other} (startup, idle, grid, grid-db, grid-db-small, grid-db-small-baseline, editor)"
+                );
                 Probe::Off
             }
             Err(_) => Probe::Off,
@@ -51,12 +57,15 @@ impl Probe {
             }),
             Probe::Idle => window.on_next_frame(move |window, cx| idle(main, window, cx)),
             Probe::Grid => window.on_next_frame(move |window, cx| grid(main, window, cx)),
+            Probe::DatabaseGrid { paged, rows } => {
+                window.on_next_frame(move |window, cx| database_grid(main, window, cx, paged, rows));
+            }
             Probe::Editor => window.on_next_frame(move |window, cx| editor(main, window, cx)),
         }
     }
 }
 
-fn report(line: &str) {
+fn report(line: &str) -> ! {
     println!("{line}");
     std::process::exit(0);
 }
@@ -157,6 +166,81 @@ fn grid(main: Entity<MainWindow>, window: &mut Window, cx: &mut App) {
         window.on_next_frame(move |window, cx| step(table, times, now, k + 1, hz, window, cx));
     }
     step(table, times, Instant::now(), 0, hz, window, cx);
+}
+
+/// Exercita o fluxo normal da grade com um banco local e o fixture documentado.
+fn database_grid(main: Entity<MainWindow>, window: &mut Window, cx: &mut App, paged: bool, rows: usize) {
+    let started = Instant::now();
+    let tab = main.read(cx).active_tab().clone();
+    let columns = (1..50).map(|n| format!("CONCAT('coluna {n} ', id) AS c{n}")).collect::<Vec<_>>().join(", ");
+    let sql = format!("SELECT id, {columns} FROM mygui_grid_bench ORDER BY id LIMIT {rows}");
+    tab.update(cx, |t, cx| {
+        t.limit = if paged { mygui_ui::connection::PAGED } else { 1000 };
+        t.set_sql_and_run(&sql, window, cx);
+    });
+    let sample = DatabaseSample {
+        tab,
+        started,
+        paged,
+        rows,
+        first_ms: None,
+        loaded_ms: None,
+        last_loaded: 0,
+        frames: vec![],
+        previous: started,
+    };
+    window.on_next_frame(move |window, cx| sample.step(window, cx));
+}
+
+struct DatabaseSample {
+    tab: Entity<mygui_ui::tab::Tab>,
+    started: Instant,
+    paged: bool,
+    rows: usize,
+    first_ms: Option<f64>,
+    loaded_ms: Option<f64>,
+    last_loaded: usize,
+    frames: Vec<f64>,
+    previous: Instant,
+}
+
+impl DatabaseSample {
+    fn step(mut self, window: &mut Window, cx: &mut App) {
+        let now = Instant::now();
+        let elapsed = (now - self.started).as_secs_f64() * 1000.0;
+        if elapsed > 90_000.0 {
+            eprintln!("grade SQL chegou a {} de {} linhas", self.last_loaded, self.rows);
+            std::process::exit(1);
+        }
+        if let Some(table) = self.tab.read(cx).grid().cloned() {
+            self.first_ms.get_or_insert(elapsed);
+            let loaded = table.read(cx).delegate().total_rows();
+            if loaded >= self.rows {
+                if self.loaded_ms.replace(elapsed).is_some() {
+                    self.frames.push((now - self.previous).as_secs_f64() * 1000.0);
+                }
+                if self.frames.len() == 240 || self.rows <= 200 {
+                    let first = self.first_ms.unwrap_or_default();
+                    let (rss, pss) = memory_mib();
+                    let paged = self.paged;
+                    let frame_stats = percentiles(self.frames);
+                    let rows = self.rows;
+                    report(&format!(
+                        r#"{{"medida":"grid-db","paginado":{paged},"linhas":{rows},"colunas":50,"primeiro_quadro_ms":{first:.1},"rss_mib":{rss:.1},"pss_mib":{pss:.1},"quadros":{{{frame_stats}}}}}"#
+                    ));
+                }
+                let pos = (self.frames.len() * 403) % loaded;
+                table.update(cx, |t, cx| t.scroll_to_row(pos, cx));
+            } else {
+                if self.last_loaded == 0 {
+                    table.update(cx, |t, cx| t.delegate_mut().fetch(true, cx));
+                }
+                self.last_loaded = loaded;
+            }
+        }
+        self.previous = now;
+        window.on_next_frame(move |window, cx| self.step(window, cx));
+    }
 }
 
 /// Carrega 300 mil caracteres de SQL e digita 60 teclas, uma por quadro.

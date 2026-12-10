@@ -126,7 +126,7 @@ impl Tab {
         let cancel = Arc::new(AtomicBool::new(false));
         self.script = Some(ScriptRun { total: items.len(), steps: Vec::new(), cancel: cancel.clone() });
         let runner = self.runner.clone();
-        let limit = self.limit;
+        let limit = self.query_limit();
         let total = items.len();
         let started = Instant::now();
         self.output = Output::Running { started, cancelling: false, step: Some((1, total)) };

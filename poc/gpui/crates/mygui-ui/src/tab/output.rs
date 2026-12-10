@@ -136,7 +136,8 @@ impl Output {
                 .child(div().text_size(px(12.5)).text_color(p.ok).child(meta.clone()))
                 .into_any_element(),
             Output::Grid(g) => {
-                let value_filters = g.table.read(cx).delegate().value_filter_count();
+                let grid = g.table.read(cx).delegate();
+                let value_filters = grid.value_filter_count();
                 div()
                     .flex()
                     .flex_col()
@@ -201,6 +202,7 @@ impl Output {
                             })
                             .child(div().flex_1())
                             .child(div().w(px(170.)).flex_none().child(Input::new(&g.filter).small()))
+                            .children(grid.paging_controls(&g.table, p))
                             .children(extras.actions),
                     )
                     .children(extras.notice)
