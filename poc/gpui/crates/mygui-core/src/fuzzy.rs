@@ -4,8 +4,7 @@
 //! ou espaço) e em sequência. No empate, o nome mais curto e depois a ordem original.
 
 /// Pontuação de `name` para `query` (já em minúsculas); `None` se não combina.
-fn score(query: &[char], name: &str) -> Option<i32> {
-    let lower: Vec<char> = name.chars().map(lower).collect();
+fn score(query: &[char], lower: &[char]) -> Option<i32> {
     let len = lower.len() as i32;
     if query.is_empty() {
         return Some(0);
@@ -55,15 +54,51 @@ pub fn rank<S: AsRef<str>>(names: &[S], query: &str, limit: usize) -> Vec<usize>
     if q.is_empty() {
         return (0..names.len().min(limit)).collect();
     }
-    let mut hits: Vec<(i32, usize, usize)> =
-        names.iter().enumerate().filter_map(|(i, n)| score(&q, n.as_ref()).map(|s| (s, n.as_ref().len(), i))).collect();
+    let mut hits = names
+        .iter()
+        .enumerate()
+        .filter_map(|(i, name)| {
+            let name: Vec<_> = name.as_ref().chars().map(lower).collect();
+            score(&q, &name).map(|s| (s, name.len(), i))
+        })
+        .collect();
+    best(&mut hits, limit)
+}
+
+/// Nomes normalizados uma vez ao abrir a paleta, para não alocar por objeto em cada tecla.
+#[derive(Default)]
+pub struct Index {
+    names: Vec<Vec<char>>,
+}
+
+impl Index {
+    pub fn new<'a>(names: impl IntoIterator<Item = &'a str>) -> Self {
+        Self { names: names.into_iter().map(|name| name.chars().map(lower).collect()).collect() }
+    }
+
+    pub fn rank(&self, query: &str, limit: usize) -> Vec<usize> {
+        let query: Vec<_> = query.trim().chars().map(lower).collect();
+        if query.is_empty() {
+            return (0..self.names.len().min(limit)).collect();
+        }
+        let mut hits = self
+            .names
+            .iter()
+            .enumerate()
+            .filter_map(|(i, name)| score(&query, name).map(|s| (s, name.len(), i)))
+            .collect();
+        best(&mut hits, limit)
+    }
+}
+
+fn best(hits: &mut Vec<(i32, usize, usize)>, limit: usize) -> Vec<usize> {
     let by = |a: &(i32, usize, usize), b: &(i32, usize, usize)| b.0.cmp(&a.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2));
     if hits.len() > limit {
         hits.select_nth_unstable_by(limit, by);
         hits.truncate(limit);
     }
     hits.sort_unstable_by(by);
-    hits.into_iter().map(|(_, _, i)| i).collect()
+    hits.iter().map(|&(_, _, i)| i).collect()
 }
 
 #[cfg(test)]
@@ -116,6 +151,13 @@ mod tests {
     #[test]
     fn empate_prefere_o_mais_curto() {
         assert_eq!(names(&["users_log", "users"], "use"), ["users", "users_log"]);
+    }
+
+    #[test]
+    fn desempata_por_caracteres_e_ordem_original() {
+        let all = ["aé", "ax"];
+        assert_eq!(rank(&all, "a", 2), [0, 1]);
+        assert_eq!(Index::new(all).rank("a", 2), [0, 1]);
     }
 
     #[test]

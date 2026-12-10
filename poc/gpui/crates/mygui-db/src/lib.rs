@@ -11,6 +11,7 @@ mod fk;
 mod index;
 mod introspect;
 pub mod migrated;
+mod palette;
 mod plan;
 pub mod saved;
 mod schema;
@@ -31,3 +32,5 @@ pub use plan::{Measure, PlanReport, ServerInfo, Tabular, Warning};
 pub use saved::SavedConnection;
 pub use schema::{ColumnInfo, Schema, TableInfo};
 pub use session::{ConnectionTest, Origin, ResultSet, Row, Session, kill_query, test_connection};
+
+pub use palette::{CatalogKind, CatalogObject};
