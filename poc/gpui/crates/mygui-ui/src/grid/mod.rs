@@ -916,6 +916,10 @@ impl TableDelegate for ResultGrid {
         self.columns[col_ix].clone()
     }
 
+    fn render_last_empty_col(&mut self, _: &mut Window, _: &mut Context<TableState<Self>>) -> impl IntoElement {
+        div()
+    }
+
     fn render_th(&mut self, col_ix: usize, _: &mut Window, cx: &mut Context<TableState<Self>>) -> impl IntoElement {
         let p = Palette::of(cx);
         let sorted = col_ix.checked_sub(1).and_then(|c| self.sort.filter(|&(s, _)| s == c)).map(|(_, asc)| asc);
@@ -925,20 +929,25 @@ impl TableDelegate for ResultGrid {
         let badge = link.map(|l| l.fk.badge());
         div()
             .id(("th", col_ix))
-            .size_full()
+            .h_full()
             .flex()
             .items_center()
-            .px(px(12.))
             .font_weight(FontWeight::SEMIBOLD)
-            .border_r_1()
-            .border_color(p.line)
             .when_some(fk_title, |d, title| d.tooltip(move |window, cx| Tooltip::new(title.clone()).build(window, cx)))
-            .when(col_ix == 0, |d| d.bg(p.bg2).justify_end().text_color(p.mut_))
+            .when(col_ix == 0, |d| {
+                // TableState::render_th soma pr(8) em colunas com .p_0(); largura explícita cobre a célula toda
+                // e mantém `#` alinhado aos números das linhas. A borda direita vem de `fixed_cols_border`.
+                d.w(self.columns[0].width).flex_shrink_0().px(px(12.)).bg(p.bg2).justify_end().text_color(p.mut_)
+            })
             .when(col_ix > 0, |d| {
-                d.cursor_pointer().on_click(cx.listener(move |state, _: &ClickEvent, _, cx| {
-                    state.delegate_mut().toggle_sort(col_ix - 1);
-                    state.refresh(cx);
-                }))
+                // A divisória direita vem do resize handle da TableState (alinhada ao corpo),
+                // e TableState::render_th já soma 8 px de padding direito (4 + 8 = 12 px).
+                d.w_full().pl(px(12.)).pr(px(4.)).cursor_pointer().on_click(cx.listener(
+                    move |state, _: &ClickEvent, _, cx| {
+                        state.delegate_mut().toggle_sort(col_ix - 1);
+                        state.refresh(cx);
+                    },
+                ))
             })
             .child(self.columns[col_ix].name.clone())
             .when_some(sorted, |d, asc| {
