@@ -7,12 +7,14 @@ use std::time::Instant;
 use gpui_kit::base::ElementExt as _;
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::resizable::{h_resizable, resizable_panel};
+use gpui_kit::component::scroll::{ScrollableMask, Scrollbar, ScrollbarHandle as _, ScrollbarMode};
 use gpui_kit::component::table::{DataTable, TableState};
 use gpui_kit::component::{Sizable as _, Size};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, App, Bounds, ClickEvent, Div, Entity, FontWeight, InteractiveElement as _, IntoElement, ParentElement,
-    Pixels, SharedString, StatefulInteractiveElement as _, Styled, Window, div, px, relative,
+    AnyElement, App, Axis, Bounds, ClickEvent, Context, Div, Entity, FontWeight, InteractiveElement as _, IntoElement,
+    ParentElement, Pixels, Render, SharedString, StatefulInteractiveElement as _, Styled, Subscription, Window, div,
+    px, relative,
 };
 
 use crate::grid::{GRID_HEADER, ROW_HEIGHT, ResultGrid};
@@ -21,12 +23,113 @@ use crate::theme::Palette;
 
 pub struct GridOutput {
     pub table: Entity<TableState<ResultGrid>>,
+    pub h_scrollbar: Entity<GridScrollbar>,
     pub filter: Entity<InputState>,
     pub sql: SharedString,
     /// O que vem depois da contagem de linhas na barra (` · 12 ms`); a contagem sai da grade.
     pub tail: SharedString,
     /// "cortado no máximo de linhas", em destaque.
     pub warn: Option<SharedString>,
+}
+
+/// Barra de rolagem horizontal acoplada abaixo da grade (fora da área das linhas),
+/// evitando que ela cubra a última linha e intercepte cliques/edições nela.
+pub struct GridScrollbar {
+    table: Entity<TableState<ResultGrid>>,
+    last_x: Pixels,
+    visible: bool,
+    _subs: Vec<Subscription>,
+}
+
+impl GridScrollbar {
+    pub fn new(table: Entity<TableState<ResultGrid>>, cx: &mut Context<Self>) -> Self {
+        let (last_x, visible) = {
+            let state = table.read(cx);
+            (state.horizontal_scroll_handle.offset().x, has_horizontal_overflow(state))
+        };
+        let mut _subs = Vec::with_capacity(2);
+        // Quando a tabela muda (rolagem via teclado/roda, filtro, resize de coluna), acompanha o offset.
+        _subs.push(cx.observe(&table, |this, table, cx| {
+            let state = table.read(cx);
+            this.last_x = state.horizontal_scroll_handle.offset().x;
+            this.visible = has_horizontal_overflow(state);
+            cx.notify();
+        }));
+        // Quando o usuário arrasta/clica na barra horizontal, propaga a notificação para a tabela redesenhar no mesmo quadro.
+        _subs.push(cx.observe_self(|this, cx| {
+            let x = this.table.read(cx).horizontal_scroll_handle.offset().x;
+            if x != this.last_x {
+                this.last_x = x;
+                this.table.update(cx, |_, cx| cx.notify());
+            }
+        }));
+        Self { table, last_x, visible, _subs }
+    }
+}
+
+fn has_horizontal_overflow(state: &TableState<ResultGrid>) -> bool {
+    let handle = &state.horizontal_scroll_handle;
+    let viewport = handle.bounds().size.width;
+    if viewport > px(0.) { handle.content_size().width > viewport } else { state.delegate().has_horizontal_overflow() }
+}
+
+impl Render for GridScrollbar {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = Palette::of(cx);
+        let state = self.table.read(cx);
+        let handle = state.horizontal_scroll_handle.clone();
+        let fixed_left = state.col_width(0).unwrap_or(px(0.));
+        let bar = cx.entity().downgrade();
+        let check_table = self.table.clone();
+        // Como a barra é irmão seguinte da DataTable, seu `on_prepaint` roda depois do prepaint
+        // da tabela (quando `horizontal_scroll_handle.bounds()` e `content_size()` já estão frescos).
+        let check_overflow = move |_: Bounds<Pixels>, window: &mut Window, cx: &mut App| {
+            let overflow = has_horizontal_overflow(check_table.read(cx));
+            if bar.read_with(cx, |this, _| this.visible).ok() != Some(overflow) {
+                let bar = bar.clone();
+                window.defer(cx, move |_, cx| {
+                    _ = bar.update(cx, |this, cx| {
+                        if this.visible != overflow {
+                            this.visible = overflow;
+                            cx.notify();
+                        }
+                    });
+                });
+            }
+        };
+        if !self.visible {
+            return div()
+                .id("grid-h-scrollbar")
+                .flex_none()
+                .h_0()
+                .w_full()
+                .on_prepaint(check_overflow)
+                .into_any_element();
+        }
+        div()
+            .id("grid-h-scrollbar")
+            .flex()
+            .flex_none()
+            .w_full()
+            .h(Scrollbar::width() + px(1.))
+            .bg(p.bg)
+            .border_t_1()
+            .border_color(p.line)
+            .on_prepaint(check_overflow)
+            .when(fixed_left > px(0.), |d| {
+                d.child(div().flex_none().w(fixed_left).h_full().bg(p.bg2).border_r_1().border_color(p.line))
+            })
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .relative()
+                    .child(ScrollableMask::new(Axis::Horizontal, &handle))
+                    .child(Scrollbar::horizontal(&handle).viewport_from_layout().mode(ScrollbarMode::Always)),
+            )
+            .into_any_element()
+    }
 }
 
 /// O que a aba acrescenta ao resultado.
@@ -209,21 +312,24 @@ impl Output {
                     .child(match extras.body {
                         Some(body) => body,
                         None => {
-                            let mut grid_div = div()
+                            let mut table_area = div()
                                 .id("grid-area")
-                                .size_full()
+                                .flex_1()
+                                .min_h_0()
+                                .w_full()
                                 .font_family(Palette::mono(cx))
                                 .text_size(px(13.))
                                 .child(
                                     DataTable::new(&g.table)
                                         .stripe(true)
                                         .bordered(false)
+                                        .scrollbar_visible(true, false)
                                         .with_size(Size::Size(px(ROW_HEIGHT)))
                                         .header_row_height(px(GRID_HEADER)),
                                 );
                             if let Some(area) = extras.area {
                                 let store = area.bounds.clone();
-                                grid_div = grid_div
+                                table_area = table_area
                                     .on_prepaint(move |bounds, _, _| store.set(bounds))
                                     .on_click(move |e: &ClickEvent, window, cx| {
                                         if e.click_count() >= 2 {
@@ -232,6 +338,12 @@ impl Output {
                                         }
                                     });
                             }
+                            let grid_div = div()
+                                .flex()
+                                .flex_col()
+                                .size_full()
+                                .child(table_area)
+                                .child(g.h_scrollbar.clone());
                             div()
                                 .flex_1()
                                 .min_h_0()

@@ -234,6 +234,12 @@ impl ResultGrid {
         true
     }
 
+    /// As colunas roláveis ultrapassam a largura ajustada da grade (precisa de barra horizontal)?
+    pub fn has_horizontal_overflow(&self) -> bool {
+        let scrollable: f32 = self.columns.iter().skip(1).map(|c| f32::from(c.width)).sum();
+        self.fitted > 0.0 && scrollable + self.index_w > self.fitted
+    }
+
     pub fn set_toast(&mut self, toast: Toast) {
         self.toast = Some(toast);
     }
@@ -1626,5 +1632,29 @@ mod tests {
         assert_eq!(remap_target(Target::Row(3, 1), &gone, 2), Some(Target::Row(1, 1)));
         assert_eq!(remap_target(Target::Row(5, 1), &gone, 2), None);
         assert_eq!(remap_target(Target::New(0), &gone, 2), Some(Target::New(0)));
+    }
+
+    #[test]
+    fn horizontal_overflow_tracks_column_widths_and_extra_new_row_columns() {
+        let mut grid = insertable_grid();
+        assert!(!grid.has_horizontal_overflow(), "duas colunas cabem em 800 px");
+
+        assert!(grid.fit(120.0));
+        assert!(grid.has_horizontal_overflow(), "janela estreita precisa de barra horizontal");
+
+        assert!(grid.fit(800.0));
+        assert!(!grid.has_horizontal_overflow(), "ao alargar de volta, cabe sem barra");
+
+        assert!(grid.open_new_row(None));
+        let extra: Vec<mygui_db::InsertField> = (0..8)
+            .map(|i| mygui_db::InsertField {
+                name: format!("coluna_extra_{i}"),
+                ty: "varchar(50)".into(),
+                nullable: true,
+                required: false,
+            })
+            .collect();
+        grid.set_new_fields(extra);
+        assert!(grid.has_horizontal_overflow(), "colunas extras da linha nova passam da largura");
     }
 }

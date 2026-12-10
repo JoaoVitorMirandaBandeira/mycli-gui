@@ -34,7 +34,7 @@ use crate::grid::{ResultGrid, Source, Step};
 use crate::theme::Palette;
 pub(crate) use edit::downloads_dir;
 pub use index::show_index_sql;
-use output::{Extras, GridOutput, Output};
+use output::{Extras, GridOutput, GridScrollbar, Output};
 pub use runner::Editable;
 use runner::{Answer, CancelAction, Request, Runner};
 
@@ -753,9 +753,11 @@ impl Tab {
                 cx,
             )
         });
+        let h_scrollbar = cx.new(|cx| GridScrollbar::new(table.clone(), cx));
         let filter = cx.new(|cx| InputState::new(window, cx).placeholder("filtrar resultado…"));
         self.output = Output::Grid(GridOutput {
             table: table.clone(),
+            h_scrollbar,
             filter,
             sql: "grade sintética".into(),
             tail: format!(" × {cols} colunas").into(),
