@@ -16,6 +16,10 @@ on:
 permissions:
   contents: write
 
+concurrency:
+  group: prerelease-v2-publish
+  cancel-in-progress: false
+
 jobs:
   build:
     name: Build e empacotamento (ubuntu-22.04)
@@ -133,16 +137,18 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ needs.build.outputs.tag }}
+          RELEASE_COMMIT: ${{ github.sha }}
           DRAFT: ${{ inputs.draft }}
           EXTRA_NOTES: ${{ inputs.notes }}
         run: |
           pkg="my-gui-${TAG}-linux-x86_64.tar.xz"
           deb="my-gui-${TAG}-linux-amd64.deb"
           dmg="my-gui-${TAG}-macos-arm64.dmg"
-          if gh release view "$TAG" >/dev/null 2>&1 || [ -n "$(git ls-remote --tags origin "refs/tags/$TAG")" ]; then
-            echo "A release ou tag $TAG já existe; atualize a versão em poc/gpui/Cargo.toml antes de gerar nova pré-release."
-            exit 1
-          fi
+          assets=("$pkg" "$pkg.sha256" "$deb" "$deb.sha256" "$dmg" "$dmg.sha256")
+          (cd dist && sha256sum -c "$pkg.sha256" "$deb.sha256" "$dmg.sha256")
+          for asset in "${assets[@]}"; do
+            test -s "dist/$asset"
+          done
           notes_file="$(mktemp)"
           trap 'rm -f "$notes_file"' EXIT
           printf '%s\n' \
@@ -175,20 +181,43 @@ jobs:
           if [ -n "$EXTRA_NOTES" ]; then
             printf '\n### Notas desta prévia\n%s\n' "$EXTRA_NOTES" >> "$notes_file"
           fi
-          args=(
-            "$TAG"
-            "dist/$pkg"
-            "dist/$pkg.sha256"
-            "dist/$deb"
-            "dist/$deb.sha256"
-            "dist/$dmg"
-            "dist/$dmg.sha256"
-            --target "${{ github.sha }}"
-            --prerelease
-            --title "my-gui $TAG (prévia v2)"
-            --notes-file "$notes_file"
-          )
-          if [ "$DRAFT" = "true" ]; then
-            args+=(--draft)
+          release_json() {
+            gh release view "$TAG" --json isDraft,targetCommitish,assets
+          }
+
+          # A API pode responder com erro depois de gravar o rascunho.
+          if ! release="$(release_json)"; then
+            if [ -n "$(git ls-remote --tags origin "refs/tags/$TAG")" ]; then
+              echo "A tag $TAG já existe. Confira a versão antes de publicar."
+              exit 1
+            fi
+            gh release create "$TAG" --target "$RELEASE_COMMIT" --draft --prerelease \
+              --title "my-gui $TAG (prévia v2)" --notes-file "$notes_file" || true
+            release="$(release_json)"
           fi
-          gh release create "${args[@]}"
+          if ! jq -e --arg commit "$RELEASE_COMMIT" \
+            '.isDraft and .targetCommitish == $commit' <<< "$release" >/dev/null; then
+            echo "A release $TAG precisa ser um rascunho deste commit para retomar o envio."
+            exit 1
+          fi
+
+          for asset in "${assets[@]}"; do
+            size="$(stat -c %s "dist/$asset")"
+            if ! jq -e --arg name "$asset" --argjson size "$size" \
+              '.assets[] | select(.name == $name and .size == $size and .state == "uploaded")' \
+              <<< "$release" >/dev/null; then
+              gh release upload "$TAG" "dist/$asset" --clobber
+            fi
+          done
+
+          release="$(release_json)"
+          for asset in "${assets[@]}"; do
+            size="$(stat -c %s "dist/$asset")"
+            jq -e --arg name "$asset" --argjson size "$size" \
+              '.assets[] | select(.name == $name and .size == $size and .state == "uploaded")' \
+              <<< "$release" >/dev/null
+          done
+          if [ "$DRAFT" != "true" ]; then
+            gh release edit "$TAG" --draft=false || true
+            release_json | jq -e '.isDraft == false' >/dev/null
+          fi
