@@ -37,7 +37,7 @@ pub(super) struct ResultTab {
     pub raw: String,
     pub sql: SharedString,
     health: Health,
-    output: Output,
+    pub(super) output: Output,
 }
 
 /// Tudo o que as grades novas precisam manter vivo enquanto valem.
@@ -214,6 +214,7 @@ impl Tab {
         }
         // com um resultado só não há sub-abas
         self.results = if tabs.len() > 1 { tabs } else { Vec::new() };
+        self.revoke_grid_editing(cx);
         // "← Voltar": a grade volta à rolagem e à linha de antes de seguir a FK
         if let Some(view) = self.restore_view.take() {
             self.restore_grid_view(view, cx);

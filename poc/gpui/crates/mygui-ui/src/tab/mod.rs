@@ -5,6 +5,7 @@ mod edit;
 mod index;
 mod inspector;
 pub mod output;
+pub(crate) mod protection;
 mod record;
 mod results;
 pub(crate) mod runner;
@@ -134,6 +135,9 @@ pub struct Tab {
     pub title: SharedString,
     pub editor: Entity<EditorState>,
     runner: Runner,
+    manual_override: Option<bool>,
+    tx_busy: bool,
+    connection_sub: Subscription,
     /// Destino da aba: conexão salva e banco. Trocar aqui não mexe nas outras abas.
     connection: Entity<Connection>,
     /// "linhas máx." da aba.
@@ -218,7 +222,10 @@ impl Tab {
         let mut tab = Tab {
             title: title_of(&sql_title),
             editor,
-            runner: Runner::new(connection.read(cx).info.clone()),
+            runner: Self::runner_for(connection.read(cx), None),
+            manual_override: None,
+            tx_busy: false,
+            connection_sub: Self::observe_protection(connection, cx),
             connection: connection.clone(),
             limit: DEFAULT_LIMIT,
             pinned: false,
@@ -316,7 +323,7 @@ impl Tab {
     }
 
     pub fn is_running(&self) -> bool {
-        matches!(self.output, Output::Running { .. })
+        self.tx_busy || matches!(self.output, Output::Running { .. })
     }
 
     /// O texto selecionado, se não for só espaço.
@@ -402,6 +409,10 @@ impl Tab {
         if self.is_running() {
             return;
         }
+        if !explain && self.is_production(cx) && script::is_script(&sql) {
+            self.execute_script(sql, window, cx);
+            return;
+        }
         if !explain && self.refuse_write(&sql, cx) {
             return;
         }
@@ -411,6 +422,19 @@ impl Tab {
         }
         // `sql` é uma instrução só (já escolhida pelo cursor ou pela seleção): o texto inteiro vale,
         // sem dividir de novo (o corpo de uma rotina não se divide sem o `DELIMITER` dela)
+        if !explain && self.is_production(cx) {
+            let to_run = sql.clone();
+            if self.confirm_production(
+                std::slice::from_ref(&sql),
+                move |t, window, cx| {
+                    t.start(to_run.clone(), false, window, cx);
+                },
+                window,
+                cx,
+            ) {
+                return;
+            }
+        }
         if !explain && let Some(reason) = danger_reason(&sql) {
             let to_run = sql.clone();
             self.confirm_danger(
@@ -427,7 +451,7 @@ impl Tab {
 
     /// Manda `sql` ao servidor: tudo já foi perguntado (alterações pendentes, comando perigoso).
     fn start(&mut self, sql: String, explain: bool, window: &mut Window, cx: &mut Context<Self>) {
-        if self.is_running() {
+        if self.is_running() || !self.sync_runner(cx) || (!explain && self.refuse_write(&sql, cx)) {
             return;
         }
         self.begin_execution(&sql, cx);
@@ -456,10 +480,6 @@ impl Tab {
         self.results.clear();
         self.active = 0;
         self.ai = None;
-        let info = self.connection.read(cx).info.clone();
-        if !self.runner.uses(&info) {
-            self.runner = Runner::new(info); // trocou a conexão ou o banco
-        }
         // desconectada pelo menu: a consulta reconecta (a aba abre a sessão dela no `execute`)
         self.connection.update(cx, |c, cx| {
             if c.is_disconnected() {
@@ -475,8 +495,8 @@ impl Tab {
         if self.is_running() {
             self.cancel(window, cx);
         }
-        let info = self.runner.info().clone();
-        self.runner = Runner::new(info);
+        self.runner.close();
+        self.runner = Self::runner_for(self.connection.read(cx), self.manual_override);
     }
 
     /// Redesenha o cronômetro a cada 0,1 s enquanto a consulta roda.
@@ -500,7 +520,12 @@ impl Tab {
             state.lsp_mut().completion_provider = Some(completion);
             cx.notify();
         });
+        if self.connection.read(cx).alias != connection.read(cx).alias {
+            self.manual_override = None;
+        }
+        self.connection_sub = Self::observe_protection(&connection, cx);
         self.connection = connection;
+        self.revoke_grid_editing(cx);
         cx.notify();
     }
 
@@ -514,7 +539,12 @@ impl Tab {
         let alias = c.alias.clone().unwrap_or_else(|| c.info.user.clone());
         let db = c.info.db.clone().unwrap_or_else(|| "(sem banco)".into());
         let lock = if c.read_only { "🔒 " } else { "" };
-        format!("{lock}{alias} · {db}").into()
+        let env = if c.environment == mygui_db::state_file::Environment::Unspecified {
+            String::new()
+        } else {
+            format!("{} · ", c.environment.label())
+        };
+        format!("{env}{lock}{alias} · {db}").into()
     }
 
     /// Conexão somente leitura (#30) e `sql` escreve (ou pode escrever): mostra o erro na aba e
@@ -665,8 +695,8 @@ impl Tab {
                 // Ainda em `Session::connect`: nenhuma consulta foi enviada ao servidor.
                 // Troca o runner para destravar a aba imediatamente; a tentativa antiga
                 // fecha a conexão se ela completar depois.
-                let info = self.runner.info().clone();
-                self.runner = Runner::new(info);
+                self.runner.close();
+                self.runner = Self::runner_for(self.connection.read(cx), self.manual_override);
                 self.task = Task::ready(());
                 if self.script.is_some() {
                     self.finish_script(started, window, cx);
@@ -800,6 +830,7 @@ impl Render for Tab {
             extras.actions = self.ai_button(&p, cx);
             extras.notice = self.ai_panel(&p, cx);
         }
+        let protection = self.protection_bar(&p, cx);
         let result_tabs = self.render_result_tabs(&p, cx);
         let body = self.output.render(extras, &p, cx);
         let ring = if self.syntax_error.is_some() {
@@ -858,51 +889,56 @@ impl Render for Tab {
             }))
             .relative()
             .size_full()
+            .flex()
+            .flex_col()
+            .children(protection)
             .child(
-                v_resizable("tab-split")
-                    .child(
-                        resizable_panel().size(px(150.)).size_range(px(56.)..px(4000.)).child(
-                            div()
-                                .size_full()
-                                .bg(p.bg)
-                                .border_2()
-                                .border_color(ring)
-                                .font_family(Palette::mono(cx))
-                                .text_size(px(13.))
-                                .line_height(px(19.5))
-                                .relative()
-                                .child(Editor::new(&self.editor).h(relative(1.)).bordered(false))
-                                .children(self.syntax_error.clone().map(|e| {
-                                    div()
-                                        .absolute()
-                                        .bottom_0()
-                                        .left_0()
-                                        .right_0()
-                                        .px(px(10.))
-                                        .py(px(3.))
-                                        .bg(p.bg2)
-                                        .border_t_1()
-                                        .border_color(p.err)
-                                        .text_color(p.err)
-                                        .text_size(px(12.5))
-                                        .font_family(Palette::ui(cx))
-                                        .child(format!("⚠ {e}"))
-                                })),
+                div().flex_1().min_h_0().child(
+                    v_resizable("tab-split")
+                        .child(
+                            resizable_panel().size(px(150.)).size_range(px(56.)..px(4000.)).child(
+                                div()
+                                    .size_full()
+                                    .bg(p.bg)
+                                    .border_2()
+                                    .border_color(ring)
+                                    .font_family(Palette::mono(cx))
+                                    .text_size(px(13.))
+                                    .line_height(px(19.5))
+                                    .relative()
+                                    .child(Editor::new(&self.editor).h(relative(1.)).bordered(false))
+                                    .children(self.syntax_error.clone().map(|e| {
+                                        div()
+                                            .absolute()
+                                            .bottom_0()
+                                            .left_0()
+                                            .right_0()
+                                            .px(px(10.))
+                                            .py(px(3.))
+                                            .bg(p.bg2)
+                                            .border_t_1()
+                                            .border_color(p.err)
+                                            .text_color(p.err)
+                                            .text_size(px(12.5))
+                                            .font_family(Palette::ui(cx))
+                                            .child(format!("⚠ {e}"))
+                                    })),
+                            ),
+                        )
+                        .child(
+                            resizable_panel().child(match result_tabs {
+                                None => div().size_full().bg(p.bg).text_color(p.fg).child(body),
+                                Some(bar) => div()
+                                    .size_full()
+                                    .flex()
+                                    .flex_col()
+                                    .bg(p.bg)
+                                    .text_color(p.fg)
+                                    .child(bar)
+                                    .child(div().flex_1().min_h_0().child(body)),
+                            }),
                         ),
-                    )
-                    .child(
-                        resizable_panel().child(match result_tabs {
-                            None => div().size_full().bg(p.bg).text_color(p.fg).child(body),
-                            Some(bar) => div()
-                                .size_full()
-                                .flex()
-                                .flex_col()
-                                .bg(p.bg)
-                                .text_color(p.fg)
-                                .child(bar)
-                                .child(div().flex_1().min_h_0().child(body)),
-                        }),
-                    ),
+                ),
             )
             .children(self.render_toast(&p))
     }

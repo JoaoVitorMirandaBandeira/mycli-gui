@@ -16,6 +16,7 @@ use super::MainWindow;
 use super::vault::{forget_secret, read_secret, unavailable, write_secret};
 use crate::theme::Palette;
 use crate::widgets::{MenuTrigger, button, primary, select_box};
+use mygui_db::state_file::Environment;
 
 /// Resultado do "Testar conexão".
 enum Probe {
@@ -42,6 +43,7 @@ pub struct ConnectionForm {
     ask_password: bool,
     /// Somente leitura (#30): fica no `state.json`, não no `~/.myclirc`.
     read_only: bool,
+    environment: Environment,
     probe: Probe,
     error: Option<SharedString>,
     _probe: Task<()>,
@@ -64,6 +66,7 @@ impl ConnectionForm {
         win: WeakEntity<MainWindow>,
         editing: Option<SavedConnection>,
         read_only: bool,
+        environment: Environment,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -133,6 +136,7 @@ impl ConnectionForm {
             ssh_host,
             ask_password: draft.ask_password,
             read_only,
+            environment,
             probe: Probe::Idle,
             error: None,
             _probe: Task::ready(()),
@@ -275,11 +279,11 @@ impl ConnectionForm {
         // `Keep`: a senha continua no cofre, sem ter sido lida; a da memória (se houver) segue valendo
         let remember = action != vault::OnSave::Keep;
         // a marca vai para o `state.json`; falhar aqui não desfaz a conexão já gravada
-        let marked = state_file::path()
-            .ok_or_else(|| "sem HOME".to_string())
-            .and_then(|p| state_file::set_read_only(&p, old, &name, self.read_only).map_err(|e| e.to_string()));
+        let marked = state_file::path().ok_or_else(|| "sem HOME".to_string()).and_then(|p| {
+            state_file::set_protection(&p, old, &name, self.read_only, self.environment).map_err(|e| e.to_string())
+        });
         if let Err(e) = marked {
-            self.error = Some(format!("Conexão salva, mas não deu para gravar o somente leitura: {e}").into());
+            self.error = Some(format!("Conexão salva, mas não deu para gravar as proteções: {e}").into());
             _ = self.win.update(cx, |w, cx| {
                 if remember {
                     w.remember_password(&name, &info);
@@ -339,8 +343,23 @@ impl Render for ConnectionForm {
                 this.ask_touched = true;
                 cx.notify();
             }));
+        let (form, current) = (cx.entity(), self.environment);
+        let environment =
+            MenuTrigger::new(select_box("conn-environment", current.label(), &p)).dropdown_menu(move |menu, _, _| {
+                Environment::ALL.into_iter().fold(menu, |menu, value| {
+                    let form = form.clone();
+                    menu.item(PopupMenuItem::new(value.label()).checked(value == current).on_click(
+                        move |_, _: &mut Window, cx: &mut App| {
+                            form.update(cx, |f, cx| {
+                                f.environment = value;
+                                cx.notify();
+                            });
+                        },
+                    ))
+                })
+            });
         let read_only = Checkbox::new("conn-read-only")
-            .label("Somente leitura (recusa escrita antes de enviar; o filtro lê o texto do SQL, função armazenada que escreve passa)")
+            .label("Somente leitura na interface e na sessão do banco")
             .checked(self.read_only)
             .on_click(cx.listener(|this, checked: &bool, _, cx| {
                 this.read_only = *checked;
@@ -380,6 +399,7 @@ impl Render for ConnectionForm {
                     .child(row("Certificado do cliente", &p, Input::new(&self.ssl_cert)))
                     .child(row("Chave do cliente", &p, Input::new(&self.ssl_key)))
             })
+            .child(row("Ambiente", &p, environment))
             .child(read_only)
             .children(status.map(|(color, text)| div().text_size(px(13.)).text_color(color).child(text)))
             .children(self.error.clone().map(|e| div().text_size(px(13.)).text_color(p.err).child(e)))
@@ -391,9 +411,10 @@ impl MainWindow {
     pub fn open_connection_form(&mut self, editing: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
         let current = editing.and_then(|a| self.saved().iter().find(|s| s.alias == a).cloned());
         let read_only = current.as_ref().is_some_and(|s| self.is_read_only(&s.alias));
+        let environment = current.as_ref().map(|s| self.environment(&s.alias)).unwrap_or_default();
         let title = if current.is_some() { "Editar conexão" } else { "Nova conexão" };
         let win = cx.entity().downgrade();
-        let form = cx.new(|cx| ConnectionForm::new(win, current, read_only, window, cx));
+        let form = cx.new(|cx| ConnectionForm::new(win, current, read_only, environment, window, cx));
         let first = form.read(cx).name.read(cx).focus_handle(cx);
         window.open_dialog(cx, move |dialog, _, cx| {
             let p = Palette::of(cx);
@@ -472,7 +493,7 @@ impl MainWindow {
                         && let Some(state) = state_file::path()
                     {
                         // a marca de somente leitura sai junto (best effort: a conexão já foi)
-                        _ = state_file::set_read_only(&state, None, &name, false);
+                        _ = state_file::set_protection(&state, None, &name, false, Environment::Unspecified);
                     }
                     _ = win.update(cx, |w, cx| match result {
                         Ok(()) => {

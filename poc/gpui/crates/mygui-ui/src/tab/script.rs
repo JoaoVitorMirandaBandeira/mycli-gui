@@ -84,6 +84,19 @@ impl Tab {
             self.confirm_discard(move |t, window, cx| t.execute_script(sql.clone(), window, cx), window, cx);
             return;
         }
+        if self.is_production(cx) {
+            let to_run = items.clone();
+            if self.confirm_production(
+                &items,
+                move |t, window, cx| {
+                    t.start_script(to_run.clone(), window, cx);
+                },
+                window,
+                cx,
+            ) {
+                return;
+            }
+        }
         if let Some((reason, statement)) = items.iter().find_map(|s| danger_reason(s).map(|r| (r, s.clone()))) {
             self.confirm_danger(
                 reason,
@@ -99,7 +112,11 @@ impl Tab {
 
     /// Manda as instruções, uma de cada vez, em segundo plano: a interface nunca espera o banco.
     fn start_script(&mut self, items: Vec<String>, window: &mut Window, cx: &mut Context<Self>) {
-        if self.is_running() {
+        if self.is_running() || !self.sync_runner(cx) || items.iter().any(|sql| self.refuse_write(sql, cx)) {
+            return;
+        }
+        if items.len() > 1 && self.runner.policy().1 && items.iter().any(|sql| use_database(sql).is_some()) {
+            self.protection_error("Execute USE separadamente no modo transação manual.", cx);
             return;
         }
         self.begin_execution(items.last().map_or("", String::as_str), cx);

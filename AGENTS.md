@@ -10,7 +10,9 @@
 3. **Confirme se o que vai fazer já foi feito ou ainda precisa de atenção**: procure no código
    da `main` atual. Se já estiver resolvido, avise o usuário em vez de refazer; se estiver
    parcialmente feito ou houver PR aberto, diga isso e continue a partir dali.
-4. Só então comece a implementar, citando a issue (`#N`) na branch, commits e PR.
+4. Antes de criar a branch para uma issue solicitada por Pedro Lucas, atribua a issue a
+   `PedroLLOliveira` no GitHub. Depois, cite a issue (`#N`) na branch, nos commits e na PR.
+   Quando a entrega for para uma release, inclua o bump de versão na PR antes da revisão.
 5. No PR, escreva `Closes #N` (uma linha por issue) na descrição para a issue fechar sozinha
    ao mergear. Se o PR resolver só parte da issue, use `Refs #N` e liste o que falta.
 

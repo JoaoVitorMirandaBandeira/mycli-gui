@@ -78,8 +78,8 @@ impl Tab {
     }
 
     fn confirm_drop_index(&mut self, name: String, table: String, window: &mut Window, cx: &mut Context<Self>) {
-        if self.connection.read(cx).read_only {
-            self.toast("Conexão em somente leitura: índices não podem ser alterados", window, cx);
+        if self.grid_protection(cx).is_some() {
+            self.toast("Alteração de índice indisponível em somente leitura ou no modo manual", window, cx);
             return;
         }
         let Some(db) = self.index_target.as_ref().map(|t| t.db.clone()) else { return };
@@ -104,6 +104,9 @@ impl Tab {
     }
 
     fn drop_index_now(&mut self, db: &str, table: &str, name: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if self.grid_protection(cx).is_some() {
+            return;
+        }
         let info = self.runner.info().clone();
         let (db, table, name) = (db.to_string(), table.to_string(), name.to_string());
         let work = cx.background_spawn(async move { drop_index(&info, &db, &table, &name) });
@@ -120,8 +123,8 @@ impl Tab {
     }
 
     fn open_index_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.connection.read(cx).read_only {
-            self.toast("Conexão em somente leitura: índices não podem ser alterados", window, cx);
+        if self.grid_protection(cx).is_some() {
+            self.toast("Alteração de índice indisponível em somente leitura ou no modo manual", window, cx);
             return;
         }
         let Some(target) = self.index_target.clone() else { return };
@@ -221,6 +224,15 @@ impl IndexForm {
 
     fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.saving {
+            return;
+        }
+        let current = self.tab.upgrade().is_some_and(|tab| {
+            let tab = tab.read(cx);
+            tab.grid_protection(cx).is_none() && tab.runner.uses(&self.info)
+        });
+        if !current {
+            self.message = Some((true, "O destino ou a proteção da aba mudou. Abra o formulário novamente.".into()));
+            cx.notify();
             return;
         }
         let index = NewIndex {

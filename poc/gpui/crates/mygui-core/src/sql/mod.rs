@@ -13,6 +13,7 @@ mod explain;
 mod format;
 mod join_links;
 mod lexer;
+pub mod production;
 mod readonly;
 mod simple_select;
 mod statements;
