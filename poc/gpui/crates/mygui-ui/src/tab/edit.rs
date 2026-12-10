@@ -97,6 +97,9 @@ impl Tab {
     }
 
     pub fn begin_edits(&mut self, cx: &mut Context<Self>) {
+        if self.grid_protection(cx).is_some() {
+            return;
+        }
         self.update_grid(cx, ResultGrid::begin_edits);
     }
 
@@ -182,6 +185,9 @@ impl Tab {
 
     /// Abre a linha nova abaixo de `after` (linha da fonte; `None` = no fim).
     pub fn add_row_after(&mut self, after: Option<usize>, window: &mut Window, cx: &mut Context<Self>) {
+        if self.grid_protection(cx).is_some() {
+            return;
+        }
         let Some(table) = self.grid().cloned() else { return };
         let target = table.update(cx, |t, cx| {
             let opened = t.delegate_mut().open_new_row(after);
@@ -214,10 +220,8 @@ impl Tab {
     /// "Salvar" (Ctrl+S): a linha nova, ou as alterações e exclusões numa transação.
     pub fn save_edits(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(table) = self.grid().cloned() else { return };
-        let conn = self.connection().read(cx);
-        if conn.read_only {
-            let message = super::read_only_message(conn.alias.as_deref().unwrap_or_default());
-            self.edit_failed(&table, message, cx);
+        if let Some(reason) = self.grid_protection(cx) {
+            self.edit_failed(&table, reason.into(), cx);
             return;
         }
         let info = self.runner.info().clone();
@@ -376,6 +380,9 @@ impl Tab {
     }
 
     pub fn delete_row(&mut self, cx: &mut Context<Self>) {
+        if self.grid_protection(cx).is_some() {
+            return;
+        }
         self.update_grid(cx, ResultGrid::delete_current);
     }
 

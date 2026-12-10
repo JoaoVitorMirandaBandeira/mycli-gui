@@ -16,9 +16,11 @@ pub(super) fn render(tabs: &[Entity<Tab>], active: usize, p: &Palette, cx: &mut 
     let items = tabs.iter().enumerate().map(|(i, tab)| {
         let on = i == active;
         let title = tab.read(cx).title.clone();
-        let subtitle = tab.read(cx).subtitle(cx);
-        let running = tab.read(cx).is_running();
-        let pending = tab.read(cx).has_pending_edits(cx);
+        let tab = tab.read(cx);
+        let subtitle = tab.subtitle(cx);
+        let color = crate::tab::protection::environment_color(tab.connection().read(cx).environment, p);
+        let running = tab.is_running();
+        let pending = tab.has_pending_edits(cx) || tab.has_managed_work();
         div()
             .id(("tab", i))
             .flex()
@@ -32,11 +34,11 @@ pub(super) fn render(tabs: &[Entity<Tab>], active: usize, p: &Palette, cx: &mut 
             .max_w(px(240.))
             .cursor_pointer()
             .text_color(if on { p.fg } else { p.mut_ })
-            .when(on, |d| d.bg(p.bg).border_t_2().border_color(p.acc))
+            .when(on, |d| d.bg(p.bg).border_t_2().border_color(color.unwrap_or(p.acc)))
             .when(!on, |d| d.hover(move |s| s.bg(bg3)))
             .on_click(cx.listener(move |this, _, window, cx| this.activate(i, window, cx)))
             .children(running.then(|| indicator(("running", i), p.acc, "Executando…")))
-            .children(pending.then(|| indicator(("pending", i), p.warn, "Alterações na grade ainda não gravadas")))
+            .children(pending.then(|| indicator(("pending", i), p.warn, "Alterações pendentes nesta aba")))
             .child(
                 div()
                     .flex()
@@ -49,7 +51,7 @@ pub(super) fn render(tabs: &[Entity<Tab>], active: usize, p: &Palette, cx: &mut 
                         div()
                             .text_size(px(10.))
                             .line_height(px(12.))
-                            .text_color(p.mut_)
+                            .text_color(color.unwrap_or(p.mut_))
                             .truncate()
                             .child(subtitle.clone()),
                     ),

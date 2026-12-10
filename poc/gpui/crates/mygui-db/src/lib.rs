@@ -13,6 +13,7 @@ mod introspect;
 pub mod migrated;
 mod palette;
 mod plan;
+mod protection;
 pub mod saved;
 mod schema;
 mod session;

@@ -129,6 +129,15 @@ impl Session {
     /// Ao atingir `limit` e receber mais uma linha, interrompe imediatamente sem drenar o restante
     /// do result set pela rede e descarta o socket (como a v1); a próxima operação reconecta.
     pub fn query(&mut self, sql: &str, limit: usize) -> DbResult<Vec<ResultSet>> {
+        self.query_inner(sql, limit, false)
+    }
+
+    /// Na transação manual, drena o resultado para preservar a mesma conexão após o limite.
+    pub fn query_in_transaction(&mut self, sql: &str, limit: usize) -> DbResult<Vec<ResultSet>> {
+        self.query_inner(sql, limit, true)
+    }
+
+    fn query_inner(&mut self, sql: &str, limit: usize, keep_session: bool) -> DbResult<Vec<ResultSet>> {
         let start = Instant::now();
         let mut out = vec![];
         let mut truncated_any = false;
@@ -159,6 +168,9 @@ impl Session {
                     let row = row?;
                     if rows.len() == limit {
                         truncated = true;
+                        if keep_session {
+                            continue;
+                        }
                         break;
                     }
                     rows.push(row_cells(row));
@@ -173,7 +185,7 @@ impl Session {
                     affected,
                     elapsed: start.elapsed(),
                 });
-                if truncated {
+                if truncated && !keep_session {
                     // `ResultSet::drop` e `QueryResult::drop` drenam todos os pacotes restantes
                     // do socket. Esquecer ambos (contêm apenas `&mut Conn` e metadados das
                     // colunas) e derrubar `self.conn` logo abaixo fecha o socket imediatamente.

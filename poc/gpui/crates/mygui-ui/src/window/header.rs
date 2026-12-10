@@ -71,6 +71,8 @@ pub(super) fn render(
         _ => String::new(),
     };
     let label = connection.label();
+    let environment = crate::tab::protection::environment_color(connection.environment, p)
+        .map(|color| (connection.environment.label(), color));
     let db = connection.info.db.clone().unwrap_or_else(|| "(sem banco)".into());
     // falhou ou foi desconectada: o clique no estado (re)conecta
     let failed = matches!(connection.status, Status::Failed(_) | Status::Disconnected);
@@ -154,6 +156,9 @@ pub(super) fn render(
                 .child(database_menu(&win, &this.db_filter, db, database_hint, p))
                 .children(one_row.then(|| status_chip("status").child(div().truncate().child(status.clone()))))
                 .children((!one_row).then(|| status_chip("status")))
+                .children(
+                    environment.map(|(name, color)| div().flex_none().text_size(px(12.)).text_color(color).child(name)),
+                )
                 .child(div().flex_1())
                 .child(version_and_update(this, mono.clone(), &server, true, p, cx))
                 .child(

@@ -1,6 +1,6 @@
 //! `~/.config/my-gui/state.json`: a sessão da janela, no mesmo arquivo e formato da v1.
 //! Gravação atômica (temporário 0600 + fsync + rename) e `.bak` com a última versão boa.
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -46,34 +46,97 @@ pub fn read_only_aliases(doc: &Value) -> HashSet<String> {
         .collect()
 }
 
-/// Liga ou desliga o somente leitura de `alias`. `old` é o nome anterior (conexão renomeada): a
-/// marca dele sai. O resto do documento fica como está.
+/// Ambiente explícito de uma conexão salva. Conexões legadas começam sem rótulo.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Environment {
+    #[default]
+    Unspecified,
+    Local,
+    Staging,
+    Production,
+}
+
+impl Environment {
+    pub const ALL: [Self; 4] = [Self::Unspecified, Self::Local, Self::Staging, Self::Production];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Unspecified => "Sem ambiente",
+            Self::Local => "Local",
+            Self::Staging => "Homologação",
+            Self::Production => "Produção",
+        }
+    }
+
+    fn key(self) -> Option<&'static str> {
+        match self {
+            Self::Unspecified => None,
+            Self::Local => Some("local"),
+            Self::Staging => Some("staging"),
+            Self::Production => Some("production"),
+        }
+    }
+}
+
+pub fn environments(doc: &Value) -> HashMap<String, Environment> {
+    doc.get("connections")
+        .and_then(Value::as_object)
+        .into_iter()
+        .flatten()
+        .filter_map(|(alias, options)| {
+            let key = options.get("environment")?.as_str()?;
+            Environment::ALL.into_iter().find(|e| e.key() == Some(key)).map(|e| (alias.clone(), e))
+        })
+        .collect()
+}
+
 pub fn set_read_only(path: &Path, old: Option<&str>, alias: &str, on: bool) -> io::Result<()> {
-    let mut doc = load(path);
+    let doc = load(path);
+    let env = environments(&doc).get(old.unwrap_or(alias)).copied().unwrap_or_default();
+    write_protection(path, doc, old, alias, on, env)
+}
+
+pub fn set_protection(path: &Path, old: Option<&str>, alias: &str, on: bool, env: Environment) -> io::Result<()> {
+    write_protection(path, load(path), old, alias, on, env)
+}
+
+fn write_protection(
+    path: &Path,
+    mut doc: Value,
+    old: Option<&str>,
+    alias: &str,
+    on: bool,
+    env: Environment,
+) -> io::Result<()> {
     let root = doc.as_object_mut().expect("load devolve objeto");
     let map = root.entry("connections").or_insert_with(|| Value::Object(Default::default()));
     if !map.is_object() {
         *map = Value::Object(Default::default());
     }
     let map = map.as_object_mut().expect("objeto");
-    let mut changed = false;
     for name in old.into_iter().chain([alias]) {
         if let Some(entry) = map.get_mut(name).and_then(Value::as_object_mut) {
-            changed |= entry.remove("read_only").is_some();
+            entry.remove("read_only");
+            entry.remove("environment");
         }
         if map.get(name).and_then(Value::as_object).is_some_and(|e| e.is_empty()) {
             map.remove(name);
         }
     }
-    if on {
+    if on || env.key().is_some() {
         let entry = map.entry(alias).or_insert_with(|| Value::Object(Default::default()));
         if !entry.is_object() {
             *entry = Value::Object(Default::default());
         }
-        entry.as_object_mut().expect("objeto").insert("read_only".into(), Value::Bool(true));
-        changed = true;
+        let entry = entry.as_object_mut().expect("objeto");
+        if on {
+            entry.insert("read_only".into(), Value::Bool(true));
+        }
+        if let Some(key) = env.key() {
+            entry.insert("environment".into(), key.into());
+        }
     }
-    if changed { save(path, &doc) } else { Ok(()) }
+    save(path, &doc)
 }
 
 /// Preferência da interface ligada ou não: `prefs.<key>` no documento. Fica fora da seção `ui`,
@@ -231,6 +294,21 @@ mod tests {
     fn sem_arquivo_da_sessao_vazia() {
         let p = dir("vazio").join("nao-existe.json");
         assert_eq!(load_session(&p), Session::default());
+    }
+
+    #[test]
+    fn ambiente_segue_a_conexao_renomeada_e_preserva_a_sessao() {
+        let p = dir("ambiente").join("state.json");
+        save_session(&p, &session("select 1")).unwrap();
+        assert!(environments(&load(&p)).is_empty());
+        set_protection(&p, None, "prod", true, Environment::Production).unwrap();
+        save_session(&p, &load_session(&p)).unwrap();
+        set_protection(&p, Some("prod"), "demo", false, Environment::Staging).unwrap();
+        assert_eq!(environments(&load(&p)), HashMap::from([("demo".into(), Environment::Staging)]));
+        assert!(read_only_aliases(&load(&p)).is_empty());
+        assert_eq!(load_session(&p).tabs[0].sql, "select 1");
+        set_protection(&p, None, "demo", false, Environment::Unspecified).unwrap();
+        assert!(environments(&load(&p)).is_empty());
     }
 
     #[test]

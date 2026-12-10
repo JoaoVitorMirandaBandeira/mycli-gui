@@ -1,7 +1,8 @@
 //! A sessão de uma aba e a execução em segundo plano (a interface nunca espera o banco).
 use std::sync::{Arc, Mutex, PoisonError};
 
-use mygui_core::sql::{ColumnOrigin, select_source, select_target_parts, statements};
+use mygui_core::sql::production::{ManualSql, manual_sql};
+use mygui_core::sql::{ColumnOrigin, allowed_on_read_only, select_source, select_target_parts, statements};
 use mygui_db::{
     ConnInfo, DbError, DbResult, ForeignKey, Measure, PlanReport, ResultSet, Session, TableEdit, kill_query,
 };
@@ -43,6 +44,9 @@ pub enum Request {
         db: String,
         table: String,
     },
+    FinishTransaction {
+        commit: bool,
+    },
 }
 
 impl Request {
@@ -51,7 +55,7 @@ impl Request {
         match self {
             Request::Query { sql, .. } => mygui_core::sql::is_read_only(sql),
             Request::Explain { .. } | Request::ForeignKeys { .. } => true,
-            Request::Measure { .. } => false,
+            Request::Measure { .. } | Request::FinishTransaction { .. } => false,
         }
     }
 }
@@ -77,6 +81,8 @@ struct ActiveState {
     cancelled: bool,
     /// Próximo identificador de execução.
     next_run: u64,
+    transaction: Option<usize>,
+    closed: bool,
 }
 
 struct RunGuard<'a> {
@@ -100,13 +106,44 @@ impl Drop for RunGuard<'_> {
 #[derive(Clone)]
 pub struct Runner {
     info: Arc<ConnInfo>,
+    read_only: bool,
+    manual: bool,
     session: Arc<Mutex<Option<Session>>>,
     state: Arc<Mutex<ActiveState>>,
 }
 
 impl Runner {
+    #[cfg(test)]
     pub fn new(info: Arc<ConnInfo>) -> Self {
-        Runner { info, session: Arc::default(), state: Arc::default() }
+        Self::protected(info, false, false)
+    }
+
+    pub fn protected(info: Arc<ConnInfo>, read_only: bool, manual: bool) -> Self {
+        Runner { info, read_only, manual: manual && !read_only, session: Arc::default(), state: Arc::default() }
+    }
+
+    pub fn policy(&self) -> (bool, bool) {
+        (self.read_only, self.manual)
+    }
+
+    pub fn transaction(&self) -> Option<usize> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner).transaction
+    }
+
+    fn set_transaction(&self, pending: Option<usize>) {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner).transaction = pending;
+    }
+
+    pub fn close(&self) {
+        {
+            let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            state.closed = true;
+            state.transaction = None;
+        }
+        // Se há uma operação em andamento, execute_once fecha a conexão ao terminar.
+        if let Ok(mut guard) = self.session.try_lock() {
+            *guard = None;
+        }
     }
 
     /// A sessão foi aberta com estes dados? (troca de conexão ou de banco cria um `Arc` novo)
@@ -145,9 +182,8 @@ impl Runner {
     }
 
     fn is_cancelled(&self, run_id: Option<u64>) -> bool {
-        let Some(id) = run_id else { return false };
         let st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        st.active_run == id && st.cancelled
+        st.closed || run_id.is_some_and(|id| st.active_run == id && st.cancelled)
     }
 
     pub(super) fn set_connection_id(&self, id: u32) {
@@ -163,17 +199,20 @@ impl Runner {
             self.set_connection_id(0);
         }
         if guard.is_none() {
-            let s = match Session::connect(&self.info) {
+            let mut s = match Session::connect(&self.info) {
                 Ok(s) => s,
                 Err(e) => {
                     return Err(if self.is_cancelled(run_id) { DbError::Cancelled } else { e });
                 }
             };
+            if self.read_only {
+                s.set_transaction_read_only()?;
+            }
             // Publica `connection_id` e checa cancelamento sob o mesmo lock para evitar
             // corrida com `request_cancel()` durante o `Session::connect()`.
             {
                 let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-                if run_id.is_some_and(|id| st.active_run == id && st.cancelled) {
+                if st.closed || run_id.is_some_and(|id| st.active_run == id && st.cancelled) {
                     st.connection_id = 0;
                     return Err(DbError::Cancelled);
                 }
@@ -189,7 +228,8 @@ impl Runner {
     /// pode ter aplicado antes de a conexão cair) e o erro avisa isso.
     pub fn execute(&self, run_id: Option<u64>, request: Request) -> DbResult<Answer> {
         let _run_guard = RunGuard { state: &self.state, run_id };
-        let read_only = request.is_read_only();
+        let was_transaction = self.transaction().is_some();
+        let read_only = request.is_read_only() && !was_transaction;
         let (first, lost) = self.execute_once(run_id, request.clone());
         if !lost {
             return first;
@@ -205,21 +245,28 @@ impl Runner {
 
     /// Uma tentativa; o `bool` diz que o transporte caiu (a sessão já foi descartada).
     fn execute_once(&self, run_id: Option<u64>, request: Request) -> (DbResult<Answer>, bool) {
+        let mut guard = self.session.lock().unwrap_or_else(PoisonError::into_inner);
         if self.is_cancelled(run_id) {
             return (Err(DbError::Cancelled), false);
         }
-        let mut guard = self.session.lock().unwrap_or_else(PoisonError::into_inner);
         let mut transport_err = false;
         let r = self.run_request(&mut guard, run_id, request, &mut transport_err);
-        let drop_session = match guard.as_mut() {
-            None => true,
-            Some(session) => !session.is_connected() || transport_err || (r.is_err() && !session.ping()),
-        };
+        let closed = self.state.lock().unwrap_or_else(PoisonError::into_inner).closed;
+        let drop_session = closed
+            || match guard.as_mut() {
+                None => true,
+                Some(session) => !session.is_connected() || transport_err || (r.is_err() && !session.ping()),
+            };
         if drop_session {
             *guard = None; // a conexão caiu ou foi descartada no truncamento: a próxima execução reconecta
+            self.set_transaction(None);
             self.set_connection_id(0);
         } else if let Some(session) = guard.as_ref() {
             self.set_connection_id(session.connection_id());
+        }
+        drop(guard);
+        if self.state.lock().unwrap_or_else(PoisonError::into_inner).closed {
+            self.close();
         }
         (r, transport_err)
     }
@@ -233,7 +280,7 @@ impl Runner {
     ) -> DbResult<Answer> {
         match request {
             Request::Query { sql, limit } => {
-                let query_res = self.ensure_connected(guard, run_id)?.query(&sql, limit);
+                let query_res = self.query(guard, run_id, &sql, limit);
                 match query_res {
                     Ok(_) if self.is_cancelled(run_id) => {
                         if guard.as_ref().is_some_and(|s| !s.is_connected()) {
@@ -248,6 +295,17 @@ impl Runner {
                             self.set_connection_id(0);
                         }
                         let ed = match sets.iter().rfind(|s| !s.columns.is_empty()) {
+                            Some(_) if self.read_only || self.manual => Ok(Editable {
+                                reason: Some(
+                                    if self.read_only {
+                                        "Conexão somente leitura."
+                                    } else {
+                                        "Use o editor SQL para gravar durante o modo transação manual."
+                                    }
+                                    .into(),
+                                ),
+                                ..Editable::default()
+                            }),
                             Some(set) => self.editable(guard, run_id, &sql, set),
                             None => Ok(Editable::default()),
                         };
@@ -286,10 +344,101 @@ impl Runner {
                     }
                 }
             }
+            Request::FinishTransaction { commit } => {
+                if self.transaction().is_none() {
+                    return Err(DbError::Edit("Não há transação aberta nesta aba.".into()));
+                }
+                let session = guard
+                    .as_mut()
+                    .filter(|s| s.is_connected())
+                    .ok_or_else(|| DbError::Edit("A sessão da transação foi encerrada.".into()))?;
+                let result = session.finish_manual_transaction(commit);
+                self.set_transaction(None);
+                if let Err(error) = result {
+                    *transport_err = error.is_connectivity_error();
+                    *guard = None;
+                    return Err(error);
+                }
+                Ok(Answer::Sets(Vec::new(), Editable::default()))
+            }
             Request::ForeignKeys { db, table } => {
                 self.ensure_connected(guard, run_id)?.links(&db, &table).map(Answer::ForeignKeys).inspect_err(|e| {
                     *transport_err = e.is_connectivity_error();
                 })
+            }
+        }
+    }
+
+    fn query(
+        &self,
+        guard: &mut Option<Session>,
+        run_id: Option<u64>,
+        sql: &str,
+        limit: usize,
+    ) -> DbResult<Vec<ResultSet>> {
+        if self.read_only && !allowed_on_read_only(sql) {
+            return Err(DbError::Edit("A conexão está em somente leitura.".into()));
+        }
+        if !self.manual {
+            return self.ensure_connected(guard, run_id)?.query(sql, limit);
+        }
+        let kind = manual_sql(sql).ok_or_else(|| DbError::Edit(
+            "O modo manual aceita consultas de leitura e DML de uma tabela. Use Commit/Rollback para encerrar a transação; para outros comandos, desligue o modo manual.".into()
+        ))?;
+        let pending = self.transaction();
+        if pending.is_some() && kind == ManualSql::Standalone {
+            return Err(DbError::Edit("Encerre a transação antes de trocar de banco ou alterar a estrutura.".into()));
+        }
+        if pending.is_some() && !guard.as_ref().is_some_and(Session::is_connected) {
+            self.set_transaction(None);
+            return Err(DbError::Edit("A sessão da transação foi encerrada.".into()));
+        }
+        let session = self.ensure_connected(guard, run_id)?;
+        let write = if let ManualSql::Write { db, table } = &kind {
+            session.require_transactional_table(db.as_deref(), table)?;
+            if pending.is_none() {
+                session.begin_manual_transaction()?;
+                self.set_transaction(Some(0));
+            }
+            true
+        } else {
+            false
+        };
+        if self.transaction().is_none() {
+            if kind == ManualSql::Standalone {
+                return session.query(sql, limit);
+            }
+            session.begin_read_only_transaction()?;
+            let result = session.query_in_transaction(sql, limit);
+            let ended = session.finish_manual_transaction(false);
+            if ended.is_err() {
+                *guard = None;
+            }
+            return result.and_then(|sets| ended.map(|()| sets));
+        }
+        let result =
+            if self.is_cancelled(run_id) { Err(DbError::Cancelled) } else { session.query_in_transaction(sql, limit) };
+        match result {
+            Ok(sets) if !self.is_cancelled(run_id) => {
+                if write {
+                    self.set_transaction(Some(pending.unwrap_or_default() + 1));
+                }
+                Ok(sets)
+            }
+            result => {
+                let error = result.err().unwrap_or(DbError::Cancelled);
+                // Em MySQL/MariaDB alguns erros encerram a transação inteira. Fazemos rollback
+                // também nos demais, para nunca apresentar escritas cuja situação é incerta.
+                let rolled_back = session.finish_manual_transaction(false).is_ok();
+                self.set_transaction(None);
+                if !rolled_back {
+                    *guard = None;
+                }
+                if error.is_connectivity_error() || matches!(error, DbError::Cancelled) {
+                    Err(error)
+                } else {
+                    Err(DbError::Edit(format!("Transação encerrada após erro: {error}")))
+                }
             }
         }
     }
@@ -387,6 +536,74 @@ impl Runner {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn protecao_de_sessao_no_servidor() {
+        let Ok(url) = std::env::var("MYGUI_TEST_DSN") else { return };
+        let info = Arc::new(ConnInfo::from_url(&url).expect("DSN"));
+        let mut admin = Session::connect(&info).expect("conectar fixture");
+        let table = "mygui_175_transaction";
+        let function = "mygui_175_write";
+        for sql in [
+            format!("DROP FUNCTION IF EXISTS {function}"),
+            format!("DROP TABLE IF EXISTS {table}"),
+            format!("CREATE TABLE {table} (id INT PRIMARY KEY, value INT NOT NULL) ENGINE=InnoDB"),
+            format!("INSERT INTO {table} VALUES (1, 10), (2, 20)"),
+            format!(
+                "CREATE FUNCTION {function}() RETURNS INT MODIFIES SQL DATA BEGIN UPDATE {table} SET value = 88 WHERE id = 1; RETURN 1; END"
+            ),
+        ] {
+            admin.query(&sql, 10).unwrap();
+        }
+        let value = |admin: &mut Session| {
+            admin.query(&format!("SELECT value FROM {table} WHERE id = 1"), 1).unwrap()[0].rows[0][0].clone()
+        };
+        let update = format!("UPDATE {table} SET value = 15 WHERE id = 1");
+        let query = |runner: &Runner, sql: &str, limit| runner.execute(None, Request::Query { sql: sql.into(), limit });
+        let read_only = Runner::protected(info.clone(), true, false);
+        let select = format!("SELECT * FROM {table} ORDER BY id");
+        for _ in 0..2 {
+            let Answer::Sets(sets, editable) = query(&read_only, &select, 1).unwrap() else { panic!("grade") };
+            assert!(sets[0].truncated);
+            assert!(editable.table.is_none() && editable.insert.is_none());
+            assert!(query(&read_only, &update, 1).is_err());
+            let error =
+                query(&read_only, &format!("SELECT {function}()"), 1).err().expect("SET SESSION impediu DML na função");
+            assert!(error.to_string().to_ascii_lowercase().contains("read only"), "{error}");
+            assert_eq!(value(&mut admin).as_deref(), Some("10"));
+        }
+
+        let manual = Runner::protected(info.clone(), false, true);
+        let error = query(&manual, &format!("SELECT {function}()"), 1).err().expect("leitura manual sem transação");
+        assert!(error.to_string().to_ascii_lowercase().contains("read only"), "{error}");
+        query(&manual, &update, 1).unwrap();
+        assert_eq!(manual.transaction(), Some(1));
+        assert_eq!(value(&mut admin).as_deref(), Some("10"));
+        let before = manual.connection_id();
+        let Answer::Sets(sets, editable) = query(&manual, &select, 1).unwrap() else { panic!("grade") };
+        assert!(sets[0].truncated);
+        assert_eq!(sets[0].rows[0][1].as_deref(), Some("15"));
+        assert!(editable.table.is_none() && editable.insert.is_none());
+        assert_eq!(manual.connection_id(), before);
+        assert!(query(&manual, "CREATE TABLE mygui_175_implicit (id INT)", 1).is_err());
+        assert!(query(&manual, "COMMIT", 1).is_err());
+        assert_eq!(manual.transaction(), Some(1));
+        manual.execute(None, Request::FinishTransaction { commit: false }).unwrap();
+        assert_eq!(manual.transaction(), None);
+        assert_eq!(value(&mut admin).as_deref(), Some("10"));
+
+        query(&manual, &update, 1).unwrap();
+        manual.execute(None, Request::FinishTransaction { commit: true }).unwrap();
+        assert_eq!(value(&mut admin).as_deref(), Some("15"));
+        query(&manual, &format!("DELETE FROM {table} WHERE id = 1"), 1).unwrap();
+        manual.close();
+        assert_eq!(manual.transaction(), None);
+        assert_eq!(value(&mut admin).as_deref(), Some("15"));
+        assert!(query(&manual, &select, 1).is_err());
+
+        admin.query(&format!("DROP FUNCTION {function}"), 1).unwrap();
+        admin.query(&format!("DROP TABLE {table}"), 1).unwrap();
+    }
+
     use std::io::{Read, Write};
     use std::net::{TcpListener, TcpStream};
     use std::sync::mpsc;

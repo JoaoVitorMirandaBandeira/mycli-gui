@@ -41,6 +41,7 @@ pub fn limit_label(limit: usize) -> String {
 }
 
 pub struct Connection {
+    pub environment: mygui_db::state_file::Environment,
     pub info: Arc<ConnInfo>,
     /// Nome da conexão salva em uso (`None` quando veio de `MYGUI_DSN` sem alias).
     pub alias: Option<String>,
@@ -67,6 +68,7 @@ impl Connection {
             info: Arc::new(info),
             alias,
             read_only: false,
+            environment: Default::default(),
             schema: Arc::default(),
             databases: Arc::default(),
             status: Status::Connecting,

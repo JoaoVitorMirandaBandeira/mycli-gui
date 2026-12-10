@@ -24,6 +24,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use gpui_kit::component::input::{InputEvent, InputState};
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     App, AppContext as _, ClipboardItem, Context, Entity, EntityId, Focusable as _, Global, InteractiveElement,
     IntoElement, KeyBinding, MouseButton, MouseMoveEvent, ParentElement, Render, Styled, Subscription, Task, Window,
@@ -144,6 +145,7 @@ pub struct MainWindow {
     prompting: HashSet<String>,
     /// Conexões salvas marcadas como somente leitura (`connections` do `state.json`, #30).
     read_only: HashSet<String>,
+    environments: HashMap<String, state_file::Environment>,
     handle: gpui_kit::AnyWindowHandle,
     /// Filtro do seletor de bancos do cabeçalho.
     db_filter: Entity<InputState>,
@@ -220,6 +222,7 @@ impl MainWindow {
             moving_to_vault: false,
             prompting: HashSet::new(),
             read_only,
+            environments: state_file::environments(&doc),
             handle: window.window_handle(),
             db_filter,
             tabs: Abas::new(),
@@ -305,6 +308,9 @@ impl MainWindow {
             .filter_map(|t| t.read(cx).kill_on_close())
             .map(|(runner, id)| Box::new(move || runner.kill(id)) as Box<dyn FnOnce() + Send>)
             .collect();
+        for tab in self.tabs.itens() {
+            tab.read(cx).close_runner();
+        }
         if !jobs.is_empty() {
             shutdown::run_bounded(jobs, shutdown::KILL_DEADLINE);
         }
@@ -317,6 +323,10 @@ impl MainWindow {
     /// A conexão salva `alias` está marcada como somente leitura?
     pub fn is_read_only(&self, alias: &str) -> bool {
         self.read_only.contains(alias)
+    }
+
+    fn environment(&self, alias: &str) -> state_file::Environment {
+        self.environments.get(alias).copied().unwrap_or_default()
     }
 
     pub fn updater(&self) -> &Entity<Updater> {
@@ -352,8 +362,12 @@ impl MainWindow {
         };
         let info = self.with_session_password(alias.as_deref(), info);
         let read_only = alias.as_ref().is_some_and(|a| self.read_only.contains(a));
+        let environment = alias.as_deref().map(|a| self.environment(a)).unwrap_or_default();
         let conn = cx.new(|cx| Connection::new(info, alias, cx));
-        conn.update(cx, |c, _| c.read_only = read_only);
+        conn.update(cx, |c, _| {
+            c.read_only = read_only;
+            c.environment = environment;
+        });
         let sub = cx.observe(&conn, |this, conn, cx| {
             this.on_connection_changed(&conn, cx);
             cx.notify();
@@ -444,7 +458,9 @@ impl MainWindow {
             self.saved = mygui_db::saved::load(&path);
         }
         if let Some(path) = &self.state_path {
-            self.read_only = state_file::read_only_aliases(&state_file::load(path));
+            let doc = state_file::load(path);
+            self.read_only = state_file::read_only_aliases(&doc);
+            self.environments = state_file::environments(&doc);
         }
         let keys: Vec<(String, String)> = self.targets.keys().cloned().collect();
         for key in keys {
@@ -457,8 +473,10 @@ impl MainWindow {
                     let info = ConnInfo { db: db.or_else(|| s.info.db.clone()), ..s.info.clone() };
                     let info = self.with_session_password(Some(&key.0), info);
                     let read_only = self.read_only.contains(&key.0);
+                    let environment = self.environment(&key.0);
                     self.targets[&key].conn.update(cx, |c, cx| {
                         c.read_only = read_only;
+                        c.environment = environment;
                         cx.notify();
                         c.set_info(info, cx)
                     });
@@ -491,6 +509,10 @@ impl MainWindow {
         }
         let db = self.last_db.get(alias).cloned();
         let tab = self.active_tab().clone();
+        if tab.read(cx).has_managed_work() {
+            self.show_connection_error("Encerre a transação antes de trocar a conexão ou o banco.", cx);
+            return;
+        }
         self.retarget(&tab, Some(alias.to_string()), db, cx);
         // Escolher de novo uma conexão desconectada no seletor reconecta.
         let conn = self.active_connection(cx);
@@ -503,6 +525,10 @@ impl MainWindow {
     pub fn choose_db(&mut self, db: &str, cx: &mut Context<Self>) {
         let alias = self.active_connection(cx).read(cx).alias.clone();
         let tab = self.active_tab().clone();
+        if tab.read(cx).has_managed_work() {
+            self.show_connection_error("Encerre a transação antes de trocar a conexão ou o banco.", cx);
+            return;
+        }
         self.retarget(&tab, alias, Some(db.to_string()), cx);
     }
 
@@ -620,6 +646,13 @@ impl MainWindow {
             Some(alias) => self.targets.iter().filter(|(k, _)| k.0 == alias).map(|(_, t)| t.conn.clone()).collect(),
             None => vec![active],
         };
+        if self.tabs.itens().iter().any(|tab| {
+            let tab = tab.read(cx);
+            conns.contains(tab.connection()) && tab.has_managed_work()
+        }) {
+            self.show_connection_error("Encerre as transações antes de desconectar.", cx);
+            return;
+        }
         for tab in self.tabs.itens().to_vec() {
             if conns.iter().any(|c| c == tab.read(cx).connection()) {
                 tab.update(cx, |t, cx| t.drop_session(window, cx));
@@ -708,7 +741,8 @@ impl MainWindow {
     /// Fecha a aba `i`; com alterações pendentes na grade, pergunta antes.
     pub fn close(&mut self, i: usize, window: &mut Window, cx: &mut Context<Self>) {
         let Some(tab) = self.tabs.get(i) else { return };
-        if !tab.read(cx).has_pending_edits(cx) {
+        let transaction = tab.read(cx).has_managed_work();
+        if !transaction && !tab.read(cx).has_pending_edits(cx) {
             self.close_now(i, window, cx);
             return;
         }
@@ -717,10 +751,12 @@ impl MainWindow {
             let (this, tab) = (this.clone(), tab.clone());
             alert
                 .title("Fechar a aba e descartar as alterações pendentes?")
-                .description(
-                    "As células alteradas, as linhas marcadas para excluir e a linha nova ainda não foram gravadas.",
-                )
-                .ok_text("Descartar e fechar")
+                .description(if transaction {
+                    "As alterações da transação ainda pendentes serão revertidas quando a conexão fechar."
+                } else {
+                    "As células alteradas, as linhas marcadas para excluir e a linha nova ainda não foram gravadas."
+                })
+                .ok_text(if transaction { "Rollback e fechar" } else { "Descartar e fechar" })
                 .cancel_text("Voltar")
                 .show_cancel(true)
                 .on_ok(move |_, window, cx| {
@@ -750,6 +786,7 @@ impl MainWindow {
         if tab.read(cx).is_running() {
             tab.update(cx, |t, cx| t.cancel(window, cx));
         }
+        tab.read(cx).close_runner();
         if self.tabs.is_empty() {
             self.new_tab("", window, cx);
         } else {
@@ -762,7 +799,15 @@ impl MainWindow {
     /// alguma aba, não fecha: pergunta antes. Devolve se a janela pode fechar já.
     fn should_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         self.save_now(cx);
-        let pending = self.tabs.itens().iter().filter(|t| t.read(cx).has_pending_edits(cx)).count();
+        let pending = self
+            .tabs
+            .itens()
+            .iter()
+            .filter(|t| {
+                let tab = t.read(cx);
+                tab.has_pending_edits(cx) || tab.has_managed_work()
+            })
+            .count();
         if pending == 0 {
             for t in self.tabs.itens().to_vec() {
                 t.update(cx, |t, cx| t.cancel_ai(cx));
@@ -782,7 +827,7 @@ impl MainWindow {
             alert
                 .title("Fechar o my-gui e descartar as alterações pendentes?")
                 .description(format!(
-                    "{pending} aba(s) têm células alteradas, linhas marcadas para excluir ou linha nova que ainda não foram gravadas. Elas se perdem ao fechar."
+                    "{pending} aba(s) têm edições na grade ou transações em andamento. As alterações pendentes serão descartadas ao fechar."
                 ))
                 .ok_text("Descartar e fechar")
                 .cancel_text("Voltar")
@@ -812,6 +857,10 @@ impl MainWindow {
     /// preservadas na janela aberta.
     pub fn request_update(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !matches!(self.updater.read(cx).phase, crate::update::Phase::Available(_)) {
+            return;
+        }
+        if self.tabs.itens().iter().any(|t| t.read(cx).has_managed_work()) {
+            self.show_connection_error("Encerre as transações antes de atualizar.", cx);
             return;
         }
         let pending = self.tabs.itens().iter().filter(|t| t.read(cx).has_pending_edits(cx)).count();
@@ -850,7 +899,9 @@ impl Render for MainWindow {
         let p = Palette::of(cx);
         let width = f32::from(window.viewport_size().width);
         let header = header::render(self, &p, width, window.is_fullscreen(), cx);
-        let schema = self.active_connection(cx).read(cx).schema.clone();
+        let active = self.active_connection(cx);
+        let schema = active.read(cx).schema.clone();
+        let environment = crate::tab::protection::environment_color(active.read(cx).environment, &p);
         let sidebar = self.sidebar.then(|| {
             sidebar::render(&self.filter.clone(), &schema, &self.open_tables.clone(), self.sidebar_width, &p, cx)
         });
@@ -891,6 +942,7 @@ impl Render for MainWindow {
             .flex()
             .flex_col()
             .bg(p.bg)
+            .when_some(environment, |d, color| d.border_1().border_color(color))
             .text_color(p.fg)
             .font_family(Palette::ui(cx))
             .text_size(px(14.))
