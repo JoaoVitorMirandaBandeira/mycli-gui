@@ -142,18 +142,27 @@ fn write_protection(
 /// Preferência da interface ligada ou não: `prefs.<key>` no documento. Fica fora da seção `ui`,
 /// que a sessão regrava inteira. Sem a chave (ou com valor estranho) vale desligada.
 pub fn pref_flag(doc: &Value, key: &str) -> bool {
-    doc.get("prefs").and_then(|p| p.get(key)).and_then(Value::as_bool) == Some(true)
+    pref(doc, key).and_then(Value::as_bool) == Some(true)
+}
+
+pub fn pref<'a>(doc: &'a Value, key: &str) -> Option<&'a Value> {
+    doc.get("prefs")?.get(key)
 }
 
 /// Grava `prefs.<key>` e mantém o resto do documento.
 pub fn set_pref_flag(path: &Path, key: &str, on: bool) -> io::Result<()> {
+    set_pref(path, key, Value::Bool(on))
+}
+
+/// Grava um valor em `prefs.<key>`, preservando as outras preferências.
+pub fn set_pref(path: &Path, key: &str, value: Value) -> io::Result<()> {
     let mut doc = load(path);
     let root = doc.as_object_mut().expect("load devolve objeto");
     let prefs = root.entry("prefs").or_insert_with(|| Value::Object(Default::default()));
     if !prefs.is_object() {
         *prefs = Value::Object(Default::default());
     }
-    prefs.as_object_mut().expect("objeto").insert(key.into(), Value::Bool(on));
+    prefs.as_object_mut().expect("objeto").insert(key.into(), value);
     save(path, &doc)
 }
 

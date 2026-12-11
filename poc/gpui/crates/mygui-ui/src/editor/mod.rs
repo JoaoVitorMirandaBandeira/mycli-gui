@@ -14,10 +14,39 @@ use serde_json::Value;
 pub(crate) const ACCEPT_WITH_TAB: &str = "sqlAutocompleteTab";
 pub(crate) const HIGH_CONTRAST: &str = "sqlHighContrast";
 
+pub(crate) const AUTO_ALIAS: &str = "sqlAutoAlias";
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum AliasStyle {
+    #[default]
+    Off,
+    WithAs,
+    WithoutAs,
+}
+
+impl AliasStyle {
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::WithAs => "with_as",
+            Self::WithoutAs => "without_as",
+        }
+    }
+
+    fn from_doc(doc: &Value) -> Self {
+        match state_file::pref(doc, AUTO_ALIAS).and_then(Value::as_str) {
+            Some("with_as") => Self::WithAs,
+            Some("without_as") => Self::WithoutAs,
+            _ => Self::Off,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Default)]
 pub(crate) struct Preferences {
     pub accept_with_tab: bool,
     pub high_contrast: bool,
+    pub auto_alias: AliasStyle,
 }
 
 impl Global for Preferences {}
@@ -31,6 +60,7 @@ impl Preferences {
         Self {
             accept_with_tab: state_file::pref_flag(doc, ACCEPT_WITH_TAB),
             high_contrast: state_file::pref_flag(doc, HIGH_CONTRAST),
+            auto_alias: AliasStyle::from_doc(doc),
         }
     }
 }

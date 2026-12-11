@@ -11,9 +11,10 @@ use lsp_types::{
     CompletionTriggerKind, TextEdit,
 };
 
-use mygui_core::sql::{Catalog, ColumnEntry, ItemKind, MAX_AUTO_SQL, TableEntry, complete};
+use mygui_core::sql::{Catalog, ColumnEntry, ItemKind, MAX_AUTO_SQL, TableEntry, complete, table_alias_context};
 use mygui_db::Schema;
 
+use super::{AliasStyle, Preferences};
 use crate::connection::Connection;
 
 /// O que a conexão já carregou, no formato do autocomplete: o banco atual e seus bancos.
@@ -90,23 +91,45 @@ fn kind(k: ItemKind) -> CompletionItemKind {
     }
 }
 
-fn completions_for(catalog: &Catalog, text: &Rope, offset: usize, context: CompletionContext) -> Vec<CompletionItem> {
+fn completions_for(
+    catalog: &Catalog,
+    text: &Rope,
+    offset: usize,
+    context: CompletionContext,
+    alias_style: AliasStyle,
+) -> Vec<CompletionItem> {
     // Acima de 300 mil caracteres o autocomplete desliga, como na v1.
     if text.len_utf16() > MAX_AUTO_SQL {
         return vec![];
     }
     let force = context.trigger_kind == CompletionTriggerKind::INVOKED;
-    let Some(found) = complete(catalog, &text.to_string(), offset, force) else { return vec![] };
-    let range = lsp_types::Range::new(text.offset_to_position(found.start), text.offset_to_position(offset));
+    let sql = text.to_string();
+    let Some(found) = complete(catalog, &sql, offset, force) else { return vec![] };
+    let alias = if alias_style != AliasStyle::Off && found.items.iter().any(|i| i.kind == ItemKind::Table) {
+        table_alias_context(&sql, found.start, offset)
+    } else {
+        None
+    };
+    let start = text.offset_to_position(found.start);
+    let range = lsp_types::Range::new(start, text.offset_to_position(offset));
     found
         .items
         .iter()
-        .map(|it| CompletionItem {
-            label: it.label.clone(),
-            kind: Some(kind(it.kind)),
-            detail: (!it.detail.is_empty()).then(|| it.detail.clone()),
-            text_edit: Some(CompletionTextEdit::Edit(TextEdit { range, new_text: it.insert_text(&found.prefix) })),
-            ..Default::default()
+        .map(|it| {
+            let mut new_text = it.insert_text(&found.prefix);
+            let mut range = range;
+            if let Some(alias) = alias.as_ref().filter(|_| it.kind == ItemKind::Table) {
+                new_text.push_str(if alias_style == AliasStyle::WithAs { " AS " } else { " " });
+                new_text.push_str(&alias.alias_for(&it.label));
+                range.end = text.offset_to_position(alias.replace_end);
+            }
+            CompletionItem {
+                label: it.label.clone(),
+                kind: Some(kind(it.kind)),
+                detail: (!it.detail.is_empty()).then(|| it.detail.clone()),
+                text_edit: Some(CompletionTextEdit::Edit(TextEdit { range, new_text })),
+                ..Default::default()
+            }
         })
         .collect()
 }
@@ -126,7 +149,13 @@ impl CompletionProvider for SqlCompletion {
             self.connection.update(cx, |c, cx| c.ensure_columns(cited.iter().map(String::as_str), cx));
         }
         let catalog = self.catalog(cx);
-        Task::ready(Ok(CompletionResponse::Array(completions_for(&catalog, text, offset, context))))
+        Task::ready(Ok(CompletionResponse::Array(completions_for(
+            &catalog,
+            text,
+            offset,
+            context,
+            Preferences::of(cx).auto_alias,
+        ))))
     }
 
     fn is_completion_trigger(&self, _: usize, new_text: &str, _: &mut App) -> bool {
@@ -170,7 +199,7 @@ mod tests {
         let rope = Rope::from(before);
         let ctx =
             CompletionContext { trigger_kind: kind, trigger_character: before.chars().last().map(|c| c.to_string()) };
-        completions_for(&catalog_for_tests(), &rope, rope.len(), ctx)
+        completions_for(&catalog_for_tests(), &rope, rope.len(), ctx, AliasStyle::Off)
     }
 
     fn labels(before: &str, kind: CompletionTriggerKind) -> Vec<String> {
@@ -239,6 +268,52 @@ mod tests {
             items[0].text_edit.as_ref(),
             Some(CompletionTextEdit::Edit(edit)) if edit.range == range && edit.new_text == "clientes"
         ));
+    }
+
+    #[test]
+    fn table_suggestions_can_add_an_alias_with_or_without_as() {
+        fn apply(sql: &str, mode: AliasStyle, label: &str) -> String {
+            let cursor = sql.find('|').expect("marcador do cursor");
+            let mut sql = sql.replace('|', "");
+            let rope = Rope::from(sql.as_str());
+            let context = CompletionContext { trigger_kind: INVOKED, trigger_character: None };
+            let item = completions_for(&catalog_for_tests(), &rope, cursor, context, mode)
+                .into_iter()
+                .find(|item| item.label == label)
+                .expect("sugestão");
+            let Some(CompletionTextEdit::Edit(edit)) = item.text_edit else { panic!("edição") };
+            let range = rope.position_to_offset(&edit.range.start)..rope.position_to_offset(&edit.range.end);
+            sql.replace_range(range, &edit.new_text);
+            sql
+        }
+
+        let from = "SELECT * FROM cl|";
+        assert_eq!(apply(from, AliasStyle::Off, "clientes"), "SELECT * FROM clientes");
+        assert_eq!(apply(from, AliasStyle::WithAs, "clientes"), "SELECT * FROM clientes AS c");
+        assert_eq!(apply(from, AliasStyle::WithoutAs, "clientes"), "SELECT * FROM clientes c");
+        assert_eq!(
+            apply("SELECT * FROM pedidos c JOIN app.`cl|` ON TRUE", AliasStyle::WithAs, "clientes"),
+            "SELECT * FROM pedidos c JOIN app.`clientes` AS c2 ON TRUE",
+        );
+        assert_eq!(apply("SELECT * FROM cl| alias", AliasStyle::WithAs, "clientes"), "SELECT * FROM clientes alias");
+        assert_eq!(
+            apply("SELECT * FROM pedidos c, cl|", AliasStyle::WithAs, "clientes"),
+            "SELECT * FROM pedidos c, clientes AS c2",
+        );
+        assert_eq!(
+            apply("SELECT * FROM (SELECT 1) c JOIN cl| ON TRUE", AliasStyle::WithAs, "clientes"),
+            "SELECT * FROM (SELECT 1) c JOIN clientes AS c2 ON TRUE",
+        );
+        assert_eq!(
+            apply("SELECT * FROM cl| JOIN pedidos AS c ON TRUE", AliasStyle::WithoutAs, "clientes"),
+            "SELECT * FROM clientes c2 JOIN pedidos AS c ON TRUE",
+        );
+        assert_eq!(
+            apply("SELECT * FROM pedidos c; SELECT * FROM cl|", AliasStyle::WithAs, "clientes"),
+            "SELECT * FROM pedidos c; SELECT * FROM clientes AS c"
+        );
+        assert_eq!(apply("INSERT INTO cl| (id)", AliasStyle::WithAs, "clientes"), "INSERT INTO clientes (id)");
+        assert_eq!(apply("SELECT cl|", AliasStyle::WithAs, "clientes"), "SELECT clientes");
     }
 
     #[test]

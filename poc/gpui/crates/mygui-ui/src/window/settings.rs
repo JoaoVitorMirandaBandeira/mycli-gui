@@ -27,7 +27,7 @@ use serde_json::Value;
 use super::MainWindow;
 use super::vault::{delete_ai_secret, read_ai_secret, write_ai_secret};
 use crate::connection::{LIMITS, limit_label};
-use crate::editor::{ACCEPT_WITH_TAB, HIGH_CONTRAST, Preferences};
+use crate::editor::{ACCEPT_WITH_TAB, AUTO_ALIAS, AliasStyle, HIGH_CONTRAST, Preferences};
 use crate::theme::{Palette, set_editor_contrast};
 use crate::widgets::{MenuTrigger, button, primary, segmented, select_box};
 
@@ -698,20 +698,25 @@ impl SettingsDialog {
         window.close_dialog(cx);
     }
 
-    fn set_editor_preference(&mut self, key: &str, value: bool, cx: &mut Context<Self>) {
+    fn set_editor_preference(
+        &mut self,
+        key: &str,
+        value: impl Into<Value>,
+        update: impl FnOnce(&mut Preferences),
+        cx: &mut Context<Self>,
+    ) {
         let result = state_file::path()
             .ok_or_else(|| "Pasta pessoal indisponível.".to_string())
-            .and_then(|path| state_file::set_pref_flag(&path, key, value).map_err(|e| e.to_string()));
+            .and_then(|path| state_file::set_pref(&path, key, value.into()).map_err(|e| e.to_string()));
         if let Err(error) = result {
             self.editor_error = Some(format!("Não foi possível salvar a preferência do editor. {error}").into());
         } else {
             self.editor_error = None;
-            let mut prefs = Preferences::of(cx);
-            if key == ACCEPT_WITH_TAB {
-                prefs.accept_with_tab = value;
-            } else {
-                prefs.high_contrast = value;
-                set_editor_contrast(value, cx);
+            let previous = Preferences::of(cx);
+            let mut prefs = previous;
+            update(&mut prefs);
+            if prefs.high_contrast != previous.high_contrast {
+                set_editor_contrast(prefs.high_contrast, cx);
             }
             cx.set_global(prefs);
         }
@@ -722,13 +727,16 @@ impl SettingsDialog {
         let prefs = Preferences::of(cx);
         let autocomplete = cx.entity();
         let contrast = cx.entity();
+        let alias = cx.entity();
         let key_picker = segmented(
             "settings-sql-autocomplete",
             &[(false, "Enter"), (true, "Tab")],
             prefs.accept_with_tab,
             p,
             move |value, _, cx| {
-                autocomplete.update(cx, |this, cx| this.set_editor_preference(ACCEPT_WITH_TAB, value, cx));
+                autocomplete.update(cx, |this, cx| {
+                    this.set_editor_preference(ACCEPT_WITH_TAB, value, |p| p.accept_with_tab = value, cx);
+                });
             },
         );
         let theme_picker = segmented(
@@ -737,7 +745,20 @@ impl SettingsDialog {
             prefs.high_contrast,
             p,
             move |value, _, cx| {
-                contrast.update(cx, |this, cx| this.set_editor_preference(HIGH_CONTRAST, value, cx));
+                contrast.update(cx, |this, cx| {
+                    this.set_editor_preference(HIGH_CONTRAST, value, |p| p.high_contrast = value, cx);
+                });
+            },
+        );
+        let alias_picker = segmented(
+            "settings-sql-alias",
+            &[(AliasStyle::Off, "Desligado"), (AliasStyle::WithAs, "Com AS"), (AliasStyle::WithoutAs, "Sem AS")],
+            prefs.auto_alias,
+            p,
+            move |style, _, cx| {
+                alias.update(cx, |this, cx| {
+                    this.set_editor_preference(AUTO_ALIAS, style.key(), |p| p.auto_alias = style, cx);
+                });
             },
         );
         div()
@@ -746,6 +767,7 @@ impl SettingsDialog {
             .gap(px(6.))
             .child(div().font_weight(FontWeight::SEMIBOLD).text_color(p.fg).child("Editor SQL"))
             .child(row("Aceitar sugestão do autocomplete", p, div().flex().child(key_picker)))
+            .child(row("Alias automático de tabelas", p, div().flex().child(alias_picker)))
             .child(row("Tema do editor", p, div().flex().child(theme_picker)))
             .child(
                 div()

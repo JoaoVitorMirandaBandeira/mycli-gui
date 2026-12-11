@@ -18,7 +18,9 @@ mod readonly;
 mod simple_select;
 mod statements;
 
-pub use autocomplete::{Catalog, ColumnEntry, Completion, Item, ItemKind, TableEntry, complete};
+pub use autocomplete::{
+    Catalog, ColumnEntry, Completion, Item, ItemKind, TableAliasContext, TableEntry, complete, table_alias_context,
+};
 pub use command::sql_command;
 pub use comment::{CommentEdit, toggle_line_comment};
 pub use danger::{danger, danger_reason, is_dangerous_command};
