@@ -9,6 +9,8 @@
 //! `"button": "right"`), `{"move": [x, y]}` (passa o mouse por cima),
 //! `{"connection_form": ""}` (abre "Nova conexão"; com o nome de uma conexão salva, "Editar"),
 //! `{"expect_sql": "…"}`, `{"expect_selection": "…"}` e `{"expect_db": "…"}` validam a aba ativa.
+//! `{"test_credentials": "identificador único"}` exercita uma entrada descartável do cofre nativo.
+//! `{"close": true}` encerra a janela depois dos passos anteriores.
 use std::time::Duration;
 
 use gpui_kit::{
@@ -35,6 +37,34 @@ pub fn run(steps: Vec<Value>, main: Entity<MainWindow>, window: &mut Window, cx:
             // espera a conexão e o primeiro quadro
             cx.background_executor().timer(Duration::from_millis(800)).await;
             for step in steps {
+                if let Some(fixture) = step.get("test_credentials").and_then(Value::as_str) {
+                    let target = format!("my-gui://test-vault/{fixture}");
+                    let record = ("fixture", b"senha descartavel");
+                    cx.update(|_, cx| cx.write_credentials(&target, record.0, record.1))
+                        .expect("janela do teste de cofre")
+                        .await
+                        .expect("gravação no cofre nativo");
+                    let read = cx.update(|_, cx| cx.read_credentials(&target)).expect("janela do teste de cofre").await;
+                    cx.update(|_, cx| cx.delete_credentials(&target))
+                        .expect("janela do teste de cofre")
+                        .await
+                        .expect("remoção no cofre nativo");
+                    assert!(
+                        read.is_ok_and(|entry| entry
+                            .is_some_and(|(owner, bytes)| owner == record.0 && bytes == record.1.as_slice())),
+                        "o cofre nativo não devolveu a entrada de teste"
+                    );
+                    let cleared =
+                        cx.update(|_, cx| cx.read_credentials(&target)).expect("janela do teste de cofre").await;
+                    assert!(matches!(cleared, Ok(None)), "a entrada de teste permaneceu no cofre nativo");
+                    println!("cofre-ok");
+                    continue;
+                }
+                if step.get("close").and_then(Value::as_bool) == Some(true) {
+                    println!("pronto");
+                    _ = cx.update(|window, _| window.remove_window());
+                    return;
+                }
                 if let Some(ms) = step.get("wait").and_then(Value::as_u64) {
                     cx.background_executor().timer(Duration::from_millis(ms)).await;
                     continue;

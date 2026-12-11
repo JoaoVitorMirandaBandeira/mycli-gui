@@ -10,6 +10,10 @@ on:
         description: Compilar e testar pacotes sem criar release
         type: boolean
         default: false
+      native_acceptance:
+        description: Exercitar janela e cofre nativo no macOS e no Windows
+        type: boolean
+        default: false
       draft:
         description: Criar como rascunho (revisar antes de publicar para todos os usuários da v1)
         type: boolean
@@ -179,6 +183,35 @@ jobs:
         with:
           name: my-gui-windows-x64
           path: dist/*
+
+  native-acceptance:
+    name: Aceite nativo (${{ matrix.os }})
+    if: ${{ inputs.native_acceptance }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, windows-2022]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: poc/gpui
+          shared-key: gpui-dist-${{ runner.os == 'macOS' && 'macos' || 'windows' }}
+          save-if: false
+      - name: Compilar binário de teste
+        working-directory: poc/gpui
+        run: cargo build --locked --profile dist -p mygui --features harness
+      - name: Verificar janela, editor, cofre e encerramento
+        shell: bash
+        run: |
+          binary=poc/gpui/target/dist/my-gui
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            binary+=".exe"
+          fi
+          python3 tools/check-native-acceptance.py "$binary"
 
   release:
     name: Assinar e publicar a release
