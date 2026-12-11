@@ -104,7 +104,11 @@ install -m 644 LICENSE THIRD-PARTY-NOTICES.md "$app/Contents/Resources/"
 
 # assinatura ad-hoc do bundle inteiro (amarra Info.plist e recursos ao binário); sem ela o
 # macOS em Apple Silicon recusa abrir o app ("está danificado")
-codesign --force --sign - --timestamp=none "$app"
+if [[ -n ${MYGUI_MACOS_SIGN_ID:-} ]]; then
+  codesign --force --sign "$MYGUI_MACOS_SIGN_ID" --keychain "${MYGUI_MACOS_KEYCHAIN:?}" --options runtime --timestamp "$app"
+else
+  codesign --force --sign - --timestamp=none "$app"
+fi
 codesign --verify --strict "$app"
 
 # 4. .dmg com o app, atalho para Aplicativos e LEIA-ME
@@ -114,14 +118,19 @@ printf '%s\n' \
   "" \
   "Instalação: arraste my-gui.app para a pasta Aplicativos." \
   "" \
-  "O app não é notarizado pela Apple, então na 1ª abertura o macOS avisa que não pode verificá-lo." \
-  "Para liberar, faça UMA destas opções:" \
-  "  - Abra o app uma vez, feche o aviso e vá em Ajustes do Sistema > Privacidade e Segurança >" \
-  "    \"Abrir Mesmo Assim\"; ou" \
-  "  - No Terminal: xattr -dr com.apple.quarantine /Applications/my-gui.app" \
-  "" \
   "As conexões ficam em ~/.myclirc, como na v1." \
   > "$stage/LEIA-ME.txt"
+
+if [[ -z ${MYGUI_MACOS_SIGN_ID:-} ]]; then
+  printf '%s\n' \
+    "O app não é notarizado pela Apple, então na 1ª abertura o macOS avisa que não pode verificá-lo." \
+    "Para liberar, faça UMA destas opções:" \
+    "  - Abra o app uma vez, feche o aviso e vá em Ajustes do Sistema > Privacidade e Segurança >" \
+    "    \"Abrir Mesmo Assim\"; ou" \
+    "  - No Terminal: xattr -dr com.apple.quarantine /Applications/my-gui.app" \
+    "" \
+    >> "$stage/LEIA-ME.txt"
+fi
 
 mkdir -p "$out"
 dmg="my-gui-v$ver-macos-arm64.dmg"

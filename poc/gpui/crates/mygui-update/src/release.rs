@@ -11,8 +11,15 @@ use crate::version::Version;
 
 /// Plataforma do pacote publicado (o que o workflow gera). `None` quando este build não tem
 /// pacote correspondente: aí o app nunca oferece atualização.
-pub const PLATFORM: Option<&str> =
-    if cfg!(all(target_os = "linux", target_arch = "x86_64")) { Some("linux-x86_64") } else { None };
+pub const PLATFORM: Option<&str> = if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+    Some("linux-x86_64")
+} else if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+    Some("macos-arm64")
+} else if cfg!(all(target_os = "windows", target_arch = "x86_64")) {
+    Some("windows-x64")
+} else {
+    None
+};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Asset {
@@ -36,6 +43,17 @@ pub struct Package {
     pub version: Version,
     pub archive: Asset,
     pub checksum: Asset,
+    pub signature: Option<Asset>,
+}
+
+impl Package {
+    pub fn uses_installer(&self) -> bool {
+        !self.archive.name.ends_with(".tar.xz")
+    }
+
+    pub fn release_page(&self) -> String {
+        format!("https://github.com/{}/releases/tag/{}", crate::net::REPO, self.tag)
+    }
 }
 
 /// Lê a resposta de `GET /repos/{repo}/releases`. Entradas sem tag SemVer são ignoradas.
@@ -82,7 +100,13 @@ pub fn accepts_channel(current: &Version, release: &Release) -> bool {
 
 /// Pacote de `release` para `platform`, se ambos os arquivos existem e vêm de origem confiável.
 pub fn package_for(release: &Release, platform: &str) -> Option<Package> {
-    let archive_name = format!("my-gui-{}-{platform}.tar.xz", release.tag);
+    let extension = match platform {
+        "linux-x86_64" => "tar.xz",
+        "macos-arm64" => "dmg",
+        "windows-x64" => "msi",
+        _ => return None,
+    };
+    let archive_name = format!("my-gui-{}-{platform}.{extension}", release.tag);
     let checksum_name = format!("{archive_name}.sha256");
     let find = |name: &str| release.assets.iter().find(|a| a.name == name).cloned();
     let archive = find(&archive_name)?;
@@ -90,7 +114,8 @@ pub fn package_for(release: &Release, platform: &str) -> Option<Package> {
     if !allowed_url(&archive.url) || !allowed_url(&checksum.url) {
         return None;
     }
-    Some(Package { tag: release.tag.clone(), version: release.version.clone(), archive, checksum })
+    let signature = find(&format!("{checksum_name}.sig")).filter(|asset| allowed_url(&asset.url));
+    Some(Package { tag: release.tag.clone(), version: release.version.clone(), archive, checksum, signature })
 }
 
 /// A versão mais nova que `current` no canal dele e com pacote para `platform`.
@@ -244,6 +269,23 @@ mod tests {
         let pkg = select_update(&rels, &cur("2.0.0-alpha.1"), PLAT).unwrap();
         assert_eq!(pkg.archive.url, "https://github.com/o/r/releases/download/v/a.tar.xz");
         assert!(parse_releases("{}").is_err());
+    }
+
+    #[test]
+    fn finds_macos_and_windows_installers() {
+        for (platform, extension) in [("macos-arm64", "dmg"), ("windows-x64", "msi")] {
+            let mut release = release("v2.0.0", false, false);
+            let name = format!("my-gui-v2.0.0-{platform}.{extension}");
+            release.assets.extend([
+                asset(&name),
+                asset(&format!("{name}.sha256")),
+                asset(&format!("{name}.sha256.sig")),
+            ]);
+            let package = package_for(&release, platform).unwrap();
+            assert_eq!(package.archive.name, name);
+            assert!(package.uses_installer());
+            assert!(package.signature.is_some());
+        }
     }
 
     /// Monta `pacote.tar.xz` com as entradas dadas (caminho, conteúdo).

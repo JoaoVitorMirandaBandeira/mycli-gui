@@ -20,6 +20,13 @@ trap 'rm -rf "$stage"' EXIT
 mkdir -p "$stage/bin" "$stage/my-gui" "$out"
 install -m 755 bridge/bin/my "$stage/bin/my"
 install -m 644 bridge/server.py "$stage/my-gui/server.py"
+if [[ -n ${MYGUI_RELEASE_PUBLIC_KEY:-} ]]; then
+  [[ $MYGUI_RELEASE_PUBLIC_KEY =~ ^[0-9a-f]{64}$ ]] || {
+    echo 'A chave pública Ed25519 precisa ter 32 bytes em hexadecimal.' >&2
+    exit 1
+  }
+  sed -i "s/^RELEASE_PUBLIC_KEY = ''$/RELEASE_PUBLIC_KEY = '$MYGUI_RELEASE_PUBLIC_KEY'/" "$stage/my-gui/server.py"
+fi
 install -m 644 bridge/index.html "$stage/my-gui/index.html"
 install -m 644 my-gui/my-gui.svg "$stage/my-gui/my-gui.svg"
 printf '%s\n' "$ver" > "$stage/my-gui/VERSION"

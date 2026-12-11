@@ -9,6 +9,10 @@ use mygui_update::{Checker, Package, Relaunch, Version};
 
 const CHECK_EVERY: Duration = Duration::from_secs(6 * 3600);
 
+pub(super) fn uses_installer(pkg: &Package) -> bool {
+    pkg.uses_installer() || std::env::current_exe().is_ok_and(|path| mygui_update::is_system_package(&path))
+}
+
 pub enum Phase {
     Idle,
     /// Pacote mais novo pronto para instalar.
@@ -182,6 +186,7 @@ mod tests {
                 name: "my-gui-v2.0.0-alpha.6-linux-x86_64.tar.xz.sha256".into(),
                 url: "https://github.com/o/r/releases/download/v2.0.0-alpha.6/a.sha256".into(),
             },
+            signature: None,
         }
     }
 

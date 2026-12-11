@@ -859,7 +859,9 @@ impl MainWindow {
     /// antecipadamente: em sucesso o app encerra (`cx.quit()`); em falha/rollback as edições seguem
     /// preservadas na janela aberta.
     pub fn request_update(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !matches!(self.updater.read(cx).phase, crate::update::Phase::Available(_)) {
+        let crate::update::Phase::Available(pkg) = &self.updater.read(cx).phase else { return };
+        if crate::update::uses_installer(pkg) {
+            cx.open_url(&pkg.release_page());
             return;
         }
         if self.tabs.itens().iter().any(|t| t.read(cx).has_managed_work()) {

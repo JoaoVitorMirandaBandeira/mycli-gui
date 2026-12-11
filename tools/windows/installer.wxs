@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<Wix xmlns="http://schemas.microsoft.com/wix/2006/wi">
+  <Product Id="*" Name="my-gui" Language="1033" Version="$(var.Version)"
+           Manufacturer="my-gui" UpgradeCode="C2FFBCA0-957D-44DE-BBA8-56281860C85D">
+    <Package InstallerVersion="500" Compressed="yes" InstallScope="perMachine" Platform="x64" />
+    <MajorUpgrade DowngradeErrorMessage="A newer version of my-gui is already installed." />
+    <MediaTemplate EmbedCab="yes" />
+    <Directory Id="TARGETDIR" Name="SourceDir">
+      <Directory Id="ProgramFiles64Folder">
+        <Directory Id="INSTALLDIR" Name="my-gui">
+          <Component Id="Application" Guid="4E933F0B-72F2-4B23-923D-F3BBC286F666" Win64="yes">
+            <File Id="Executable" Name="my-gui.exe" Source="$(var.Executable)" KeyPath="yes">
+              <Shortcut Id="StartMenuShortcut" Directory="ProgramMenuFolder" Name="my-gui"
+                        Advertise="yes" WorkingDirectory="INSTALLDIR" />
+            </File>
+            <File Id="License" Source="$(var.Root)\LICENSE" />
+            <File Id="Notices" Source="$(var.Root)\THIRD-PARTY-NOTICES.md" />
+          </Component>
+        </Directory>
+      </Directory>
+      <Directory Id="ProgramMenuFolder" />
+    </Directory>
+    <Feature Id="Complete" Title="my-gui" Level="1">
+      <ComponentRef Id="Application" />
+    </Feature>
+  </Product>
+</Wix>

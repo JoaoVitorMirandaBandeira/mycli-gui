@@ -9,6 +9,19 @@ fn session() -> Option<db::Session> {
 }
 
 #[test]
+fn consulta_via_proxyjump_e_fecha_o_tunel() {
+    let Ok(url) = std::env::var("MYGUI_TEST_SSH_DSN") else { return };
+    let info = db::ConnInfo::from_url(&url).unwrap();
+    assert!(info.ssh_host.is_some(), "informe o destino SSH na DSN do teste");
+    let mut session = db::Session::connect(&info).expect("conectar pelo túnel");
+    let result = session.query("SELECT 42", 1).unwrap();
+    assert_eq!(result[0].rows[0][0].as_deref(), Some("42"));
+
+    db::tunnel::close_all();
+    assert!(session.query("SELECT 42", 1).is_err(), "o túnel continuou aberto");
+}
+
+#[test]
 fn palette_catalog_finds_objects_across_databases() {
     use db::CatalogKind::*;
     let Some(mut s) = session() else { return };

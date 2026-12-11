@@ -6,6 +6,8 @@
 use std::collections::HashMap;
 use std::io::Read as _;
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
+#[cfg(unix)]
+use std::os::unix::process::CommandExt as _;
 use std::process::{Child, Command, Stdio};
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
@@ -30,6 +32,11 @@ struct Tunnel {
 
 impl Drop for Tunnel {
     fn drop(&mut self) {
+        #[cfg(unix)]
+        if let Some(group) = rustix::process::Pid::from_raw(self.child.id() as i32) {
+            // O ProxyJump cria outros processos ssh no mesmo grupo do túnel.
+            _ = rustix::process::kill_process_group(group, rustix::process::Signal::KILL);
+        }
         _ = self.child.kill();
         _ = self.child.wait();
     }
@@ -80,6 +87,8 @@ fn args(key: &Key, local_port: u16) -> Vec<String> {
     for opt in [
         "ExitOnForwardFailure=yes",
         "BatchMode=yes",
+        "ControlMaster=no",
+        "ControlPath=none",
         "ConnectTimeout=10",
         "ServerAliveInterval=15",
         "ServerAliveCountMax=3",
@@ -107,6 +116,8 @@ fn open(key: &Key) -> DbResult<Tunnel> {
 
 /// Inicia `cmd` (o `ssh`) e espera a porta local responder, ou o processo sair com erro.
 fn spawn(mut cmd: Command, key: &Key, local_port: u16, timeout: Duration) -> DbResult<Tunnel> {
+    #[cfg(unix)]
+    cmd.process_group(0);
     let child = cmd
         .args(args(key, local_port))
         .stdin(Stdio::null())
@@ -201,6 +212,33 @@ mod tests {
         drop(tunnel);
         let alive = Command::new("kill").args(["-0", &pid.to_string()]).status().unwrap().success();
         assert!(!alive, "o ssh ficou órfão após o Drop");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn drop_encerra_tambem_os_processos_do_proxyjump() {
+        let tmp = tempfile::tempdir().unwrap();
+        let pid_file = tmp.path().join("proxy-pid");
+        let mut ssh = fake_ssh("sleep 30 & echo $! > \"$MYGUI_PROXY_PID\"; wait");
+        ssh.env("MYGUI_PROXY_PID", &pid_file);
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let key = Key { dest: "bastion".into(), host: "db".into(), port: 3306 };
+        let tunnel = spawn(ssh, &key, listener.local_addr().unwrap().port(), Duration::from_secs(2)).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let pid = loop {
+            if let Some(pid) = std::fs::read_to_string(&pid_file).ok().and_then(|s| s.trim().parse::<u32>().ok()) {
+                break pid;
+            }
+            assert!(Instant::now() < deadline, "o processo intermediário não abriu");
+            std::thread::sleep(POLL);
+        };
+        drop(tunnel);
+        let stat = format!("/proc/{pid}/stat");
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while std::fs::read_to_string(&stat).is_ok_and(|s| !s.contains(") Z ")) {
+            assert!(Instant::now() < deadline, "o processo intermediário ficou ativo depois de fechar o túnel");
+            std::thread::sleep(POLL);
+        }
     }
 
     #[cfg(unix)]
