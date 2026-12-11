@@ -7,6 +7,7 @@ mod inspector;
 pub mod output;
 mod paging;
 pub(crate) mod protection;
+mod query_map;
 mod record;
 mod results;
 pub(crate) mod runner;
@@ -136,6 +137,8 @@ pub struct Tab {
     pub title: SharedString,
     pub editor: Entity<EditorState>,
     runner: Runner,
+    query_map: Option<query_map::MapView>,
+    show_query_map: bool,
     opening_page: Option<mygui_db::paging::PagedQuery>,
     manual_override: Option<bool>,
     tx_busy: bool,
@@ -212,6 +215,8 @@ impl Tab {
         });
         let subs = vec![cx.subscribe_in(&editor, window, |this: &mut Self, _, e: &InputEvent, window, cx| match e {
             InputEvent::Change => {
+                this.query_map = None;
+                this.show_query_map = false;
                 this.apply_folds(cx);
                 this.update_title(cx);
                 cx.emit(TabEvent::Changed);
@@ -220,11 +225,18 @@ impl Tab {
             _ => {}
         })];
         let mut subs = subs;
-        subs.push(cx.observe(&editor, |this, _, cx| this.restore_spec_folds(cx)));
+        subs.push(cx.observe(&editor, |this, _, cx| {
+            this.restore_spec_folds(cx);
+            if this.show_query_map {
+                cx.notify();
+            }
+        }));
         let mut tab = Tab {
             title: title_of(&sql_title),
             editor,
             runner: Self::runner_for(connection.read(cx), None),
+            query_map: None,
+            show_query_map: false,
             opening_page: None,
             manual_override: None,
             tx_busy: false,
@@ -485,6 +497,7 @@ impl Tab {
     /// O que toda execução faz antes de mandar ao servidor: guarda o SQL (para a barra do
     /// resultado, o "Gravar" e as FKs) e confere se a sessão ainda é da conexão atual.
     pub(super) fn begin_execution(&mut self, sql: &str, cx: &mut Context<Self>) {
+        self.show_query_map = false;
         self.stop_grid_paging(cx);
         self.last_sql = sql.split_whitespace().collect::<Vec<_>>().join(" ").into();
         self.last_raw = sql.to_string();
@@ -860,8 +873,9 @@ impl Render for Tab {
             extras.notice = self.ai_panel(&p, cx);
         }
         let protection = self.protection_bar(&p, cx);
-        let result_tabs = self.render_result_tabs(&p, cx);
-        let body = self.output.render(extras, &p, cx);
+        let result_tabs = (!self.show_query_map).then(|| self.render_result_tabs(&p, cx)).flatten();
+        let body = self.render_query_map(&p, cx).unwrap_or_else(|| self.output.render(extras, &p, cx));
+        let map_controls = self.query_map_controls(&p, cx);
         let ring = if self.syntax_error.is_some() {
             p.err
         } else if focused {
@@ -955,17 +969,21 @@ impl Render for Tab {
                             ),
                         )
                         .child(
-                            resizable_panel().child(match result_tabs {
-                                None => div().size_full().bg(p.bg).text_color(p.fg).child(body),
-                                Some(bar) => div()
-                                    .size_full()
-                                    .flex()
-                                    .flex_col()
-                                    .bg(p.bg)
-                                    .text_color(p.fg)
-                                    .child(bar)
-                                    .child(div().flex_1().min_h_0().child(body)),
-                            }),
+                            resizable_panel().child(
+                                div().size_full().flex().flex_col().child(map_controls).child(
+                                    div().flex_1().min_h_0().child(match result_tabs {
+                                        None => div().size_full().bg(p.bg).text_color(p.fg).child(body),
+                                        Some(bar) => div()
+                                            .size_full()
+                                            .flex()
+                                            .flex_col()
+                                            .bg(p.bg)
+                                            .text_color(p.fg)
+                                            .child(bar)
+                                            .child(div().flex_1().min_h_0().child(body)),
+                                    }),
+                                ),
+                            ),
                         ),
                 ),
             )

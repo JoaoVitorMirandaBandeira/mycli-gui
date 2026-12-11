@@ -3,12 +3,12 @@
 //! entrada real (keymap, foco, cliques), imprime `pronto` e fica aberto para a captura.
 //!
 //! Passos: `{"wait": ms}`, `{"focus": "editor"}`, `{"text": "…"}` (no editor SQL), `{"type": "…"}`
-//! (no que tiver o foco), `{"key": "ctrl-enter"}`,
+//! (no que tiver o foco), `{"set_sql": "…"}` (substitui o editor inteiro), `{"key": "ctrl-enter"}`,
 //! `{"resize": [w, h]}` (tamanho da janela em px, para testar o cabeçalho estreito),
 //! `{"click": [x, y]}` (com `"count": 2` para duplo clique, `"mods": "ctrl"` e
 //! `"button": "right"`), `{"move": [x, y]}` (passa o mouse por cima),
 //! `{"connection_form": ""}` (abre "Nova conexão"; com o nome de uma conexão salva, "Editar"),
-//! `{"expect_sql": "…"}` e `{"expect_db": "…"}` (validam editor e banco da aba ativa).
+//! `{"expect_sql": "…"}`, `{"expect_selection": "…"}` e `{"expect_db": "…"}` validam a aba ativa.
 use std::time::Duration;
 
 use gpui_kit::{
@@ -75,7 +75,12 @@ fn apply(step: &Value, main: &Entity<MainWindow>, window: &mut Window, cx: &mut 
         main.update(cx, |w, cx| w.open_connection_form(alias, window, cx));
         return;
     }
-    let editor = main.read(cx).active_tab().read(cx).editor.clone();
+    let active = main.read(cx).active_tab().clone();
+    if let Some(sql) = step.get("set_sql").and_then(Value::as_str) {
+        active.update(cx, |tab, cx| tab.set_sql(sql, window, cx));
+        return;
+    }
+    let editor = active.read(cx).editor.clone();
     if step.get("focus").is_some() {
         window.focus(&editor.focus_handle(cx), cx);
     } else if let Some(text) = step.get("text").and_then(Value::as_str) {
@@ -91,6 +96,9 @@ fn apply(step: &Value, main: &Entity<MainWindow>, window: &mut Window, cx: &mut 
             _ = window.dispatch_keystroke(keystroke, cx);
         }
         window.refresh();
+    } else if let Some(expected) = step.get("expect_selection").and_then(Value::as_str) {
+        let state = editor.read(cx);
+        assert_eq!(&state.value()[state.selected_range()], expected, "seleção do editor");
     } else if let Some(expected) = step.get("expect_sql").and_then(Value::as_str) {
         assert_eq!(editor.read(cx).value(), expected, "SQL no editor");
     } else if let Some(expected) = step.get("expect_db").and_then(Value::as_str) {
