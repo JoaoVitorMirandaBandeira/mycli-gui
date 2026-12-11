@@ -1,4 +1,7 @@
 //! Tema com a paleta da v1 (`my-gui/index.html`), claro e escuro, seguindo o sistema.
+use std::rc::Rc;
+
+use gpui_kit::component::highlighter::SyntaxColors;
 use gpui_kit::component::{ActiveTheme, Theme, ThemeMode, ThemeRegistry};
 use gpui_kit::{App, Context, Hsla, SharedString, Window, rgb};
 
@@ -15,6 +18,29 @@ pub fn init(cx: &mut App) {
             theme.font_family = font;
         }
     });
+}
+
+/// Troca só a paleta de sintaxe e mantém as variantes claro/escuro do app.
+pub(crate) fn set_editor_contrast(high_contrast: bool, cx: &mut App) {
+    let themes = ThemeRegistry::global(cx).themes();
+    let mut light = themes.get("my-gui Claro").cloned().expect("tema claro");
+    let mut dark = themes.get("my-gui Escuro").cloned().expect("tema escuro");
+    if high_contrast {
+        let [light_syntax, dark_syntax] = high_contrast_syntax();
+        for (config, syntax) in [(&mut light, light_syntax), (&mut dark, dark_syntax)] {
+            Rc::make_mut(config).highlight.as_mut().expect("destaque de sintaxe").syntax = syntax;
+        }
+    }
+    Theme::update(cx, |theme| {
+        theme.light_theme = light;
+        theme.dark_theme = dark;
+        let current = if theme.is_dark() { theme.dark_theme.clone() } else { theme.light_theme.clone() };
+        theme.apply_config(&current);
+    });
+}
+
+fn high_contrast_syntax() -> [SyntaxColors; 2] {
+    serde_json::from_str(include_str!("high-contrast.json")).expect("paleta de alto contraste inválida")
 }
 
 /// No Linux o GPUI troca `.SystemUIFont` por "IBM Plex Sans", que quase nunca está instalada: o
@@ -129,5 +155,41 @@ impl Palette {
             (_, true) => 0x7d8797,
         };
         rgb(v).into()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui_kit::FontWeight;
+    use gpui_kit::component::ThemeSet;
+    use gpui_kit::component::highlighter::{HighlightTheme, SyntaxHighlighter};
+    use gpui_kit::component::input::Rope;
+
+    use super::*;
+
+    #[test]
+    fn sql_keywords_and_table_names_have_distinct_styles() {
+        let sql = "INSERT INTO pedidos (id) SELECT 1 FROM `select` JOIN contas ON TRUE; -- comentário";
+        let mut highlighter = SyntaxHighlighter::new("sql");
+        assert!(highlighter.update(None, &Rope::from_str(sql), None));
+        let base: ThemeSet = serde_json::from_str(include_str!("theme.json")).unwrap();
+        let standard = base.themes.into_iter().map(|theme| theme.highlight.unwrap().syntax);
+        let mut theme = (*HighlightTheme::default_light()).clone();
+        for (syntax, high_contrast) in standard.map(|s| (s, false)).chain(high_contrast_syntax().map(|s| (s, true))) {
+            theme.style.syntax = syntax;
+            let styles = highlighter.styles(&(0..sql.len()), &theme);
+            let style =
+                |word: &str| styles.iter().find(|(r, _)| &sql[r.clone()] == word).unwrap_or_else(|| panic!("{word}")).1;
+            let keyword = style("INSERT");
+            assert!(keyword.color.is_some());
+            for table in ["pedidos", "`select`", "contas"] {
+                let table_style = style(table);
+                assert!(table_style.color.is_some(), "{table}");
+                assert_ne!(table_style.color, keyword.color, "{table}");
+            }
+            if high_contrast {
+                assert_eq!(keyword.font_weight, Some(FontWeight::BOLD));
+            }
+        }
     }
 }
