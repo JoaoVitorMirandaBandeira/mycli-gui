@@ -5,6 +5,7 @@ import io
 import json
 import os
 import signal
+import shutil
 import stat
 import subprocess
 import sys
@@ -161,7 +162,7 @@ class MigrationTest(BridgeCase):
 
     def test_sha256_errado_nao_instala_nada_e_volta_para_a_v1(self):
         pkg = make_tar_xz([(f'my-gui-v{BRIDGE_VERSION}/my-gui', FAKE_V2)])
-        bad = ('0' * 64 + '  x\n').encode()
+        bad = ('0' * 64 + '  ' + self.br.package_name(BRIDGE_VERSION) + '\n').encode()
         mig = self.br.Migration()
         with mock.patch.object(self.br, 'fetch', side_effect=lambda u, n: bad if u.endswith('.sha256') else pkg), \
                 mock.patch.object(self.br, 'native_supported', return_value=True):
@@ -389,6 +390,31 @@ class DownloadTest(unittest.TestCase):
     def test_url_do_pacote_nativo(self):
         self.assertEqual(self.br.package_url('2.0.0'),
                          f'https://github.com/{self.br.REPO}/releases/download/v2.0.0/my-gui-v2.0.0-linux-x86_64.tar.xz')
+
+    @unittest.skipUnless(shutil.which('openssl'), 'precisa do OpenSSL com Ed25519')
+    def test_ponte_recusa_manifesto_adulterado_antes_de_baixar_pacote(self):
+        ver = '2.0.0'
+        name = self.br.package_name(ver)
+        binary = b'fixture nativo'
+        package = make_tar_xz([(f'my-gui-v{ver}/my-gui', binary)])
+        checksum = sha_line(package, name)
+        with tempfile.TemporaryDirectory() as tmp:
+            key = Path(tmp) / 'key.pem'
+            manifest = Path(tmp) / 'manifest'
+            subprocess.run(['openssl', 'genpkey', '-algorithm', 'Ed25519', '-out', str(key)], check=True)
+            public = subprocess.check_output(['openssl', 'pkey', '-in', str(key), '-pubout', '-outform', 'DER'])[-32:].hex()
+            manifest.write_bytes(checksum)
+            signature = subprocess.check_output([
+                'openssl', 'pkeyutl', '-sign', '-rawin', '-inkey', str(key), '-in', str(manifest),
+            ]).hex().encode()
+        with mock.patch.object(self.br, 'RELEASE_PUBLIC_KEY', public), \
+                mock.patch.object(self.br, 'fetch', side_effect=[checksum, signature, package]):
+            self.assertEqual(self.br.download_binary(ver), binary)
+        with mock.patch.object(self.br, 'RELEASE_PUBLIC_KEY', public), \
+                mock.patch.object(self.br, 'fetch', side_effect=[checksum.replace(name.encode(), b'versao-diferente'), signature]) as fetch:
+            with self.assertRaisesRegex(self.br.MigrationError, 'assinatura'):
+                self.br.download_binary(ver)
+            self.assertEqual(fetch.call_count, 2)
 
     def test_pacote_sem_o_executavel_ou_com_symlink_e_recusado(self):
         import io
@@ -925,7 +951,9 @@ class ReleaseWorkflowTest(unittest.TestCase):
 
     def test_e_release_final_e_comeca_como_rascunho(self):
         self.assertNotIn('--prerelease', self.text)
-        self.assertIn('--latest', self.text)
+        publisher = (ROOT / "tools" / "publish-staged-release.sh").read_text()
+        self.assertIn("--latest", publisher)
+        self.assertIn("tools/sign-release.sh", self.text)
         self.assertRegex(self.text, r'draft:\n(?:.*\n){2}\s+default: true')
 
 

@@ -1,0 +1,33 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<Wix xmlns="http://schemas.microsoft.com/wix/2006/wi">
+  <Product Id="*" Name="my-gui" Language="1033" Version="$(var.Version)"
+           Manufacturer="my-gui" UpgradeCode="C2FFBCA0-957D-44DE-BBA8-56281860C85D">
+    <Package InstallerVersion="500" Compressed="yes" InstallScope="perMachine" Platform="x64" />
+    <MajorUpgrade DowngradeErrorMessage="A newer version of my-gui is already installed." />
+    <MediaTemplate EmbedCab="yes" />
+    <Directory Id="TARGETDIR" Name="SourceDir">
+      <Directory Id="ProgramFiles64Folder">
+        <Directory Id="INSTALLDIR" Name="my-gui">
+          <Component Id="Application" Guid="4E933F0B-72F2-4B23-923D-F3BBC286F666" Win64="yes">
+            <File Id="Executable" Name="my-gui.exe" Source="$(var.Executable)" KeyPath="yes" />
+            <File Id="License" Source="$(var.Root)\LICENSE" />
+            <File Id="Notices" Source="$(var.Root)\THIRD-PARTY-NOTICES.md" />
+          </Component>
+        </Directory>
+      </Directory>
+      <Directory Id="ProgramMenuFolder">
+        <Directory Id="AppMenu" Name="my-gui">
+          <Component Id="MenuShortcut" Guid="8862391E-5894-4E18-A54D-5C26204E7D19" Win64="yes">
+            <Shortcut Id="StartMenuShortcut" Name="my-gui" Target="[INSTALLDIR]my-gui.exe" WorkingDirectory="INSTALLDIR" />
+            <RemoveFolder Id="RemoveMenu" On="uninstall" />
+            <RegistryValue Root="HKLM" Key="Software\my-gui" Name="Installed" Type="integer" Value="1" KeyPath="yes" />
+          </Component>
+        </Directory>
+      </Directory>
+    </Directory>
+    <Feature Id="Complete" Title="my-gui" Level="1">
+      <ComponentRef Id="Application" />
+      <ComponentRef Id="MenuShortcut" />
+    </Feature>
+  </Product>
+</Wix>

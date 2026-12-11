@@ -258,7 +258,11 @@ fn version_and_update(
             primary("update", p)
                 .text_size(px(12.5))
                 .on_click(cx.listener(|this, _, window, cx| this.request_update(window, cx)))
-                .child(format!("⬆ Atualizar para v{}", pkg.version))
+                .child(if crate::update::uses_installer(pkg) {
+                    format!("↓ Baixar v{}", pkg.version)
+                } else {
+                    format!("⬆ Atualizar para v{}", pkg.version)
+                })
                 .into_any_element(),
         ),
         Phase::Installing(label) => Some(div().text_size(px(12.5)).text_color(p.mut_).child(*label).into_any_element()),

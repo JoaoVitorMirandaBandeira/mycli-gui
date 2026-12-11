@@ -28,6 +28,7 @@ import secrets
 import shutil
 import signal
 import subprocess
+import tempfile
 import sys
 import tarfile
 import threading
@@ -38,6 +39,8 @@ import urllib.request
 import webbrowser
 
 REPO = 'JoaoVitorMirandaBandeira/mycli-gui'
+# Inserida pelo empacotamento oficial, em hexadecimal (32 bytes Ed25519).
+RELEASE_PUBLIC_KEY = ''
 MAX_PACKAGE = 60_000_000
 MAX_BINARY = 120_000_000
 MAX_STATE = 8_000_000
@@ -171,18 +174,47 @@ def native_supported():
     return sys.platform.startswith('linux') and platform.machine() in ('x86_64', 'AMD64')
 
 
+def verify_release_signature(checksum, signature):
+    """Verifica a assinatura do manifesto antes de aceitar o hash do pacote."""
+    if len(signature) != 128 or not re.fullmatch(rb'[0-9a-f]{128}', signature):
+        raise MigrationError('a assinatura Ed25519 da v2 é inválida')
+    try:
+        with tempfile.TemporaryDirectory(prefix='mygui-verify-') as directory:
+            pub, manifest, sig = (os.path.join(directory, name) for name in ('pub.der', 'sha256', 'sig'))
+            # SubjectPublicKeyInfo para Ed25519 (RFC 8410).
+            for path, data in (
+                (pub, bytes.fromhex('302a300506032b6570032100' + RELEASE_PUBLIC_KEY)),
+                (manifest, checksum),
+                (sig, bytes.fromhex(signature.decode('ascii'))),
+            ):
+                with open(path, 'wb') as handle:
+                    handle.write(data)
+            verified = subprocess.run(
+                ['openssl', 'pkeyutl', '-verify', '-pubin', '-keyform', 'DER', '-inkey', pub,
+                 '-rawin', '-in', manifest, '-sigfile', sig],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10, check=False,
+            )
+    except (ValueError, OSError, subprocess.TimeoutExpired) as error:
+        raise MigrationError('não consegui verificar a assinatura da v2 com OpenSSL') from error
+    if verified.returncode:
+        raise MigrationError('a assinatura da v2 não confere')
+
+
 def download_binary(ver):
-    """Baixa o pacote nativo, confere o SHA-256 publicado e devolve só o executável."""
+    """Baixa e autentica o manifesto antes de baixar o pacote nativo."""
     url = package_url(ver)
     try:
+        checksum = fetch(url + '.sha256', 4096)
+        if RELEASE_PUBLIC_KEY:
+            verify_release_signature(checksum, fetch(url + '.sha256.sig', 256).strip())
+        want = checksum.decode('ascii', 'replace').split()
+        if len(want) != 2 or not re.fullmatch(r'[0-9a-f]{64}', want[0]) or want[1].lstrip('*') != package_name(ver):
+            raise MigrationError('o arquivo .sha256 da v2 é inválido')
         blob = fetch(url, MAX_PACKAGE)
-        want = fetch(url + '.sha256', 4096).decode('ascii', 'replace').split()
     except urllib.error.URLError as e:
-        raise MigrationError(f'não consegui baixar a v2: {getattr(e, "reason", e)}')
+        raise MigrationError(f'não consegui baixar a v2: {getattr(e, "reason", e)}') from e
     except OSError as e:
-        raise MigrationError(f'não consegui baixar a v2: {e}')
-    if not want or not re.fullmatch(r'[0-9a-f]{64}', want[0]):
-        raise MigrationError('o arquivo .sha256 da v2 é inválido')
+        raise MigrationError(f'não consegui baixar a v2: {e}') from e
     if not hmac.compare_digest(hashlib.sha256(blob).hexdigest(), want[0]):
         raise MigrationError('o SHA-256 do pacote da v2 não confere; nada foi instalado')
     return unpack_binary(blob, ver)

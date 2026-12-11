@@ -6,6 +6,7 @@ pub mod net;
 pub mod release;
 pub mod replace;
 pub mod sha;
+mod signature;
 pub mod version;
 
 use std::ffi::OsString;
@@ -26,6 +27,8 @@ pub enum Error {
     Origin(String),
     #[error("SHA-256 não confere com o publicado na release; a atualização foi descartada")]
     Checksum,
+    #[error("não foi possível autenticar a assinatura Ed25519 da atualização")]
+    Signature,
     #[error("pacote de atualização inválido: {0}")]
     Archive(String),
     #[error("{0}")]
@@ -64,9 +67,18 @@ pub fn install(pkg: &Package, current_exe: &Path, relaunch: &Relaunch) -> Result
     }
     let work = WorkDir::new()?;
     let archive = work.path().join(&pkg.archive.name);
-    net::download(&pkg.archive.url, &archive, net::MAX_ARCHIVE)?;
     let checksum = net::fetch_text(&pkg.checksum.url, net::MAX_CHECKSUM)?;
     let expected = sha::parse_checksum_file(&checksum, &pkg.archive.name)?;
+    if !pkg.version.is_prerelease() {
+        let signature = pkg.signature.as_ref().ok_or(Error::Signature)?;
+        let signed = net::fetch_text(&signature.url, net::MAX_CHECKSUM)?;
+        signature::verify(
+            option_env!("MYGUI_RELEASE_PUBLIC_KEY").ok_or(Error::Signature)?,
+            checksum.as_bytes(),
+            signed.trim(),
+        )?;
+    }
+    net::download(&pkg.archive.url, &archive, net::MAX_ARCHIVE)?;
     sha::verify_file(&archive, &expected)?;
     let staged = work.path().join("my-gui");
     release::extract_binary(&archive, &pkg.tag, &staged)?;
@@ -246,6 +258,7 @@ mod tests {
                 name: "my-gui-v2.0.0-alpha.99-linux-x86_64.tar.xz.sha256".into(),
                 url: "https://github.com/o/r/releases/download/v2.0.0-alpha.99/a.sha256".into(),
             },
+            signature: None,
         };
         let err = install(&pkg, Path::new("/usr/bin/my-gui"), &Relaunch { args: vec![], dsn: None }).unwrap_err();
         assert!(matches!(err, Error::Install(_)), "esperado Error::Install, veio: {err:?}");

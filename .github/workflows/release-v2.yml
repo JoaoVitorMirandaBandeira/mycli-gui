@@ -1,16 +1,16 @@
-name: Release v2 (ponte v1→v2, Linux)
+name: Release v2 (Linux, macOS, Windows e ponte v1→v2)
 
-# Publica a release FINAL da v2 (X.Y.Z, sem sufixo) com os dois pacotes de que a migração precisa:
-#   - my-gui-vX.Y.Z-linux-x86_64.tar.xz (+ .sha256): o app nativo, que a ponte baixa;
-#   - my-gui-X.Y.Z.tar.gz (+ .sha256): a versão ponte, no formato que o atualizador da v1 já
-#     entende (bin/my, my-gui/server.py migrador, index.html, ícone e VERSION).
-# Depois de publicada (não rascunho), TODA instalação 1.x passa a ver "⬆ Atualizar": por isso o
-# padrão é rascunho. Revise o rascunho, teste a atualização a partir de uma v1 e só então publique.
-# Prévias (X.Y.Z-alpha.N) continuam saindo por prerelease-v2.yml.
+
+# A ponte permanece no formato da v1 para Linux x86_64. Os três sistemas têm
+# pacotes próprios e a publicação estável depende de todos eles.
 
 on:
   workflow_dispatch:
     inputs:
+      package_only:
+        description: Compilar e testar pacotes sem criar release
+        type: boolean
+        default: false
       draft:
         description: Criar como rascunho (revisar antes de publicar para todos os usuários da v1)
         type: boolean
@@ -22,42 +22,38 @@ on:
         default: ""
 
 permissions:
-  contents: write
+  contents: read
+
+concurrency:
+  group: release-v2-publish
+  cancel-in-progress: false
 
 jobs:
+  version:
+    name: Validar versão
+    runs-on: ubuntu-22.04
+    outputs:
+      ver: ${{ steps.meta.outputs.ver }}
+      tag: ${{ steps.meta.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Ler e validar a versão final
+        id: meta
+        run: |
+          ver="$(awk -F\" '/^version = / { print $2; exit }' poc/gpui/Cargo.toml)"
+          [[ "$ver" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          v1="$(tr -d '[:space:]' < my-gui/VERSION)"
+          [[ "$(printf '%s\n' "$v1" "$ver" | sort -V | tail -1)" = "$ver" && "$v1" != "$ver" ]]
+          echo "ver=$ver" >> "$GITHUB_OUTPUT"
+          echo "tag=v$ver" >> "$GITHUB_OUTPUT"
+
   build:
-    name: Build, ponte e publicação (ubuntu-22.04)
+    name: Build e ponte (Linux x86_64)
+    needs: version
     runs-on: ubuntu-22.04
     timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
-
-      - name: Ler e validar a versão final
-        id: meta
-        run: |
-          ver="$(grep -m1 '^version = ' poc/gpui/Cargo.toml | cut -d'"' -f2)"
-          if [[ ! "$ver" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-            echo "Versão em poc/gpui/Cargo.toml precisa ser final (ex.: 2.0.0), veio: '$ver'"
-            exit 1
-          fi
-          # a ponte só é oferecida pela v1 se a versão dela for maior que a da v1 mais nova
-          v1="$(tr -d '[:space:]' < my-gui/VERSION)"
-          if [ "$(printf '%s\n%s\n' "$v1" "$ver" | sort -V | tail -1)" != "$ver" ] || [ "$v1" = "$ver" ]; then
-            echo "A versão $ver precisa ser maior que a da v1 ($v1) para a v1 oferecer a atualização."
-            exit 1
-          fi
-          echo "ver=$ver" >> "$GITHUB_OUTPUT"
-          echo "tag=v$ver" >> "$GITHUB_OUTPUT"
-
-      - name: Conferir que a release ainda não existe
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAG: ${{ steps.meta.outputs.tag }}
-        run: |
-          if gh release view "$TAG" >/dev/null 2>&1 || [ -n "$(git ls-remote --tags origin "refs/tags/$TAG")" ]; then
-            echo "A release ou tag $TAG já existe; atualize a versão em poc/gpui/Cargo.toml."
-            exit 1
-          fi
 
       - uses: ./.github/actions/deps-gpui
 
@@ -70,7 +66,16 @@ jobs:
 
       - name: Compilar binário dist
         working-directory: poc/gpui
+        env:
+          MYGUI_RELEASE_PUBLIC_KEY: ${{ vars.MYGUI_RELEASE_PUBLIC_KEY }}
         run: cargo build --locked --profile dist
+
+      - name: Conferir versão do binário
+        env:
+          VER: ${{ needs.version.outputs.ver }}
+        run: |
+          actual="$(poc/gpui/target/dist/my-gui --version)"
+          test "$actual" = "my-gui $VER"
 
       - name: Auditar bibliotecas dinâmicas e GLIBC
         working-directory: poc/gpui
@@ -80,7 +85,7 @@ jobs:
 
       - name: Empacotar o app nativo (.tar.xz + .sha256)
         env:
-          TAG: ${{ steps.meta.outputs.tag }}
+          TAG: ${{ needs.version.outputs.tag }}
         run: |
           pkg="my-gui-${TAG}-linux-x86_64.tar.xz"
           stage="$(mktemp -d)"
@@ -101,54 +106,124 @@ jobs:
           (cd dist && sha256sum "$pkg" > "$pkg.sha256")
           cat "dist/$pkg.sha256"
 
+      - name: Empacotar o instalador Debian
+        run: MYGUI_BIN=poc/gpui/target/dist/my-gui tools/make-linux-deb.sh dist
+
       - name: Montar a versão ponte (.tar.gz da v1 + .sha256)
         env:
-          VER: ${{ steps.meta.outputs.ver }}
+          VER: ${{ needs.version.outputs.ver }}
+          MYGUI_RELEASE_PUBLIC_KEY: ${{ vars.MYGUI_RELEASE_PUBLIC_KEY }}
         run: tools/make-bridge.sh dist "$VER"
 
       - uses: actions/upload-artifact@v4
         with:
-          name: my-gui-${{ steps.meta.outputs.tag }}-ponte
+          name: my-gui-${{ needs.version.outputs.tag }}-ponte
           path: dist/*
 
-      - name: Criar a release no GitHub
+  build-macos:
+    name: Build e pacote (macOS arm64)
+    needs: version
+    runs-on: macos-15
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: poc/gpui
+          shared-key: gpui-dist-macos
+      - name: Montar e verificar imagem do aplicativo
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAG: ${{ steps.meta.outputs.tag }}
-          VER: ${{ steps.meta.outputs.ver }}
-          DRAFT: ${{ inputs.draft }}
-          EXTRA_NOTES: ${{ inputs.notes }}
+          MYGUI_RELEASE_PUBLIC_KEY: ${{ vars.MYGUI_RELEASE_PUBLIC_KEY }}
+          PACKAGE_ONLY: ${{ inputs.package_only }}
+          MACOS_SIGN_P12: ${{ secrets.MACOS_SIGN_P12 }}
+          MACOS_SIGN_PASSWORD: ${{ secrets.MACOS_SIGN_PASSWORD }}
+          MACOS_SIGN_ID: ${{ vars.MACOS_SIGN_ID }}
+          MACOS_NOTARY_KEY: ${{ secrets.MACOS_NOTARY_KEY }}
+          MACOS_NOTARY_KEY_ID: ${{ vars.MACOS_NOTARY_KEY_ID }}
+          MACOS_NOTARY_ISSUER: ${{ vars.MACOS_NOTARY_ISSUER }}
+        run: bash tools/macos/make-stable-dmg.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: my-gui-macos-arm64
+          path: dist/*
+
+  build-windows:
+    name: Build e instalador (Windows x64)
+    needs: version
+    runs-on: windows-2022
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: poc/gpui
+          shared-key: gpui-dist-windows
+      - name: Compilar o app
+        working-directory: poc/gpui
+        env:
+          MYGUI_RELEASE_PUBLIC_KEY: ${{ vars.MYGUI_RELEASE_PUBLIC_KEY }}
+        run: cargo build --locked --profile dist
+      - name: Criar e testar instalação e desinstalação do MSI
+        env:
+          VER: ${{ needs.version.outputs.ver }}
+        shell: pwsh
+        run: tools/windows/make-msi.ps1
+      - uses: actions/upload-artifact@v4
+        with:
+          name: my-gui-windows-x64
+          path: dist/*
+
+  release:
+    name: Assinar e publicar a release
+    needs: [version, build, build-macos, build-windows]
+    if: ${{ !inputs.package_only }}
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: write
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Conferir e assinar pacotes
+        env:
+          MYGUI_RELEASE_PUBLIC_KEY: ${{ vars.MYGUI_RELEASE_PUBLIC_KEY }}
+          MYGUI_RELEASE_PRIVATE_KEY: ${{ secrets.MYGUI_RELEASE_PRIVATE_KEY }}
+          TAG: ${{ needs.version.outputs.tag }}
+          VER: ${{ needs.version.outputs.ver }}
         run: |
           native="my-gui-${TAG}-linux-x86_64.tar.xz"
+          deb="my-gui-${TAG}-linux-amd64.deb"
           bridge="my-gui-${VER}.tar.gz"
+          dmg="my-gui-${TAG}-macos-arm64.dmg"
+          msi="my-gui-${TAG}-windows-x64.msi"
+          checksums=("dist/$native.sha256" "dist/$deb.sha256" "dist/$bridge.sha256" "dist/$dmg.sha256" "dist/$msi.sha256")
+          (cd dist && sha256sum -c "$native.sha256" "$deb.sha256" "$bridge.sha256" "$dmg.sha256" "$msi.sha256")
+          bash tools/sign-release.sh "${checksums[@]}"
+      - name: Criar rascunho e enviar arquivos
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.version.outputs.tag }}
+          VER: ${{ needs.version.outputs.ver }}
+          DRAFT: ${{ inputs.draft }}
+          EXTRA_NOTES: ${{ inputs.notes }}
+          RELEASE_COMMIT: ${{ github.sha }}
+        run: |
           notes_file="$(mktemp)"
           trap 'rm -f "$notes_file"' EXIT
           printf '%s\n' \
-            "my-gui ${VER}: a versão nativa (Rust + GPUI)." \
+            "my-gui ${VER} (versão estável)" \
             "" \
-            "### Quem usa a v1" \
-            "Clique em **⬆ Atualizar**. A migração mantém ~/.myclirc, abas, SQL e histórico; a v1 fica disponível com \`my --v1\`. Se a v2 não abrir, a v1 volta sozinha e o motivo fica em ~/.cache/my-gui/migration.log." \
+            "No Linux, quem usa a v1 pode migrar pelo botão **Atualizar**. A ponte preserva abas, SQL, histórico e conexões." \
             "" \
-            "### Requisitos" \
-            "- Linux x86_64 com \`glibc >= 2.35\` (Ubuntu 22.04+, Debian 12+, Fedora, Arch, etc.)." \
-            "" \
-            "### Arquivos" \
-            "- \`${native}\`: o app nativo." \
-            "- \`${bridge}\`: pacote da versão ponte (é o que o atualizador da v1 baixa)." \
+            "Pacotes para Linux x86_64 (.deb e .tar.xz), macOS Apple Silicon (.dmg) e Windows x64 (.msi)." \
+            "Cada pacote tem um manifesto SHA-256 e assinatura Ed25519." \
             > "$notes_file"
           if [ -n "$EXTRA_NOTES" ]; then
-            printf '\n### Notas desta versão\n%s\n' "$EXTRA_NOTES" >> "$notes_file"
+            printf '\n%s\n' "$EXTRA_NOTES" >> "$notes_file"
           fi
-          args=(
-            "$TAG"
-            "dist/$native" "dist/$native.sha256"
-            "dist/$bridge" "dist/$bridge.sha256"
-            --target "${{ github.sha }}"
-            --latest
-            --title "my-gui ${VER}"
-            --notes-file "$notes_file"
-          )
-          if [ "$DRAFT" = "true" ]; then
-            args+=(--draft)
-          fi
-          gh release create "${args[@]}"
+          bash tools/publish-staged-release.sh "$TAG" "$RELEASE_COMMIT" "$DRAFT" "$notes_file" dist/*

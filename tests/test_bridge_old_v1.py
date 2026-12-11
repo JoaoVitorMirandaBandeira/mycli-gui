@@ -30,12 +30,15 @@ def release_tree(ver):
         return _cache[ver]
     base = Path(os.environ.get('MYGUI_OLD_V1_CACHE') or tempfile.mkdtemp(prefix='mygui-old-v1-'))
     pkg = base / f'my-gui-{ver}.tar.gz'
+    checksum = pkg.with_suffix(pkg.suffix + '.sha256')
     url = f'https://github.com/{REPO}/releases/download/v{ver}/my-gui-{ver}.tar.gz'
     try:
         if not pkg.exists():
             pkg.parent.mkdir(parents=True, exist_ok=True)
             pkg.write_bytes(urllib.request.urlopen(url, timeout=30).read())
-        want = urllib.request.urlopen(url + '.sha256', timeout=30).read().decode().split()[0]
+        if not checksum.exists():
+            checksum.write_bytes(urllib.request.urlopen(url + '.sha256', timeout=30).read())
+        want = checksum.read_text().split()[0]
     except (urllib.error.URLError, OSError) as e:
         raise unittest.SkipTest(f'sem rede para baixar a v{ver}: {e}')
     if hashlib.sha256(pkg.read_bytes()).hexdigest() != want:
