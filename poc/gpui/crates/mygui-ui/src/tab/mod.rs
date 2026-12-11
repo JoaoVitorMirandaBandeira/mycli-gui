@@ -18,7 +18,7 @@ use std::time::Instant;
 
 use gpui_kit::StatefulInteractiveElement as _;
 use gpui_kit::component::input::{Editor, EditorState, FoldRange, InputEvent, InputState, ShowCompletions};
-use gpui_kit::component::resizable::{resizable_panel, v_resizable};
+use gpui_kit::component::resizable::{ResizableState, resizable_panel, v_resizable};
 use gpui_kit::component::table::TableState;
 use gpui_kit::{
     App, AppContext as _, Context, Entity, EventEmitter, Focusable as _, InteractiveElement, IntoElement, KeyBinding,
@@ -136,6 +136,8 @@ pub(crate) fn bind_keys(cx: &mut App) {
 pub struct Tab {
     pub title: SharedString,
     pub editor: Entity<EditorState>,
+    // Mantém as alturas do editor e dos resultados enquanto a aba está fora da janela.
+    editor_split: Entity<ResizableState>,
     runner: Runner,
     query_map: Option<query_map::MapView>,
     show_query_map: bool,
@@ -234,6 +236,7 @@ impl Tab {
         let mut tab = Tab {
             title: title_of(&sql_title),
             editor,
+            editor_split: cx.new(|_| ResizableState::default()),
             runner: Self::runner_for(connection.read(cx), None),
             query_map: None,
             show_query_map: false,
@@ -938,6 +941,7 @@ impl Render for Tab {
             .child(
                 div().flex_1().min_h_0().child(
                     v_resizable("tab-split")
+                        .with_state(&self.editor_split)
                         .child(
                             resizable_panel().size(px(150.)).size_range(px(56.)..px(4000.)).child(
                                 completion_keys(div(), &self.editor)
@@ -1013,7 +1017,75 @@ pub(super) fn read_only_message(alias: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gpui_kit::{KeyContext, Keymap, Keystroke};
+    use gpui_kit::test::TestWindowExt as _;
+    use gpui_kit::{
+        Bounds, KeyContext, Keymap, Keystroke, Pixels, TestAppContext, WindowBounds, WindowOptions, point, size,
+    };
+
+    struct TestTabs {
+        tabs: [Entity<Tab>; 2],
+        active: usize,
+    }
+
+    impl Render for TestTabs {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div().size_full().child(self.tabs[self.active].clone())
+        }
+    }
+
+    #[gpui_kit::test]
+    fn editor_height_survives_switching_tabs(cx: &mut TestAppContext) {
+        let options = WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(Bounds::new(point(px(0.), px(0.)), size(px(900.), px(650.))))),
+            ..Default::default()
+        };
+        let (handle, view) = cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::init(cx);
+            gpui_kit::open_window(options, cx, |window, cx| {
+                let info = mygui_db::ConnInfo::from_url("mysql://test@localhost").unwrap();
+                let connection = cx.new(|cx| Connection::new(info, None, cx));
+                cx.new(|cx| TestTabs {
+                    tabs: ["SELECT 1", "SELECT 2"].map(|sql| cx.new(|cx| Tab::new(sql, &connection, window, cx))),
+                    active: 0,
+                })
+            })
+            .unwrap()
+        });
+
+        let select = |index, cx: &mut TestAppContext| {
+            cx.update_window(handle, |_, window, cx| {
+                view.update(cx, |view, cx| {
+                    view.active = index;
+                    cx.notify();
+                });
+                window.render_frame(cx);
+                window.render_frame(cx);
+                let editor = view.read(cx).tabs[index].read(cx).editor.entity_id();
+                window.find(("input", editor)).bounds().size.height
+            })
+            .unwrap()
+        };
+        let resize = |delta: Pixels, cx: &mut TestAppContext| {
+            cx.update_window(handle, |_, window, cx| {
+                let handle = window.find(("resizable-handle", 0usize)).bounds().center();
+                window.drag(handle, point(handle.x, handle.y + delta), cx);
+            })
+            .unwrap();
+        };
+
+        let initial = select(0, cx);
+        resize(px(100.), cx);
+        let first = select(0, cx);
+        assert!(first > initial);
+        assert_eq!(select(1, cx), initial);
+        resize(px(-55.), cx);
+        let second = select(1, cx);
+        assert!(second < initial);
+
+        assert_eq!(select(0, cx), first);
+        assert_eq!(select(1, cx), second);
+    }
 
     #[test]
     fn historico_recebe_linhas_duracao_ou_erro() {
