@@ -4314,6 +4314,7 @@ dependencies = [
  "mygui-core",
  "mysql",
  "rusqlite",
+ "rustix",
  "rustls",
  "rustls-pemfile",
  "serde_json",

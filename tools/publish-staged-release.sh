@@ -23,10 +23,10 @@ fi
 
 jq -e --arg commit "$commit" '.isDraft and .targetCommitish == $commit' <<< "$release" >/dev/null
 has_asset() {
-    local size
-    size="$(stat -c %s "$1")"
-    jq -e --arg name "${1##*/}" --argjson size "$size" \
-        'any(.assets[]; .name == $name and .size == $size and .state == "uploaded")' <<< "$release" >/dev/null
+    local digest
+    digest="$(sha256sum < "$1")"
+    jq -e --arg name "${1##*/}" --arg digest "sha256:${digest%% *}" \
+        'any(.assets[]; .name == $name and .digest == $digest and .state == "uploaded")' <<< "$release" >/dev/null
 }
 for file in "$@"; do
     test -s "$file"

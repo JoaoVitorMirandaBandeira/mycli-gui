@@ -27,6 +27,7 @@ import re
 import secrets
 import shutil
 import signal
+import socket
 import subprocess
 import tempfile
 import sys
@@ -592,6 +593,16 @@ def _find_chrome_targets(proc_root='/proc'):
     profiles = _profile_variants(P.chrome_profile)
     if not profiles:
         return {}
+    # Chromium pode juntar todo o argv em /proc. Nesse caso, use também o PID
+    # do SingletonLock do perfil para distinguir diretórios que contêm espaços.
+    singleton_pid = None
+    try:
+        lock = os.readlink(os.path.join(P.chrome_profile, 'SingletonLock'))
+        host, _, pid = lock.rpartition('-')
+        if host == socket.gethostname() and pid.isascii() and pid.isdigit():
+            singleton_pid = int(pid)
+    except OSError:
+        pass
     try:
         names = os.listdir(proc_root)
     except OSError:
@@ -625,6 +636,17 @@ def _find_chrome_targets(proc_root='/proc'):
             continue
         if _cmdline_uses_profile(args, profiles):
             matched.add(pid)
+        elif pid == singleton_pid and len(args) == 1:
+            try:
+                executable = os.path.basename(os.readlink(os.path.join(proc_root, str(pid), 'exe')))
+            except OSError:
+                continue
+            if executable in ('chrome', 'chromium', 'chromium-browser', 'brave', 'msedge'):
+                for profile in profiles:
+                    marker = b' --user-data-dir=' + profile
+                    if args[0].endswith(marker) or marker + b' ' in args[0]:
+                        matched.add(pid)
+                        break
     if not matched:
         return {}
     children = {}
@@ -818,7 +840,8 @@ class Migration:
         # "Pronto!" preso). `done` só sai depois que o fechamento deu certo.
         self.set('closing', 'A v2 está aberta; fechando esta janela…')
         drop_instance()
-        close_window()
+        if close_window()['remaining']:
+            raise MigrationError('não foi possível encerrar o navegador da v1')
         self.finish('done', 'Pronto! A v2 está aberta.')
 
     def rollback(self, reason):

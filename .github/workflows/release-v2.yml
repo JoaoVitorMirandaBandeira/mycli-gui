@@ -1,6 +1,5 @@
 name: Release v2 (Linux, macOS, Windows e ponte v1→v2)
 
-
 # A ponte permanece no formato da v1 para Linux x86_64. Os três sistemas têm
 # pacotes próprios e a publicação estável depende de todos eles.
 
@@ -39,7 +38,13 @@ jobs:
       - uses: actions/checkout@v4
       - name: Ler e validar a versão final
         id: meta
+        env:
+          PACKAGE_ONLY: ${{ inputs.package_only }}
         run: |
+          if [[ "$PACKAGE_ONLY" != true && "$GITHUB_REF" != refs/heads/main ]]; then
+            echo 'A publicação estável só pode rodar na main.' >&2
+            exit 1
+          fi
           ver="$(awk -F\" '/^version = / { print $2; exit }' poc/gpui/Cargo.toml)"
           [[ "$ver" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
           v1="$(tr -d '[:space:]' < my-gui/VERSION)"

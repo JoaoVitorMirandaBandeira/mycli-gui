@@ -222,7 +222,9 @@ tools/make-macos-dmg.sh            # gera dist/my-gui-vX.Y.Z-macos-arm64.dmg + .
 - Monta o `my-gui.app` com `Info.plist` e ícone, desenhado a partir de `my-gui/my-gui.svg` por `tools/macos/render-icon.swift`. O ícone leva ~30 s na 1ª vez e depois fica em cache no `target/`.
 - Só precisa do Xcode Command Line Tools (`xcode-select --install`). Não precisa de Homebrew.
 - A assinatura é ad-hoc, sem conta Apple Developer, e o app não é notarizado. Na 1ª abertura, o macOS avisa que não pode verificar o app. O `LEIA-ME.txt` dentro do `.dmg` explica como liberar (Ajustes → Privacidade e Segurança → "Abrir Mesmo Assim", ou `xattr -dr com.apple.quarantine /Applications/my-gui.app`).
-- O atualizador automático fica desligado no macOS: ele só conhece o pacote `linux-x86_64`. Para atualizar, instale o `.dmg` novo por cima.
+- No macOS, o botão **Baixar** abre a página da nova release. Para atualizar, instale o `.dmg` novo por cima.
+
+O [roteiro da LTS](../../docs/release-lts.md) cobre a distribuição estável, a assinatura, a notarização e os critérios de publicação.
 
 ## Roteiro da matriz de máquinas (#43)
 
