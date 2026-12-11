@@ -8,6 +8,7 @@ use regex::Regex;
 
 use super::MAX_AUTO_SQL;
 use super::document::{Document, js_len};
+use super::format::{Token, TokenKind, lex};
 use super::lexer::trim_js;
 
 /// Tabela de um banco: nome e tipo (`BASE TABLE`, `VIEW`).
@@ -264,6 +265,111 @@ fn refs_in(stmt: &str, current_db: &str) -> Refs {
         i = end.max(k + 1);
     }
     refs
+}
+
+/// Contexto de uma referência de tabela em que o editor pode incluir um alias.
+pub struct TableAliasContext {
+    pub replace_end: usize,
+    used: HashSet<String>,
+}
+
+impl TableAliasContext {
+    /// Gera um alias curto e acrescenta um número se o nome já estiver em uso.
+    pub fn alias_for(&self, table: &str) -> String {
+        let initial = table.chars().find(char::is_ascii_alphabetic).unwrap_or('t').to_ascii_lowercase();
+        let alias = initial.to_string();
+        if !self.used.contains(&alias) {
+            return alias;
+        }
+        (2..).map(|n| format!("{initial}{n}")).find(|a| !self.used.contains(a)).expect("alias disponível")
+    }
+}
+
+fn select_table_position(mut before: &[Token<'_>]) -> bool {
+    if matches!(before, [.., name, dot] if dot.text == "." && matches!(name.kind, TokenKind::Id | TokenKind::Word)) {
+        before = &before[..before.len() - 2];
+    }
+    let Some(last) = before.last() else { return false };
+    let clause = last.text.to_ascii_lowercase();
+    let mut table_position = matches!(clause.as_str(), "from" | "join" | "straight_join");
+    let mut check_comma = clause == ",";
+    if !table_position && !check_comma {
+        return false;
+    }
+    let mut depth = 0;
+    for token in before.iter().rev().skip(1) {
+        match token.text {
+            ")" => depth += 1,
+            "(" if depth > 0 => depth -= 1,
+            "(" => return false,
+            word if depth == 0 && token.kind == TokenKind::Word => {
+                let word = word.to_ascii_lowercase();
+                if word == "select" {
+                    return table_position;
+                }
+                if check_comma && (word == "from" || FROM_END.contains(&word.as_str()) || word == "using") {
+                    table_position = matches!(word.as_str(), "from" | "join");
+                    check_comma = false;
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Reconhece `FROM` e `JOIN` de um SELECT, inclusive quando o nome está qualificado pelo schema.
+pub fn table_alias_context(sql: &str, start: usize, cursor: usize) -> Option<TableAliasContext> {
+    if start > cursor || !sql.is_char_boundary(start) || !sql.is_char_boundary(cursor) {
+        return None;
+    }
+    let stmt = Document::new(sql).statement_at(cursor).ok()??;
+    if start < stmt.from || (start > stmt.to && !trim_js(&sql[stmt.to..start]).is_empty()) {
+        return None;
+    }
+
+    let start = start - stmt.from;
+    let cursor = cursor - stmt.from;
+    let text = &sql[stmt.from..stmt.body_end.max(stmt.from + cursor)];
+    let tokens = lex(text);
+    if tokens.iter().any(|t| {
+        let end = t.pos + t.text.len();
+        matches!(t.kind, TokenKind::Str | TokenKind::Comment)
+            && t.pos <= cursor
+            && (cursor < end || (cursor == end && t.kind == TokenKind::Comment && !t.text.ends_with("*/")))
+    }) {
+        return None;
+    }
+    let tokens: Vec<_> = tokens.into_iter().filter(|t| t.kind != TokenKind::Comment).collect();
+    let head = tokens.partition_point(|t| t.pos < start);
+    if !select_table_position(&tokens[..head]) {
+        return None;
+    }
+
+    // Quando o cursor está no meio de um identificador, substitui o nome inteiro (inclusive as crases).
+    let replace_end = tokens
+        .get(head)
+        .filter(|t| t.pos == start && cursor > start && matches!(t.kind, TokenKind::Word | TokenKind::Id))
+        .map_or(cursor, |t| t.pos + t.text.len());
+    let tail = tokens.partition_point(|t| t.pos < replace_end);
+    if tokens.get(tail).is_some_and(|next| {
+        !matches!(next.text, "," | ")" | ";") && !STOP.iter().any(|clause| next.text.eq_ignore_ascii_case(clause))
+    }) {
+        return None;
+    }
+
+    let without_table = format!("{} {}", &text[..start], &text[replace_end..]);
+    let mut used: HashSet<_> = refs_in(&without_table, "").0.into_iter().map(|(key, _)| key).collect();
+    // Inclui também aliases de subconsultas, que não aparecem entre as referências do catálogo.
+    for pair in tokens.windows(2) {
+        if (pair[0].text == ")" || pair[0].text.eq_ignore_ascii_case("as"))
+            && matches!(pair[1].kind, TokenKind::Word | TokenKind::Id)
+            && !pair[1].text.eq_ignore_ascii_case("as")
+        {
+            used.insert(pair[1].text.trim_matches('`').to_lowercase());
+        }
+    }
+    Some(TableAliasContext { replace_end: stmt.from + replace_end, used })
 }
 
 /// Ordem de `String.prototype.localeCompare` com as regras-padrão do CLDR para o que aparece em

@@ -30,7 +30,7 @@ use mygui_core::target::use_database;
 use mygui_db::DbResult;
 
 use crate::connection::Connection;
-use crate::editor::{SqlCompletion, analyze};
+use crate::editor::{SqlCompletion, analyze, completion_keys};
 use crate::grid::{ResultGrid, Source, Step};
 use crate::theme::Palette;
 pub(crate) use edit::downloads_dir;
@@ -940,7 +940,7 @@ impl Render for Tab {
                     v_resizable("tab-split")
                         .child(
                             resizable_panel().size(px(150.)).size_range(px(56.)..px(4000.)).child(
-                                div()
+                                completion_keys(div(), &self.editor)
                                     .size_full()
                                     .bg(p.bg)
                                     .border_2()
