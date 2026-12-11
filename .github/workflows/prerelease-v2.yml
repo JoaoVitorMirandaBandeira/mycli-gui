@@ -29,6 +29,8 @@ jobs:
       tag: ${{ steps.meta.outputs.tag }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: 38934e4e827db4dea3dc45952ffc22e4e51574c7
 
       - name: Ler e validar versão pré-release
         id: meta
@@ -97,19 +99,22 @@ jobs:
 
   build-macos:
     name: Build e empacotamento (macOS arm64)
-    # Apple Silicon; macOS 14+ porque o ícone é desenhado do SVG pelo NSImage. A imagem
-    # macos-14 saiu do ar no GitHub ("macos-14-arm64-us-default is not supported").
-    runs-on: macos-15
+    # Runner alternativo para a beta.8. O script compila para arm64 e verifica a arquitetura.
+    runs-on: macos-15-intel
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: 38934e4e827db4dea3dc45952ffc22e4e51574c7
 
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin
 
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: poc/gpui
-          shared-key: gpui-dist-macos
+          shared-key: gpui-dist-macos-cross
 
       # assinatura ad-hoc, sem notarização (sem conta Apple Developer)
       - name: Compilar e montar o .dmg (+ .sha256)
@@ -127,6 +132,8 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: 38934e4e827db4dea3dc45952ffc22e4e51574c7
 
       - uses: actions/download-artifact@v4
         with:
@@ -137,7 +144,7 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ needs.build.outputs.tag }}
-          RELEASE_COMMIT: ${{ github.sha }}
+          RELEASE_COMMIT: 38934e4e827db4dea3dc45952ffc22e4e51574c7
           DRAFT: ${{ inputs.draft }}
           EXTRA_NOTES: ${{ inputs.notes }}
         run: |
