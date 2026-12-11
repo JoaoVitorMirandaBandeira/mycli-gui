@@ -13,10 +13,11 @@ pub struct SavedConnection {
 }
 
 /// `~/.myclirc` na pasta pessoal do usuário ([`user_home`]). No snap sem a permissão
-/// `personal-files`, o sistema nega o arquivo real; aí vale o da pasta privada do app.
+/// `personal-files`, o sistema nega o arquivo real; aí vale o da pasta privada do app. A
+/// checagem abre o arquivo: o AppArmor deixa ver que ele existe (`stat`), mas nega a leitura.
 pub fn myclirc_path() -> Option<PathBuf> {
     let private = std::env::var_os("SNAP").and(std::env::var_os("HOME")).filter(|h| !h.is_empty()).map(PathBuf::from);
-    user_home().map(|home| myclirc_in(&home, private.as_deref(), |p| fs::metadata(p).map(|_| ())))
+    user_home().map(|home| myclirc_in(&home, private.as_deref(), |p| fs::File::open(p).map(|_| ())))
 }
 
 fn myclirc_in(home: &Path, snap_home: Option<&Path>, probe: impl Fn(&Path) -> io::Result<()>) -> PathBuf {
