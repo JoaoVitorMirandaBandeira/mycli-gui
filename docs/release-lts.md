@@ -4,7 +4,7 @@ A versão estável vira a atualização oferecida também às instalações da v
 
 ## Preparar o rascunho
 
-1. Na branch candidata, execute **Release v2** com `package_only=true`. O ensaio publica artefatos do Actions. O DMG do ensaio usa assinatura ad-hoc.
+1. Na branch candidata, execute **Release v2** com `package_only=true` e `native_acceptance=true`. O ensaio publica artefatos do Actions, usa assinatura ad-hoc no DMG e testa a janela, o editor e os cofres dos runners de macOS e Windows.
 2. Revise as evidências abaixo e confirme que o CI passou para o commit candidato. Depois do merge, rode o mesmo workflow na `main`, com `package_only=false` e `draft=true`.
 3. Confira os cinco pacotes do rascunho, seus manifestos `.sha256` e as assinaturas `.sha256.sig`. Rode a migração em instalação descartável, com a chave pública oficial e os artefatos do rascunho disponíveis ao ambiente de teste.
 4. Após o aceite, promova o rascunho a **Latest** no GitHub. Mantenha o pacote ponte e o pacote Linux portátil na mesma release. Ambos são necessários para atualizar instalações da v1.
@@ -12,6 +12,8 @@ A versão estável vira a atualização oferecida também às instalações da v
 Configure `MYGUI_RELEASE_PUBLIC_KEY` nas variáveis do repositório com os 32 bytes da chave Ed25519 em hexadecimal minúsculo. O secret `MYGUI_RELEASE_PRIVATE_KEY` recebe o PEM correspondente. A chave pública fica no binário portátil e no código da ponte. As versões da v1 validam o SHA-256 do pacote ponte pelo mecanismo existente. A ponte usa a chave embutida para validar a assinatura e o SHA-256 do pacote nativo antes de instalá-lo.
 
 Para macOS, configure os secrets `MACOS_SIGN_P12` (Developer ID Application em PKCS#12 codificado em base64), `MACOS_SIGN_PASSWORD` e `MACOS_NOTARY_KEY` (conteúdo da chave App Store Connect em PEM). Configure as variáveis `MACOS_SIGN_ID`, `MACOS_NOTARY_KEY_ID` e `MACOS_NOTARY_ISSUER`. O job exige assinatura, notarização e ticket verificável antes de publicar. O manifesto do MSI é assinado pelo projeto com Ed25519. O MSI do ensaio não usa Authenticode.
+
+A chave Ed25519 do projeto está cadastrada no GitHub Actions. A assinatura de teste foi verificada com a chave pública cadastrada. O cadastro da equipe no Apple Developer está pendente. Depois do cadastro, use uma chave de equipe do App Store Connect para a notarização. [Documentação da Apple](https://developer.apple.com/documentation/appstoreconnectapi/creating-api-keys-for-app-store-connect-api)
 
 ## Matriz de aceite
 
@@ -36,6 +38,8 @@ Para macOS, configure os secrets `MACOS_SIGN_P12` (Developer ID Application em P
 - Chrome real e binário GPUI passaram pelo clique de atualização nas três versões da v1. O serviço de download foi substituído por arquivos locais com assinatura descartável. A janela restaurou o SQL das duas abas e encerrou o Chrome e o servidor Python. A volta após falha também foi coberta pelos testes de processo da ponte.
 - O teste `consulta_via_proxyjump_e_fecha_o_tunel` conectou a um banco descartável com três serviços OpenSSH (dois saltos e o destino), executou uma consulta e conferiu que a sessão perdeu o túnel após o encerramento. Há um teste adicional de regressão para os processos intermediários no Linux.
 - Em uma sessão Linux isolada do D-Bus, a janela moveu uma senha fictícia para o Secret Service pelo comando da paleta. O alias permaneceu no `~/.myclirc` com a URL sem senha.
+- Em macOS arm64 e Windows x64, o binário de teste abriu a janela, validou o SQL do editor, gravou, leu e removeu uma credencial fictícia no cofre nativo e encerrou ao fechar a última janela. [Aceite nos runners](https://github.com/JoaoVitorMirandaBandeira/mycli-gui/actions/runs/48855227355)
+- Em uma VM KVM com Debian 12, X11 e Mesa Lavapipe, o DEB instalado abriu sem GPU. O cliente recebeu a imagem da janela por VNC via SSH e enviou Alt+F4. O processo encerrou na VM. Em outra abertura no mesmo ambiente, a janela X11 apareceu em 98 ms. Após três segundos, o processo usava 176,9 MiB de RSS e 155,0 MiB de PSS. A primeira medida é até a janela aparecer no X11, com a VM aquecida.
 - Medição de uma amostra Linux/Wayland com MySQL 8.4 e build `dist` com harness:
 
 | Renderização | Abertura | RSS ocioso | 100 mil × 50 | RSS da grade | p50 / p95 |
@@ -43,4 +47,4 @@ Para macOS, configure os secrets `MACOS_SIGN_P12` (Developer ID Application em P
 | GPU | 435,4 ms | 156,7 MiB | 105,9 ms até o primeiro quadro | 168,8 MiB | 16,8 / 38,1 ms |
 | Mesa Lavapipe | 446,3 ms | 149,2 MiB | 141,8 ms até o primeiro quadro | 158,5 MiB | 16,7 / 17,2 ms |
 
-Ainda faltam a validação gráfica de macOS/Windows, a matriz de VM/acesso remoto, a confirmação dos cofres do macOS e Windows e as credenciais oficiais para notarização e assinatura. A medição ficou acima das metas de 300 ms na abertura e 100 MB em repouso da #43. A grade ultrapassou 150 MiB nos dois modos. O túnel usa chaves do OpenSSH ou do agente. A frase da chave SSH ainda não tem fluxo pelo cofre do aplicativo.
+O aceite do pacote assinado e notarizado depende das credenciais oficiais da Apple. Os testes dos runners cobrem a janela e a API do cofre. A instalação do DMG notarizado, o fluxo pelo formulário de conexão e o comportamento em outros tipos de acesso remoto continuam na matriz. A medição em Wayland ficou acima das metas de 300 ms na abertura e 100 MB em repouso da #43. A grade ultrapassou 150 MiB nos dois modos. O túnel usa chaves do OpenSSH ou do agente. A frase da chave SSH ainda não tem fluxo pelo cofre do aplicativo.
