@@ -5,8 +5,100 @@ pub use completion::SqlCompletion;
 
 use std::collections::HashMap;
 
-use gpui_kit::component::input::FoldRange;
+use gpui_kit::component::input::{EditorState, Enter, FoldRange, IndentInline};
+use gpui_kit::{App, Div, Entity, Focusable as _, Global, InteractiveElement as _};
 use mygui_core::sql::Document;
+use mygui_db::state_file;
+use serde_json::Value;
+
+pub(crate) const ACCEPT_WITH_TAB: &str = "sqlAutocompleteTab";
+pub(crate) const HIGH_CONTRAST: &str = "sqlHighContrast";
+
+pub(crate) const AUTO_ALIAS: &str = "sqlAutoAlias";
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum AliasStyle {
+    #[default]
+    Off,
+    WithAs,
+    WithoutAs,
+}
+
+impl AliasStyle {
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::WithAs => "with_as",
+            Self::WithoutAs => "without_as",
+        }
+    }
+
+    fn from_doc(doc: &Value) -> Self {
+        match state_file::pref(doc, AUTO_ALIAS).and_then(Value::as_str) {
+            Some("with_as") => Self::WithAs,
+            Some("without_as") => Self::WithoutAs,
+            _ => Self::Off,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Preferences {
+    pub accept_with_tab: bool,
+    pub high_contrast: bool,
+    pub auto_alias: AliasStyle,
+}
+
+impl Global for Preferences {}
+
+impl Preferences {
+    pub fn of(cx: &App) -> Self {
+        cx.try_global::<Self>().copied().unwrap_or_default()
+    }
+
+    pub fn from_doc(doc: &Value) -> Self {
+        Self {
+            accept_with_tab: state_file::pref_flag(doc, ACCEPT_WITH_TAB),
+            high_contrast: state_file::pref_flag(doc, HIGH_CONTRAST),
+            auto_alias: AliasStyle::from_doc(doc),
+        }
+    }
+}
+
+/// Intercepta as ações antes do editor. O menu continua a usar sua seleção e sua lógica de
+/// inserção, e a indentação e a quebra de linha seguem pelo caminho nativo.
+pub(crate) fn completion_keys(container: Div, editor: &Entity<EditorState>) -> Div {
+    let tab_editor = editor.clone();
+    let enter_editor = editor.clone();
+    container
+        .capture_action(move |_: &IndentInline, window, cx| {
+            let state = tab_editor.read(cx);
+            if Preferences::of(cx).accept_with_tab
+                && state.focus_handle(cx).is_focused(window)
+                && state.completion_menu_state().open
+            {
+                let accepted = tab_editor.update(cx, |state, cx| {
+                    state.route_overlay_action(Box::new(Enter { secondary: false, shift: false }), window, cx)
+                });
+                if accepted {
+                    cx.stop_propagation();
+                }
+            }
+        })
+        .capture_action(move |action: &Enter, window, cx| {
+            let state = enter_editor.read(cx);
+            if action.secondary || !state.focus_handle(cx).is_focused(window) || !state.completion_menu_state().open {
+                return;
+            }
+            if Preferences::of(cx).accept_with_tab {
+                enter_editor.update(cx, |state, cx| state.dismiss_completion_overlay(cx));
+            } else if enter_editor
+                .update(cx, |state, cx| state.route_overlay_action(Box::new(action.clone()), window, cx))
+            {
+                cx.stop_propagation();
+            }
+        })
+}
 
 /// O que o editor tira do texto a cada mudança: as setas de recolher e, se o script não dá para
 /// dividir em instruções (rotina sem `DELIMITER`, por exemplo), a mensagem do erro.
@@ -66,6 +158,72 @@ pub fn table_aliases(sql: &str) -> HashMap<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use gpui_kit::component::input::Editor;
+    use gpui_kit::test::TestWindowExt as _;
+    use gpui_kit::{
+        AppContext as _, Context, IntoElement, ParentElement, Render, Styled, TestAppContext, Window, WindowOptions,
+        div,
+    };
+    use lsp_types::CompletionItem;
+
+    struct TestEditor(Entity<EditorState>);
+
+    impl Render for TestEditor {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            completion_keys(div(), &self.0).size_full().child(Editor::new(&self.0))
+        }
+    }
+
+    #[gpui_kit::test]
+    fn completion_key_preserves_newline_and_indentation(cx: &mut TestAppContext) {
+        let (window, view) = cx.update(|cx| {
+            gpui_kit::init(cx);
+            gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+                cx.new(|cx| TestEditor(cx.new(|cx| EditorState::new(window, cx).language("sql"))))
+            })
+            .unwrap()
+        });
+        let editor = cx.read(|cx| view.read(cx).0.clone());
+        cx.update_window(window, |_, window, cx| {
+            window.activate_window();
+            editor.update(cx, |state, cx| state.focus(window, cx));
+        })
+        .unwrap();
+        cx.run_until_parked();
+
+        for (tab_preferred, menu_open, key, expected) in [
+            (false, true, "enter", "SELECT"),
+            (false, true, "tab", "  "),
+            (true, true, "tab", "SELECT"),
+            (true, true, "enter", "\n"),
+            (true, false, "tab", "  "),
+            (true, false, "enter", "\n"),
+        ] {
+            cx.update_window(window, |_, window, cx| {
+                cx.set_global(Preferences { accept_with_tab: tab_preferred, ..Default::default() });
+                editor.update(cx, |state, cx| {
+                    state.set_value("", window, cx);
+                    if menu_open {
+                        state.present_completion_items(
+                            0,
+                            "",
+                            vec![CompletionItem { label: "SELECT".into(), ..Default::default() }],
+                            cx,
+                        );
+                    }
+                });
+                window.render_frame(cx);
+            })
+            .unwrap();
+            cx.simulate_keystrokes(window, key);
+            assert_eq!(
+                cx.read(|cx| editor.read(cx).value()).as_ref(),
+                expected,
+                "Tab preferido: {tab_preferred}, menu aberto: {menu_open}, tecla: {key}",
+            );
+        }
+    }
 
     #[test]
     fn aliases_from_sql() {

@@ -185,7 +185,6 @@ impl MainWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        crate::theme::follow_system(window, cx);
         let filter = cx.new(|cx| InputState::new(window, cx).placeholder("filtrar tabelas…"));
         let db_filter = cx.new(|cx| InputState::new(window, cx).placeholder("filtrar bancos…"));
         let updater = cx.new(|cx| Updater::new(relaunch, cx));
@@ -205,6 +204,10 @@ impl MainWindow {
         let state_path = state_file::path();
         let session = state_path.as_deref().map(state_file::load_session).unwrap_or_default();
         let doc = state_path.as_deref().map(state_file::load).unwrap_or_default();
+        let editor_prefs = crate::editor::Preferences::from_doc(&doc);
+        cx.set_global(editor_prefs);
+        crate::theme::set_editor_contrast(editor_prefs.high_contrast, cx);
+        crate::theme::follow_system(window, cx);
         let read_only = state_file::read_only_aliases(&doc);
         crate::plan_view::set_ribbon_open(state_file::pref_flag(&doc, crate::plan_view::RIBBON_PREF_KEY));
         cx.set_global(AiRuntime::from_doc(&doc));
