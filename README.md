@@ -5,6 +5,23 @@ Um comando só, `my`, para consultar seus bancos MySQL sem abrir um DBeaver pesa
 - **`my`** abre uma janela gráfica leve (editor SQL com cores e autocomplete, resultado em tabela).
 - **`my nome`** abre o mycli no terminal, já conectado.
 
+## Instalar pela Snap Store (qualquer Linux com snap)
+
+A janela nativa (v2) está na loja de aplicativos do Ubuntu (App Center) como **my-gui**, ou:
+
+```bash
+sudo snap install my-gui
+```
+
+O snap é confinado: as conexões ficam num `~/.myclirc` próprio, em `~/snap/my-gui/current/` (o do mycli não é lido; a importação do DBeaver/Beekeeper também fica indisponível no snap). Para guardar senhas no cofre do sistema e abrir túnel SSH, conecte as permissões (uma vez):
+
+```bash
+sudo snap connect my-gui:password-manager-service
+sudo snap connect my-gui:ssh-keys
+```
+
+A loja atualiza o app sozinha; o botão de atualização da janela fica desligado no snap.
+
 ## Instalar (Ubuntu/Debian)
 
 ```bash

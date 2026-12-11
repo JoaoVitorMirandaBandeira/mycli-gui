@@ -9,6 +9,11 @@ use mygui_update::{Checker, Package, Relaunch, Version};
 
 const CHECK_EVERY: Duration = Duration::from_secs(6 * 3600);
 
+/// Veio da Snap Store: a loja atualiza, então o app não consulta releases nem oferece instalar.
+fn store_updates() -> bool {
+    std::env::current_exe().is_ok_and(|path| mygui_update::is_store_package(&path))
+}
+
 pub(super) fn uses_installer(pkg: &Package) -> bool {
     pkg.uses_installer() || std::env::current_exe().is_ok_and(|path| mygui_update::is_system_package(&path))
 }
@@ -58,6 +63,9 @@ impl Updater {
             _check: Task::ready(()),
             _install: Task::ready(()),
         };
+        if store_updates() {
+            return this;
+        }
         this._timer = cx.spawn(async move |this, cx| {
             loop {
                 if this.update(cx, |u, cx| u.check(false, cx)).is_err() {
@@ -72,6 +80,13 @@ impl Updater {
     /// Consulta as releases em segundo plano. `manual` mostra o resultado no cabeçalho.
     pub fn check(&mut self, manual: bool, cx: &mut Context<Self>) {
         if self.checking || matches!(self.phase, Phase::Installing(_)) {
+            return;
+        }
+        if store_updates() {
+            if manual {
+                self.note = Some(Note { text: "a Snap Store atualiza este app sozinha".into(), error: false });
+                cx.notify();
+            }
             return;
         }
         let Some(mut checker) = self.checker.take() else { return };

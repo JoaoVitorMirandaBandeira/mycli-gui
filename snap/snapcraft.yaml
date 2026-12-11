@@ -1,0 +1,121 @@
+name: my-gui
+base: core24
+adopt-info: my-gui
+title: my-gui
+summary: Cliente MySQL e MariaDB leve e nativo
+description: |
+  Cliente gráfico nativo para MySQL e MariaDB, que guarda as conexões no formato
+  do ~/.myclirc do mycli. Inclui editor SQL, navegação de esquemas e grade
+  de resultados.
+
+  As conexões ficam no ~/.myclirc da pasta do snap (~/snap/my-gui/current).
+  Para guardar senhas no cofre do sistema e usar túnel SSH, conecte uma vez:
+
+    sudo snap connect my-gui:password-manager-service
+    sudo snap connect my-gui:ssh-keys
+license: GPL-3.0-only
+website: https://github.com/JoaoVitorMirandaBandeira/mycli-gui
+source-code: https://github.com/JoaoVitorMirandaBandeira/mycli-gui
+issues: https://github.com/JoaoVitorMirandaBandeira/mycli-gui/issues
+contact: https://github.com/JoaoVitorMirandaBandeira/mycli-gui/issues
+icon: my-gui/my-gui.svg
+grade: stable
+confinement: strict
+# lzo descompacta mais rápido que xz: o app abre mais rápido, o snap fica um pouco maior
+compression: lzo
+
+platforms:
+  amd64:
+
+plugs:
+  # mesa via snap compartilhado (OpenGL/Vulkan, inclusive sem GPU: llvmpipe/lavapipe)
+  gpu-2404:
+    interface: content
+    target: $SNAP/gpu-2404
+    default-provider: mesa-2404
+
+layout:
+  /usr/share/libdrm:
+    bind: $SNAP/gpu-2404/libdrm
+  /usr/share/drirc.d:
+    symlink: $SNAP/gpu-2404/drirc.d
+  /usr/share/X11/XErrorDB:
+    symlink: $SNAP/gpu-2404/X11/XErrorDB
+
+apps:
+  my-gui:
+    command: bin/my-gui
+    command-chain:
+      - bin/gpu-2404-wrapper
+      - bin/wayland-link
+    plugs:
+      - desktop
+      - desktop-legacy
+      - gpu-2404
+      - home
+      - network
+      - opengl
+      - password-manager-service
+      - ssh-keys
+      - wayland
+      - x11
+
+parts:
+  my-gui:
+    plugin: rust
+    source: .
+    rust-channel: stable
+    build-packages:
+      - pkg-config
+      - libxkbcommon-dev
+      - libxkbcommon-x11-dev
+      - libxcb1-dev
+      - libxcb-xkb-dev
+      - libxcb-shape0-dev
+      - libxcb-xfixes0-dev
+      - libxcb-render0-dev
+      - libx11-dev
+      - libfontconfig1-dev
+      - libfreetype-dev
+      - libwayland-dev
+    stage-packages:
+      - libfontconfig1
+      - libfreetype6
+      - libvulkan1
+      - libwayland-client0
+      - libwayland-egl1
+      - libxcb-xkb1
+      - libxcb1
+      - libxkbcommon-x11-0
+      - libxkbcommon0
+      - openssh-client
+      - openssl
+      - xkb-data
+    override-pull: |
+      craftctl default
+      craftctl set version="$(awk -F'"' '/^version = / { print $2; exit }' poc/gpui/Cargo.toml)"
+    override-build: |
+      cd poc/gpui
+      # target local: ignora um .cargo/config.toml de quem empacota
+      cargo build --locked --profile dist -p mygui --bin my-gui --target-dir target
+      install -Dm755 target/dist/my-gui "$CRAFT_PART_INSTALL/bin/my-gui"
+      install -Dm644 "$CRAFT_PART_SRC/LICENSE" "$CRAFT_PART_INSTALL/LICENSE"
+      install -Dm644 "$CRAFT_PART_SRC/THIRD-PARTY-NOTICES.md" "$CRAFT_PART_INSTALL/THIRD-PARTY-NOTICES.md"
+
+  gpu-2404:
+    after: [my-gui]
+    source: https://github.com/canonical/gpu-snap.git
+    plugin: dump
+    override-prime: |
+      craftctl default
+      ${CRAFT_PART_SRC}/bin/gpu-2404-cleanup mesa-2404
+    prime:
+      - bin/gpu-2404-wrapper
+
+  wayland-link:
+    plugin: dump
+    source: snap/local
+    organize:
+      wayland-link: bin/wayland-link
+    prime:
+      - bin/wayland-link

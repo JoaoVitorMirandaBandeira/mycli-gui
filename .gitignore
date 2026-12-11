@@ -12,3 +12,6 @@ target/
 
 # pacotes gerados por tools/make-*.sh
 /dist/
+
+# snap gerado por snapcraft pack
+/*.snap

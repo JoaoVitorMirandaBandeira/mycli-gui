@@ -12,12 +12,33 @@ pub struct SavedConnection {
     pub info: ConnInfo,
 }
 
-/// `$HOME/.myclirc`; no Windows, sem `HOME`, usa `%USERPROFILE%`.
+/// `~/.myclirc` na pasta pessoal do usuário ([`user_home`]). No snap sem a permissão
+/// `personal-files`, o sistema nega o arquivo real; aí vale o da pasta privada do app. A
+/// checagem abre o arquivo: o AppArmor deixa ver que ele existe (`stat`), mas nega a leitura.
 pub fn myclirc_path() -> Option<PathBuf> {
-    std::env::var_os("HOME")
-        .or_else(|| std::env::var_os("USERPROFILE"))
-        .filter(|h| !h.is_empty())
-        .map(|h| Path::new(&h).join(".myclirc"))
+    let private = std::env::var_os("SNAP").and(std::env::var_os("HOME")).filter(|h| !h.is_empty()).map(PathBuf::from);
+    user_home().map(|home| myclirc_in(&home, private.as_deref(), |p| fs::File::open(p).map(|_| ())))
+}
+
+fn myclirc_in(home: &Path, snap_home: Option<&Path>, probe: impl Fn(&Path) -> io::Result<()>) -> PathBuf {
+    let real = home.join(".myclirc");
+    match snap_home {
+        Some(private) if probe(&real).is_err_and(|e| e.kind() == io::ErrorKind::PermissionDenied) => {
+            private.join(".myclirc")
+        }
+        _ => real,
+    }
+}
+
+/// A pasta pessoal do usuário. No snap, `HOME` aponta para a pasta privada do app
+/// (`~/snap/my-gui/<rev>`) e a de verdade vem em `SNAP_REAL_HOME`; no Windows, sem `HOME`,
+/// usa `%USERPROFILE%`.
+pub fn user_home() -> Option<PathBuf> {
+    home_from(|name| std::env::var_os(name))
+}
+
+fn home_from(var: impl Fn(&str) -> Option<std::ffi::OsString>) -> Option<PathBuf> {
+    ["SNAP_REAL_HOME", "HOME", "USERPROFILE"].into_iter().filter_map(var).find(|h| !h.is_empty()).map(PathBuf::from)
 }
 
 /// Lê as conexões salvas; arquivo ausente ou ilegível dá lista vazia.
@@ -452,5 +473,31 @@ mod tests {
         assert_eq!(done, ["a"]);
         assert_eq!(fs::read_to_string(&path).unwrap(), "[alias_dsn]\na = mysql://u@h/?x=1\nb = mysql://u:q@h/\n");
         _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn myclirc_no_snap_sem_permissao_usa_a_pasta_privada() {
+        let home = Path::new("/home/ana");
+        let private = Path::new("/home/ana/snap/my-gui/7");
+        let negado = |_: &Path| Err(io::Error::from(io::ErrorKind::PermissionDenied));
+        let ausente = |_: &Path| Err(io::Error::from(io::ErrorKind::NotFound));
+        let ok = |_: &Path| Ok(());
+        assert_eq!(myclirc_in(home, Some(private), negado), private.join(".myclirc"));
+        assert_eq!(myclirc_in(home, Some(private), ausente), home.join(".myclirc"));
+        assert_eq!(myclirc_in(home, Some(private), ok), home.join(".myclirc"));
+        assert_eq!(myclirc_in(home, None, negado), home.join(".myclirc"));
+    }
+
+    #[test]
+    fn user_home_prefere_a_pasta_real_no_snap() {
+        fn home(pairs: &[(&str, &str)]) -> Option<PathBuf> {
+            home_from(|name| pairs.iter().find(|(k, _)| *k == name).map(|(_, v)| v.into()))
+        }
+        let snap = [("SNAP_REAL_HOME", "/home/ana"), ("HOME", "/home/ana/snap/my-gui/7")];
+        assert_eq!(home(&snap), Some(PathBuf::from("/home/ana")));
+        assert_eq!(home(&[("HOME", "/home/ana")]), Some(PathBuf::from("/home/ana")));
+        assert_eq!(home(&[("SNAP_REAL_HOME", ""), ("HOME", "/h")]), Some(PathBuf::from("/h")));
+        assert_eq!(home(&[("USERPROFILE", r"C:\Users\ana")]), Some(PathBuf::from(r"C:\Users\ana")));
+        assert_eq!(home(&[]), None);
     }
 }
