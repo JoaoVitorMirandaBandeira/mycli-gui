@@ -12,9 +12,21 @@ pub struct SavedConnection {
     pub info: ConnInfo,
 }
 
-/// `~/.myclirc` na pasta pessoal do usuário ([`user_home`]).
+/// `~/.myclirc` na pasta pessoal do usuário ([`user_home`]). No snap sem a permissão
+/// `personal-files`, o sistema nega o arquivo real; aí vale o da pasta privada do app.
 pub fn myclirc_path() -> Option<PathBuf> {
-    user_home().map(|h| h.join(".myclirc"))
+    let private = std::env::var_os("SNAP").and(std::env::var_os("HOME")).filter(|h| !h.is_empty()).map(PathBuf::from);
+    user_home().map(|home| myclirc_in(&home, private.as_deref(), |p| fs::metadata(p).map(|_| ())))
+}
+
+fn myclirc_in(home: &Path, snap_home: Option<&Path>, probe: impl Fn(&Path) -> io::Result<()>) -> PathBuf {
+    let real = home.join(".myclirc");
+    match snap_home {
+        Some(private) if probe(&real).is_err_and(|e| e.kind() == io::ErrorKind::PermissionDenied) => {
+            private.join(".myclirc")
+        }
+        _ => real,
+    }
 }
 
 /// A pasta pessoal do usuário. No snap, `HOME` aponta para a pasta privada do app
@@ -460,6 +472,19 @@ mod tests {
         assert_eq!(done, ["a"]);
         assert_eq!(fs::read_to_string(&path).unwrap(), "[alias_dsn]\na = mysql://u@h/?x=1\nb = mysql://u:q@h/\n");
         _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn myclirc_no_snap_sem_permissao_usa_a_pasta_privada() {
+        let home = Path::new("/home/ana");
+        let private = Path::new("/home/ana/snap/my-gui/7");
+        let negado = |_: &Path| Err(io::Error::from(io::ErrorKind::PermissionDenied));
+        let ausente = |_: &Path| Err(io::Error::from(io::ErrorKind::NotFound));
+        let ok = |_: &Path| Ok(());
+        assert_eq!(myclirc_in(home, Some(private), negado), private.join(".myclirc"));
+        assert_eq!(myclirc_in(home, Some(private), ausente), home.join(".myclirc"));
+        assert_eq!(myclirc_in(home, Some(private), ok), home.join(".myclirc"));
+        assert_eq!(myclirc_in(home, None, negado), home.join(".myclirc"));
     }
 
     #[test]

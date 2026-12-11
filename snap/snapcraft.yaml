@@ -4,16 +4,15 @@ adopt-info: my-gui
 title: my-gui
 summary: Cliente MySQL e MariaDB leve e nativo
 description: |
-  Cliente gráfico nativo para MySQL e MariaDB, compatível com as conexões salvas
-  em ~/.myclirc pelo mycli. Inclui editor SQL, navegação de esquemas e grade
+  Cliente gráfico nativo para MySQL e MariaDB, que guarda as conexões no formato
+  do ~/.myclirc do mycli. Inclui editor SQL, navegação de esquemas e grade
   de resultados.
 
-  Permissões que pedem conexão manual (até a loja liberar a conexão automática):
+  As conexões ficam no ~/.myclirc da pasta do snap (~/snap/my-gui/current).
+  Para guardar senhas no cofre do sistema e usar túnel SSH, conecte uma vez:
 
-    sudo snap connect my-gui:myclirc
     sudo snap connect my-gui:password-manager-service
     sudo snap connect my-gui:ssh-keys
-    sudo snap connect my-gui:import-sources
 license: GPL-3.0-only
 website: https://github.com/JoaoVitorMirandaBandeira/mycli-gui
 source-code: https://github.com/JoaoVitorMirandaBandeira/mycli-gui
@@ -34,17 +33,6 @@ plugs:
     interface: content
     target: $SNAP/gpu-2404
     default-provider: mesa-2404
-  # o arquivo do mycli; a gravação cria um temporário ao lado e renomeia
-  myclirc:
-    interface: personal-files
-    write:
-      - $HOME/.myclirc
-      - $HOME/.myclirc.tmp
-  import-sources:
-    interface: personal-files
-    read:
-      - $HOME/.config/beekeeper-studio
-      - $HOME/.local/share/DBeaverData
 
 layout:
   /usr/share/libdrm:
@@ -65,8 +53,6 @@ apps:
       - desktop-legacy
       - gpu-2404
       - home
-      - import-sources
-      - myclirc
       - network
       - opengl
       - password-manager-service

@@ -13,13 +13,11 @@ A janela nativa (v2) está na loja de aplicativos do Ubuntu (App Center) como **
 sudo snap install my-gui
 ```
 
-O snap é confinado. Para ele ler e gravar o `~/.myclirc` do mycli, guardar senhas no cofre do sistema, abrir túnel SSH e importar do DBeaver/Beekeeper, conecte as permissões (uma vez):
+O snap é confinado: as conexões ficam num `~/.myclirc` próprio, em `~/snap/my-gui/current/` (o do mycli não é lido; a importação do DBeaver/Beekeeper também fica indisponível no snap). Para guardar senhas no cofre do sistema e abrir túnel SSH, conecte as permissões (uma vez):
 
 ```bash
-sudo snap connect my-gui:myclirc
 sudo snap connect my-gui:password-manager-service
 sudo snap connect my-gui:ssh-keys
-sudo snap connect my-gui:import-sources
 ```
 
 A loja atualiza o app sozinha; o botão de atualização da janela fica desligado no snap.
