@@ -6,11 +6,11 @@
 use std::cmp::Ordering;
 
 /// Número decimal simples (`-12`, `3.50`), como `/^-?\d+(\.\d+)?$/` da v1.
-fn number(s: &str) -> Option<f64> {
+pub(crate) fn number(s: &str) -> Option<f64> {
     let digits = s.strip_prefix('-').unwrap_or(s);
     let (int, frac) = digits.split_once('.').map_or((digits, None), |(i, f)| (i, Some(f)));
     let all_digits = |p: &str| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit());
-    (all_digits(int) && frac.is_none_or(all_digits)).then(|| s.parse().ok()).flatten()
+    (all_digits(int) && frac.is_none_or(all_digits)).then(|| s.parse::<f64>().ok().filter(|n| n.is_finite())).flatten()
 }
 
 /// Compara o texto sem diferenciar maiúsculas e com os números dentro dele em ordem natural.

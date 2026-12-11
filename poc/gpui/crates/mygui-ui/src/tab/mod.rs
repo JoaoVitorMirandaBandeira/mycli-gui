@@ -2,6 +2,7 @@
 mod ai;
 mod confirm;
 mod edit;
+mod grid_controls;
 mod index;
 mod inspector;
 pub mod output;
@@ -52,7 +53,8 @@ actions!(
         AddRow,
         SaveEdits,
         CopyCell,
-        DeleteRow
+        DeleteRow,
+        FindInGrid
     ]
 );
 
@@ -124,6 +126,7 @@ fn key_bindings() -> Vec<KeyBinding> {
         KeyBinding::new(secondary!("s"), SaveEdits, Some("Tab")),
         KeyBinding::new(secondary!("c"), CopyCell, Some("Tab")),
         KeyBinding::new("delete", DeleteRow, Some("Tab")),
+        KeyBinding::new(secondary!("f"), FindInGrid, Some("Tab")),
     ]
 }
 
@@ -194,6 +197,10 @@ pub struct Tab {
     ai: Option<ai::AiFix>,
     /// Assinaturas da grade e do filtro do resultado atual: trocadas a cada consulta.
     _grid_subs: Vec<Subscription>,
+    /// Estado de filtros/ordenação preservado durante reexecução da grade no servidor (#33).
+    pending_grid_state: Option<grid_controls::PendingGridState>,
+    grid_rerun: bool,
+    _width_save_task: Task<()>,
 }
 
 impl Tab {
@@ -270,6 +277,9 @@ impl Tab {
             _subs: subs,
             ai: None,
             _grid_subs: Vec::new(),
+            pending_grid_state: None,
+            grid_rerun: false,
+            _width_save_task: Task::ready(()),
         };
         tab.apply_folds(cx);
         tab
@@ -498,6 +508,9 @@ impl Tab {
     /// resultado, o "Gravar" e as FKs) e confere se a sessão ainda é da conexão atual.
     pub(super) fn begin_execution(&mut self, sql: &str, cx: &mut Context<Self>) {
         self.show_query_map = false;
+        if !self.grid_rerun {
+            self.pending_grid_state = None;
+        }
         self.stop_grid_paging(cx);
         self.last_sql = sql.split_whitespace().collect::<Vec<_>>().join(" ").into();
         self.last_raw = sql.to_string();
@@ -769,15 +782,25 @@ impl Tab {
         let h_scrollbar = cx.new(|cx| GridScrollbar::horizontal(table.clone(), cx));
         let v_scrollbar = cx.new(|cx| GridScrollbar::vertical(table.clone(), cx));
         let filter = cx.new(|cx| InputState::new(window, cx).placeholder("filtrar resultado…"));
-        self.output = Output::Grid(GridOutput {
+        let find_input = cx.new(|cx| InputState::new(window, cx).placeholder("buscar texto…"));
+        let col_filter_val = cx.new(|cx| InputState::new(window, cx).placeholder("valor…"));
+        let col_filter_end = cx.new(|cx| InputState::new(window, cx).placeholder("até…"));
+        self.output = Output::Grid(Box::new(GridOutput {
             table: table.clone(),
             h_scrollbar,
             v_scrollbar,
             filter,
             sql: "grade sintética".into(),
+            base_sql: String::new(),
             tail: format!(" × {cols} colunas").into(),
             warn: None,
-        });
+            find_open: false,
+            find_input,
+            col_filter_open: None,
+            col_filter_op: mygui_core::column_filter::FilterOp::Eq,
+            col_filter_val,
+            col_filter_end,
+        }));
         cx.notify();
         table
     }
@@ -849,9 +872,11 @@ impl Render for Tab {
         let mut extras = Extras::default();
         if let Output::Grid(g) = &self.output {
             extras.actions = Some(self.edit_actions(g, &p, cx));
+            extras.subbar = self.grid_subbar(g, &p, cx);
             extras.notice = self.edit_notice(g, &p, cx);
             extras.body = self.vertical_view(g, &p, cx);
             extras.side = self.render_inspector(&p, cx).or_else(|| self.render_record(&p, cx));
+            extras.statusbar = self.grid_statusbar(g, &p, cx);
             let tab = cx.entity().downgrade();
             extras.area = Some(output::GridArea {
                 bounds: self.grid_bounds.clone(),
@@ -909,17 +934,26 @@ impl Render for Tab {
                     cx.propagate();
                 }
             }))
+            .on_action(cx.listener(|this, _: &FindInGrid, window, cx| {
+                if this.editor.focus_handle(cx).contains_focused(window, cx) || this.grid().is_none() {
+                    cx.propagate();
+                } else {
+                    this.open_grid_find(window, cx);
+                }
+            }))
             // setas e Tab na grade: antes das teclas da própria tabela, que só selecionam a linha
             .capture_key_down(cx.listener(|this, e: &KeyDownEvent, window, cx| {
                 let m = e.keystroke.modifiers;
                 if m.control || m.platform || m.alt || !this.grid_focused(window, cx) {
                     return;
                 }
-                if !m.shift
-                    && let Some(step) = Step::from_key(&e.keystroke.key)
-                {
+                if let Some(step) = Step::from_key(&e.keystroke.key) {
                     cx.stop_propagation();
-                    this.move_grid_cursor(step, cx);
+                    if m.shift {
+                        this.extend_grid_selection(step, cx);
+                    } else {
+                        this.move_grid_cursor(step, cx);
+                    }
                 } else if e.keystroke.key == "tab" && this.tab_in_new_row(!m.shift, window, cx) {
                     cx.stop_propagation();
                 }
