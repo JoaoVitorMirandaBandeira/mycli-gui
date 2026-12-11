@@ -511,7 +511,7 @@ impl MainWindow {
 
 /// Faz a importação e devolve o texto do resumo (ou o erro); `Ok` quando o arquivo foi tratado.
 fn import_dbeaver_summary() -> Result<String, String> {
-    let home = std::env::var_os("HOME").map(std::path::PathBuf::from).ok_or("sem HOME")?;
+    let home = saved::user_home().ok_or("sem HOME")?;
     let path = saved::myclirc_path().ok_or("sem HOME")?;
     let dirs = dbeaver::find_dirs(&home);
     let Some(dir) = dirs.first() else {
@@ -523,7 +523,7 @@ fn import_dbeaver_summary() -> Result<String, String> {
 
 /// Importação do Beekeeper Studio: mesmo resumo e mesma gravação do DBeaver.
 fn import_beekeeper_summary() -> Result<String, String> {
-    let home = std::env::var_os("HOME").map(std::path::PathBuf::from).ok_or("sem HOME")?;
+    let home = saved::user_home().ok_or("sem HOME")?;
     let path = saved::myclirc_path().ok_or("sem HOME")?;
     let dirs = beekeeper::find_dirs(&home);
     let Some(dir) = dirs.first() else {
