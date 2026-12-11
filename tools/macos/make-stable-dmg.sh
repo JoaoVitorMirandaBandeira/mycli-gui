@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
-# Assina e notariza o pacote estável. Com PACKAGE_ONLY, gera só um artefato de teste.
+# Gera o DMG ad-hoc por padrão. NOTARIZE_MACOS=true exige Developer ID e notarização.
 set -euo pipefail
 umask 077
-if [[ ${PACKAGE_ONLY:-false} == true ]]; then
+if [[ ${NOTARIZE_MACOS:-false} != true ]]; then
     bash tools/make-macos-dmg.sh dist
 else
     : "${MACOS_SIGN_P12:?configure MACOS_SIGN_P12}"

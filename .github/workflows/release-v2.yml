@@ -14,6 +14,10 @@ on:
         description: Exercitar janela e cofre nativo no macOS e no Windows
         type: boolean
         default: false
+      notarize_macos:
+        description: Usar Developer ID e notarizar o DMG
+        type: boolean
+        default: false
       draft:
         description: Criar como rascunho (revisar antes de publicar para todos os usuários da v1)
         type: boolean
@@ -144,7 +148,7 @@ jobs:
       - name: Montar e verificar imagem do aplicativo
         env:
           MYGUI_RELEASE_PUBLIC_KEY: ${{ vars.MYGUI_RELEASE_PUBLIC_KEY }}
-          PACKAGE_ONLY: ${{ inputs.package_only }}
+          NOTARIZE_MACOS: ${{ !inputs.package_only && inputs.notarize_macos }}
           MACOS_SIGN_P12: ${{ secrets.MACOS_SIGN_P12 }}
           MACOS_SIGN_PASSWORD: ${{ secrets.MACOS_SIGN_PASSWORD }}
           MACOS_SIGN_ID: ${{ vars.MACOS_SIGN_ID }}
@@ -250,6 +254,7 @@ jobs:
           DRAFT: ${{ inputs.draft }}
           EXTRA_NOTES: ${{ inputs.notes }}
           RELEASE_COMMIT: ${{ github.sha }}
+          NOTARIZE_MACOS: ${{ inputs.notarize_macos }}
         run: |
           notes_file="$(mktemp)"
           trap 'rm -f "$notes_file"' EXIT
@@ -261,6 +266,11 @@ jobs:
             "Pacotes para Linux x86_64 (.deb e .tar.xz), macOS Apple Silicon (.dmg) e Windows x64 (.msi)." \
             "Cada pacote tem um manifesto SHA-256 e assinatura Ed25519." \
             > "$notes_file"
+          if [[ "$NOTARIZE_MACOS" != true ]]; then
+            printf '\n%s\n' \
+              "O DMG para macOS tem assinatura ad-hoc e vem sem notarização. O Gatekeeper pode pedir autorização na primeira abertura. [Orientações da Apple](https://support.apple.com/pt-br/102445)." \
+              >> "$notes_file"
+          fi
           if [ -n "$EXTRA_NOTES" ]; then
             printf '\n%s\n' "$EXTRA_NOTES" >> "$notes_file"
           fi
