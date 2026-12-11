@@ -7,7 +7,7 @@ mod edit;
 mod nav;
 pub(crate) mod paging;
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::rc::Rc;
 
 use gpui_kit::component::Sizable as _;
@@ -19,8 +19,12 @@ use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, App, ClickEvent, ClipboardItem, Context, Div, FontWeight, InteractiveElement, IntoElement,
-    KeyDownEvent, MouseButton, ParentElement, SharedString, StatefulInteractiveElement, Styled, Window, div, px,
+    KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, ParentElement, SharedString, StatefulInteractiveElement,
+    Styled, Window, div, px,
 };
+use mygui_core::column_filter::{self, ColumnFilter};
+use mygui_core::grid_find::{self, GridMatch};
+use mygui_core::grid_summary::{self, SelectionRange, SelectionSummary};
 use mygui_core::value_filter::ValueFilter;
 use mygui_db::{ForeignKey, LinkKind, ResultSet};
 
@@ -61,6 +65,10 @@ pub type InspectCell = Rc<dyn Fn(Target, bool, &mut Window, &mut App)>;
 pub type AddRowAt = Rc<dyn Fn(Option<usize>, &mut Window, &mut App)>;
 /// Abrir o painel do registro de uma linha da fonte: clique no número da linha.
 pub type OpenRecord = Rc<dyn Fn(usize, &mut Window, &mut App)>;
+/// Ação da grade sobre uma coluna (`data_col`): abrir filtro no cabeçalho ou ordenar no servidor.
+pub type ColumnAction = Rc<dyn Fn(usize, &mut Window, &mut App)>;
+/// Callback quando filtros por valor mudam pelo menu da célula (para reexecutar no servidor se truncado).
+pub type GridAction = Rc<dyn Fn(&mut Window, &mut App)>;
 
 /// Um campo de um registro (Vertical e painel do registro): nome, valor (`None` = NULL) e, nas
 /// colunas de FK, o SQL do registro apontado e a tabela dele.
@@ -93,15 +101,41 @@ pub struct ResultGrid {
     /// Nomes das colunas (as do resultado e, com a linha nova aberta, as que faltam da tabela).
     names: Vec<String>,
     numeric: Vec<bool>,
+    /// Índices em `names` das colunas visíveis, já na ordem (fixadas à esquerda primeiro).
+    visible_cols: Vec<usize>,
+    /// Colunas ocultas pelo usuário (índices em `names`).
+    hidden_cols: BTreeSet<usize>,
+    /// Colunas fixadas à esquerda (índices em `names`, na ordem em que foram fixadas).
+    pinned_cols: Vec<usize>,
+    /// Chave da tabela (`db.table`) para lembrar larguras das colunas.
+    table_key: Option<String>,
+    /// Larguras ajustadas pelo usuário / carregadas do `state.json`.
+    custom_widths: HashMap<String, f32>,
     filter: String,
-    /// Filtros por valor do menu da célula ("Filtrar por este valor"), só no que está em tela.
+    /// Filtros por valor do menu da célula ("Filtrar por este valor").
     value_filters: Vec<ValueFilter>,
+    /// Filtros por coluna no cabeçalho (`=`, `≠`, contém, começa com, `IS NULL`, intervalo).
+    column_filters: Vec<ColumnFilter>,
+    /// O resultado atual já veio filtrado pelo servidor (não refiltra localmente `column_filters`/`value_filters`).
+    server_filtered: bool,
+    /// O resultado veio cortado pelo limite de linhas?
+    truncated: bool,
     /// Linhas que passam no filtro, na ordem mostrada (`None` = todas, na ordem do banco).
     visible: Option<Vec<usize>>,
     /// Quantas das linhas que passam no filtro estão carregadas na grade (carga progressiva).
     shown_limit: usize,
     /// Ordenação pelo cabeçalho: coluna do resultado e `true` se crescente.
     sort: Option<(usize, bool)>,
+    /// Busca `Ctrl+F` na grade.
+    find_query: String,
+    find_matches: Vec<GridMatch>,
+    find_index_map: HashMap<(usize, usize), usize>,
+    find_capped: bool,
+    find_index: Option<usize>,
+    /// Seleção retangular de células (`(data_ix, vis_col)`).
+    selection: Option<SelectionRange>,
+    dragging_selection: bool,
+    selection_summary: Option<SelectionSummary>,
     /// Coluna do resultado → FK que passa por ela (como o `fkMap` da v1).
     fks: HashMap<usize, Rc<FkLink>>,
     follow: Option<FollowFk>,
@@ -109,6 +143,9 @@ pub struct ResultGrid {
     inspect: Option<InspectCell>,
     add_row: Option<AddRowAt>,
     open_record: Option<OpenRecord>,
+    on_column_filter_open: Option<ColumnAction>,
+    on_server_sort: Option<ColumnAction>,
+    on_filters_changed: Option<GridAction>,
     edit: EditState,
     /// Célula com o cursor (último clique): Ctrl+C copia, Delete marca a linha.
     current: Option<Target>,
@@ -116,6 +153,8 @@ pub struct ResultGrid {
     pub vertical: bool,
     /// Largura natural de cada coluna do resultado (sem a `#`), antes de crescer para a janela.
     base_widths: Vec<f32>,
+    /// Larguras naturais originais (antes de redimensionamento manual), para "Redefinir larguras".
+    initial_widths: Vec<f32>,
     index_w: f32,
     /// Largura da área com que as colunas foram dimensionadas por último.
     fitted: f32,
@@ -160,33 +199,54 @@ impl ResultGrid {
     /// `available`: largura da área da grade. Como a `<table>` da v1, as colunas crescem na mesma
     /// proporção quando somadas não a preenchem.
     pub fn new(source: Source, available: f32) -> Self {
-        let (names, numeric): (Vec<String>, Vec<bool>) = match &source {
-            Source::Result(r) => (r.columns.clone(), r.numeric.clone()),
+        let ((names, numeric), truncated) = match &source {
+            Source::Result(r) => ((r.columns.clone(), r.numeric.clone()), r.truncated),
             Source::Synthetic { cols, .. } => {
-                ((0..*cols).map(|c| format!("coluna_{c}")).collect(), (0..*cols).map(|c| c % 5 == 0).collect())
+                (((0..*cols).map(|c| format!("coluna_{c}")).collect(), (0..*cols).map(|c| c % 5 == 0).collect()), false)
             }
         };
+        let visible_cols = (0..names.len()).collect();
         let mut grid = ResultGrid {
             source,
             paged: None,
             columns: vec![],
             names,
             numeric,
+            visible_cols,
+            hidden_cols: BTreeSet::new(),
+            pinned_cols: Vec::new(),
+            table_key: None,
+            custom_widths: HashMap::new(),
             filter: String::new(),
             value_filters: Vec::new(),
+            column_filters: Vec::new(),
+            server_filtered: false,
+            truncated,
             visible: None,
             shown_limit: FIRST_ROWS,
             sort: None,
+            find_query: String::new(),
+            find_matches: Vec::new(),
+            find_index_map: HashMap::new(),
+            find_capped: false,
+            find_index: None,
+            selection: None,
+            dragging_selection: false,
+            selection_summary: None,
             fks: HashMap::new(),
             follow: None,
             toast: None,
             inspect: None,
             add_row: None,
             open_record: None,
+            on_column_filter_open: None,
+            on_server_sort: None,
+            on_filters_changed: None,
             edit: EditState::default(),
             current: None,
             vertical: false,
             base_widths: vec![],
+            initial_widths: vec![],
             index_w: 0.0,
             fitted: 0.0,
             fitted_editing: None,
@@ -204,14 +264,204 @@ impl ResultGrid {
             widths.push((longest * CHAR_W + 26.).clamp(48., 460.));
         }
         grid.index_w = index_w;
+        grid.initial_widths = widths.clone();
         grid.base_widths = widths;
-        grid.columns = std::iter::once(Column::new("#", "#").width(px(index_w)).fixed_left().resizable(false).p_0())
-            .chain(grid.names.iter().enumerate().map(|(i, name)| {
-                Column::new(SharedString::from(format!("c{i}")), SharedString::from(name.clone())).p_0()
-            }))
-            .collect();
+        grid.fitted = available;
+        grid.rebuild_columns();
+        grid.fitted = -1.0;
         grid.fit(available);
         grid
+    }
+
+    /// Índice da coluna na fonte (`names`) a partir do índice da tabela (`col_ix >= 1`).
+    pub(super) fn data_col(&self, col_ix: usize) -> Option<usize> {
+        col_ix.checked_sub(1).and_then(|i| self.visible_cols.get(i).copied())
+    }
+
+    /// Índice visual (`0..visible_cols.len()`) de uma coluna da fonte (`None` se oculta).
+    pub(super) fn vis_col(&self, data_col: usize) -> Option<usize> {
+        self.visible_cols.iter().position(|&c| c == data_col)
+    }
+
+    /// Quantas colunas do resultado (sem as extras da linha nova) estão visíveis.
+    pub(super) fn visible_result_cols(&self) -> usize {
+        self.visible_cols.iter().filter(|&&c| c < self.numeric.len()).count()
+    }
+
+    /// Quantas colunas fixadas à esquerda existem na tabela (incluindo `#`).
+    pub fn fixed_left_count(&self) -> usize {
+        1 + self.pinned_cols.iter().filter(|c| !self.hidden_cols.contains(c) && **c < self.names.len()).count()
+    }
+
+    pub fn is_hidden(&self, data_col: usize) -> bool {
+        self.hidden_cols.contains(&data_col)
+    }
+
+    pub fn is_pinned(&self, data_col: usize) -> bool {
+        self.pinned_cols.contains(&data_col)
+    }
+
+    pub fn hidden_count(&self) -> usize {
+        self.hidden_cols.iter().filter(|&&c| c < self.numeric.len()).count()
+    }
+
+    pub fn pinned_count(&self) -> usize {
+        self.pinned_cols.iter().filter(|c| !self.hidden_cols.contains(c) && **c < self.numeric.len()).count()
+    }
+
+    /// Reconstrói `visible_cols` (fixadas primeiro, depois demais visíveis na ordem original) e
+    /// o vetor `columns` do `TableDelegate`.
+    pub(super) fn rebuild_columns(&mut self) {
+        let total = self.names.len();
+        self.pinned_cols.retain(|&c| c < total);
+        self.hidden_cols.retain(|&c| c < total);
+        let mut visible = Vec::with_capacity(total);
+        for &c in &self.pinned_cols {
+            if !self.hidden_cols.contains(&c) && !visible.contains(&c) {
+                visible.push(c);
+            }
+        }
+        for c in 0..total {
+            if !self.hidden_cols.contains(&c) && !visible.contains(&c) {
+                visible.push(c);
+            }
+        }
+        self.visible_cols = visible;
+
+        let editing = self.editing_col();
+        let used: f32 = self.visible_cols.iter().filter_map(|&c| self.base_widths.get(c)).sum();
+        let grow = if used > 0.0 && self.fitted > 0.0 { ((self.fitted - self.index_w) / used).max(1.0) } else { 1.0 };
+        let mut cols = Vec::with_capacity(1 + self.visible_cols.len());
+        cols.push(Column::new("#", "#").width(px(self.index_w)).fixed_left().resizable(false).p_0());
+        for &c in &self.visible_cols {
+            let name = &self.names[c];
+            let mut col = Column::new(SharedString::from(format!("c{c}")), SharedString::from(name.clone())).p_0();
+            if self.pinned_cols.contains(&c) {
+                col = col.fixed_left();
+            }
+            let w = match self.custom_widths.get(name).copied() {
+                Some(custom) => column_width(custom, 1.0, editing == Some(c)),
+                None => {
+                    let base = self.base_widths.get(c).copied().unwrap_or(120.);
+                    column_width(base, grow, editing == Some(c))
+                }
+            };
+            cols.push(col.width(px(w)));
+        }
+        self.columns = cols;
+    }
+
+    /// Oculta ou exibe a coluna `data_col`. Nunca oculta a última coluna visível do resultado.
+    pub fn toggle_hide_column(&mut self, data_col: usize) -> bool {
+        if data_col >= self.numeric.len() {
+            return false;
+        }
+        if self.hidden_cols.contains(&data_col) {
+            self.hidden_cols.remove(&data_col);
+        } else {
+            if self.visible_result_cols() <= 1 {
+                return false;
+            }
+            self.hidden_cols.insert(data_col);
+            self.pinned_cols.retain(|&c| c != data_col);
+        }
+        self.selection = None;
+        self.selection_summary = None;
+        self.rebuild_columns();
+        self.recompute_find();
+        true
+    }
+
+    pub fn show_all_columns(&mut self) {
+        if self.hidden_cols.is_empty() {
+            return;
+        }
+        self.hidden_cols.clear();
+        self.selection = None;
+        self.selection_summary = None;
+        self.rebuild_columns();
+        self.recompute_find();
+    }
+
+    /// Fixa ou desafixa a coluna `data_col` à esquerda.
+    pub fn toggle_pin_column(&mut self, data_col: usize) {
+        if data_col >= self.numeric.len() {
+            return;
+        }
+        if let Some(pos) = self.pinned_cols.iter().position(|&c| c == data_col) {
+            self.pinned_cols.remove(pos);
+        } else {
+            self.hidden_cols.remove(&data_col);
+            self.pinned_cols.push(data_col);
+        }
+        self.selection = None;
+        self.selection_summary = None;
+        self.rebuild_columns();
+    }
+
+    pub fn unpin_all_columns(&mut self) {
+        if self.pinned_cols.is_empty() {
+            return;
+        }
+        self.pinned_cols.clear();
+        self.selection = None;
+        self.selection_summary = None;
+        self.rebuild_columns();
+    }
+
+    pub fn table_key(&self) -> Option<&str> {
+        self.table_key.as_deref()
+    }
+
+    pub fn has_custom_widths(&self) -> bool {
+        !self.custom_widths.is_empty()
+    }
+
+    /// Aplica as larguras lembradas para `table_key` do `state.json`.
+    pub fn set_table_widths(&mut self, table_key: Option<String>, widths: HashMap<String, f32>) {
+        self.table_key = table_key;
+        self.custom_widths = widths;
+        for (i, name) in self.names.iter().enumerate() {
+            if let (Some(&w), Some(slot)) = (self.custom_widths.get(name), self.base_widths.get_mut(i)) {
+                *slot = w;
+            }
+        }
+        self.rebuild_columns();
+    }
+
+    /// Restaura as larguras naturais e devolve `table_key` para limpar no `state.json`.
+    pub fn reset_column_widths(&mut self) -> Option<String> {
+        self.custom_widths.clear();
+        for (slot, init) in self.base_widths.iter_mut().zip(&self.initial_widths) {
+            *slot = *init;
+        }
+        self.rebuild_columns();
+        self.table_key.clone()
+    }
+
+    /// Registra novas larguras após arrastar divisória ou duplo clique de ajuste.
+    pub fn on_widths_changed(&mut self, widths: &[gpui_kit::Pixels]) -> Option<(String, HashMap<String, f32>)> {
+        let mut changed = false;
+        for (col_ix, &new_px) in widths.iter().enumerate().skip(1) {
+            let Some(data_col) = self.data_col(col_ix) else { continue };
+            let Some(col) = self.columns.get_mut(col_ix) else { continue };
+            let new_w = f32::from(new_px);
+            let old_w = f32::from(col.width);
+            if (new_w - old_w).abs() > 0.5 && new_w.is_finite() {
+                col.width = new_px;
+                if let Some(slot) = self.base_widths.get_mut(data_col) {
+                    *slot = new_w;
+                }
+                if let Some(name) = self.names.get(data_col) {
+                    self.custom_widths.insert(name.clone(), new_w);
+                }
+                changed = true;
+            }
+        }
+        if !changed {
+            return None;
+        }
+        self.table_key.as_ref().map(|k| (k.clone(), self.custom_widths.clone()))
     }
 
     /// As colunas do resultado crescem na mesma proporção quando somadas não preenchem a área
@@ -224,20 +474,27 @@ impl ResultGrid {
         }
         self.fitted = available;
         self.fitted_editing = editing;
-        let used: f32 = self.base_widths.iter().sum();
+        let used: f32 = self.visible_cols.iter().filter_map(|&c| self.base_widths.get(c)).sum();
         let grow = if used > 0.0 { ((available - self.index_w) / used).max(1.0) } else { 1.0 };
-        for (i, w) in self.base_widths.iter().enumerate() {
-            if let Some(col) = self.columns.get_mut(i + 1) {
-                col.width = px(column_width(*w, grow, editing == Some(i)));
+        for (vis_ix, &data_col) in self.visible_cols.iter().enumerate() {
+            if let Some(col) = self.columns.get_mut(vis_ix + 1) {
+                let w = match self.custom_widths.get(&self.names[data_col]).copied() {
+                    Some(custom) => column_width(custom, 1.0, editing == Some(data_col)),
+                    None => {
+                        let base = self.base_widths.get(data_col).copied().unwrap_or(120.);
+                        column_width(base, grow, editing == Some(data_col))
+                    }
+                };
+                col.width = px(w);
             }
         }
         true
     }
 
-    /// As colunas roláveis ultrapassam a largura ajustada da grade (precisa de barra horizontal)?
+    /// As colunas ultrapassam a largura ajustada da grade (precisa de barra horizontal)?
     pub fn has_horizontal_overflow(&self) -> bool {
-        let scrollable: f32 = self.columns.iter().skip(1).map(|c| f32::from(c.width)).sum();
-        self.fitted > 0.0 && scrollable + self.index_w > self.fitted
+        let total: f32 = self.columns.iter().map(|c| f32::from(c.width)).sum();
+        self.fitted > 0.0 && total > self.fitted
     }
 
     pub fn set_toast(&mut self, toast: Toast) {
@@ -254,6 +511,18 @@ impl ResultGrid {
 
     pub fn set_open_record(&mut self, open_record: OpenRecord) {
         self.open_record = Some(open_record);
+    }
+
+    pub fn set_on_column_filter_open(&mut self, cb: ColumnAction) {
+        self.on_column_filter_open = Some(cb);
+    }
+
+    pub fn set_on_server_sort(&mut self, cb: ColumnAction) {
+        self.on_server_sort = Some(cb);
+    }
+
+    pub fn set_on_filters_changed(&mut self, cb: GridAction) {
+        self.on_filters_changed = Some(cb);
     }
 
     /// Linha da fonte da última linha mostrada: onde o duplo clique na área vazia insere.
@@ -443,8 +712,13 @@ impl ResultGrid {
         let mut label =
             if matching == total { format!("{total}{plus}") } else { format!("{matching} de {total}{plus}") };
         label.push_str(if self.paged.is_some() { " linha(s) carregada(s)" } else { " linha(s)" });
-        if !self.value_filters.is_empty() {
-            label.push_str(&format!(" · {} filtro(s) por valor", self.value_filters.len()));
+        let filters = self.value_filters.len() + self.column_filters.len();
+        if filters > 0 {
+            if self.column_filters.is_empty() {
+                label.push_str(&format!(" · {} filtro(s) por valor", self.value_filters.len()));
+            } else {
+                label.push_str(&format!(" · {filters} filtro(s)"));
+            }
         }
         if self.has_unshown() {
             label.push_str(&format!(" · mostrando {}", self.rows()));
@@ -455,6 +729,11 @@ impl ResultGrid {
     /// Colunas do resultado.
     pub fn column_names(&self) -> &[String] {
         &self.names[..self.numeric.len()]
+    }
+
+    /// Resultado incompleto (cortado no limite ou paginado com mais linhas no servidor)?
+    pub fn is_incomplete(&self) -> bool {
+        self.truncated || self.paged.as_ref().is_some_and(paging::PagedGrid::has_more)
     }
 
     /// Filtra as linhas que contêm `text` em alguma célula, sem diferenciar maiúsculas.
@@ -470,18 +749,119 @@ impl ResultGrid {
         }
         let value = self.raw_cell(row, col).map(|s| s.to_string());
         mygui_core::value_filter::add(&mut self.value_filters, ValueFilter { col, value, exclude });
+        self.server_filtered = false;
         self.rebuild_view();
     }
 
     /// Tira todos os filtros por valor.
     pub fn clear_value_filters(&mut self) {
         self.value_filters.clear();
+        self.server_filtered = false;
         self.rebuild_view();
     }
 
     /// Quantos filtros por valor estão ativos na grade.
     pub fn value_filter_count(&self) -> usize {
         self.value_filters.len()
+    }
+
+    pub fn value_filters(&self) -> &[ValueFilter] {
+        &self.value_filters
+    }
+
+    pub fn column_filters(&self) -> &[ColumnFilter] {
+        &self.column_filters
+    }
+
+    pub fn column_filter(&self, col: usize) -> Option<&ColumnFilter> {
+        self.column_filters.iter().find(|f| f.col == col)
+    }
+
+    pub fn has_column_filter(&self, col: usize) -> bool {
+        self.column_filters.iter().any(|f| f.col == col)
+    }
+
+    pub fn total_filter_count(&self) -> usize {
+        self.value_filters.len() + self.column_filters.len()
+    }
+
+    pub fn set_column_filter(&mut self, filter: ColumnFilter) {
+        if filter.col >= self.numeric.len() {
+            return;
+        }
+        column_filter::upsert(&mut self.column_filters, filter);
+        self.server_filtered = false;
+        self.rebuild_view();
+    }
+
+    pub fn remove_column_filter(&mut self, col: usize) {
+        column_filter::remove(&mut self.column_filters, col);
+        self.server_filtered = false;
+        self.rebuild_view();
+    }
+
+    pub fn remove_value_filter(&mut self, index: usize) {
+        if index < self.value_filters.len() {
+            self.value_filters.remove(index);
+            self.server_filtered = false;
+            self.rebuild_view();
+        }
+    }
+
+    pub fn clear_all_filters(&mut self) {
+        self.value_filters.clear();
+        self.column_filters.clear();
+        self.server_filtered = false;
+        self.rebuild_view();
+    }
+
+    /// Restaura filtros e marcação de ordenação vindos de uma reexecução no servidor.
+    pub fn restore_server_state(
+        &mut self,
+        column_filters: Vec<ColumnFilter>,
+        value_filters: Vec<ValueFilter>,
+        sort: Option<(usize, bool)>,
+    ) {
+        self.column_filters = column_filters;
+        self.value_filters = value_filters;
+        self.server_filtered = !self.column_filters.is_empty() || !self.value_filters.is_empty();
+        self.sort = sort;
+    }
+
+    /// Condições SQL dos filtros ativos (`column_filters` + `value_filters`).
+    pub fn active_where_predicates(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        for f in &self.column_filters {
+            if let (Some(name), Some(&num)) = (self.names.get(f.col), self.numeric.get(f.col))
+                && let Some(sql) = f.to_sql(name, num)
+            {
+                out.push(sql);
+            }
+        }
+        for f in &self.value_filters {
+            if let (Some(name), Some(&num)) = (self.names.get(f.col), self.numeric.get(f.col)) {
+                out.push(column_filter::value_filter_to_sql(f, name, num));
+            }
+        }
+        out
+    }
+
+    pub fn active_sort(&self) -> Option<(&str, bool)> {
+        let (col, asc) = self.sort?;
+        self.names.get(col).map(|name| (name.as_str(), asc))
+    }
+
+    pub fn sort_state(&self) -> Option<(usize, bool)> {
+        self.sort
+    }
+
+    /// Calcula a próxima ordenação ao clicar no cabeçalho da coluna `col` sem alterar `self.sort`.
+    pub fn next_sort_for(&self, col: usize) -> Option<(usize, bool)> {
+        match self.sort {
+            Some((c, true)) if c == col => Some((col, false)),
+            Some((c, false)) if c == col => None,
+            _ => Some((col, true)),
+        }
     }
 
     /// "Copiar como WHERE": a condição da célula `(row, col)` da fonte, só o texto.
@@ -498,11 +878,7 @@ impl ResultGrid {
         if col >= self.numeric.len() {
             return;
         }
-        self.sort = match self.sort {
-            Some((c, true)) if c == col => Some((col, false)),
-            Some((c, false)) if c == col => None,
-            _ => Some((col, true)),
-        };
+        self.sort = self.next_sort_for(col);
         self.rebuild_view();
     }
 
@@ -514,13 +890,22 @@ impl ResultGrid {
     fn rebuild_view(&mut self) {
         // outro filtro ou ordem: a carga progressiva recomeça do início, como a v1
         self.shown_limit = FIRST_ROWS;
+        self.selection = None;
+        self.selection_summary = None;
         let needle = self.filter.trim().to_lowercase();
-        if needle.is_empty() && self.sort.is_none() && self.value_filters.is_empty() {
+        let local_filters =
+            !self.server_filtered && (!self.value_filters.is_empty() || !self.column_filters.is_empty());
+        if needle.is_empty() && self.sort.is_none() && !local_filters {
             self.visible = None;
+            self.recompute_find();
             return;
         }
         let mut rows: Vec<usize> = (0..self.total())
-            .filter(|&r| self.value_filters.iter().all(|f| f.keeps(self.raw_cell(r, f.col).as_deref())))
+            .filter(|&r| {
+                !local_filters
+                    || (self.value_filters.iter().all(|f| f.keeps(self.raw_cell(r, f.col).as_deref()))
+                        && self.column_filters.iter().all(|f| f.keeps(self.raw_cell(r, f.col).as_deref())))
+            })
             .filter(|&r| {
                 needle.is_empty()
                     || (0..self.numeric.len())
@@ -535,6 +920,205 @@ impl ResultGrid {
             });
         }
         self.visible = Some(rows);
+        self.recompute_find();
+    }
+
+    /// Busca `Ctrl+F` na grade: preenche ocorrências e devolve `(table_row, vis_col)` da primeira.
+    pub fn set_find_query(&mut self, query: &str) -> Option<(usize, usize)> {
+        self.find_query = query.to_string();
+        self.recompute_find();
+        self.current_find_pos()
+    }
+
+    pub fn step_find(&mut self, forward: bool) -> Option<(usize, usize)> {
+        self.find_index = grid_find::step_match(self.find_matches.len(), self.find_index, forward);
+        self.current_find_pos()
+    }
+
+    pub fn clear_find(&mut self) {
+        self.find_query.clear();
+        self.find_matches.clear();
+        self.find_index_map.clear();
+        self.find_capped = false;
+        self.find_index = None;
+    }
+
+    pub fn find_label(&self) -> String {
+        grid_find::label(self.find_matches.len(), self.find_index, self.find_capped)
+    }
+
+    fn recompute_find(&mut self) {
+        self.find_matches.clear();
+        self.find_index_map.clear();
+        self.find_capped = false;
+        let needle = self.find_query.trim().to_lowercase();
+        if needle.is_empty() {
+            self.find_index = None;
+            return;
+        }
+        'outer: for data_row in 0..self.matching() {
+            let source = self.source_row(data_row);
+            for &col in &self.visible_cols {
+                if col >= self.numeric.len() {
+                    continue;
+                }
+                if self.filter_text(source, col).is_some_and(|s| s.to_lowercase().contains(&needle)) {
+                    if self.find_matches.len() >= grid_find::MAX_MATCHES {
+                        self.find_capped = true;
+                        break 'outer;
+                    }
+                    let idx = self.find_matches.len();
+                    self.find_matches.push(GridMatch { data_row, col });
+                    self.find_index_map.insert((data_row, col), idx);
+                }
+            }
+        }
+        self.find_index = (!self.find_matches.is_empty()).then_some(0);
+    }
+
+    fn current_find_pos(&mut self) -> Option<(usize, usize)> {
+        let idx = self.find_index?;
+        let m = self.find_matches.get(idx).copied()?;
+        self.shown_limit = self.shown_limit.max(m.data_row + 1);
+        let vis_col = self.vis_col(m.col).unwrap_or(0);
+        let source = self.source_row(m.data_row);
+        self.current = Some(Target::Row(source, m.col));
+        Some((self.table_row(m.data_row), vis_col))
+    }
+
+    /// `Some(true)` se é a ocorrência atual, `Some(false)` se é outra ocorrência.
+    fn find_match_kind(&self, data_row: usize, col: usize) -> Option<bool> {
+        let &idx = self.find_index_map.get(&(data_row, col))?;
+        Some(self.find_index == Some(idx))
+    }
+
+    pub(super) fn is_dragging_selection(&self) -> bool {
+        self.dragging_selection
+    }
+
+    pub fn end_drag_select(&mut self) {
+        self.dragging_selection = false;
+    }
+
+    pub(super) fn begin_drag_select(&mut self, data_ix: usize, vis_col: usize, extend: bool) {
+        let Some(&data_col) = self.visible_cols.get(vis_col) else { return };
+        if data_col >= self.numeric.len() {
+            return;
+        }
+        let anchor = if extend {
+            self.selection
+                .map(|s| s.anchor)
+                .or_else(|| match self.current {
+                    Some(Target::Row(src, col)) => Some((self.display_index(src)?, self.vis_col(col)?)),
+                    _ => None,
+                })
+                .unwrap_or((data_ix, vis_col))
+        } else {
+            (data_ix, vis_col)
+        };
+        self.current = Some(Target::Row(self.source_row(data_ix), data_col));
+        self.selection = Some(SelectionRange { anchor, end: (data_ix, vis_col) });
+        self.dragging_selection = !extend;
+        self.recompute_selection_summary();
+    }
+
+    pub(super) fn drag_select_to(&mut self, data_ix: usize, vis_col: usize) -> bool {
+        if !self.dragging_selection {
+            return false;
+        }
+        let Some(&data_col) = self.visible_cols.get(vis_col) else { return false };
+        if data_col >= self.numeric.len() {
+            return false;
+        }
+        let Some(sel) = &mut self.selection else { return false };
+        if sel.end == (data_ix, vis_col) {
+            return false;
+        }
+        sel.end = (data_ix, vis_col);
+        self.current = Some(Target::Row(self.source_row(data_ix), data_col));
+        self.recompute_selection_summary();
+        true
+    }
+
+    pub(super) fn recompute_selection_summary(&mut self) {
+        let Some(sel) = self.selection else {
+            self.selection_summary = None;
+            return;
+        };
+        if sel.cell_count() < 2 {
+            self.selection_summary = None;
+            return;
+        }
+        let max_cells = if self.paged.is_some() { 10_000 } else { 100_000 };
+        if sel.cell_count() > max_cells {
+            self.selection_summary = None;
+            return;
+        }
+        let (rows, cols) = sel.bounds();
+        let mut values: Vec<Option<SharedString>> = Vec::with_capacity(sel.cell_count());
+        for data_row in rows {
+            if data_row >= self.matching() {
+                continue;
+            }
+            let source = self.source_row(data_row);
+            for vis_col in cols.clone() {
+                let Some(&data_col) = self.visible_cols.get(vis_col) else { continue };
+                if data_col >= self.numeric.len() {
+                    continue;
+                }
+                values.push(self.raw_cell(source, data_col));
+            }
+        }
+        self.selection_summary = Some(grid_summary::summarize(values.iter().map(|v| v.as_deref())));
+    }
+
+    pub fn selection_summary_text(&self) -> Option<String> {
+        self.selection_summary.as_ref().and_then(SelectionSummary::format)
+    }
+
+    pub fn selected_cell_count(&self) -> usize {
+        self.selection.map_or(0, |s| s.cell_count())
+    }
+
+    /// Seleção retangular em formato TSV (sem cabeçalho), quando há mais de 1 célula selecionada.
+    pub fn selected_tsv(&self) -> Option<String> {
+        let sel = self.selection.filter(|s| s.cell_count() > 1)?;
+        let (rows, cols) = sel.bounds();
+        let mut out = String::new();
+        let mut first_row = true;
+        for data_row in rows {
+            if data_row >= self.matching() {
+                continue;
+            }
+            if !first_row {
+                out.push('\n');
+            }
+            first_row = false;
+            let source = self.source_row(data_row);
+            let mut first_col = true;
+            for vis_col in cols.clone() {
+                let Some(&data_col) = self.visible_cols.get(vis_col) else { continue };
+                if data_col >= self.numeric.len() {
+                    continue;
+                }
+                if !first_col {
+                    out.push('\t');
+                }
+                first_col = false;
+                let text = match &self.source {
+                    Source::Result(_) => self.shown(source, data_col).unwrap_or_default(),
+                    Source::Synthetic { .. } => self.cell(source, data_col).map(|s| s.to_string()).unwrap_or_default(),
+                };
+                if text.contains(['\t', '\n', '\r', '"']) {
+                    out.push('"');
+                    out.push_str(&text.replace('"', "\"\""));
+                    out.push('"');
+                } else {
+                    out.push_str(&text);
+                }
+            }
+        }
+        (!out.is_empty()).then_some(out)
     }
 
     fn source_row(&self, row: usize) -> usize {
@@ -672,9 +1256,9 @@ impl ResultGrid {
         }
     }
 
-    /// Ctrl+C na grade: o valor da célula com o cursor.
+    /// Ctrl+C na grade: seleção retangular em TSV, ou o valor da célula com o cursor.
     pub fn current_text(&self) -> Option<String> {
-        self.current.and_then(|t| self.copy_text(t))
+        self.selected_tsv().or_else(|| self.current.and_then(|t| self.copy_text(t)))
     }
 
     /// Delete na grade: marca (ou desmarca) a linha da célula com o cursor.
@@ -798,7 +1382,9 @@ impl ResultGrid {
         if col_ix == 0 {
             return cell.justify_end().text_color(p.ok).child("＋").into_any_element();
         }
-        let col = col_ix - 1;
+        let Some(col) = self.data_col(col_ix) else {
+            return cell.into_any_element();
+        };
         let target = Target::New(col);
         let field = self.new_field(col);
         if self.is_editing(target) {
@@ -901,7 +1487,11 @@ impl TableDelegate for ResultGrid {
     }
 
     fn has_more(&self, _: &App) -> bool {
-        self.has_unshown() || (self.can_fetch() && self.filter.trim().is_empty() && self.value_filters.is_empty())
+        self.has_unshown()
+            || (self.can_fetch()
+                && self.filter.trim().is_empty()
+                && self.value_filters.is_empty()
+                && self.column_filters.is_empty())
     }
 
     fn load_more(&mut self, _: &mut Window, cx: &mut Context<TableState<Self>>) {
@@ -922,11 +1512,17 @@ impl TableDelegate for ResultGrid {
 
     fn render_th(&mut self, col_ix: usize, _: &mut Window, cx: &mut Context<TableState<Self>>) -> impl IntoElement {
         let p = Palette::of(cx);
-        let sorted = col_ix.checked_sub(1).and_then(|c| self.sort.filter(|&(s, _)| s == c)).map(|(_, asc)| asc);
+        let data_col = self.data_col(col_ix);
+        let sorted = data_col.and_then(|c| self.sort.filter(|&(s, _)| s == c)).map(|(_, asc)| asc);
+        let pinned = data_col.is_some_and(|c| self.is_pinned(c));
+        let filtered = data_col.is_some_and(|c| self.has_column_filter(c));
         // tooltip do selo FK: a restrição, as colunas, a tabela apontada e as regras ON DELETE/UPDATE
-        let link = col_ix.checked_sub(1).and_then(|c| self.fks.get(&c));
+        let link = data_col.and_then(|c| self.fks.get(&c));
         let fk_title: Option<SharedString> = link.map(|l| l.fk.title().into());
         let badge = link.map(|l| l.fk.badge());
+        let on_filter = self.on_column_filter_open.clone();
+        let on_server_sort = self.on_server_sort.clone();
+        let incomplete = self.is_incomplete();
         div()
             .id(("th", col_ix))
             .h_full()
@@ -939,33 +1535,75 @@ impl TableDelegate for ResultGrid {
                 // e mantém `#` alinhado aos números das linhas. A borda direita vem de `fixed_cols_border`.
                 d.w(self.columns[0].width).flex_shrink_0().px(px(12.)).bg(p.bg2).justify_end().text_color(p.mut_)
             })
-            .when(col_ix > 0, |d| {
+            .when_some(data_col, |d, c| {
                 // A divisória direita vem do resize handle da TableState (alinhada ao corpo),
                 // e TableState::render_th já soma 8 px de padding direito (4 + 8 = 12 px).
-                d.w_full().pl(px(12.)).pr(px(4.)).cursor_pointer().on_click(cx.listener(
-                    move |state, _: &ClickEvent, _, cx| {
-                        state.delegate_mut().toggle_sort(col_ix - 1);
-                        state.refresh(cx);
+                d.w_full().pl(px(10.)).pr(px(4.)).gap(px(4.)).cursor_pointer().on_click(cx.listener(
+                    move |state, _: &ClickEvent, window, cx| {
+                        if incomplete && let Some(cb) = &on_server_sort {
+                            cb(c, window, cx);
+                        } else {
+                            state.delegate_mut().toggle_sort(c);
+                            state.refresh(cx);
+                        }
                     },
                 ))
             })
-            .child(self.columns[col_ix].name.clone())
-            .when_some(sorted, |d, asc| {
-                d.child(div().ml(px(6.)).text_color(p.acc).text_size(px(10.)).child(if asc { "▲" } else { "▼" }))
-            })
-            .when_some(badge, |d, badge| {
-                // `.fkb` da v1
+            .when(pinned, |d| d.child(div().flex_none().text_size(px(10.)).text_color(p.acc).child("📌")))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .items_center()
+                    .overflow_hidden()
+                    .child(div().min_w_0().truncate().child(self.columns[col_ix].name.clone()))
+                    .when_some(sorted, |d, asc| {
+                        d.child(div().ml(px(5.)).flex_none().text_color(p.acc).text_size(px(10.)).child(if asc {
+                            "▲"
+                        } else {
+                            "▼"
+                        }))
+                    })
+                    .when_some(badge, |d, badge| {
+                        // `.fkb` da v1
+                        d.child(
+                            div()
+                                .ml(px(5.))
+                                .flex_none()
+                                .px(px(3.))
+                                .rounded(px(3.))
+                                .border_1()
+                                .border_color(p.acc)
+                                .text_color(p.acc)
+                                .text_size(px(10.))
+                                .font_weight(FontWeight::BOLD)
+                                .child(badge),
+                        )
+                    }),
+            )
+            .when(data_col.is_some_and(|c| c < self.numeric.len()), |d| {
+                let c = data_col.unwrap();
                 d.child(
                     div()
-                        .ml(px(6.))
-                        .px(px(3.))
+                        .id(("th-filter", c))
+                        .flex_none()
+                        .px(px(4.))
+                        .py(px(1.))
                         .rounded(px(3.))
-                        .border_1()
-                        .border_color(p.acc)
-                        .text_color(p.acc)
-                        .text_size(px(10.))
-                        .font_weight(FontWeight::BOLD)
-                        .child(badge),
+                        .text_size(px(10.5))
+                        .cursor_pointer()
+                        .text_color(if filtered { p.acc } else { p.mut_ })
+                        .when(filtered, |f| f.bg(p.acc.opacity(0.14)))
+                        .hover(|s| s.bg(p.bg3).text_color(p.fg))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(move |_, window, cx| {
+                            cx.stop_propagation();
+                            if let Some(cb) = &on_filter {
+                                cb(c, window, cx);
+                            }
+                        })
+                        .child(if filtered { "▼" } else { "▽" }),
                 )
             })
     }
@@ -1000,6 +1638,7 @@ impl TableDelegate for ResultGrid {
         let deleted = self.edit.deleted.contains(&row);
         let cell = cell.when(deleted, |d| d.bg(p.err.opacity(0.14)).text_color(p.err).line_through());
         if col_ix == 0 {
+            let first_col = self.visible_cols.first().copied().unwrap_or(0);
             return cell
                 .id(("rn", row_ix))
                 .bg(if deleted { p.err.opacity(0.14) } else { p.bg2 })
@@ -1016,7 +1655,7 @@ impl TableDelegate for ResultGrid {
                             add(Some(row), window, cx);
                         }
                     } else if let Some(open) = grid.open_record.clone() {
-                        state.delegate_mut().current = Some(Target::Row(row, 0));
+                        state.delegate_mut().current = Some(Target::Row(row, first_col));
                         open(row, window, cx);
                         cx.notify();
                     }
@@ -1024,7 +1663,10 @@ impl TableDelegate for ResultGrid {
                 .child(SharedString::from((data_ix + 1).to_string()))
                 .into_any_element();
         }
-        let col = col_ix - 1;
+        let Some(col) = self.data_col(col_ix) else {
+            return cell.into_any_element();
+        };
+        let vis_col = col_ix - 1;
         if col >= self.numeric.len() {
             // coluna que só a linha nova tem
             return cell.text_color(p.nul).child("—").into_any_element();
@@ -1036,10 +1678,20 @@ impl TableDelegate for ResultGrid {
         let numeric = self.numeric[col];
         let changed = self.is_changed(row, col);
         let can_edit = self.can_edit_column(col) && self.edit.new_row.is_none() && !self.edit.saving;
+        let selected_multi = self.selection.is_some_and(|s| s.cell_count() > 1 && s.contains(data_ix, vis_col));
+        let find_hit = self.find_match_kind(data_ix, col);
         let cell = cell
             .id(("cell", row_ix * 4096 + col))
             .when(can_edit, |d| d.cursor_text())
             .when(numeric, |d| d.justify_end())
+            .when(selected_multi, |d| d.bg(p.acc.opacity(0.14)))
+            .when_some(find_hit, |d, current| {
+                if current {
+                    d.bg(p.warn.opacity(0.32)).child(div().absolute().inset_0().border_1().border_color(p.warn))
+                } else {
+                    d.bg(p.warn.opacity(0.14))
+                }
+            })
             // `td.changed` da v1: barra amarela à esquerda
             .when(changed, |d| d.child(div().absolute().left_0().top_0().bottom_0().w(px(3.)).bg(p.warn)))
             .when(self.current == Some(target), |d| {
@@ -1047,13 +1699,24 @@ impl TableDelegate for ResultGrid {
             })
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(move |state, _, window, cx| {
+                cx.listener(move |state, e: &MouseDownEvent, window, cx| {
                     if state.delegate().is_editing(target) {
                         window.prevent_default();
                         cx.stop_propagation();
+                    } else if !e.modifiers.control && !e.modifiers.platform {
+                        state.delegate_mut().begin_drag_select(data_ix, vis_col, e.modifiers.shift);
+                        cx.notify();
                     }
                 }),
             )
+            .on_mouse_move(cx.listener(move |state, e: &MouseMoveEvent, _, cx| {
+                if e.pressed_button == Some(MouseButton::Left)
+                    && state.delegate().is_dragging_selection()
+                    && state.delegate_mut().drag_select_to(data_ix, vis_col)
+                {
+                    cx.notify();
+                }
+            }))
             .on_mouse_down(
                 MouseButton::Right,
                 cx.listener(move |state, _, _, cx| {
@@ -1062,6 +1725,7 @@ impl TableDelegate for ResultGrid {
                 }),
             )
             .on_click(cx.listener(move |state, e: &ClickEvent, window, cx| {
+                state.delegate_mut().end_drag_select();
                 state.delegate_mut().click(target, e, window, cx);
                 if state.delegate().edit.editor.is_none() {
                     window.focus(&gpui_kit::Focusable::focus_handle(state, cx), cx);
@@ -1130,9 +1794,10 @@ impl TableDelegate for ResultGrid {
         cx: &mut Context<TableState<Self>>,
     ) -> PopupMenu {
         let Some(row) = self.source_row_at(row_ix) else { return menu };
+        let fallback_col = self.visible_cols.first().copied().unwrap_or(0);
         let target = match self.current {
             Some(Target::Row(r, c)) if r == row => Target::Row(row, c),
-            _ => Target::Row(row, 0),
+            _ => Target::Row(row, fallback_col),
         };
         let Target::Row(_, col) = target else { return menu };
         let view = cx.entity();
@@ -1146,6 +1811,18 @@ impl TableDelegate for ResultGrid {
                 }
             }
         }));
+        if self.selected_cell_count() > 1 {
+            let count = self.selected_cell_count();
+            let view = view.clone();
+            menu = menu.item(PopupMenuItem::new(format!("Copiar seleção ({count} células)")).on_click(
+                move |_, window, cx| {
+                    let grid = view.read(cx).delegate();
+                    if let Some(tsv) = grid.selected_tsv() {
+                        copy(grid.toast.clone(), tsv, window, cx);
+                    }
+                },
+            ));
+        }
         if let Some(text) = self.where_text(row, col) {
             let toast = self.toast.clone();
             let label = mygui_core::value_filter::where_menu_label(&self.names[col]);
@@ -1157,31 +1834,75 @@ impl TableDelegate for ResultGrid {
             let value = self.raw_cell(row, col);
             for exclude in [false, true] {
                 let view = view.clone();
+                let on_changed = self.on_filters_changed.clone();
                 let label = mygui_core::value_filter::menu_label(&self.names[col], value.as_deref(), exclude);
-                menu = menu.item(PopupMenuItem::new(label).on_click(move |_, _, cx| {
+                menu = menu.item(PopupMenuItem::new(label).on_click(move |_, window, cx| {
                     view.update(cx, |s, cx| {
                         s.delegate_mut().filter_by_value(row, col, exclude);
                         s.refresh(cx);
                         cx.notify();
                     });
+                    if let Some(cb) = &on_changed {
+                        cb(window, cx);
+                    }
                 }));
+            }
+            if let Some(on_filter) = self.on_column_filter_open.clone() {
+                menu = menu.item(PopupMenuItem::new(format!("Filtrar coluna `{}`…", self.names[col])).on_click(
+                    move |_, window, cx| {
+                        on_filter(col, window, cx);
+                    },
+                ));
             }
         }
         if !self.value_filters.is_empty() {
             let view = view.clone();
+            let on_changed = self.on_filters_changed.clone();
             let label = format!("Limpar filtros por valor ({})", self.value_filters.len());
-            menu = menu.item(PopupMenuItem::new(label).on_click(move |_, _, cx| {
+            menu = menu.item(PopupMenuItem::new(label).on_click(move |_, window, cx| {
                 view.update(cx, |s, cx| {
                     s.delegate_mut().clear_value_filters();
                     s.refresh(cx);
                     cx.notify();
                 });
+                if let Some(cb) = &on_changed {
+                    cb(window, cx);
+                }
             }));
         }
-        if let Some(inspect) = self.inspect.clone() {
-            menu = menu.item(PopupMenuItem::new("Inspecionar valor (Espaço)").on_click(move |_, window, cx| {
-                inspect(target, false, window, cx);
+        if col < self.numeric.len() {
+            let pin_label = if self.is_pinned(col) {
+                format!("Desafixar coluna `{}`", self.names[col])
+            } else {
+                format!("Fixar coluna `{}` à esquerda", self.names[col])
+            };
+            let view_pin = view.clone();
+            menu = menu.separator().item(PopupMenuItem::new(pin_label).on_click(move |_, _, cx| {
+                view_pin.update(cx, |s, cx| {
+                    s.delegate_mut().toggle_pin_column(col);
+                    s.refresh(cx);
+                    cx.notify();
+                });
             }));
+            if self.visible_result_cols() > 1 {
+                let view_hide = view.clone();
+                menu = menu.item(PopupMenuItem::new(format!("Ocultar coluna `{}`", self.names[col])).on_click(
+                    move |_, _, cx| {
+                        view_hide.update(cx, |s, cx| {
+                            s.delegate_mut().toggle_hide_column(col);
+                            s.refresh(cx);
+                            cx.notify();
+                        });
+                    },
+                ));
+            }
+        }
+        if let Some(inspect) = self.inspect.clone() {
+            menu = menu.separator().item(PopupMenuItem::new("Inspecionar valor (Espaço)").on_click(
+                move |_, window, cx| {
+                    inspect(target, false, window, cx);
+                },
+            ));
         }
         let edit = &self.edit;
         let free = edit.new_row.is_none() && !edit.saving;
@@ -1216,7 +1937,7 @@ impl TableDelegate for ResultGrid {
         if col_ix == 0 {
             return Some((self.data_index(row_ix).unwrap_or(row_ix) + 1).to_string().into());
         }
-        let col = col_ix - 1;
+        let col = self.data_col(col_ix)?;
         match self.source_row_at(row_ix) {
             Some(row) if col < self.numeric.len() => Some(self.cell(row, col).unwrap_or("NULL".into())),
             Some(_) => None,
@@ -1620,7 +2341,7 @@ mod tests {
         grid.toggle_delete(0);
         let (rows, _): (Vec<_>, Vec<_>) = grid.changes().into_iter().unzip();
         let gone = grid.apply_saved(&rows, vec![None]);
-        assert_eq!(gone, std::collections::BTreeSet::from([0]));
+        assert_eq!(gone, BTreeSet::from([0]));
         assert_eq!(grid.rows(), 1);
         assert_eq!(grid.current_target(), Some(Target::Row(0, 1)));
         assert_eq!(grid.current_text().as_deref(), Some("Bia"));
@@ -1635,7 +2356,7 @@ mod tests {
         assert!(grid.cell_info(Target::Row(99, 1)).is_none());
         assert_eq!(grid.raw_cell(99, 1), None);
 
-        let gone = std::collections::BTreeSet::from([0, 2]);
+        let gone = BTreeSet::from([0, 2]);
         assert_eq!(remap_target(Target::Row(0, 1), &gone, 2), None);
         assert_eq!(remap_target(Target::Row(1, 1), &gone, 2), Some(Target::Row(0, 1)));
         assert_eq!(remap_target(Target::Row(3, 1), &gone, 2), Some(Target::Row(1, 1)));
@@ -1665,5 +2386,124 @@ mod tests {
             .collect();
         grid.set_new_fields(extra);
         assert!(grid.has_horizontal_overflow(), "colunas extras da linha nova passam da largura");
+    }
+
+    fn rich_grid() -> ResultGrid {
+        let row = |cells: &[Option<&str>]| cells.iter().map(|c| c.map(Into::into)).collect();
+        let set = ResultSet {
+            columns: vec!["id".into(), "nome".into(), "uf".into(), "valor".into()],
+            numeric: vec![true, false, false, true],
+            rows: vec![
+                row(&[Some("1"), Some("Ana"), Some("SP"), Some("10.5")]),
+                row(&[Some("2"), Some("Bia"), Some("RJ"), Some("20")]),
+                row(&[Some("3"), Some("Anabela"), Some("SP"), None]),
+                row(&[Some("4"), Some("Carlos"), Some("MG"), Some("30.5")]),
+            ],
+            ..Default::default()
+        };
+        ResultGrid::new(Source::Result(set), 800.0)
+    }
+
+    #[test]
+    fn column_filters_combine_with_value_filters_and_build_where_predicates() {
+        use mygui_core::column_filter::FilterOp;
+        let mut grid = rich_grid();
+        grid.set_column_filter(ColumnFilter {
+            col: 1,
+            op: FilterOp::StartsWith,
+            value: "ana".into(),
+            value_end: String::new(),
+        });
+        assert_eq!(grid.matching(), 2);
+        grid.filter_by_value(2, 3, true); // exclui NULL em valor -> só Ana (linha 0)
+        assert_eq!(grid.matching(), 1);
+        assert_eq!(grid.source_row(0), 0);
+        grid.set_filter("sp");
+        assert_eq!(grid.matching(), 1);
+        assert_eq!(grid.active_where_predicates(), vec!["`nome` LIKE 'ana%' ESCAPE '!'", "`valor` IS NOT NULL"]);
+
+        grid.clear_all_filters();
+        grid.set_filter("");
+        grid.set_column_filter(ColumnFilter {
+            col: 3,
+            op: FilterOp::Between,
+            value: "10".into(),
+            value_end: "25".into(),
+        });
+        assert_eq!(grid.matching(), 2, "10.5 e 20");
+    }
+
+    #[test]
+    fn find_highlights_matches_even_with_pinned_columns() {
+        let mut grid = rich_grid();
+        grid.toggle_pin_column(2); // uf fixada na frente: visible_cols = [2, 0, 1, 3]
+        assert_eq!(grid.set_find_query("ana"), Some((0, 2)));
+        assert_eq!(grid.find_label(), "1 / 2");
+        assert_eq!(grid.find_match_kind(0, 1), Some(true));
+        assert_eq!(grid.find_match_kind(2, 1), Some(false));
+        assert_eq!(grid.find_match_kind(1, 1), None);
+
+        assert_eq!(grid.step_find(true), Some((2, 2)));
+        assert_eq!(grid.find_label(), "2 / 2");
+        assert_eq!(grid.find_match_kind(0, 1), Some(false));
+        assert_eq!(grid.find_match_kind(2, 1), Some(true));
+
+        grid.clear_find();
+        assert_eq!(grid.find_label(), "0 / 0");
+        assert_eq!(grid.find_match_kind(0, 1), None);
+    }
+
+    #[test]
+    fn multi_cell_selection_summarizes_and_copies_as_tsv() {
+        let mut grid = rich_grid();
+        grid.begin_drag_select(0, 0, false);
+        assert!(grid.drag_select_to(2, 3));
+        grid.end_drag_select();
+        assert_eq!(grid.selected_cell_count(), 12);
+        let summary = grid.selection_summary_text().expect("resumo ativo");
+        assert!(summary.contains("12 células"));
+        assert!(summary.contains("1 NULL"));
+        assert!(summary.contains("Soma: 36.5"));
+        let tsv = grid.current_text().expect("tsv da seleção");
+        assert_eq!(tsv, "1\tAna\tSP\t10.5\n2\tBia\tRJ\t20\n3\tAnabela\tSP\t");
+
+        // Shift+seta estende seleção
+        grid.move_current(Step::Down); // limpa seleção e vai para linha 1, coluna 3
+        assert_eq!(grid.selection_summary_text(), None);
+        assert!(grid.extend_selection(Step::Left).is_some());
+        assert_eq!(grid.selected_cell_count(), 2);
+    }
+
+    #[test]
+    fn hide_pin_and_column_width_persistence_projection() {
+        let mut grid = rich_grid();
+        assert_eq!(grid.fixed_left_count(), 1);
+        grid.toggle_pin_column(3);
+        assert_eq!(grid.fixed_left_count(), 2);
+        assert_eq!(grid.visible_cols, [3, 0, 1, 2]);
+        assert!(grid.columns[1].fixed.is_some());
+
+        // Ocultar colunas mantendo pelo menos 1 visível
+        assert!(grid.toggle_hide_column(0));
+        assert!(grid.toggle_hide_column(1));
+        assert!(grid.toggle_hide_column(2));
+        assert!(!grid.toggle_hide_column(3), "não pode ocultar a última coluna visível");
+        assert_eq!(grid.hidden_count(), 3);
+        grid.show_all_columns();
+        assert_eq!(grid.hidden_count(), 0);
+        grid.unpin_all_columns();
+        assert_eq!(grid.fixed_left_count(), 1);
+        assert_eq!(grid.visible_cols, [0, 1, 2, 3]);
+
+        // Larguras por tabela
+        grid.set_table_widths(Some("app.clientes".into()), HashMap::from([("nome".into(), 250.0)]));
+        assert!(grid.has_custom_widths());
+        let mut new_widths: Vec<gpui_kit::Pixels> = grid.columns.iter().map(|c| c.width).collect();
+        new_widths[1] = px(180.0);
+        let saved = grid.on_widths_changed(&new_widths).expect("alteração detectada");
+        assert_eq!(saved.0, "app.clientes");
+        assert_eq!(saved.1.get("id").copied(), Some(180.0));
+        assert_eq!(grid.reset_column_widths().as_deref(), Some("app.clientes"));
+        assert!(!grid.has_custom_widths());
     }
 }

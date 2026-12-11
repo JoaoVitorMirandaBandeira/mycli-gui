@@ -51,7 +51,15 @@ const SHORTCUTS: [(&str, &[(&str, &str)]); 5] = [
             ("Desfazer / refazer", "Ctrl+Z / Ctrl+Shift+Z"),
         ],
     ),
-    ("Resultados", &[("Adicionar linha", "Alt+Insert"), ("Salvar linha nova na grade", "Ctrl+S")]),
+    (
+        "Resultados",
+        &[
+            ("Buscar na grade", "Ctrl+F"),
+            ("Estender seleção na grade", "Shift+clique / Shift+setas"),
+            ("Adicionar linha", "Alt+Insert"),
+            ("Salvar linha nova na grade", "Ctrl+S"),
+        ],
+    ),
     (
         "Geral",
         &[

@@ -165,6 +165,60 @@ pub fn set_section(path: &Path, key: &str, value: Value) -> io::Result<()> {
     save(path, &doc)
 }
 
+const MIN_COL_WIDTH: f32 = 36.0;
+const MAX_COL_WIDTH: f32 = 1200.0;
+const MAX_GRID_TABLES: usize = 200;
+
+/// Chave estável para guardar as larguras das colunas de uma tabela (`db.table`).
+pub fn grid_table_key(db: &str, table: &str) -> String {
+    if db.is_empty() { table.to_string() } else { format!("{db}.{table}") }
+}
+
+/// Larguras salvas das colunas de `table_key` (`grid_widths.<table_key>.<col>`), ignorando
+/// valores corrompidos ou fora de `36.0..=1200.0`.
+pub fn table_column_widths(doc: &Value, table_key: &str) -> HashMap<String, f32> {
+    doc.get("grid_widths")
+        .and_then(|g| g.get(table_key))
+        .and_then(Value::as_object)
+        .into_iter()
+        .flatten()
+        .filter_map(|(col, v)| {
+            let w = v.as_f64()? as f32;
+            (w.is_finite() && (MIN_COL_WIDTH..=MAX_COL_WIDTH).contains(&w)).then(|| (col.clone(), w))
+        })
+        .collect()
+}
+
+/// Grava as larguras de `table_key` de forma atômica, preservando `ui`, `hist` e o resto.
+/// Mapa vazio remove a entrada da tabela; o histórico de tabelas fica limitado a 200 entradas.
+pub fn set_table_column_widths(path: &Path, table_key: &str, widths: &HashMap<String, f32>) -> io::Result<()> {
+    let mut doc = load(path);
+    let root = doc.as_object_mut().expect("load devolve objeto");
+    let valid: serde_json::Map<String, Value> = widths
+        .iter()
+        .filter(|(_, w)| w.is_finite() && (MIN_COL_WIDTH..=MAX_COL_WIDTH).contains(w))
+        .filter_map(|(k, w)| serde_json::Number::from_f64(f64::from(w.round())).map(|n| (k.clone(), Value::Number(n))))
+        .collect();
+    if valid.is_empty() {
+        if let Some(map) = root.get_mut("grid_widths").and_then(Value::as_object_mut) {
+            map.remove(table_key);
+        }
+    } else {
+        let grid_widths = root.entry("grid_widths").or_insert_with(|| Value::Object(Default::default()));
+        if !grid_widths.is_object() {
+            *grid_widths = Value::Object(Default::default());
+        }
+        let map = grid_widths.as_object_mut().expect("objeto");
+        map.remove(table_key);
+        map.insert(table_key.to_string(), Value::Object(valid));
+        while map.len() > MAX_GRID_TABLES {
+            let Some(oldest) = map.keys().next().cloned() else { break };
+            map.remove(&oldest);
+        }
+    }
+    save(path, &doc)
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum StateError {
     #[error(transparent)]
@@ -370,5 +424,31 @@ mod tests {
         save_session(&p, &load_session(&p)).unwrap();
         assert_eq!(load(&p)["ai"], ai);
         assert_eq!(load_session(&p).tabs[0].sql, "select 1");
+    }
+
+    #[test]
+    fn larguras_da_grade_sobrevivem_a_sessao_e_ignoram_invalidos() {
+        let p = dir("widths").join("state.json");
+        save_session(&p, &session("select 1")).unwrap();
+        let key = grid_table_key("app", "clientes");
+        assert_eq!(key, "app.clientes");
+        assert_eq!(grid_table_key("", "t"), "t");
+
+        let mut widths = HashMap::new();
+        widths.insert("nome".into(), 240.0);
+        widths.insert("id".into(), 64.0);
+        widths.insert("lixo".into(), f32::NAN);
+        widths.insert("enorme".into(), 9999.0);
+        set_table_column_widths(&p, &key, &widths).unwrap();
+
+        save_session(&p, &load_session(&p)).unwrap();
+        let loaded = table_column_widths(&load(&p), &key);
+        assert_eq!(loaded, HashMap::from([("nome".into(), 240.0), ("id".into(), 64.0)]));
+
+        set_table_column_widths(&p, &key, &HashMap::new()).unwrap();
+        assert!(table_column_widths(&load(&p), &key).is_empty());
+
+        let weird = serde_json::json!({"grid_widths": {"app.clientes": {"a": "x", "b": 10.0, "c": 120.0}}});
+        assert_eq!(table_column_widths(&weird, "app.clientes"), HashMap::from([("c".into(), 120.0)]));
     }
 }
