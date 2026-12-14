@@ -199,8 +199,8 @@ mod tests {
     use std::path::Path;
 
     use super::{
-        Error, Package, Relaunch, Version, install, is_apt_managed, is_dev_build, is_store_package,
-        is_system_package, testutil::scratch,
+        Error, Package, Relaunch, Version, install, is_apt_managed, is_dev_build, is_store_package, is_system_package,
+        testutil::scratch,
     };
     use crate::release::Asset;
 
