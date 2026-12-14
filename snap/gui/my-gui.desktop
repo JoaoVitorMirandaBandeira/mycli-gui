@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=my-gui
+GenericName=Cliente MySQL
+Comment=Cliente MySQL/MariaDB leve e nativo
+Exec=my-gui
+Icon=${SNAP}/meta/gui/icon.svg
+Terminal=false
+Categories=Development;Database;
+Keywords=mysql;mariadb;sql;database;banco;
+StartupWMClass=my-gui

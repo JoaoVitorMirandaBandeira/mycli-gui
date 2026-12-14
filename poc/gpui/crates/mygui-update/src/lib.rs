@@ -60,6 +60,9 @@ pub fn install(pkg: &Package, current_exe: &Path, relaunch: &Relaunch) -> Result
             "esta cópia parece um build de desenvolvimento; atualize pelo git, não por aqui".into(),
         ));
     }
+    if is_store_package(current_exe) {
+        return Err(Error::Install("esta cópia veio da Snap Store, que a atualiza sozinha".into()));
+    }
     if is_system_package(current_exe) {
         return Err(Error::Install(
             "esta cópia foi instalada por pacote do sistema; atualize com sudo apt upgrade ou instalando o .deb novo"
@@ -101,6 +104,11 @@ pub fn is_dev_build(exe: &Path) -> bool {
 /// não deve ser substituído à mão pelo atualizador interno.
 pub fn is_system_package(exe: &Path) -> bool {
     exe.starts_with("/usr/bin") || exe.starts_with("/bin")
+}
+
+/// Instalado pela Snap Store (`/snap/my-gui/<rev>/...`, somente leitura): a loja atualiza.
+pub fn is_store_package(exe: &Path) -> bool {
+    exe.starts_with("/snap/")
 }
 
 /// Fonte do repositório apt do projeto (#229), criada pelas instruções do README.
@@ -191,7 +199,8 @@ mod tests {
     use std::path::Path;
 
     use super::{
-        Error, Package, Relaunch, Version, install, is_apt_managed, is_dev_build, is_system_package, testutil::scratch,
+        Error, Package, Relaunch, Version, install, is_apt_managed, is_dev_build, is_store_package, is_system_package,
+        testutil::scratch,
     };
     use crate::release::Asset;
 
@@ -259,6 +268,8 @@ mod tests {
         assert!(!is_system_package(Path::new("/usr/local/bin/my-gui")));
         assert!(!is_system_package(Path::new("/opt/my-gui/my-gui")));
         assert!(!is_system_package(Path::new("/home/user/.local/bin/my-gui")));
+        assert!(is_store_package(Path::new("/snap/my-gui/12/bin/my-gui")));
+        assert!(!is_store_package(Path::new("/home/user/snap/my-gui/bin/my-gui")));
 
         let pkg = Package {
             tag: "v2.0.0-alpha.99".into(),
