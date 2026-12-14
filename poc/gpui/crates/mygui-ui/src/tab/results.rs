@@ -5,15 +5,17 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use gpui_kit::component::input::{InputEvent, InputState};
-use gpui_kit::component::table::TableState;
+use gpui_kit::component::table::{TableEvent, TableState};
 use gpui_kit::{
     AnyElement, App, AppContext as _, Context, Entity, InteractiveElement as _, IntoElement, ParentElement,
     SharedString, StatefulInteractiveElement as _, Styled, Subscription, Task, Window, div, px,
 };
+use mygui_core::column_filter::FilterOp;
 use mygui_core::plan;
 use mygui_core::sql::{join_links, select_items};
 use mygui_db::{DbError, DbResult, ForeignKey, LinkKind, PlanReport, ResultSet};
 
+use super::grid_controls::{load_table_widths, restore_pending_grid_state};
 use super::output::{GridOutput, GridScrollbar, Output};
 use super::runner::{Answer, Editable, Request};
 use super::{Tab, TabEvent, grid_width};
@@ -319,10 +321,19 @@ impl Tab {
             _ = tab_inspect.update(cx, |t, cx| t.inspect_cell(target, edit, window, cx));
         });
         let mut grid = ResultGrid::new(Source::Result(set), grid_width(window, cx, false));
+        let editable_table = editable.table.as_ref().map(|t| (t.db.clone(), t.table.clone()));
         if !links.is_empty() {
             grid.add_links(links, self.follow_fk(cx));
         }
         grid.set_editable(editable);
+        load_table_widths(&mut grid, editable_table.as_ref().map(|(d, t)| (d.as_str(), t.as_str())));
+        let base_sql = if let Some(pending) = self.pending_grid_state.take() {
+            let (base, reason) = restore_pending_grid_state(&mut grid, pending);
+            self.toast(reason, window, cx);
+            base
+        } else {
+            raw.clone()
+        };
         grid.set_toast(toast);
         grid.set_inspect(inspect);
         let tab_add = cx.entity().downgrade();
@@ -333,6 +344,20 @@ impl Tab {
         grid.set_open_record(Rc::new(move |row, _, cx| {
             _ = tab_record.update(cx, |t, cx| t.open_record(row, cx));
         }));
+        let tab_col_filter = cx.entity().downgrade();
+        grid.set_on_column_filter_open(Rc::new(move |col, window, cx| {
+            _ = tab_col_filter.update(cx, |t, cx| t.open_column_filter(col, window, cx));
+        }));
+        let tab_sort = cx.entity().downgrade();
+        grid.set_on_server_sort(Rc::new(move |col, window, cx| {
+            _ = tab_sort.update(cx, |t, cx| t.sort_column_from_header(col, window, cx));
+        }));
+        let tab_filters = cx.entity().downgrade();
+        grid.set_on_filters_changed(Rc::new(move |window, cx| {
+            _ = tab_filters.update(cx, |t, cx| {
+                t.sync_grid_after_filter_change("Filtrado no servidor", window, cx);
+            });
+        }));
         let sources = grid.source_tables();
         let table = cx.new(|cx| TableState::new(grid, window, cx));
         // a barra (Salvar, contagem) acompanha o que muda na grade
@@ -341,6 +366,14 @@ impl Tab {
             this.sync_inspector(window, cx);
             this.sync_record(cx);
             cx.notify();
+        }));
+        built.subs.push(cx.subscribe_in(&table, window, |this, table, e: &TableEvent, _, cx| {
+            if let TableEvent::ColumnWidthsChanged(widths) = e {
+                let saved = table.update(cx, |t, _| t.delegate_mut().on_widths_changed(widths));
+                if let Some((key, map)) = saved {
+                    this.schedule_save_widths(key, map, cx);
+                }
+            }
         }));
         built.fks.extend(self.load_foreign_keys(&table, sources, cx));
         let filter = cx.new(|cx| InputState::new(window, cx).placeholder("filtrar resultado…"));
@@ -354,9 +387,50 @@ impl Tab {
                 });
             }
         }));
+        let find_input = cx.new(|cx| InputState::new(window, cx).placeholder("buscar texto…"));
+        let t_find = table.clone();
+        built.subs.push(cx.subscribe_in(&find_input, window, move |this, input, e: &InputEvent, _, cx| match e {
+            InputEvent::Change => {
+                let query = input.read(cx).value().to_string();
+                t_find.update(cx, |t, cx| {
+                    if let Some((row, vis_col)) = t.delegate_mut().set_find_query(&query) {
+                        t.set_selected_row(row, cx);
+                        t.scroll_to_row(row, cx);
+                        t.scroll_to_col(vis_col + 1, cx);
+                    }
+                    cx.notify();
+                });
+            }
+            InputEvent::PressEnter { .. } => this.step_grid_find(true, cx),
+            _ => {}
+        }));
+        let col_filter_val = cx.new(|cx| InputState::new(window, cx).placeholder("valor…"));
+        let col_filter_end = cx.new(|cx| InputState::new(window, cx).placeholder("até…"));
+        for input in [&col_filter_val, &col_filter_end] {
+            built.subs.push(cx.subscribe_in(input, window, |this, _, e: &InputEvent, window, cx| {
+                if matches!(e, InputEvent::PressEnter { .. }) {
+                    this.apply_column_filter(window, cx);
+                }
+            }));
+        }
         let h_scrollbar = cx.new(|cx| GridScrollbar::horizontal(table.clone(), cx));
         let v_scrollbar = cx.new(|cx| GridScrollbar::vertical(table.clone(), cx));
-        Output::Grid(GridOutput { table, h_scrollbar, v_scrollbar, filter, sql: sql.clone(), tail, warn })
+        Output::Grid(Box::new(GridOutput {
+            table,
+            h_scrollbar,
+            v_scrollbar,
+            filter,
+            sql: sql.clone(),
+            base_sql,
+            tail,
+            warn,
+            find_open: false,
+            find_input,
+            col_filter_open: None,
+            col_filter_op: FilterOp::Eq,
+            col_filter_val,
+            col_filter_end,
+        }))
     }
 
     /// Liga o ↗ nas células com as FKs das tabelas de onde vêm as colunas do resultado (`SELECT *`

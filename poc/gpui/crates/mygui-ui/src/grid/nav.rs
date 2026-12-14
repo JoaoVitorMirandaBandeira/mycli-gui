@@ -59,23 +59,50 @@ fn step_cell(rows: usize, cols: usize, from: Option<(usize, usize)>, step: Step)
 }
 
 impl ResultGrid {
-    /// A célula ativa em coordenadas da tabela (linha da tabela, coluna sem a `#`).
+    /// A célula ativa em coordenadas da tabela (linha da tabela, índice visual da coluna sem a `#`).
     fn current_cell(&self) -> Option<(usize, usize)> {
         match self.current? {
-            Target::Row(source, col) => Some((self.table_row(self.display_index(source)?), col)),
-            Target::New(col) => Some((self.new_pos()?, col)),
+            Target::Row(source, col) => Some((self.table_row(self.display_index(source)?), self.vis_col(col)?)),
+            Target::New(col) => Some((self.new_pos()?, self.vis_col(col)?)),
         }
     }
 
-    /// Move a célula ativa. Devolve (linha da tabela, coluna) para a tabela rolar até ela.
+    /// Move a célula ativa. Devolve `(linha da tabela, índice visual da coluna)` para a tabela rolar até ela.
     pub fn move_current(&mut self, step: Step) -> Option<(usize, usize)> {
         let rows = self.rows() + usize::from(self.edit.new_row.is_some());
-        let (row, col) = step_cell(rows, self.numeric.len(), self.current_cell(), step)?;
+        let cols = self.visible_result_cols();
+        let (row, vis_col) = step_cell(rows, cols, self.current_cell(), step)?;
+        let data_col = self.visible_cols[vis_col];
+        self.selection = None;
+        self.selection_summary = None;
         self.current = Some(match self.data_index(row) {
-            Some(data) => Target::Row(self.source_row(data), col),
-            None => Target::New(col),
+            Some(data) => Target::Row(self.source_row(data), data_col),
+            None => Target::New(data_col),
         });
-        Some((row, col))
+        Some((row, vis_col))
+    }
+
+    /// Shift+setas: estende a seleção retangular na grade. Devolve `(linha da tabela, índice visual)`
+    /// da ponta movida para a tabela rolar até ela.
+    pub fn extend_selection(&mut self, step: Step) -> Option<(usize, usize)> {
+        let rows = self.rows();
+        let cols = self.visible_result_cols();
+        if rows == 0 || cols == 0 {
+            return None;
+        }
+        let current_data = match self.current {
+            Some(Target::Row(source, col)) => Some((self.display_index(source)?, self.vis_col(col)?)),
+            _ => None,
+        };
+        let anchor = self.selection.map(|s| s.anchor).or(current_data).unwrap_or((0, 0));
+        let end = self.selection.map(|s| s.end).or(current_data);
+        let (next_data, next_vis_col) = step_cell(rows, cols, end, step)?;
+        let anchor = (anchor.0.min(rows - 1), anchor.1.min(cols - 1));
+        self.selection = Some(mygui_core::grid_summary::SelectionRange { anchor, end: (next_data, next_vis_col) });
+        let data_col = self.visible_cols[next_vis_col];
+        self.current = Some(Target::Row(self.source_row(next_data), data_col));
+        self.recompute_selection_summary();
+        Some((self.table_row(next_data), next_vis_col))
     }
 
     /// Faz a linha da fonte aparecer na grade (carrega até ela) e devolve a linha da tabela;
@@ -87,13 +114,13 @@ impl ResultGrid {
     }
 
     /// Põe o cursor em `target` (de antes de uma navegação) se a linha ainda existe; devolve
-    /// (linha da tabela, coluna) dele.
+    /// `(linha da tabela, índice visual da coluna)` dele.
     pub fn restore_current(&mut self, target: Target) -> Option<(usize, usize)> {
         let Target::Row(source, col) = target else { return None };
         let row = self.reveal_row(source)?;
         let col = col.min(self.numeric.len().checked_sub(1)?);
         self.current = Some(Target::Row(source, col));
-        Some((row, col))
+        Some((row, self.vis_col(col).unwrap_or(0)))
     }
 
     /// A linha nova tem o cursor ou o editor?
@@ -105,8 +132,8 @@ impl ResultGrid {
     }
 
     /// Tab (`forward`) e Shift+Tab: passa para a célula editável vizinha da linha nova e abre o
-    /// editor nela. O valor do editor atual já está guardado (a cada tecla). Devolve a coluna que
-    /// recebeu o cursor, ou `None` se não há vizinha (o editor atual fica aberto).
+    /// editor nela. O valor do editor atual já está guardado (a cada tecla). Devolve o índice
+    /// visual da coluna que recebeu o cursor, ou `None` se não há vizinha.
     pub fn tab_new_row(
         &mut self,
         forward: bool,
@@ -127,10 +154,12 @@ impl ResultGrid {
         } else {
             (0..from).rev().find(|&c| editable(self, c))
         }?;
+        self.hidden_cols.remove(&next);
+        self.rebuild_columns();
         self.edit.editor = None;
         self.current = Some(Target::New(next));
         self.start_editor(Target::New(next), window, cx);
-        Some(next)
+        self.vis_col(next)
     }
 }
 

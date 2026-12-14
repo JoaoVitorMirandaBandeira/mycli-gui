@@ -154,6 +154,19 @@ impl Tab {
         });
     }
 
+    /// Shift+setas com a grade em foco: estende a seleção retangular de células.
+    pub(super) fn extend_grid_selection(&mut self, step: Step, cx: &mut Context<Self>) {
+        let Some(table) = self.grid().cloned() else { return };
+        table.update(cx, |t, cx| {
+            if let Some((row, col)) = t.delegate_mut().extend_selection(step) {
+                t.set_selected_row(row, cx);
+                t.scroll_to_row(row, cx);
+                t.scroll_to_col(col + 1, cx);
+            }
+            cx.notify();
+        });
+    }
+
     /// Tab e Shift+Tab na linha nova: próxima célula editável. `false` se a linha nova não tem o
     /// cursor (a tecla segue o caminho normal).
     pub(super) fn tab_in_new_row(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) -> bool {
@@ -388,11 +401,12 @@ impl Tab {
 
     /// Botões à direita na barra do resultado, como o `editActions` da v1, mais Vertical e CSV.
     pub(super) fn edit_actions(&self, g: &GridOutput, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
-        // os botões de índice usam `cx.listener`: montam-se antes de emprestar a grade
+        let compact = |b: gpui_kit::Stateful<gpui_kit::Div>| b.py(px(3.)).px(px(10.)).text_size(px(13.));
+        // os botões de índice e menus usam `cx.listener` / `&mut Context`: montam-se antes de emprestar a grade
         let index_buttons = self.active_index_target().cloned().map(|t| self.index_buttons(&t, p, cx));
+        let columns_btn = self.columns_menu(compact(button("cols", p)).child("Colunas ▾"), cx);
         let grid = g.table.read(cx).delegate();
         let state = grid.edit();
-        let compact = |b: gpui_kit::Stateful<gpui_kit::Div>| b.py(px(3.)).px(px(10.)).text_size(px(13.));
         let disabled = |b: gpui_kit::Stateful<gpui_kit::Div>, off: bool| {
             if off { b.opacity(0.5).cursor_default() } else { b }
         };
@@ -483,6 +497,12 @@ impl Tab {
         let vertical = grid.vertical;
         let (acc, accfg) = (p.acc, p.accfg);
         row.child(
+            compact(button("grid-find", p))
+                .on_click(cx.listener(|this, _, window, cx| this.open_grid_find(window, cx)))
+                .child("🔍"),
+        )
+        .child(columns_btn)
+        .child(
             disabled(compact(button("vert", p)), state.new_row.is_some())
                 .when(vertical, |b| b.bg(acc).text_color(accfg).border_color(acc))
                 .when(state.new_row.is_none(), |b| b.on_click(cx.listener(|this, _, _, cx| this.toggle_vertical(cx))))
