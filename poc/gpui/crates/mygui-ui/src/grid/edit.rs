@@ -3,8 +3,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use gpui_kit::component::input::{InputEvent, InputState};
-use gpui_kit::component::table::{Column, TableState};
-use gpui_kit::{AppContext as _, Context, Entity, Focusable as _, SharedString, Subscription, Window, px};
+use gpui_kit::component::table::TableState;
+use gpui_kit::{AppContext as _, Context, Entity, Focusable as _, SharedString, Subscription, Window};
 use mygui_db::{Change, ChangeKind, InsertField, Row};
 
 use super::{ResultGrid, Source};
@@ -121,8 +121,12 @@ impl ResultGrid {
         // o editor, se aberto, era de uma célula da linha nova
         self.edit.editor = None;
         self.edit.new_row = None;
-        self.columns.truncate(self.result_columns() + 1);
-        self.names.truncate(self.result_columns());
+        let n = self.result_columns();
+        self.names.truncate(n);
+        self.base_widths.truncate(n);
+        self.hidden_cols.retain(|&c| c < n);
+        self.pinned_cols.retain(|&c| c < n);
+        self.rebuild_columns();
     }
 
     fn result_columns(&self) -> usize {
@@ -307,13 +311,11 @@ impl ResultGrid {
         let missing: Vec<&InsertField> = fields.iter().filter(|f| !self.names.contains(&f.name)).collect();
         for f in missing {
             let w = ((f.name.chars().count() + 2) as f32 * super::CHAR_W + 26.).clamp(90., 460.);
-            let i = self.names.len();
-            self.columns.push(
-                Column::new(SharedString::from(format!("c{i}")), SharedString::from(f.name.clone())).width(px(w)).p_0(),
-            );
+            self.base_widths.push(w);
             self.names.push(f.name.clone());
         }
         new_row.fields = Some(fields);
+        self.rebuild_columns();
         let editable: Vec<usize> = (0..self.names.len()).filter(|&c| self.new_field(c).is_some()).collect();
         editable.iter().copied().find(|&c| self.new_field(c).is_some_and(|f| f.required)).or(editable.first().copied())
     }
