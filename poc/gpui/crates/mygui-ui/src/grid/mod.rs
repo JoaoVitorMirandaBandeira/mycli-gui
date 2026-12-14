@@ -21,7 +21,7 @@ use gpui_kit::{
     AnyElement, App, ClickEvent, ClipboardItem, Context, Div, FontWeight, InteractiveElement, IntoElement,
     KeyDownEvent, MouseButton, ParentElement, SharedString, StatefulInteractiveElement, Styled, Window, div, px,
 };
-use mygui_core::value_filter::ValueFilter;
+use mygui_core::{export, value_filter::ValueFilter};
 use mygui_db::{ForeignKey, LinkKind, ResultSet};
 
 pub(crate) use edit::remap_target;
@@ -121,6 +121,31 @@ pub struct ResultGrid {
     fitted: f32,
     /// Coluna em edição na última vez que as larguras foram calculadas.
     fitted_editing: Option<usize>,
+}
+
+/// Dados do resultado no momento em que o usuário pediu a exportação.
+pub(crate) struct ExportSnapshot {
+    columns: Vec<String>,
+    numeric: Vec<bool>,
+    rows: Vec<Vec<Option<SharedString>>>,
+    table: String,
+    column: usize,
+}
+
+impl ExportSnapshot {
+    pub(crate) fn render(&self, format: export::Format) -> String {
+        let rows = self.rows.iter().map(|r| r.iter().map(|v| v.as_deref()).collect()).collect::<Vec<_>>();
+        export::render(
+            format,
+            &export::Sheet {
+                columns: &self.columns,
+                numeric: &self.numeric,
+                rows: &rows,
+                table: &self.table,
+                column: self.column,
+            },
+        )
+    }
 }
 
 /// Posições no resultado das colunas `wanted` (as de uma FK de `db.table`), uma lista para cada
@@ -617,39 +642,26 @@ impl ResultGrid {
             .collect()
     }
 
-    /// CSV das linhas mostradas (depois do filtro), como o botão da v1.
-    pub fn csv(&self) -> String {
-        let rows: Vec<Vec<Option<SharedString>>> = (0..self.matching())
+    /// Linhas do resultado local, na ordem da grade e depois dos filtros.
+    pub(crate) fn export_snapshot(&self) -> ExportSnapshot {
+        let rows = (0..self.matching())
             .map(|i| {
                 let row = self.source_row(i);
                 (0..self.numeric.len()).map(|c| self.raw_cell(row, c)).collect()
             })
             .collect();
-        mygui_core::export::csv(self.column_names(), rows.iter().map(|r| r.iter().map(|v| v.as_deref())))
-    }
-
-    /// "Copiar como" (#32): as linhas mostradas (depois do filtro) em `format`; `table` vai no
-    /// `INSERT` e a lista `IN` usa a coluna do cursor (ou a primeira).
-    pub fn export_as(&self, format: mygui_core::export::Format, table: &str) -> String {
-        let rows: Vec<Vec<Option<SharedString>>> = (0..self.matching())
-            .map(|i| {
-                let row = self.source_row(i);
-                (0..self.numeric.len()).map(|c| self.raw_cell(row, c)).collect()
-            })
-            .collect();
-        let rows: Vec<Vec<Option<&str>>> = rows.iter().map(|r| r.iter().map(|v| v.as_deref()).collect()).collect();
+        let editable = &self.edit().editable;
+        let table = editable
+            .table
+            .as_ref()
+            .map(|t| format!("{}.{}", t.db, t.table))
+            .or_else(|| editable.insert.as_ref().map(|(db, t)| format!("{db}.{t}")))
+            .unwrap_or_else(|| "tabela".into());
         let column = match self.current {
             Some(Target::Row(_, c)) if c < self.numeric.len() => c,
             _ => 0,
         };
-        let sheet = mygui_core::export::Sheet {
-            columns: self.column_names(),
-            numeric: &self.numeric,
-            rows: &rows,
-            table,
-            column,
-        };
-        mygui_core::export::render(format, &sheet)
+        ExportSnapshot { columns: self.column_names().to_vec(), numeric: self.numeric.clone(), rows, table, column }
     }
 
     fn say(&self, text: &str, window: &mut Window, cx: &mut App) {
@@ -1360,7 +1372,7 @@ mod tests {
         assert_eq!(grid.count_label(false), "1000 linha(s)");
         // CSV leva o resultado todo, não só o que a grade carregou
         let mut grid = big_grid(1000);
-        assert_eq!(grid.csv().lines().count(), 1001);
+        assert_eq!(grid.export_snapshot().render(export::Format::Csv).lines().count(), 1001);
         // o filtro volta ao começo e a contagem mostra quantas passam
         grid.show_more();
         grid.set_filter("n3");
@@ -1368,11 +1380,13 @@ mod tests {
         assert_eq!(grid.matching(), 143);
         assert_eq!(grid.rows(), 143);
         assert_eq!(grid.count_label(false), "143 de 1000 linha(s)");
-        // "Copiar como" segue o filtro e leva todas as linhas que passam, não só as carregadas
-        use mygui_core::export::Format;
-        assert_eq!(grid.export_as(Format::Ndjson, "t").lines().count(), 143);
-        assert_eq!(grid.export_as(Format::Tsv, "t").lines().count(), 144);
-        assert!(grid.export_as(Format::Insert, "app.t").starts_with("INSERT INTO `app`.`t` ("));
+        // A exportação guarda as linhas filtradas enquanto o diálogo de arquivo está aberto.
+        grid.edit.editable.insert = Some(("app".into(), "t".into()));
+        let snapshot = grid.export_snapshot();
+        grid.set_filter("");
+        assert_eq!(snapshot.render(export::Format::Ndjson).lines().count(), 143);
+        assert_eq!(snapshot.render(export::Format::Tsv).lines().count(), 144);
+        assert!(snapshot.render(export::Format::Insert).starts_with("INSERT INTO `app`.`t` ("));
     }
 
     #[test]

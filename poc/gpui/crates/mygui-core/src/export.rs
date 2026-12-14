@@ -13,9 +13,11 @@ where
     format!("\u{feff}{}", lines.join("\r\n"))
 }
 
-/// Formatos de "Copiar como" (#32): o resultado mostrado vai para a área de transferência.
+/// Formatos para copiar ou salvar o resultado (#32).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Format {
+    /// CSV compatível com o botão da v1 (UTF-8 com BOM).
+    Csv,
     /// Tabulação entre colunas: cola direto no Excel/Sheets.
     Tsv,
     /// Array de objetos, um por linha.
@@ -31,17 +33,29 @@ pub enum Format {
 }
 
 impl Format {
-    pub const ALL: [Format; 6] =
-        [Format::Tsv, Format::Json, Format::Ndjson, Format::Markdown, Format::Insert, Format::InList];
+    pub const ALL: [Format; 7] =
+        [Format::Csv, Format::Tsv, Format::Json, Format::Ndjson, Format::Markdown, Format::Insert, Format::InList];
 
     pub fn label(self) -> &'static str {
         match self {
+            Format::Csv => "CSV",
             Format::Tsv => "TSV (Excel/Sheets)",
             Format::Json => "JSON (array)",
             Format::Ndjson => "NDJSON (um por linha)",
             Format::Markdown => "Markdown",
             Format::Insert => "INSERT SQL",
             Format::InList => "Lista IN (…) da coluna",
+        }
+    }
+
+    pub fn extension(self) -> &'static str {
+        match self {
+            Format::Csv => "csv",
+            Format::Tsv => "tsv",
+            Format::Json => "json",
+            Format::Ndjson => "ndjson",
+            Format::Markdown => "md",
+            Format::Insert | Format::InList => "sql",
         }
     }
 }
@@ -62,6 +76,7 @@ pub struct Sheet<'a> {
 /// Texto do resultado em `format`.
 pub fn render(format: Format, s: &Sheet) -> String {
     match format {
+        Format::Csv => csv(s.columns, s.rows.iter().map(|r| r.iter().copied())),
         Format::Tsv => tsv(s),
         Format::Json => {
             let objs: Vec<String> = s.rows.iter().map(|r| json_object(s, r)).collect();

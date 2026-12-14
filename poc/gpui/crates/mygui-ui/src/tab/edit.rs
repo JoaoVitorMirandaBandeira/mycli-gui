@@ -1,5 +1,6 @@
 //! Edição pela grade na aba: os botões da barra do resultado (como o `editActions` da v1),
-//! gravar em segundo plano, Vertical, CSV e o aviso rápido no rodapé.
+//! gravar em segundo plano, Vertical, exportação e o aviso rápido no rodapé.
+use std::io::Write as _;
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -333,40 +334,56 @@ impl Tab {
         });
     }
 
-    /// "CSV": pergunta onde salvar e grava as linhas mostradas (depois do filtro).
     pub fn export_csv(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.export_as(export::Format::Csv, window, cx);
+    }
+
+    fn export_as(&mut self, format: export::Format, window: &mut Window, cx: &mut Context<Self>) {
+        if self.export_task.is_some() {
+            self.toast("Aguarde a exportação terminar", window, cx);
+            return;
+        }
         let Some(table) = self.grid() else { return };
-        let text = table.read(cx).delegate().csv();
+        let snapshot = table.read(cx).delegate().export_snapshot();
         let dir = downloads_dir();
-        let path = cx.prompt_for_new_path(&dir, Some("resultado.csv"));
-        // tarefa própria: não cancela a gravação das edições em voo (ver `save_edits`)
-        self._csv_task = cx.spawn_in(window, async move |this, cx| {
-            let Ok(Ok(Some(path))) = path.await else { return };
-            let r = cx.background_spawn({
-                let path = path.clone();
-                async move { std::fs::write(&path, text) }
-            });
-            let message = match r.await {
-                Ok(()) => format!("CSV salvo em {}", path.display()),
-                Err(e) => format!("Não foi possível salvar o CSV: {e}"),
+        let filename = format!("resultado.{}", format.extension());
+        let path = cx.prompt_for_new_path(&dir, Some(&filename));
+        self.export_task = Some(cx.spawn_in(window, async move |this, cx| {
+            let message = match path.await {
+                Ok(Ok(Some(path))) => {
+                    cx.background_spawn(async move {
+                        let result = (|| -> std::io::Result<()> {
+                            let dir = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(".".as_ref());
+                            let mut file = tempfile::NamedTempFile::new_in(dir)?;
+                            file.write_all(snapshot.render(format).as_bytes())?;
+                            file.persist(&path)?;
+                            Ok(())
+                        })();
+                        Some(match result {
+                            Ok(()) => format!("Resultado salvo em {}", path.display()),
+                            Err(e) => format!("Não foi possível salvar o resultado: {e}"),
+                        })
+                    })
+                    .await
+                }
+                Ok(Ok(None)) => None,
+                Ok(Err(e)) => Some(format!("Não foi possível escolher o destino: {e}")),
+                Err(_) => None,
             };
-            _ = this.update_in(cx, |this, window, cx| this.toast(message, window, cx));
-        });
+            _ = this.update_in(cx, |this, window, cx| {
+                this.export_task = None;
+                if let Some(message) = message {
+                    this.toast(message, window, cx);
+                }
+            });
+        }));
     }
 
     /// "Copiar como" (#32): as linhas mostradas em `format` para a área de transferência. O
     /// `INSERT` usa a tabela do resultado quando se sabe qual é (senão `tabela`).
     pub fn copy_as(&mut self, format: export::Format, window: &mut Window, cx: &mut Context<Self>) {
         let Some(table) = self.grid() else { return };
-        let grid = table.read(cx).delegate();
-        let editable = &grid.edit().editable;
-        let name = editable
-            .table
-            .as_ref()
-            .map(|t| format!("{}.{}", t.db, t.table))
-            .or_else(|| editable.insert.as_ref().map(|(db, t)| format!("{db}.{t}")))
-            .unwrap_or_else(|| "tabela".into());
-        let text = grid.export_as(format, &name);
+        let text = table.read(cx).delegate().export_snapshot().render(format);
         cx.write_to_clipboard(ClipboardItem::new_string(text));
         self.toast(format!("Copiado como {}", format.label()), window, cx);
     }
@@ -386,7 +403,7 @@ impl Tab {
         self.update_grid(cx, ResultGrid::delete_current);
     }
 
-    /// Botões à direita na barra do resultado, como o `editActions` da v1, mais Vertical e CSV.
+    /// Botões à direita na barra do resultado, como o `editActions` da v1.
     pub(super) fn edit_actions(&self, g: &GridOutput, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
         // os botões de índice usam `cx.listener`: montam-se antes de emprestar a grade
         let index_buttons = self.active_index_target().cloned().map(|t| self.index_buttons(&t, p, cx));
@@ -488,23 +505,23 @@ impl Tab {
                 .when(state.new_row.is_none(), |b| b.on_click(cx.listener(|this, _, _, cx| this.toggle_vertical(cx))))
                 .child("Vertical"),
         )
-        .child(
-            compact(button("csv", p))
-                .on_click(cx.listener(|this, _, window, cx| this.export_csv(window, cx)))
-                .child("CSV"),
-        )
-        .child(self.copy_as_menu(compact(button("copy-as", p)).child("Copiar como ▾"), cx))
+        .child(self.format_menu(compact(button("export-as", p)).child("Exportar ▾"), Self::export_as, cx))
+        .child(self.format_menu(compact(button("copy-as", p)).child("Copiar como ▾"), Self::copy_as, cx))
         .into_any_element()
     }
 
-    /// Menu "Copiar como": TSV, JSON, NDJSON, Markdown, INSERT e lista IN.
-    fn copy_as_menu(&self, base: gpui_kit::Stateful<gpui_kit::Div>, cx: &mut Context<Self>) -> impl IntoElement {
+    fn format_menu(
+        &self,
+        base: gpui_kit::Stateful<gpui_kit::Div>,
+        action: fn(&mut Self, export::Format, &mut Window, &mut Context<Self>),
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let tab = cx.entity().downgrade();
         MenuTrigger::new(base).dropdown_menu(move |menu, _, _| {
             export::Format::ALL.iter().fold(menu, |menu, &format| {
                 let tab = tab.clone();
                 menu.item(PopupMenuItem::new(format.label()).on_click(move |_, window: &mut Window, cx: &mut App| {
-                    _ = tab.update(cx, |t, cx| t.copy_as(format, window, cx));
+                    _ = tab.update(cx, |t, cx| action(t, format, window, cx));
                 }))
             })
         })
@@ -612,9 +629,56 @@ impl Tab {
     }
 }
 
-/// Pasta sugerida para o CSV: Downloads, se existir; senão a pasta pessoal.
+/// Pasta sugerida para exportações: Downloads, se existir; senão a pasta pessoal.
 pub(crate) fn downloads_dir() -> PathBuf {
     let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).map(PathBuf::from);
     let home = home.unwrap_or_else(|| PathBuf::from("."));
     ["Downloads", "Transferências"].iter().map(|d| home.join(d)).find(|d| d.is_dir()).unwrap_or(home)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::connection::Connection;
+    use gpui_kit::{TestAppContext, WindowOptions};
+
+    #[gpui_kit::test]
+    fn export_can_be_retried_after_cancelling_the_save_dialog(cx: &mut TestAppContext) {
+        let (handle, tab) = cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::init(cx);
+            gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+                let info = mygui_db::ConnInfo::from_url("mysql://test@localhost").unwrap();
+                let connection = cx.new(|cx| Connection::new(info, None, cx));
+                cx.new(|cx| {
+                    let mut tab = Tab::new("SELECT 1", &connection, window, cx);
+                    tab.show_synthetic(2, 2, window, cx);
+                    tab
+                })
+            })
+            .unwrap()
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("resultado.json");
+        std::fs::write(&path, "arquivo anterior").unwrap();
+
+        let export = |cx: &mut TestAppContext| {
+            cx.update_window(handle, |_, window, cx| {
+                tab.update(cx, |tab, cx| tab.export_as(export::Format::Json, window, cx));
+            })
+            .unwrap();
+        };
+        export(cx);
+        cx.simulate_new_path_selection(|_| None);
+        cx.run_until_parked();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "arquivo anterior");
+
+        export(cx);
+        cx.simulate_new_path_selection(|_| Some(path.clone()));
+        cx.run_until_parked();
+        let text = std::fs::read_to_string(&path).unwrap();
+        let rows: Vec<serde_json::Value> = serde_json::from_str(&text).unwrap();
+        assert_eq!(rows.len(), 2);
+        assert!(text.contains("nome_0_1"));
+    }
 }

@@ -172,7 +172,7 @@ pub struct Tab {
     grid_bounds: Rc<std::cell::Cell<gpui_kit::Bounds<gpui_kit::Pixels>>>,
     _toast_task: Task<()>,
     _edit_task: Task<()>,
-    _csv_task: Task<()>,
+    export_task: Option<Task<()>>,
     _fk_tasks: Vec<Task<()>>,
     /// Redesenha o cronômetro a cada 0,1 s enquanto a consulta roda (sem animar a 60+ FPS).
     _tick_task: Task<()>,
@@ -260,7 +260,7 @@ impl Tab {
             grid_bounds: Rc::default(),
             _toast_task: Task::ready(()),
             _edit_task: Task::ready(()),
-            _csv_task: Task::ready(()),
+            export_task: None,
             _fk_tasks: Vec::new(),
             _tick_task: Task::ready(()),
             spec_folds: Vec::new(),
