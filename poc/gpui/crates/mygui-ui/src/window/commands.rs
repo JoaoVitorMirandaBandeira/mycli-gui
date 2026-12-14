@@ -53,6 +53,9 @@ pub(super) const COMMANDS: &[(&str, &str, CommandFn)] = &[
     ("Atualizar catálogo de tabelas", "", |w, _, cx| w.reload_schema(cx)),
     ("Mostrar ou ocultar barra lateral", "", |w, _, cx| w.toggle_sidebar(cx)),
     ("Copiar mapa ER do banco", "", MainWindow::copy_er_map),
+    ("Importar CSV para tabela", "", |w, win, cx| tab(w, win, cx, Tab::import_csv)),
+    ("Gerar backup SQL do banco", "", |w, win, cx| tab(w, win, cx, Tab::dump_database)),
+    ("Restaurar backup SQL no banco", "", |w, win, cx| tab(w, win, cx, Tab::restore_database)),
     ("Exportar resultados em CSV", "", |w, win, cx| tab(w, win, cx, Tab::export_csv)),
     ("Copiar resultados como JSON", "", |w, win, cx| tab(w, win, cx, |t, win, cx| t.copy_as(Format::Json, win, cx))),
     ("Copiar resultados como Markdown", "", |w, win, cx| {

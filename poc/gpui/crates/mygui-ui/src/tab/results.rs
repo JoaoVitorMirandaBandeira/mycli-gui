@@ -356,7 +356,17 @@ impl Tab {
         }));
         let h_scrollbar = cx.new(|cx| GridScrollbar::horizontal(table.clone(), cx));
         let v_scrollbar = cx.new(|cx| GridScrollbar::vertical(table.clone(), cx));
-        Output::Grid(GridOutput { table, h_scrollbar, v_scrollbar, filter, sql: sql.clone(), tail, warn })
+        Output::Grid(GridOutput {
+            origin: self.runner.info().clone(),
+            raw: raw.clone(),
+            table,
+            h_scrollbar,
+            v_scrollbar,
+            filter,
+            sql: sql.clone(),
+            tail,
+            warn,
+        })
     }
 
     /// Liga o ↗ nas células com as FKs das tabelas de onde vêm as colunas do resultado (`SELECT *`

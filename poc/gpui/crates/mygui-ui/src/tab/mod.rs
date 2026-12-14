@@ -12,6 +12,7 @@ mod record;
 mod results;
 pub(crate) mod runner;
 mod script;
+mod transfer;
 
 use std::rc::Rc;
 use std::time::Instant;
@@ -173,6 +174,8 @@ pub struct Tab {
     _toast_task: Task<()>,
     _edit_task: Task<()>,
     export_task: Option<Task<()>>,
+    transfer: Option<transfer::Active>,
+    transfer_task: Task<()>,
     _fk_tasks: Vec<Task<()>>,
     /// Redesenha o cronômetro a cada 0,1 s enquanto a consulta roda (sem animar a 60+ FPS).
     _tick_task: Task<()>,
@@ -261,6 +264,8 @@ impl Tab {
             _toast_task: Task::ready(()),
             _edit_task: Task::ready(()),
             export_task: None,
+            transfer: None,
+            transfer_task: Task::ready(()),
             _fk_tasks: Vec::new(),
             _tick_task: Task::ready(()),
             spec_folds: Vec::new(),
@@ -773,6 +778,8 @@ impl Tab {
         let v_scrollbar = cx.new(|cx| GridScrollbar::vertical(table.clone(), cx));
         let filter = cx.new(|cx| InputState::new(window, cx).placeholder("filtrar resultado…"));
         self.output = Output::Grid(GridOutput {
+            origin: self.connection.read(cx).info.clone(),
+            raw: String::new(),
             table: table.clone(),
             h_scrollbar,
             v_scrollbar,
@@ -938,6 +945,7 @@ impl Render for Tab {
             .flex()
             .flex_col()
             .children(protection)
+            .children(self.transfer_status(&p, cx))
             .child(
                 div().flex_1().min_h_0().child(
                     v_resizable("tab-split")

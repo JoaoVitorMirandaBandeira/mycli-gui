@@ -1,18 +1,15 @@
 //! Edição pela grade na aba: os botões da barra do resultado (como o `editActions` da v1),
 //! gravar em segundo plano, Vertical, exportação e o aviso rápido no rodapé.
-use std::io::Write as _;
 use std::path::PathBuf;
 use std::time::Duration;
 
 use gpui_kit::component::WindowExt as _;
-use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::table::TableState;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, App, AppContext as _, ClipboardItem, Context, Entity, InteractiveElement, IntoElement, ParentElement,
     SharedString, StatefulInteractiveElement, Styled, Window, div, px,
 };
-use mygui_core::export;
 use mygui_db::edit;
 
 use super::GridView;
@@ -20,7 +17,7 @@ use super::Tab;
 use super::output::{GridOutput, Output};
 use crate::grid::{GRID_HEADER, ROW_HEIGHT, ResultGrid, Step, Target};
 use crate::theme::Palette;
-use crate::widgets::{MenuTrigger, button, primary};
+use crate::widgets::{button, primary};
 
 /// Quanto tempo o aviso fica na tela (o `toast` da v1).
 const TOAST: Duration = Duration::from_millis(1100);
@@ -334,60 +331,6 @@ impl Tab {
         });
     }
 
-    pub fn export_csv(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.export_as(export::Format::Csv, window, cx);
-    }
-
-    fn export_as(&mut self, format: export::Format, window: &mut Window, cx: &mut Context<Self>) {
-        if self.export_task.is_some() {
-            self.toast("Aguarde a exportação terminar", window, cx);
-            return;
-        }
-        let Some(table) = self.grid() else { return };
-        let snapshot = table.read(cx).delegate().export_snapshot();
-        let dir = downloads_dir();
-        let filename = format!("resultado.{}", format.extension());
-        let path = cx.prompt_for_new_path(&dir, Some(&filename));
-        self.export_task = Some(cx.spawn_in(window, async move |this, cx| {
-            let message = match path.await {
-                Ok(Ok(Some(path))) => {
-                    cx.background_spawn(async move {
-                        let result = (|| -> std::io::Result<()> {
-                            let dir = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(".".as_ref());
-                            let mut file = tempfile::NamedTempFile::new_in(dir)?;
-                            file.write_all(snapshot.render(format).as_bytes())?;
-                            file.persist(&path)?;
-                            Ok(())
-                        })();
-                        Some(match result {
-                            Ok(()) => format!("Resultado salvo em {}", path.display()),
-                            Err(e) => format!("Não foi possível salvar o resultado: {e}"),
-                        })
-                    })
-                    .await
-                }
-                Ok(Ok(None)) => None,
-                Ok(Err(e)) => Some(format!("Não foi possível escolher o destino: {e}")),
-                Err(_) => None,
-            };
-            _ = this.update_in(cx, |this, window, cx| {
-                this.export_task = None;
-                if let Some(message) = message {
-                    this.toast(message, window, cx);
-                }
-            });
-        }));
-    }
-
-    /// "Copiar como" (#32): as linhas mostradas em `format` para a área de transferência. O
-    /// `INSERT` usa a tabela do resultado quando se sabe qual é (senão `tabela`).
-    pub fn copy_as(&mut self, format: export::Format, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(table) = self.grid() else { return };
-        let text = table.read(cx).delegate().export_snapshot().render(format);
-        cx.write_to_clipboard(ClipboardItem::new_string(text));
-        self.toast(format!("Copiado como {}", format.label()), window, cx);
-    }
-
     pub fn copy_cell(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let text = self.grid().and_then(|t| t.read(cx).delegate().current_text());
         if let Some(text) = text {
@@ -505,26 +448,9 @@ impl Tab {
                 .when(state.new_row.is_none(), |b| b.on_click(cx.listener(|this, _, _, cx| this.toggle_vertical(cx))))
                 .child("Vertical"),
         )
-        .child(self.format_menu(compact(button("export-as", p)).child("Exportar ▾"), Self::export_as, cx))
-        .child(self.format_menu(compact(button("copy-as", p)).child("Copiar como ▾"), Self::copy_as, cx))
+        .child(self.format_menu(compact(button("export-as", p)).child("Exportar ▾"), true, cx))
+        .child(self.format_menu(compact(button("copy-as", p)).child("Copiar como ▾"), false, cx))
         .into_any_element()
-    }
-
-    fn format_menu(
-        &self,
-        base: gpui_kit::Stateful<gpui_kit::Div>,
-        action: fn(&mut Self, export::Format, &mut Window, &mut Context<Self>),
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        let tab = cx.entity().downgrade();
-        MenuTrigger::new(base).dropdown_menu(move |menu, _, _| {
-            export::Format::ALL.iter().fold(menu, |menu, &format| {
-                let tab = tab.clone();
-                menu.item(PopupMenuItem::new(format.label()).on_click(move |_, window: &mut Window, cx: &mut App| {
-                    _ = tab.update(cx, |t, cx| action(t, format, window, cx));
-                }))
-            })
-        })
     }
 
     /// Erro ao gravar, abaixo da barra (o `.err` da v1).
@@ -641,6 +567,7 @@ mod tests {
     use super::*;
     use crate::connection::Connection;
     use gpui_kit::{TestAppContext, WindowOptions};
+    use mygui_core::export;
 
     #[gpui_kit::test]
     fn export_can_be_retried_after_cancelling_the_save_dialog(cx: &mut TestAppContext) {
@@ -664,7 +591,7 @@ mod tests {
 
         let export = |cx: &mut TestAppContext| {
             cx.update_window(handle, |_, window, cx| {
-                tab.update(cx, |tab, cx| tab.export_as(export::Format::Json, window, cx));
+                tab.update(cx, |tab, cx| tab.export_as(export::Format::Json, false, window, cx));
             })
             .unwrap();
         };
