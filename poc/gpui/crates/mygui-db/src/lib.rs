@@ -19,6 +19,7 @@ pub mod saved;
 mod schema;
 mod session;
 pub mod state_file;
+pub mod transfer;
 pub mod tunnel;
 mod value;
 pub mod vault;

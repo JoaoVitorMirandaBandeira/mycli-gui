@@ -416,6 +416,8 @@ impl Tab {
         let h_scrollbar = cx.new(|cx| GridScrollbar::horizontal(table.clone(), cx));
         let v_scrollbar = cx.new(|cx| GridScrollbar::vertical(table.clone(), cx));
         Output::Grid(Box::new(GridOutput {
+            origin: self.runner.info().clone(),
+            raw: raw.clone(),
             table,
             h_scrollbar,
             v_scrollbar,

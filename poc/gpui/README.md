@@ -93,6 +93,13 @@ MYGUI_AI_PROVIDER=ollama MYGUI_AI_MODEL=qwen2.5-coder my-gui ALIAS   # nada sai 
 | Espaço (na grade) | abre ou fecha o painel lateral da célula (JSON / texto grande) |
 | F, + e − (no plano) | ajusta, aproxima e afasta |
 
+## Exportação, importação e backup
+
+- Na grade, **Copiar como** e **Exportar** oferecem CSV, TSV, JSON, NDJSON, Markdown, `INSERT`, `UPDATE` por chave primária e lista `IN` da coluna ativa. Use **Shift+clique** para selecionar um intervalo de linhas. O `INSERT` pede o nome da tabela. O `UPDATE` exige que o resultado contenha a chave primária completa e colunas atualizáveis de uma única tabela InnoDB.
+- **Exportar → Consulta inteira** executa novamente uma consulta de leitura na conexão de origem e grava o resultado conforme as linhas chegam. O SQL mantém o `LIMIT` explícito, se houver. A barra mostra quantas linhas foram lidas e permite cancelar. O destino é substituído ao concluir com sucesso.
+- Na **Paleta de comandos** (`Ctrl+Shift+P`), **Importar CSV para tabela** abre um arquivo, permite escolher separador, cabeçalho e tabela e mostra até 20 linhas para mapear as colunas. Campos vazios entram como texto vazio e `\N` entra como `NULL`. A importação usa lotes em uma transação. Se houver erros, o app reverte a importação e mostra um relatório com as linhas afetadas.
+- Na mesma paleta, **Gerar backup SQL do banco** e **Restaurar backup SQL no banco** usam `mysqldump` e `mysql` do `PATH`, com `mariadb-dump` e `mariadb` como alternativas. A restauração pede confirmação e o cancelamento interrompe o cliente. Comandos que o servidor já aplicou podem permanecer.
+
 ## Testar
 
 **Para iterar (agentes e dia a dia), use os comandos sem `--release`**: o perfil `dev` é sem otimização nem debuginfo, ~4 s incremental e ~0,5 GB de RAM (o `--release` leva ~1m40 e usa 12 núcleos). Só a 1ª vez compila tudo (~4,5 min).

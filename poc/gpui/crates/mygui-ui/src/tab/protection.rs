@@ -70,6 +70,9 @@ impl Tab {
 
     pub(crate) fn close_runner(&self) {
         self.runner.close();
+        if let Some(transfer) = &self.transfer {
+            transfer.stop();
+        }
     }
 
     pub(super) fn observe_protection(connection: &Entity<Connection>, cx: &mut Context<Self>) -> Subscription {

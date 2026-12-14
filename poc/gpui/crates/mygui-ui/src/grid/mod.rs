@@ -25,7 +25,7 @@ use gpui_kit::{
 use mygui_core::column_filter::{self, ColumnFilter};
 use mygui_core::grid_find::{self, GridMatch};
 use mygui_core::grid_summary::{self, SelectionRange, SelectionSummary};
-use mygui_core::value_filter::ValueFilter;
+use mygui_core::{export, value_filter::ValueFilter};
 use mygui_db::{ForeignKey, LinkKind, ResultSet};
 
 pub(crate) use edit::remap_target;
@@ -160,6 +160,46 @@ pub struct ResultGrid {
     fitted: f32,
     /// Coluna em edição na última vez que as larguras foram calculadas.
     fitted_editing: Option<usize>,
+}
+
+/// Dados do resultado no momento em que o usuário pediu a exportação.
+pub(crate) struct ExportSnapshot {
+    pub(crate) params: ExportParams,
+    rows: Vec<Vec<Option<SharedString>>>,
+}
+
+pub(crate) struct ExportParams {
+    pub(crate) columns: Vec<String>,
+    numeric: Vec<bool>,
+    pub(crate) table: String,
+    pub(crate) column: usize,
+    pub(crate) source_table: Option<(String, String)>,
+    pub(crate) update: Option<export::UpdateSpec>,
+}
+
+impl ExportSnapshot {
+    pub(crate) fn write(&self, out: impl std::io::Write, format: export::Format) -> std::io::Result<()> {
+        let params = &self.params;
+        let sheet = export::Sheet {
+            columns: &params.columns,
+            numeric: &params.numeric,
+            table: &params.table,
+            column: params.column,
+        };
+        let mut writer = export::Writer::new(out, format, &sheet, params.update.as_ref(), true)?;
+        for row in &self.rows {
+            let cells = row.iter().map(|v| v.as_deref()).collect::<Vec<_>>();
+            writer.row(&cells)?;
+        }
+        writer.finish()?;
+        Ok(())
+    }
+
+    pub(crate) fn render(&self, format: export::Format) -> std::io::Result<String> {
+        let mut bytes = Vec::new();
+        self.write(&mut bytes, format)?;
+        String::from_utf8(bytes).map_err(std::io::Error::other)
+    }
 }
 
 /// Posições no resultado das colunas `wanted` (as de uma FK de `db.table`), uma lista para cada
@@ -1201,39 +1241,83 @@ impl ResultGrid {
             .collect()
     }
 
-    /// CSV das linhas mostradas (depois do filtro), como o botão da v1.
-    pub fn csv(&self) -> String {
-        let rows: Vec<Vec<Option<SharedString>>> = (0..self.matching())
+    /// Linhas do resultado local, na ordem da grade e depois dos filtros.
+    pub(crate) fn export_snapshot(&self, selection: bool) -> ExportSnapshot {
+        let range = if selection { self.selection_range().unwrap_or(0..0) } else { 0..self.matching() };
+        let rows = range
             .map(|i| {
                 let row = self.source_row(i);
                 (0..self.numeric.len()).map(|c| self.raw_cell(row, c)).collect()
             })
             .collect();
-        mygui_core::export::csv(self.column_names(), rows.iter().map(|r| r.iter().map(|v| v.as_deref())))
+        ExportSnapshot { params: self.export_params(), rows }
     }
 
-    /// "Copiar como" (#32): as linhas mostradas (depois do filtro) em `format`; `table` vai no
-    /// `INSERT` e a lista `IN` usa a coluna do cursor (ou a primeira).
-    pub fn export_as(&self, format: mygui_core::export::Format, table: &str) -> String {
-        let rows: Vec<Vec<Option<SharedString>>> = (0..self.matching())
-            .map(|i| {
-                let row = self.source_row(i);
-                (0..self.numeric.len()).map(|c| self.raw_cell(row, c)).collect()
+    pub(crate) fn export_params(&self) -> ExportParams {
+        let editable = &self.edit().editable;
+        let source_table = match &self.source {
+            Source::Result(result) => {
+                let origins = result
+                    .origins
+                    .iter()
+                    .map(|o| mygui_core::sql::ColumnOrigin {
+                        db: &o.db,
+                        org_table: &o.org_table,
+                        name: &o.name,
+                        org_name: &o.org_name,
+                    })
+                    .collect::<Vec<_>>();
+                mygui_core::sql::select_source(&origins)
+            }
+            Source::Synthetic { .. } => None,
+        };
+        let table = editable
+            .table
+            .as_ref()
+            .map(|t| export::qualified_table(&t.db, &t.table))
+            .or_else(|| {
+                editable.insert.as_ref().or(source_table.as_ref()).map(|(db, table)| export::qualified_table(db, table))
             })
-            .collect();
-        let rows: Vec<Vec<Option<&str>>> = rows.iter().map(|r| r.iter().map(|v| v.as_deref()).collect()).collect();
+            .unwrap_or_default();
+        let update = editable.table.as_ref().map(|table| export::UpdateSpec {
+            db: table.db.clone(),
+            table: table.table.clone(),
+            keys: table.keys.iter().map(|&(col, _)| col).collect(),
+            columns: table.editable.clone(),
+        });
         let column = match self.current {
             Some(Target::Row(_, c)) if c < self.numeric.len() => c,
             _ => 0,
         };
-        let sheet = mygui_core::export::Sheet {
-            columns: self.column_names(),
-            numeric: &self.numeric,
-            rows: &rows,
+        ExportParams {
+            columns: self.column_names().to_vec(),
+            numeric: self.numeric.clone(),
             table,
             column,
-        };
-        mygui_core::export::render(format, &sheet)
+            source_table,
+            update,
+        }
+    }
+
+    pub(crate) fn selection_range(&self) -> Option<std::ops::Range<usize>> {
+        if let Some(selection) = self.selection {
+            let (rows, _) = selection.bounds();
+            return Some(*rows.start()..*rows.end() + 1);
+        }
+        let Target::Row(row, _) = self.current? else { return None };
+        let index = self.display_index(row)?;
+        Some(index..index + 1)
+    }
+
+    fn select_row(&mut self, row: usize, extend: bool) {
+        let Some(index) = self.display_index(row) else { return };
+        self.begin_drag_select(index, 0, extend);
+        self.end_drag_select();
+        if extend && let Some(selection) = &mut self.selection {
+            selection.anchor.1 = 0;
+            selection.end.1 = self.visible_cols.len().saturating_sub(1);
+            self.recompute_selection_summary();
+        }
     }
 
     fn say(&self, text: &str, window: &mut Window, cx: &mut App) {
@@ -1274,6 +1358,10 @@ impl ResultGrid {
 
     fn click(&mut self, target: Target, e: &ClickEvent, window: &mut Window, cx: &mut Context<TableState<Self>>) {
         self.current = Some(target);
+        if e.modifiers().shift {
+            cx.notify();
+            return;
+        }
         if e.modifiers().control || e.modifiers().platform {
             if let Some(text) = self.copy_text(target) {
                 self.copy(text, window, cx);
@@ -1638,7 +1726,6 @@ impl TableDelegate for ResultGrid {
         let deleted = self.edit.deleted.contains(&row);
         let cell = cell.when(deleted, |d| d.bg(p.err.opacity(0.14)).text_color(p.err).line_through());
         if col_ix == 0 {
-            let first_col = self.visible_cols.first().copied().unwrap_or(0);
             return cell
                 .id(("rn", row_ix))
                 .bg(if deleted { p.err.opacity(0.14) } else { p.bg2 })
@@ -1647,6 +1734,12 @@ impl TableDelegate for ResultGrid {
                 .cursor_pointer()
                 .on_click(cx.listener(move |state, e: &ClickEvent, window, cx| {
                     let grid = state.delegate();
+                    if e.modifiers().shift {
+                        let grid = state.delegate_mut();
+                        grid.select_row(row, true);
+                        cx.notify();
+                        return;
+                    }
                     // duplo clique: linha nova logo abaixo; um clique: o registro inteiro no painel
                     if e.click_count() >= 2 {
                         if grid.can_insert_now()
@@ -1655,7 +1748,7 @@ impl TableDelegate for ResultGrid {
                             add(Some(row), window, cx);
                         }
                     } else if let Some(open) = grid.open_record.clone() {
-                        state.delegate_mut().current = Some(Target::Row(row, first_col));
+                        state.delegate_mut().select_row(row, false);
                         open(row, window, cx);
                         cx.notify();
                     }
@@ -2081,7 +2174,7 @@ mod tests {
         assert_eq!(grid.count_label(false), "1000 linha(s)");
         // CSV leva o resultado todo, não só o que a grade carregou
         let mut grid = big_grid(1000);
-        assert_eq!(grid.csv().lines().count(), 1001);
+        assert_eq!(grid.export_snapshot(false).render(export::Format::Csv).unwrap().lines().count(), 1001);
         // o filtro volta ao começo e a contagem mostra quantas passam
         grid.show_more();
         grid.set_filter("n3");
@@ -2089,11 +2182,35 @@ mod tests {
         assert_eq!(grid.matching(), 143);
         assert_eq!(grid.rows(), 143);
         assert_eq!(grid.count_label(false), "143 de 1000 linha(s)");
-        // "Copiar como" segue o filtro e leva todas as linhas que passam, não só as carregadas
-        use mygui_core::export::Format;
-        assert_eq!(grid.export_as(Format::Ndjson, "t").lines().count(), 143);
-        assert_eq!(grid.export_as(Format::Tsv, "t").lines().count(), 144);
-        assert!(grid.export_as(Format::Insert, "app.t").starts_with("INSERT INTO `app`.`t` ("));
+        // A exportação guarda as linhas filtradas enquanto o diálogo de arquivo está aberto.
+        grid.edit.editable.insert = Some(("app".into(), "t".into()));
+        let snapshot = grid.export_snapshot(false);
+        grid.set_filter("");
+        assert_eq!(snapshot.render(export::Format::Ndjson).unwrap().lines().count(), 143);
+        assert_eq!(snapshot.render(export::Format::Tsv).unwrap().lines().count(), 144);
+        assert!(snapshot.render(export::Format::Insert).unwrap().starts_with("INSERT INTO `app`.`t` ("));
+    }
+
+    #[test]
+    fn range_export_uses_selected_rows_in_grid_order() {
+        let mut grid = big_grid(10);
+        grid.set_filter("n3");
+        grid.toggle_sort(0);
+        grid.toggle_sort(0);
+        grid.select_row(3, false);
+        grid.select_row(3, true);
+        let file = grid.export_snapshot(true).render(export::Format::Ndjson).unwrap();
+        assert_eq!(file, r#"{"id": 3, "nome": "n3"}"#);
+
+        grid.set_filter("");
+        grid.select_row(6, false);
+        grid.select_row(4, true);
+        let file = grid.export_snapshot(true).render(export::Format::Ndjson).unwrap();
+        let ids = file
+            .lines()
+            .map(|row| serde_json::from_str::<serde_json::Value>(row).unwrap()["id"].as_u64().unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(ids, [6, 5, 4]);
     }
 
     #[test]

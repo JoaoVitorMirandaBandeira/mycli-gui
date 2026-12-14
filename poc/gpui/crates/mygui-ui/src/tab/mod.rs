@@ -13,6 +13,7 @@ mod record;
 mod results;
 pub(crate) mod runner;
 mod script;
+mod transfer;
 
 use std::rc::Rc;
 use std::time::Instant;
@@ -175,7 +176,9 @@ pub struct Tab {
     grid_bounds: Rc<std::cell::Cell<gpui_kit::Bounds<gpui_kit::Pixels>>>,
     _toast_task: Task<()>,
     _edit_task: Task<()>,
-    _csv_task: Task<()>,
+    export_task: Option<Task<()>>,
+    transfer: Option<transfer::Active>,
+    transfer_task: Task<()>,
     _fk_tasks: Vec<Task<()>>,
     /// Redesenha o cronômetro a cada 0,1 s enquanto a consulta roda (sem animar a 60+ FPS).
     _tick_task: Task<()>,
@@ -267,7 +270,9 @@ impl Tab {
             grid_bounds: Rc::default(),
             _toast_task: Task::ready(()),
             _edit_task: Task::ready(()),
-            _csv_task: Task::ready(()),
+            export_task: None,
+            transfer: None,
+            transfer_task: Task::ready(()),
             _fk_tasks: Vec::new(),
             _tick_task: Task::ready(()),
             spec_folds: Vec::new(),
@@ -789,6 +794,8 @@ impl Tab {
         let col_filter_val = cx.new(|cx| InputState::new(window, cx).placeholder("valor…"));
         let col_filter_end = cx.new(|cx| InputState::new(window, cx).placeholder("até…"));
         self.output = Output::Grid(Box::new(GridOutput {
+            origin: self.connection.read(cx).info.clone(),
+            raw: String::new(),
             table: table.clone(),
             h_scrollbar,
             v_scrollbar,
@@ -972,6 +979,7 @@ impl Render for Tab {
             .flex()
             .flex_col()
             .children(protection)
+            .children(self.transfer_status(&p, cx))
             .child(
                 div().flex_1().min_h_0().child(
                     v_resizable("tab-split")

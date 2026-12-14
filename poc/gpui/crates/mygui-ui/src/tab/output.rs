@@ -23,6 +23,8 @@ use crate::plan_view::PlanView;
 use crate::theme::Palette;
 
 pub struct GridOutput {
+    pub(super) origin: std::sync::Arc<mygui_db::ConnInfo>,
+    pub(super) raw: String,
     pub table: Entity<TableState<ResultGrid>>,
     pub h_scrollbar: Entity<GridScrollbar>,
     pub v_scrollbar: Entity<GridScrollbar>,

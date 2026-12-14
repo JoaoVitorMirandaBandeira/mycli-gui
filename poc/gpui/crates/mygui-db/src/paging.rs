@@ -17,7 +17,7 @@ fn io_error(error: impl std::fmt::Display) -> DbError {
 }
 
 #[derive(Clone)]
-struct Cancel {
+pub(crate) struct Cancel {
     info: Arc<ConnInfo>,
     state: Arc<Mutex<CancelState>>,
 }
@@ -29,11 +29,11 @@ struct CancelState {
 }
 
 impl Cancel {
-    fn new(info: Arc<ConnInfo>) -> Self {
+    pub(crate) fn new(info: Arc<ConnInfo>) -> Self {
         Self { info, state: Arc::default() }
     }
 
-    fn begin(&self, id: u32) -> DbResult<()> {
+    pub(crate) fn begin(&self, id: u32) -> DbResult<()> {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         if state.cancelled {
             return Err(DbError::Cancelled);
@@ -42,15 +42,15 @@ impl Cancel {
         Ok(())
     }
 
-    fn end(&self) {
+    pub(crate) fn end(&self) {
         self.state.lock().unwrap_or_else(PoisonError::into_inner).running = None;
     }
 
-    fn cancelled(&self) -> bool {
+    pub(crate) fn cancelled(&self) -> bool {
         self.state.lock().unwrap_or_else(PoisonError::into_inner).cancelled
     }
 
-    fn stop(&self) {
+    pub(crate) fn stop(&self) {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         state.cancelled = true;
         if let Some(id) = state.running.take() {
