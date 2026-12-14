@@ -9,8 +9,10 @@
 #
 #   dists/stable/main/binary-amd64/Packages{,.gz,.xz}
 #   dists/stable/{Release,InRelease,Release.gpg}
-#   my-gui.gpg   chave pública (binária) para /etc/apt/keyrings/my-gui.gpg
-#   index.html   instruções de instalação
+#   my-gui.gpg      chave pública (binária) para /etc/apt/keyrings/my-gui.gpg
+#   my-gui.sources  fonte pronta para /etc/apt/sources.list.d/my-gui.sources
+#   install.sh      instalador de uma linha (modelo em tools/apt-install.sh)
+#   index.html      instruções de instalação
 #
 # Variáveis:
 #   APT_GPG_PRIVATE_KEY   chave privada de assinatura, em ASCII armor (obrigatória)
@@ -138,8 +140,22 @@ mv "$pubkey" "$site/my-gui.gpg"
 rm -rf "$site/dists"
 mv "$site/dists.new" "$site/dists"
 
-# 5. página inicial e .nojekyll (o Pages serve os arquivos como estão, sem passar pelo Jekyll)
+# 5. arquivos de instalação, página inicial e .nojekyll (o Pages serve tudo como está, sem Jekyll)
 : > "$site/.nojekyll"
+cat > "$site/my-gui.sources" <<SOURCES
+Types: deb
+URIs: $repo_url
+Suites: stable
+Components: main
+Architectures: amd64
+Signed-By: /etc/apt/keyrings/my-gui.gpg
+SOURCES
+template="$(dirname "$0")/apt-install.sh"
+[ -f "$template" ] || die "modelo do instalador não encontrado: $template"
+sed -e "s|@REPO_URL@|$repo_url|g" -e "s|@FINGERPRINT@|$fpr|g" "$template" > "$site/install.sh"
+! grep -q '@[A-Z_]*@' "$site/install.sh" || die "sobrou marcador sem trocar em install.sh"
+chmod 644 "$site/my-gui.sources" "$site/install.sh"
+
 fpr_spaced="$(sed -E 's/(.{4})/\1 /g; s/ $//' <<< "$fpr")"
 latest="${sorted[0]}"
 cat > "$site/index.html" <<HTML
@@ -157,14 +173,15 @@ code { font-family: ui-monospace, monospace; }
 <body>
 <h1>my-gui: repositório apt</h1>
 <p>Cliente MySQL/MariaDB leve e nativo para Ubuntu e Debian (amd64). Versão mais recente: <strong>${latest}</strong>.</p>
-<pre><code>sudo install -d -m 0755 /etc/apt/keyrings
-curl -fsSL ${repo_url}/my-gui.gpg | sudo tee /etc/apt/keyrings/my-gui.gpg &gt; /dev/null
-printf '%s\n' 'Types: deb' 'URIs: ${repo_url}' 'Suites: stable' 'Components: main' 'Architectures: amd64' 'Signed-By: /etc/apt/keyrings/my-gui.gpg' | sudo tee /etc/apt/sources.list.d/my-gui.sources &gt; /dev/null
-sudo apt update
-sudo apt install my-gui</code></pre>
-<p>Depois disso, <code>sudo apt upgrade</code> traz as versões novas.</p>
+<p>Instale com um comando só:</p>
+<pre><code>wget -qO- ${repo_url}/install.sh | sudo sh</code></pre>
+<p>Depois disso, as versões novas chegam com <code>sudo apt update &amp;&amp; sudo apt upgrade</code>.</p>
+<p>Prefere fazer à mão? São três linhas:</p>
+<pre><code>sudo wget -qO /etc/apt/keyrings/my-gui.gpg ${repo_url}/my-gui.gpg
+sudo wget -qO /etc/apt/sources.list.d/my-gui.sources ${repo_url}/my-gui.sources
+sudo apt update &amp;&amp; sudo apt install my-gui</code></pre>
 <p>Impressão digital da chave de assinatura: <code>${fpr_spaced}</code></p>
-<p><a href="https://github.com/JoaoVitorMirandaBandeira/mycli-gui">Código-fonte e releases no GitHub</a></p>
+<p><a href="install.sh">Ver o instalador</a> · <a href="https://github.com/JoaoVitorMirandaBandeira/mycli-gui">Código-fonte e releases no GitHub</a></p>
 </body>
 </html>
 HTML

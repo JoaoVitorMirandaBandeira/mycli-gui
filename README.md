@@ -17,29 +17,23 @@ O `install.sh` instala o que faltar (`mycli`, `python3-pymysql`; pede sua senha 
 
 ## Instalar pelo apt (Ubuntu/Debian, amd64)
 
-A janela nativa (v2) tem um repositório apt próprio, assinado com GPG. Cadastre a chave e o repositório uma vez:
+A janela nativa (v2) se instala com um comando só, e depois se atualiza junto com o resto do sistema:
 
 ```bash
-sudo install -d -m 0755 /etc/apt/keyrings
-curl -fsSL https://joaovitormirandabandeira.github.io/mycli-gui/my-gui.gpg | sudo tee /etc/apt/keyrings/my-gui.gpg > /dev/null
-sudo tee /etc/apt/sources.list.d/my-gui.sources > /dev/null <<'EOF'
-Types: deb
-URIs: https://joaovitormirandabandeira.github.io/mycli-gui
-Suites: stable
-Components: main
-Architectures: amd64
-Signed-By: /etc/apt/keyrings/my-gui.gpg
-EOF
+wget -qO- https://joaovitormirandabandeira.github.io/mycli-gui/install.sh | sudo sh
 ```
 
-Depois, instale:
+O comando cadastra o repositório apt do my-gui, assinado com GPG, e instala o pacote. As versões novas chegam com `sudo apt update && sudo apt upgrade` e aparecem no Atualizador de Programas do Ubuntu. Quando há versão nova, o botão de atualização da janela mostra esse comando e o copia para a área de transferência.
+
+Prefere fazer à mão? São três linhas (Ubuntu 22.04+ ou Debian 12+):
 
 ```bash
-sudo apt update
-sudo apt install my-gui
+sudo wget -qO /etc/apt/keyrings/my-gui.gpg https://joaovitormirandabandeira.github.io/mycli-gui/my-gui.gpg
+sudo wget -qO /etc/apt/sources.list.d/my-gui.sources https://joaovitormirandabandeira.github.io/mycli-gui/my-gui.sources
+sudo apt update && sudo apt install my-gui
 ```
 
-As versões novas chegam com `sudo apt update && sudo apt upgrade`. Quando há versão nova, o botão de atualização da janela mostra esse comando e o copia para a área de transferência. A chave só vale para este repositório (`Signed-By`). Para remover, rode `sudo apt remove my-gui` e apague os dois arquivos acima.
+A chave só vale para este repositório (`Signed-By`). Para remover, rode `sudo apt remove my-gui` e apague `/etc/apt/keyrings/my-gui.gpg` e `/etc/apt/sources.list.d/my-gui.sources`.
 
 Prefere sem repositório? Cada [release](https://github.com/JoaoVitorMirandaBandeira/mycli-gui/releases/latest) traz o `my-gui-vX.Y.Z-linux-amd64.deb` (`sudo apt install ./my-gui-vX.Y.Z-linux-amd64.deb`), mas aí as atualizações não chegam pelo `apt upgrade`.
 
