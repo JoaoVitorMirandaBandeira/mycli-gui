@@ -258,7 +258,7 @@ fn version_and_update(
             primary("update", p)
                 .text_size(px(12.5))
                 .on_click(cx.listener(|this, _, window, cx| this.request_update(window, cx)))
-                .child(if crate::update::uses_installer(pkg) {
+                .child(if crate::update::uses_installer(pkg) && !crate::update::apt_managed() {
                     format!("↓ Baixar v{}", pkg.version)
                 } else {
                     format!("⬆ Atualizar para v{}", pkg.version)
