@@ -861,6 +861,17 @@ impl MainWindow {
     pub fn request_update(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let crate::update::Phase::Available(pkg) = &self.updater.read(cx).phase else { return };
         if crate::update::uses_installer(pkg) {
+            if crate::update::apt_managed() {
+                let version = pkg.version.to_string();
+                cx.write_to_clipboard(ClipboardItem::new_string(mygui_update::APT_UPGRADE.into()));
+                window.open_alert_dialog(cx, move |alert, _, _| {
+                    alert.title(format!("Atualize para v{version} pelo apt")).description(format!(
+                        "Esta cópia veio do repositório apt do my-gui. Rode no terminal (o comando já está copiado): {}. Depois, abra o my-gui de novo.",
+                        mygui_update::APT_UPGRADE
+                    ))
+                });
+                return;
+            }
             cx.open_url(&pkg.release_page());
             return;
         }

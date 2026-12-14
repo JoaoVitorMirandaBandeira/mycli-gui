@@ -32,6 +32,28 @@ cd mycli-gui
 
 O `install.sh` instala o que faltar (`mycli`, `python3-pymysql`; pede sua senha de administrador), copia os arquivos para `~/.local` e cria o atalho **"my — MySQL"** no menu de aplicativos.
 
+## Instalar pelo apt (Ubuntu/Debian, amd64)
+
+A janela nativa (v2) se instala com um comando só, e depois se atualiza junto com o resto do sistema:
+
+```bash
+wget -qO- https://joaovitormirandabandeira.github.io/mycli-gui/install.sh | sudo sh
+```
+
+O comando cadastra o repositório apt do my-gui, assinado com GPG, e instala o pacote. As versões novas chegam com `sudo apt update && sudo apt upgrade` e aparecem no Atualizador de Programas do Ubuntu. Quando há versão nova, o botão de atualização da janela mostra esse comando e o copia para a área de transferência.
+
+Prefere fazer à mão? São três linhas (Ubuntu 22.04+ ou Debian 12+):
+
+```bash
+sudo wget -qO /etc/apt/keyrings/my-gui.gpg https://joaovitormirandabandeira.github.io/mycli-gui/my-gui.gpg
+sudo wget -qO /etc/apt/sources.list.d/my-gui.sources https://joaovitormirandabandeira.github.io/mycli-gui/my-gui.sources
+sudo apt update && sudo apt install my-gui
+```
+
+A chave só vale para este repositório (`Signed-By`). Para remover, rode `sudo apt remove my-gui` e apague `/etc/apt/keyrings/my-gui.gpg` e `/etc/apt/sources.list.d/my-gui.sources`.
+
+Prefere sem repositório? Cada [release](https://github.com/JoaoVitorMirandaBandeira/mycli-gui/releases/latest) traz o `my-gui-vX.Y.Z-linux-amd64.deb` (`sudo apt install ./my-gui-vX.Y.Z-linux-amd64.deb`), mas aí as atualizações não chegam pelo `apt upgrade`.
+
 ## Usar
 
 **1. Abra a janela:**

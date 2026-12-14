@@ -18,6 +18,16 @@ pub(super) fn uses_installer(pkg: &Package) -> bool {
     pkg.uses_installer() || std::env::current_exe().is_ok_and(|path| mygui_update::is_system_package(&path))
 }
 
+/// Instalado pelo repositório apt do projeto (#229): atualizar é `apt upgrade`, não baixar a
+/// release. Lido uma vez por execução, porque o cabeçalho consulta a cada renderização.
+pub(super) fn apt_managed() -> bool {
+    static APT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *APT.get_or_init(|| {
+        std::env::current_exe()
+            .is_ok_and(|path| mygui_update::is_apt_managed(&path, std::path::Path::new(mygui_update::APT_SOURCE)))
+    })
+}
+
 pub enum Phase {
     Idle,
     /// Pacote mais novo pronto para instalar.

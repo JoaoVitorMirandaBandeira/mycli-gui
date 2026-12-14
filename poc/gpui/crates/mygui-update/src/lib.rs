@@ -65,7 +65,8 @@ pub fn install(pkg: &Package, current_exe: &Path, relaunch: &Relaunch) -> Result
     }
     if is_system_package(current_exe) {
         return Err(Error::Install(
-            "esta cópia foi instalada por pacote do sistema; atualize instalando a nova versão do pacote".into(),
+            "esta cópia foi instalada por pacote do sistema; atualize com sudo apt upgrade ou instalando o .deb novo"
+                .into(),
         ));
     }
     let work = WorkDir::new()?;
@@ -108,6 +109,16 @@ pub fn is_system_package(exe: &Path) -> bool {
 /// Instalado pela Snap Store (`/snap/my-gui/<rev>/...`, somente leitura): a loja atualiza.
 pub fn is_store_package(exe: &Path) -> bool {
     exe.starts_with("/snap/")
+}
+
+/// Fonte do repositório apt do projeto (#229), criada pelas instruções do README.
+pub const APT_SOURCE: &str = "/etc/apt/sources.list.d/my-gui.sources";
+/// O que quem instalou pelo repositório apt roda para atualizar.
+pub const APT_UPGRADE: &str = "sudo apt update && sudo apt upgrade";
+
+/// Pacote do sistema com o repositório apt do projeto configurado: o `apt upgrade` atualiza.
+pub fn is_apt_managed(exe: &Path, apt_source: &Path) -> bool {
+    is_system_package(exe) && apt_source.is_file()
 }
 
 /// Sobe o executável novo com os argumentos antigos e confere que ele se mantém de pé.
@@ -188,8 +199,8 @@ mod tests {
     use std::path::Path;
 
     use super::{
-        Error, Package, Relaunch, Version, install, is_dev_build, is_store_package, is_system_package,
-        testutil::scratch,
+        Error, Package, Relaunch, Version, install, is_apt_managed, is_dev_build, is_store_package,
+        is_system_package, testutil::scratch,
     };
     use crate::release::Asset;
 
@@ -276,5 +287,18 @@ mod tests {
         let err = install(&pkg, Path::new("/usr/bin/my-gui"), &Relaunch { args: vec![], dsn: None }).unwrap_err();
         assert!(matches!(err, Error::Install(_)), "esperado Error::Install, veio: {err:?}");
         assert!(err.to_string().contains("pacote do sistema"), "{err}");
+        assert!(err.to_string().contains("sudo apt upgrade"), "{err}");
+    }
+
+    #[test]
+    fn is_apt_managed_exige_pacote_do_sistema_e_fonte_do_repositorio() {
+        let dir = scratch("apt-managed");
+        let source = dir.join("my-gui.sources");
+        assert!(!is_apt_managed(Path::new("/usr/bin/my-gui"), &source), "sem a fonte, o .deb veio baixado à mão");
+        std::fs::write(&source, "Types: deb\n").unwrap();
+        assert!(is_apt_managed(Path::new("/usr/bin/my-gui"), &source));
+        assert!(!is_apt_managed(Path::new("/home/user/.local/bin/my-gui"), &source));
+        assert!(!is_apt_managed(Path::new("/usr/bin/my-gui"), &dir), "uma pasta não é fonte apt");
+        std::fs::remove_dir_all(&dir).ok();
     }
 }
