@@ -275,3 +275,15 @@ jobs:
             printf '\n%s\n' "$EXTRA_NOTES" >> "$notes_file"
           fi
           bash tools/publish-staged-release.sh "$TAG" "$RELEASE_COMMIT" "$DRAFT" "$notes_file" dist/*
+
+  apt-repo:
+    name: Repositório apt (GitHub Pages)
+    needs: [version, release]
+    # Rascunhos entram no repositório apt quando são publicados (evento release: published).
+    if: ${{ !inputs.package_only && !inputs.draft }}
+    permissions:
+      contents: write
+    uses: ./.github/workflows/apt-repo.yml
+    with:
+      tag: ${{ needs.version.outputs.tag }}
+    secrets: inherit

@@ -1,0 +1,124 @@
+name: Repositório apt (GitHub Pages)
+
+# Publica o .deb de uma release estável no repositório apt do GitHub Pages (#229), para
+# `sudo apt install my-gui` e `sudo apt upgrade`. Roda:
+#   - chamado pelo release-v2.yml quando a release sai publicada direto (draft=false);
+#   - quando um rascunho é publicado à mão no GitHub (evento release: published);
+#   - à mão, informando a tag (por exemplo, para republicar uma versão).
+# A branch gh-pages é refeita num único commit a cada publicação: as versões anteriores
+# continuam no pool (até APT_KEEP_VERSIONS), mas o histórico não acumula .deb antigos.
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Tag da release estável (ex.: v2.0.1)"
+        type: string
+        required: true
+  workflow_call:
+    inputs:
+      tag:
+        type: string
+        required: true
+    secrets:
+      APT_GPG_PRIVATE_KEY:
+        required: true
+      APT_GPG_PASSPHRASE:
+        required: false
+
+permissions:
+  contents: write
+
+jobs:
+  publish:
+    name: Montar, assinar e publicar o repositório apt
+    if: ${{ github.event_name != 'release' || !github.event.release.prerelease }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    concurrency:
+      group: apt-repo-pages
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Baixar e conferir o .deb da release
+        id: deb
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ inputs.tag || github.event.release.tag_name }}
+          MYGUI_RELEASE_PUBLIC_KEY: ${{ vars.MYGUI_RELEASE_PUBLIC_KEY }}
+        run: |
+          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::notice::$TAG não é uma versão estável; o repositório apt fica como está."
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          deb="my-gui-${TAG}-linux-amd64.deb"
+          if ! gh release view "$TAG" --json assets -q '.assets[].name' | grep -qxF "$deb"; then
+            echo "::notice::A release $TAG não tem $deb (release da v1?); o repositório apt fica como está."
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          mkdir -p incoming
+          gh release download "$TAG" -D incoming -p "$deb" -p "$deb.sha256" -p "$deb.sha256.sig"
+          (cd incoming && sha256sum -c "$deb.sha256")
+          # Só assina com a chave do apt o que a chave Ed25519 de release já assinou.
+          [[ $MYGUI_RELEASE_PUBLIC_KEY =~ ^[0-9a-f]{64}$ ]]
+          printf '302a300506032b6570032100%s' "$MYGUI_RELEASE_PUBLIC_KEY" | xxd -r -p > "$RUNNER_TEMP/release.der"
+          tr -d '[:space:]' < "incoming/$deb.sha256.sig" | xxd -r -p > "$RUNNER_TEMP/release.sig"
+          openssl pkeyutl -verify -pubin -keyform DER -inkey "$RUNNER_TEMP/release.der" -rawin \
+            -in "incoming/$deb.sha256" -sigfile "$RUNNER_TEMP/release.sig"
+          echo "deb=incoming/$deb" >> "$GITHUB_OUTPUT"
+
+      - name: Trazer o repositório publicado (gh-pages)
+        if: ${{ steps.deb.outputs.skip != 'true' }}
+        id: pages
+        run: |
+          mkdir -p site
+          if git ls-remote --exit-code --heads origin gh-pages >/dev/null; then
+            git fetch --depth 1 origin gh-pages
+            git archive FETCH_HEAD | tar -x -C site
+            echo "lease=$(git rev-parse FETCH_HEAD)" >> "$GITHUB_OUTPUT"
+          else
+            echo "lease=" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Montar e assinar o repositório
+        if: ${{ steps.deb.outputs.skip != 'true' }}
+        env:
+          APT_GPG_PRIVATE_KEY: ${{ secrets.APT_GPG_PRIVATE_KEY }}
+          APT_GPG_PASSPHRASE: ${{ secrets.APT_GPG_PASSPHRASE }}
+          APT_ALLOW_KEY_CHANGE: ${{ vars.APT_ALLOW_KEY_CHANGE }}
+          DEB: ${{ steps.deb.outputs.deb }}
+        run: |
+          command -v apt-ftparchive >/dev/null || {
+            sudo apt-get update -q
+            sudo apt-get install -y -q --no-install-recommends apt-utils
+          }
+          tools/make-apt-repo.sh site "$DEB"
+
+      - name: Publicar na branch gh-pages
+        if: ${{ steps.deb.outputs.skip != 'true' }}
+        env:
+          TAG: ${{ inputs.tag || github.event.release.tag_name }}
+          LEASE: ${{ steps.pages.outputs.lease }}
+          GIT_AUTHOR_NAME: github-actions[bot]
+          GIT_AUTHOR_EMAIL: 41898282+github-actions[bot]@users.noreply.github.com
+          GIT_COMMITTER_NAME: github-actions[bot]
+          GIT_COMMITTER_EMAIL: 41898282+github-actions[bot]@users.noreply.github.com
+        run: |
+          # Commit órfão a partir de site/, com um índice à parte (a checkout da main fica intacta).
+          export GIT_INDEX_FILE="$RUNNER_TEMP/pages-index"
+          pages=(git --git-dir="$GITHUB_WORKSPACE/.git" --work-tree="$GITHUB_WORKSPACE/site" -C site)
+          "${pages[@]}" add -A
+          commit="$("${pages[@]}" commit-tree "$("${pages[@]}" write-tree)" -m "apt: my-gui $TAG")"
+          git push --force-with-lease="refs/heads/gh-pages:$LEASE" origin "$commit:refs/heads/gh-pages"
+          {
+            echo "Repositório apt atualizado com my-gui $TAG."
+            echo
+            echo '```'
+            ls site/pool/main/m/my-gui
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
