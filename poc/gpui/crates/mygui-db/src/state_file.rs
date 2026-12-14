@@ -247,6 +247,7 @@ mod tests {
                 alias: "local".into(),
                 db: "demo".into(),
                 limit: 1000,
+                chart: None,
             }],
             sidebar_hidden: false,
             hist: vec![],

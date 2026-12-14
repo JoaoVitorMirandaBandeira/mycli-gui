@@ -281,6 +281,7 @@ impl MainWindow {
                 tab.limit = t.limit;
             }
             tab.pinned = t.pinned;
+            tab.set_saved_chart_state(t.chart.as_ref());
         });
         tab
     }
@@ -388,6 +389,38 @@ impl MainWindow {
                 self.target(alias, None, cx)
             }
         }
+    }
+
+    fn open_query_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let origin = self.active_tab().clone();
+        let conn = origin.read(cx).connection().clone();
+        let paths = cx.prompt_for_paths(gpui_kit::PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("Abrir consulta SQL".into()),
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let file = match paths.await {
+                Ok(Ok(Some(paths))) => {
+                    let Some(path) = paths.into_iter().next() else { return };
+                    cx.background_spawn(async move { std::fs::read_to_string(path) }).await.map_err(|e| e.to_string())
+                }
+                Ok(Ok(None)) | Err(_) => return,
+                Ok(Err(e)) => Err(e.to_string()),
+            };
+            _ = this.update_in(cx, |this, window, cx| match file {
+                Ok(file) => {
+                    let tab = this.open_tab("", conn, window, cx);
+                    tab.update(cx, |t, cx| t.read_query_file(&file, window, cx));
+                    this.schedule_save(cx);
+                }
+                Err(error) => origin.update(cx, |tab, cx| {
+                    tab.toast(format!("Não foi possível abrir a consulta: {error}"), window, cx);
+                }),
+            });
+        })
+        .detach();
     }
 
     pub fn new_tab(&mut self, sql: &str, window: &mut Window, cx: &mut Context<Self>) -> Entity<Tab> {
@@ -582,6 +615,7 @@ impl MainWindow {
             alias: c.alias.clone().unwrap_or_default(),
             db: c.info.db.clone().unwrap_or_default(),
             limit: t.limit,
+            chart: t.saved_chart_state(),
         }
     }
 

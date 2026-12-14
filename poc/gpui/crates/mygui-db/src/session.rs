@@ -25,12 +25,14 @@ pub struct Origin {
 }
 
 /// Um resultado: colunas e linhas já formatadas como texto.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub struct ResultSet {
     pub columns: Vec<String>,
     pub origins: Vec<Origin>,
     /// Coluna numérica (a grade alinha à direita, como a v1).
     pub numeric: Vec<bool>,
+    /// Data ou instante (usado para sugerir eixo temporal no gráfico).
+    pub temporal: Vec<bool>,
     /// Coluna do tipo `JSON`: só ela exige JSON válido ao editar.
     pub json: Vec<bool>,
     pub rows: Vec<Row>,
@@ -44,6 +46,20 @@ impl ResultSet {
         Self {
             columns: cols.iter().map(|c| c.name_str().into_owned()).collect(),
             numeric: cols.iter().map(|c| is_numeric(c.column_type())).collect(),
+            temporal: cols
+                .iter()
+                .map(|c| {
+                    matches!(
+                        c.column_type(),
+                        ColumnType::MYSQL_TYPE_DATE
+                            | ColumnType::MYSQL_TYPE_NEWDATE
+                            | ColumnType::MYSQL_TYPE_DATETIME
+                            | ColumnType::MYSQL_TYPE_DATETIME2
+                            | ColumnType::MYSQL_TYPE_TIMESTAMP
+                            | ColumnType::MYSQL_TYPE_TIMESTAMP2
+                    )
+                })
+                .collect(),
             json: cols.iter().map(|c| c.column_type() == ColumnType::MYSQL_TYPE_JSON).collect(),
             origins: cols
                 .iter()

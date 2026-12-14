@@ -20,12 +20,15 @@ mygui-update = { path = "crates/mygui-update" }
 # externas: versão fixada num lugar só
 anyhow = "1"
 async-channel = "2"
+chrono = { version = "0.4", default-features = false, features = ["std"] }
 gpui-kit = { version = "=0.12.0", features = ["tree-sitter-sql"] }
 liblzma = { version = "0.4", features = ["static"] }
 lsp-types = { version = "0.97.0", features = ["proposed"] }
 mysql = { version = "28.0.4", default-features = false, features = ["minimal-rust", "rustls-tls-ring"] }
 regex = "1"
+resvg = { version = "0.49", default-features = false, features = ["text", "system-fonts"] }
 rusqlite = { version = "0.40.2", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 sha2 = "0.10"
 tar = "0.4"

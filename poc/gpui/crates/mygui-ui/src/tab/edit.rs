@@ -3,6 +3,7 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
+use gpui_kit::TestSupportExt as _;
 use gpui_kit::component::WindowExt as _;
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::table::TableState;
@@ -492,6 +493,17 @@ impl Tab {
             compact(button("csv", p))
                 .on_click(cx.listener(|this, _, window, cx| this.export_csv(window, cx)))
                 .child("CSV"),
+        )
+        .when(
+            grid.chart_result().is_some() && state.drafts.is_none() && state.new_row.is_none() && !state.saving,
+            |row| {
+                row.child(
+                    compact(button("chart", p))
+                        .on_click(cx.listener(|this, _, _, cx| this.show_chart(cx)))
+                        .child("Gráfico")
+                        .test_support(),
+                )
+            },
         )
         .child(self.copy_as_menu(compact(button("copy-as", p)).child("Copiar como ▾"), cx))
         .into_any_element()

@@ -4561,6 +4561,7 @@ version = "2.0.0"
 dependencies = [
  "anyhow",
  "async-channel",
+ "chrono",
  "gpui-kit",
  "lsp-types",
  "mygui-ai",
@@ -4568,6 +4569,8 @@ dependencies = [
  "mygui-db",
  "mygui-update",
  "regex",
+ "resvg",
+ "serde",
  "serde_json",
 ]
 
