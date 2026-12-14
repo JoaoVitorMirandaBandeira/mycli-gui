@@ -5,6 +5,8 @@ O `.deb` da v2 também é distribuído por um repositório apt próprio, hospeda
 - endereço: `https://joaovitormirandabandeira.github.io/mycli-gui`
 - suíte `stable`, componente `main`, arquitetura `amd64`
 - chave pública: `my-gui.gpg`, na raiz do site
+- `install.sh`: instalador de uma linha (`wget -qO- .../install.sh | sudo sh`), gerado a partir de [`tools/apt-install.sh`](../tools/apt-install.sh) com o endereço e a impressão digital da chave. Ele confere a impressão digital antes de cadastrar a chave.
+- `my-gui.sources`: a fonte pronta, para quem prefere cadastrar à mão
 
 As instruções para quem instala estão no [README](../README.md#instalar-pelo-apt-ubuntudebian-amd64).
 
