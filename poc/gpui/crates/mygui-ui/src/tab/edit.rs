@@ -1,18 +1,16 @@
 //! Edição pela grade na aba: os botões da barra do resultado (como o `editActions` da v1),
-//! gravar em segundo plano, Vertical, CSV e o aviso rápido no rodapé.
+//! gravar em segundo plano, Vertical, exportação e o aviso rápido no rodapé.
 use std::path::PathBuf;
 use std::time::Duration;
 
 use gpui_kit::TestSupportExt as _;
 use gpui_kit::component::WindowExt as _;
-use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::table::TableState;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, App, AppContext as _, ClipboardItem, Context, Entity, InteractiveElement, IntoElement, ParentElement,
     SharedString, StatefulInteractiveElement, Styled, Window, div, px,
 };
-use mygui_core::export;
 use mygui_db::edit;
 
 use super::GridView;
@@ -20,7 +18,7 @@ use super::Tab;
 use super::output::{GridOutput, Output};
 use crate::grid::{GRID_HEADER, ROW_HEIGHT, ResultGrid, Step, Target};
 use crate::theme::Palette;
-use crate::widgets::{MenuTrigger, button, primary};
+use crate::widgets::{button, primary};
 
 /// Quanto tempo o aviso fica na tela (o `toast` da v1).
 const TOAST: Duration = Duration::from_millis(1100);
@@ -147,6 +145,19 @@ impl Tab {
         let Some(table) = self.grid().cloned() else { return };
         table.update(cx, |t, cx| {
             if let Some((row, col)) = t.delegate_mut().move_current(step) {
+                t.set_selected_row(row, cx);
+                t.scroll_to_row(row, cx);
+                t.scroll_to_col(col + 1, cx);
+            }
+            cx.notify();
+        });
+    }
+
+    /// Shift+setas com a grade em foco: estende a seleção retangular de células.
+    pub(super) fn extend_grid_selection(&mut self, step: Step, cx: &mut Context<Self>) {
+        let Some(table) = self.grid().cloned() else { return };
+        table.update(cx, |t, cx| {
+            if let Some((row, col)) = t.delegate_mut().extend_selection(step) {
                 t.set_selected_row(row, cx);
                 t.scroll_to_row(row, cx);
                 t.scroll_to_col(col + 1, cx);
@@ -334,44 +345,6 @@ impl Tab {
         });
     }
 
-    /// "CSV": pergunta onde salvar e grava as linhas mostradas (depois do filtro).
-    pub fn export_csv(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(table) = self.grid() else { return };
-        let text = table.read(cx).delegate().csv();
-        let dir = downloads_dir();
-        let path = cx.prompt_for_new_path(&dir, Some("resultado.csv"));
-        // tarefa própria: não cancela a gravação das edições em voo (ver `save_edits`)
-        self._csv_task = cx.spawn_in(window, async move |this, cx| {
-            let Ok(Ok(Some(path))) = path.await else { return };
-            let r = cx.background_spawn({
-                let path = path.clone();
-                async move { std::fs::write(&path, text) }
-            });
-            let message = match r.await {
-                Ok(()) => format!("CSV salvo em {}", path.display()),
-                Err(e) => format!("Não foi possível salvar o CSV: {e}"),
-            };
-            _ = this.update_in(cx, |this, window, cx| this.toast(message, window, cx));
-        });
-    }
-
-    /// "Copiar como" (#32): as linhas mostradas em `format` para a área de transferência. O
-    /// `INSERT` usa a tabela do resultado quando se sabe qual é (senão `tabela`).
-    pub fn copy_as(&mut self, format: export::Format, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(table) = self.grid() else { return };
-        let grid = table.read(cx).delegate();
-        let editable = &grid.edit().editable;
-        let name = editable
-            .table
-            .as_ref()
-            .map(|t| format!("{}.{}", t.db, t.table))
-            .or_else(|| editable.insert.as_ref().map(|(db, t)| format!("{db}.{t}")))
-            .unwrap_or_else(|| "tabela".into());
-        let text = grid.export_as(format, &name);
-        cx.write_to_clipboard(ClipboardItem::new_string(text));
-        self.toast(format!("Copiado como {}", format.label()), window, cx);
-    }
-
     pub fn copy_cell(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let text = self.grid().and_then(|t| t.read(cx).delegate().current_text());
         if let Some(text) = text {
@@ -387,13 +360,14 @@ impl Tab {
         self.update_grid(cx, ResultGrid::delete_current);
     }
 
-    /// Botões à direita na barra do resultado, como o `editActions` da v1, mais Vertical e CSV.
+    /// Botões à direita na barra do resultado, como o `editActions` da v1.
     pub(super) fn edit_actions(&self, g: &GridOutput, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
-        // os botões de índice usam `cx.listener`: montam-se antes de emprestar a grade
+        let compact = |b: gpui_kit::Stateful<gpui_kit::Div>| b.py(px(3.)).px(px(10.)).text_size(px(13.));
+        // os botões de índice e menus usam `cx.listener` / `&mut Context`: montam-se antes de emprestar a grade
         let index_buttons = self.active_index_target().cloned().map(|t| self.index_buttons(&t, p, cx));
+        let columns_btn = self.columns_menu(compact(button("cols", p)).child("Colunas ▾"), cx);
         let grid = g.table.read(cx).delegate();
         let state = grid.edit();
-        let compact = |b: gpui_kit::Stateful<gpui_kit::Div>| b.py(px(3.)).px(px(10.)).text_size(px(13.));
         let disabled = |b: gpui_kit::Stateful<gpui_kit::Div>, off: bool| {
             if off { b.opacity(0.5).cursor_default() } else { b }
         };
@@ -484,15 +458,16 @@ impl Tab {
         let vertical = grid.vertical;
         let (acc, accfg) = (p.acc, p.accfg);
         row.child(
+            compact(button("grid-find", p))
+                .on_click(cx.listener(|this, _, window, cx| this.open_grid_find(window, cx)))
+                .child("🔍"),
+        )
+        .child(columns_btn)
+        .child(
             disabled(compact(button("vert", p)), state.new_row.is_some())
                 .when(vertical, |b| b.bg(acc).text_color(accfg).border_color(acc))
                 .when(state.new_row.is_none(), |b| b.on_click(cx.listener(|this, _, _, cx| this.toggle_vertical(cx))))
                 .child("Vertical"),
-        )
-        .child(
-            compact(button("csv", p))
-                .on_click(cx.listener(|this, _, window, cx| this.export_csv(window, cx)))
-                .child("CSV"),
         )
         .when(
             grid.chart_result().is_some() && state.drafts.is_none() && state.new_row.is_none() && !state.saving,
@@ -505,21 +480,9 @@ impl Tab {
                 )
             },
         )
-        .child(self.copy_as_menu(compact(button("copy-as", p)).child("Copiar como ▾"), cx))
+        .child(self.format_menu(compact(button("export-as", p)).child("Exportar ▾"), true, cx))
+        .child(self.format_menu(compact(button("copy-as", p)).child("Copiar como ▾"), false, cx))
         .into_any_element()
-    }
-
-    /// Menu "Copiar como": TSV, JSON, NDJSON, Markdown, INSERT e lista IN.
-    fn copy_as_menu(&self, base: gpui_kit::Stateful<gpui_kit::Div>, cx: &mut Context<Self>) -> impl IntoElement {
-        let tab = cx.entity().downgrade();
-        MenuTrigger::new(base).dropdown_menu(move |menu, _, _| {
-            export::Format::ALL.iter().fold(menu, |menu, &format| {
-                let tab = tab.clone();
-                menu.item(PopupMenuItem::new(format.label()).on_click(move |_, window: &mut Window, cx: &mut App| {
-                    _ = tab.update(cx, |t, cx| t.copy_as(format, window, cx));
-                }))
-            })
-        })
     }
 
     /// Erro ao gravar, abaixo da barra (o `.err` da v1).
@@ -624,9 +587,57 @@ impl Tab {
     }
 }
 
-/// Pasta sugerida para o CSV: Downloads, se existir; senão a pasta pessoal.
+/// Pasta sugerida para exportações: Downloads, se existir; senão a pasta pessoal.
 pub(crate) fn downloads_dir() -> PathBuf {
     let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).map(PathBuf::from);
     let home = home.unwrap_or_else(|| PathBuf::from("."));
     ["Downloads", "Transferências"].iter().map(|d| home.join(d)).find(|d| d.is_dir()).unwrap_or(home)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::connection::Connection;
+    use gpui_kit::{TestAppContext, WindowOptions};
+    use mygui_core::export;
+
+    #[gpui_kit::test]
+    fn export_can_be_retried_after_cancelling_the_save_dialog(cx: &mut TestAppContext) {
+        let (handle, tab) = cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::init(cx);
+            gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+                let info = mygui_db::ConnInfo::from_url("mysql://test@localhost").unwrap();
+                let connection = cx.new(|cx| Connection::new(info, None, cx));
+                cx.new(|cx| {
+                    let mut tab = Tab::new("SELECT 1", &connection, window, cx);
+                    tab.show_synthetic(2, 2, window, cx);
+                    tab
+                })
+            })
+            .unwrap()
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("resultado.json");
+        std::fs::write(&path, "arquivo anterior").unwrap();
+
+        let export = |cx: &mut TestAppContext| {
+            cx.update_window(handle, |_, window, cx| {
+                tab.update(cx, |tab, cx| tab.export_as(export::Format::Json, false, window, cx));
+            })
+            .unwrap();
+        };
+        export(cx);
+        cx.simulate_new_path_selection(|_| None);
+        cx.run_until_parked();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "arquivo anterior");
+
+        export(cx);
+        cx.simulate_new_path_selection(|_| Some(path.clone()));
+        cx.run_until_parked();
+        let text = std::fs::read_to_string(&path).unwrap();
+        let rows: Vec<serde_json::Value> = serde_json::from_str(&text).unwrap();
+        assert_eq!(rows.len(), 2);
+        assert!(text.contains("nome_0_1"));
+    }
 }

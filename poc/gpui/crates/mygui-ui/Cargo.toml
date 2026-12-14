@@ -21,6 +21,7 @@ regex.workspace = true
 resvg.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+tempfile = "3"
 
 [dev-dependencies]
 gpui-kit = { workspace = true, features = ["test-support"] }

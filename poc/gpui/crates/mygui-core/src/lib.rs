@@ -3,9 +3,12 @@
 //! e exportação.
 //! Cada regra é especificada pelas fixtures de `tests/spec/` na raiz do repositório.
 pub mod cell;
+pub mod column_filter;
 pub mod er;
 pub mod export;
 pub mod fuzzy;
+pub mod grid_find;
+pub mod grid_summary;
 pub mod history;
 pub mod num;
 pub mod plan;

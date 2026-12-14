@@ -355,7 +355,7 @@ fn explain_lock(e: DbError) -> DbError {
 }
 
 /// Conexão só para gravar: transação e espera curta por locks.
-fn writer(info: &ConnInfo) -> DbResult<Conn> {
+pub(crate) fn writer(info: &ConnInfo) -> DbResult<Conn> {
     let mut conn = info.connect()?;
     conn.query_drop(
         "SET SESSION sql_mode = REPLACE(@@SESSION.sql_mode, 'NO_BACKSLASH_ESCAPES', ''), \
@@ -380,7 +380,7 @@ fn rows(conn: &mut Conn, sql: &str) -> DbResult<(Vec<String>, Vec<Row>)> {
 /// Primeiro aviso (que não seja `Note`) do servidor depois de um comando: com `sql_mode`
 /// permissivo, o MySQL troca valor inválido por outro em silêncio; aqui isso desfaz a gravação,
 /// como na v1. `Note` é informativo e não desfaz nada.
-fn check_warnings(conn: &mut Conn) -> DbResult<()> {
+pub(crate) fn check_warnings(conn: &mut Conn) -> DbResult<()> {
     let warnings = conn.query::<(String, u32, String), _>("SHOW WARNINGS")?;
     match warnings.into_iter().find(|(level, _, _)| !level.eq_ignore_ascii_case("Note")) {
         Some((level, code, message)) => Err(err(format!("{level} {code}: {message}"))),
@@ -458,7 +458,7 @@ pub fn insert_fields(info: &ConnInfo, db: &str, table: &str) -> DbResult<Vec<Ins
     read_insert_fields(&mut conn, db, table)
 }
 
-fn read_insert_fields(conn: &mut Conn, db: &str, table: &str) -> DbResult<Vec<InsertField>> {
+pub(crate) fn read_insert_fields(conn: &mut Conn, db: &str, table: &str) -> DbResult<Vec<InsertField>> {
     let rows: Vec<(String, String, String, String, Option<String>, String)> = conn.exec(
         "SELECT c.column_name, c.column_type, c.data_type, c.is_nullable, c.column_default, c.extra \
          FROM information_schema.columns c JOIN information_schema.tables t \
@@ -489,7 +489,7 @@ fn read_insert_fields(conn: &mut Conn, db: &str, table: &str) -> DbResult<Vec<In
 
 /// Confere os valores da linha nova antes do `INSERT`: colunas da tabela e sem repetição, NULL
 /// só onde cabe, e as obrigatórias preenchidas.
-fn check_insert(fields: &[InsertField], values: &[(String, Option<String>)]) -> DbResult<()> {
+pub(crate) fn check_insert(fields: &[InsertField], values: &[(String, Option<String>)]) -> DbResult<()> {
     let mut seen = HashSet::new();
     for (name, v) in values {
         if !seen.insert(name.as_str()) {
