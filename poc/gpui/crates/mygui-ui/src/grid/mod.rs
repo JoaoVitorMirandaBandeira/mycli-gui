@@ -1301,7 +1301,8 @@ impl ResultGrid {
 
     pub(crate) fn selection_range(&self) -> Option<std::ops::Range<usize>> {
         if let Some(selection) = self.selection {
-            return Some(selection.bounds().0);
+            let (rows, _) = selection.bounds();
+            return Some(*rows.start()..*rows.end() + 1);
         }
         let Target::Row(row, _) = self.current? else { return None };
         let index = self.display_index(row)?;
