@@ -27,6 +27,7 @@ pub(super) const COMMANDS: &[(&str, &str, CommandFn)] = &[
     ("Cancelar execução", "Esc", |w, win, cx| tab(w, win, cx, Tab::cancel)),
     ("Formatar SQL", key!("Shift+F"), |w, win, cx| tab(w, win, cx, Tab::format_sql)),
     ("Comentar ou descomentar linha", key!("/"), |w, win, cx| tab(w, win, cx, Tab::toggle_comment)),
+    ("Abrir consulta SQL…", "", MainWindow::open_query_file),
     ("Nova aba", key!("T / Alt+N"), |w, win, cx| {
         w.new_tab("", win, cx);
     }),

@@ -1,4 +1,5 @@
 use std::cell::RefCell;
+use std::sync::{Arc, Mutex};
 
 use gpui_kit::component::table::TableState;
 use gpui_kit::{
@@ -13,7 +14,7 @@ use crate::{theme::Palette, widgets::button};
 
 pub(crate) struct PagedGrid {
     cursor: Option<PagedQuery>,
-    file: RefCell<RowFile>,
+    file: Arc<Mutex<RowFile>>,
     offsets: Vec<u64>,
     cache: RefCell<Option<(usize, Row)>>,
     more: bool,
@@ -30,7 +31,7 @@ impl PagedGrid {
         (
             Self {
                 cursor: Some(cursor),
-                file: RefCell::new(opened.rows),
+                file: Arc::new(Mutex::new(opened.rows)),
                 offsets: opened.first.offsets,
                 cache: RefCell::new(None),
                 more: opened.first.more,
@@ -56,7 +57,7 @@ impl PagedGrid {
     pub(super) fn cell<T>(&self, row: usize, col: usize, render: impl FnOnce(&str) -> T) -> Option<T> {
         let mut cache = self.cache.borrow_mut();
         if cache.as_ref().is_none_or(|(index, _)| *index != row) {
-            *cache = Some((row, self.file.borrow_mut().read(*self.offsets.get(row)?).ok()?));
+            *cache = Some((row, self.file.lock().ok()?.read(*self.offsets.get(row)?).ok()?));
         }
         cache.as_ref()?.1.get(col)?.as_deref().map(render)
     }
@@ -67,7 +68,31 @@ impl PagedGrid {
     }
 }
 
+pub(crate) struct ChartPages {
+    file: Arc<Mutex<RowFile>>,
+    offsets: Vec<u64>,
+    pub incomplete: bool,
+}
+
+impl ChartPages {
+    pub fn rows(&self) -> impl Iterator<Item = Result<Row, String>> + '_ {
+        self.offsets
+            .iter()
+            .copied()
+            .map(|offset| self.file.lock().map_err(|e| e.to_string())?.read(offset).map_err(|e| e.to_string()))
+    }
+}
+
 impl ResultGrid {
+    pub(crate) fn chart_pages(&self) -> Option<ChartPages> {
+        let page = self.paged.as_ref()?;
+        Some(ChartPages {
+            file: page.file.clone(),
+            offsets: page.offsets.clone(),
+            incomplete: page.more || page.read_error.is_some(),
+        })
+    }
+
     pub(crate) fn set_paged(&mut self, paged: PagedGrid) {
         self.paged = Some(paged);
         self.index_w = 6. * super::CHAR_W + 26.;

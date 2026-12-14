@@ -1,5 +1,6 @@
 //! Uma aba: editor SQL, a sessão própria da aba e o resultado.
 mod ai;
+mod chart;
 mod confirm;
 mod edit;
 mod grid_controls;
@@ -157,6 +158,8 @@ pub struct Tab {
     /// `state.json` (quem volta para a v1 com `my --v1` encontra as abas fixadas como estavam).
     pub pinned: bool,
     output: Output,
+    chart: Option<chart::Chart>,
+    saved_chart: Option<chart::SavedChart>,
     /// SQL da última execução: achatado para a barra do resultado, e como foi escrito.
     last_sql: SharedString,
     last_raw: String,
@@ -258,6 +261,8 @@ impl Tab {
             limit: DEFAULT_LIMIT,
             pinned: false,
             output: Output::Empty,
+            chart: None,
+            saved_chart: None,
             last_sql: SharedString::default(),
             last_raw: String::new(),
             back: Vec::new(),
@@ -515,6 +520,7 @@ impl Tab {
     /// O que toda execução faz antes de mandar ao servidor: guarda o SQL (para a barra do
     /// resultado, o "Gravar" e as FKs) e confere se a sessão ainda é da conexão atual.
     pub(super) fn begin_execution(&mut self, sql: &str, cx: &mut Context<Self>) {
+        self.remember_chart();
         self.show_query_map = false;
         if !self.grid_rerun {
             self.pending_grid_state = None;
@@ -692,12 +698,14 @@ impl Tab {
             self.set_sql_and_run(&entry.sql, window, cx);
             return;
         };
+        self.remember_chart();
         self.set_sql(&entry.sql, window, cx);
         self.output = shown.output;
         self.results = shown.results;
         self.active = shown.active;
         self.last_sql = shown.last_sql;
         self.last_raw = shown.last_raw;
+        self.restore_saved_chart(cx);
         self._grid_subs = shown.grid_subs;
         self._fk_tasks = shown.fk_tasks;
         self.inspector = None;
@@ -801,6 +809,7 @@ impl Tab {
             v_scrollbar,
             filter,
             sql: "grade sintética".into(),
+            statement_result: 0,
             base_sql: String::new(),
             tail: format!(" × {cols} colunas").into(),
             warn: None,
@@ -909,7 +918,10 @@ impl Render for Tab {
         }
         let protection = self.protection_bar(&p, cx);
         let result_tabs = (!self.show_query_map).then(|| self.render_result_tabs(&p, cx)).flatten();
-        let body = self.render_query_map(&p, cx).unwrap_or_else(|| self.output.render(extras, &p, cx));
+        let body = self
+            .render_query_map(&p, cx)
+            .or_else(|| self.render_chart(&p, cx))
+            .unwrap_or_else(|| self.output.render(extras, &p, cx));
         let map_controls = self.query_map_controls(&p, cx);
         let ring = if self.syntax_error.is_some() {
             p.err

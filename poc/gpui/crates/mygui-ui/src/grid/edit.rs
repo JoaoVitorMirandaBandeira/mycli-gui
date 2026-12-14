@@ -258,6 +258,7 @@ impl ResultGrid {
     /// Devolve os índices originais das linhas excluídas.
     pub fn apply_saved(&mut self, rows: &[usize], saved: Vec<Option<Row>>) -> BTreeSet<usize> {
         let Source::Result(r) = &mut self.source else { return BTreeSet::new() };
+        let r = std::sync::Arc::make_mut(r);
         let mut gone = BTreeSet::new();
         for (&i, row) in rows.iter().zip(saved) {
             match row {

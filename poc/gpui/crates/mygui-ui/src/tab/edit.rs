@@ -3,6 +3,7 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
+use gpui_kit::TestSupportExt as _;
 use gpui_kit::component::WindowExt as _;
 use gpui_kit::component::table::TableState;
 use gpui_kit::prelude::FluentBuilder as _;
@@ -467,6 +468,17 @@ impl Tab {
                 .when(vertical, |b| b.bg(acc).text_color(accfg).border_color(acc))
                 .when(state.new_row.is_none(), |b| b.on_click(cx.listener(|this, _, _, cx| this.toggle_vertical(cx))))
                 .child("Vertical"),
+        )
+        .when(
+            grid.chart_result().is_some() && state.drafts.is_none() && state.new_row.is_none() && !state.saving,
+            |row| {
+                row.child(
+                    compact(button("chart", p))
+                        .on_click(cx.listener(|this, _, _, cx| this.show_chart(cx)))
+                        .child("Gráfico")
+                        .test_support(),
+                )
+            },
         )
         .child(self.format_menu(compact(button("export-as", p)).child("Exportar ▾"), true, cx))
         .child(self.format_menu(compact(button("copy-as", p)).child("Copiar como ▾"), false, cx))

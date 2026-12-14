@@ -47,7 +47,7 @@ pub const GRID_HEADER: f32 = 30.;
 const CHAR_W: f32 = 7.9;
 
 pub enum Source {
-    Result(ResultSet),
+    Result(std::sync::Arc<ResultSet>),
     /// Dados gerados na hora, para medir a rolagem de 100 mil × 50 sem depender do banco.
     Synthetic {
         rows: usize,
@@ -1241,6 +1241,13 @@ impl ResultGrid {
             .collect()
     }
 
+    pub(crate) fn chart_result(&self) -> Option<&std::sync::Arc<ResultSet>> {
+        match &self.source {
+            Source::Result(set) => Some(set),
+            Source::Synthetic { .. } => None,
+        }
+    }
+
     /// Linhas do resultado local, na ordem da grade e depois dos filtros.
     pub(crate) fn export_snapshot(&self, selection: bool) -> ExportSnapshot {
         let range = if selection { self.selection_range().unwrap_or(0..0) } else { 0..self.matching() };
@@ -2063,7 +2070,7 @@ mod tests {
             rows: vec![row(&[Some("1"), Some("Ana")]), row(&[Some("2"), Some("Bia")])],
             ..Default::default()
         };
-        let mut grid = ResultGrid::new(Source::Result(set), 800.0);
+        let mut grid = ResultGrid::new(Source::Result(set.into()), 800.0);
         grid.set_editable(Editable {
             table: Some(TableEdit {
                 db: "app".into(),
@@ -2087,7 +2094,7 @@ mod tests {
             rows: vec![row(&[Some("10"), Some("Ana")]), row(&[Some("9"), None]), row(&[Some("2"), Some("Bia")])],
             ..Default::default()
         };
-        let mut grid = ResultGrid::new(Source::Result(set), 800.0);
+        let mut grid = ResultGrid::new(Source::Result(set.into()), 800.0);
         let order = |g: &ResultGrid| (0..g.rows()).map(|i| g.source_row(i)).collect::<Vec<_>>();
         assert_eq!(order(&grid), [0, 1, 2]);
         grid.toggle_sort(0);
@@ -2134,7 +2141,7 @@ mod tests {
             rows: vec![row(&[Some("1"), Some("ativo")]), row(&[Some("2"), Some("ativo")])],
             ..Default::default()
         };
-        let mut grid = ResultGrid::new(Source::Result(set), 800.0);
+        let mut grid = ResultGrid::new(Source::Result(set.into()), 800.0);
         assert_eq!(grid.value_filter_count(), 0);
         grid.filter_by_value(0, 1, true);
         assert_eq!(grid.matching(), 0);
@@ -2156,7 +2163,7 @@ mod tests {
             rows,
             ..Default::default()
         };
-        ResultGrid::new(Source::Result(set), 800.0)
+        ResultGrid::new(Source::Result(set.into()), 800.0)
     }
 
     #[test]
@@ -2261,7 +2268,7 @@ mod tests {
             rows: vec![row.iter().map(|v| Some((*v).into())).collect()],
             ..Default::default()
         };
-        ResultGrid::new(Source::Result(set), 800.0)
+        ResultGrid::new(Source::Result(set.into()), 800.0)
     }
 
     fn fk(columns: &[&str], ref_table: &str, ref_columns: &[&str]) -> ForeignKey {
@@ -2518,7 +2525,7 @@ mod tests {
             ],
             ..Default::default()
         };
-        ResultGrid::new(Source::Result(set), 800.0)
+        ResultGrid::new(Source::Result(set.into()), 800.0)
     }
 
     #[test]

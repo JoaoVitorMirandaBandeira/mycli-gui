@@ -75,6 +75,17 @@ MYGUI_AI_PROVIDER=codex-cli my-gui ALIAS                              # usa o Co
 MYGUI_AI_PROVIDER=ollama MYGUI_AI_MODEL=qwen2.5-coder my-gui ALIAS   # nada sai da máquina
 ```
 
+**Gráficos de resultados (#42).** Execute uma consulta e clique em **Gráfico** na barra da
+grade. O app sugere linha para datas, pizza para poucas categorias com valores não negativos, ou
+barras. Os menus mudam o tipo, os eixos e a agregação sem executar SQL novamente. A contagem
+com **Y · Linhas** inclui todas as linhas de cada grupo. Ao escolher uma coluna em Y, a contagem
+considera seus valores não nulos. O gráfico usa os dados já carregados e sinaliza resultados
+parciais.
+
+Use **Exportar SVG**, **Exportar PNG** ou **Copiar imagem** para compartilhar o gráfico.
+**Salvar consulta…** grava o SQL executado e a configuração do gráfico em um arquivo `.sql`.
+Na paleta de comandos, use **Abrir consulta SQL…** e execute a consulta para restaurar o gráfico.
+
 **Atalhos**
 
 | Atalho | Ação |

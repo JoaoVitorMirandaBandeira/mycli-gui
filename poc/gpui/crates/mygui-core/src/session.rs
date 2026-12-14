@@ -39,6 +39,8 @@ pub struct TabState {
     pub db: String,
     /// "linhas máx." da aba (v2; a v1 não grava, então sem o campo vale `DEFAULT_LIMIT`).
     pub limit: usize,
+    /// Configuração opcional do gráfico ligado ao SQL da aba.
+    pub chart: Option<Value>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -90,6 +92,7 @@ impl Session {
                     alias: text(t, "alias"),
                     db: text(t, "db"),
                     limit: t.get("limit").and_then(Value::as_u64).map_or(DEFAULT_LIMIT, limit_from_doc),
+                    chart: t.get("chart").filter(|value| value.is_object()).cloned(),
                 })
             })
             .collect();
@@ -122,7 +125,11 @@ impl Session {
             .iter()
             .map(|t| {
                 let limit = limit_to_doc(t.limit);
-                json!({"title": t.title, "sql": t.sql, "pinned": t.pinned, "alias": t.alias, "db": t.db, "limit": limit})
+                let mut tab = json!({"title": t.title, "sql": t.sql, "pinned": t.pinned, "alias": t.alias, "db": t.db, "limit": limit});
+                if let Some(chart) = &t.chart {
+                    tab["chart"] = chart.clone();
+                }
+                tab
             })
             .collect();
         let mut ui =
@@ -187,6 +194,7 @@ mod tests {
                 alias: "local".into(),
                 db: "demo".into(),
                 limit: 20000,
+                chart: Some(json!({"sql": "select 2", "settings": {}})),
             }],
             sidebar_hidden: true,
             ..Session::default()
@@ -194,6 +202,7 @@ mod tests {
         s.write_into(&mut doc).unwrap();
         let back = Session::from_doc(&doc);
         assert_eq!(back.tabs[0].limit, 20000);
+        assert_eq!(back.tabs[0].chart, s.tabs[0].chart);
         assert!(back.sidebar_hidden);
     }
 
@@ -208,6 +217,7 @@ mod tests {
                 alias: "local".into(),
                 db: "demo".into(),
                 limit: UNLIMITED,
+                chart: None,
             }],
             ..Session::default()
         };
@@ -245,6 +255,7 @@ mod tests {
                 alias: "local".into(),
                 db: "outro".into(),
                 limit: 5000,
+                chart: None,
             }],
             sidebar_hidden: true,
             hist: Session::from_doc(&doc).hist,
@@ -275,6 +286,7 @@ mod tests {
                 alias: String::new(),
                 db: String::new(),
                 limit: DEFAULT_LIMIT,
+                chart: None,
             }],
             ..Session::default()
         };

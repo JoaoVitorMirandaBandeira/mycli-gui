@@ -30,6 +30,8 @@ pub struct GridOutput {
     pub v_scrollbar: Entity<GridScrollbar>,
     pub filter: Entity<InputState>,
     pub sql: SharedString,
+    /// Posição entre os resultados devolvidos pela mesma instrução.
+    pub statement_result: usize,
     /// SQL original da aba (antes de reescritas automáticas de filtro/ordenação da grade).
     pub base_sql: String,
     /// O que vem depois da contagem de linhas na barra (` · 12 ms`); a contagem sai da grade.

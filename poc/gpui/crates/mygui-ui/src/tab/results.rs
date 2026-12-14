@@ -189,10 +189,15 @@ impl Tab {
                     return;
                 };
                 let mut editable = Some(editable);
-                for (i, set) in sets.into_iter().enumerate().filter(|(_, s)| !s.columns.is_empty()) {
+                for (result, (i, set)) in
+                    sets.into_iter().enumerate().filter(|(_, s)| !s.columns.is_empty()).enumerate()
+                {
                     // só o último conjunto é o da consulta: é nele que a edição pela grade vale
                     let editable = if i == last { editable.take().unwrap_or_default() } else { Editable::default() };
-                    let output = self.grid_output(set, editable, &done, built, window, cx);
+                    let mut output = self.grid_output(set, editable, &done, built, window, cx);
+                    if let Output::Grid(grid) = &mut output {
+                        grid.statement_result = result;
+                    }
                     built.push_output(raw.clone(), sql.clone(), Health::Ok, output);
                 }
             }
@@ -217,6 +222,7 @@ impl Tab {
         // com um resultado só não há sub-abas
         self.results = if tabs.len() > 1 { tabs } else { Vec::new() };
         self.revoke_grid_editing(cx);
+        self.restore_saved_chart(cx);
         // "← Voltar": a grade volta à rolagem e à linha de antes de seguir a FK
         if let Some(view) = self.restore_view.take() {
             self.restore_grid_view(view, cx);
@@ -240,6 +246,7 @@ impl Tab {
         if index == self.active || index >= self.results.len() {
             return;
         }
+        self.remember_chart();
         self.refresh_plan_ai(true, cx);
         let leaving = std::mem::replace(&mut self.output, Output::Empty);
         self.results[self.active].output = leaving;
@@ -248,6 +255,7 @@ impl Tab {
         self.last_raw = self.results[index].raw.clone();
         self.last_sql = self.results[index].sql.clone();
         self.inspector = None;
+        self.restore_saved_chart(cx);
         cx.notify();
     }
 
@@ -320,7 +328,7 @@ impl Tab {
         let inspect: InspectCell = Rc::new(move |target, edit, window, cx| {
             _ = tab_inspect.update(cx, |t, cx| t.inspect_cell(target, edit, window, cx));
         });
-        let mut grid = ResultGrid::new(Source::Result(set), grid_width(window, cx, false));
+        let mut grid = ResultGrid::new(Source::Result(set.into()), grid_width(window, cx, false));
         let editable_table = editable.table.as_ref().map(|t| (t.db.clone(), t.table.clone()));
         if !links.is_empty() {
             grid.add_links(links, self.follow_fk(cx));
@@ -423,6 +431,7 @@ impl Tab {
             v_scrollbar,
             filter,
             sql: sql.clone(),
+            statement_result: 0,
             base_sql,
             tail,
             warn,
