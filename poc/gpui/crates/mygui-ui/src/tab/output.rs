@@ -13,9 +13,10 @@ use gpui_kit::component::{Sizable as _, Size};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, App, Axis, Bounds, ClickEvent, Context, Div, Entity, FontWeight, InteractiveElement as _, IntoElement,
-    ParentElement, Pixels, Render, SharedString, StatefulInteractiveElement as _, Styled, Subscription, Window, div,
-    px, relative,
+    MouseButton, ParentElement, Pixels, Render, SharedString, StatefulInteractiveElement as _, Styled, Subscription,
+    Window, div, px, relative,
 };
+use mygui_core::column_filter::FilterOp;
 
 use crate::grid::{GRID_HEADER, ROW_HEIGHT, ResultGrid};
 use crate::plan_view::PlanView;
@@ -27,10 +28,20 @@ pub struct GridOutput {
     pub v_scrollbar: Entity<GridScrollbar>,
     pub filter: Entity<InputState>,
     pub sql: SharedString,
+    /// SQL original da aba (antes de reescritas automáticas de filtro/ordenação da grade).
+    pub base_sql: String,
     /// O que vem depois da contagem de linhas na barra (` · 12 ms`); a contagem sai da grade.
     pub tail: SharedString,
     /// "cortado no máximo de linhas", em destaque.
     pub warn: Option<SharedString>,
+    /// Busca `Ctrl+F` na grade.
+    pub find_open: bool,
+    pub find_input: Entity<InputState>,
+    /// Editor de filtro por coluna aberto no cabeçalho (`Some(data_col)`).
+    pub col_filter_open: Option<usize>,
+    pub col_filter_op: FilterOp,
+    pub col_filter_val: Entity<InputState>,
+    pub col_filter_end: Entity<InputState>,
 }
 
 /// Barra de rolagem (horizontal ou vertical) acoplada fora da `DataTable`, evitando que
@@ -151,7 +162,8 @@ impl Render for GridScrollbar {
                         .into_any_element();
                 }
                 let handle = state.horizontal_scroll_handle.clone();
-                let fixed_left = state.col_width(0).unwrap_or(px(0.));
+                let fixed_count = state.delegate().fixed_left_count();
+                let fixed_left = (0..fixed_count).filter_map(|i| state.col_width(i)).fold(px(0.), |acc, w| acc + w);
                 div()
                     .id("grid-h-scrollbar")
                     .flex()
@@ -243,6 +255,10 @@ pub struct Extras {
     pub body: Option<AnyElement>,
     /// Painel lateral à direita da grade (inspeção de célula).
     pub side: Option<AnyElement>,
+    /// Sub-barra de filtros ativos, filtro por coluna e busca Ctrl+F.
+    pub subbar: Option<AnyElement>,
+    /// Barra de status na base da grade (colunas ocultas/fixadas e resumo da seleção).
+    pub statusbar: Option<AnyElement>,
     /// Duplo clique na área da grade (a aba decide se foi na parte vazia) e onde ela fica.
     pub area: Option<GridArea>,
 }
@@ -274,7 +290,7 @@ pub enum Output {
         sql: SharedString,
         meta: SharedString,
     },
-    Grid(GridOutput),
+    Grid(Box<GridOutput>),
     Plan(Entity<PlanView>),
 }
 
@@ -338,7 +354,6 @@ impl Output {
                 .into_any_element(),
             Output::Grid(g) => {
                 let grid = g.table.read(cx).delegate();
-                let value_filters = grid.value_filter_count();
                 div()
                     .flex()
                     .flex_col()
@@ -382,30 +397,12 @@ impl Output {
                                             .child(div().font_weight(FontWeight::BOLD).text_color(p.warn).child(w))
                                     }),
                             )
-                            .when(value_filters > 0, |d| {
-                                let table = g.table.clone();
-                                d.child(
-                                    crate::widgets::button("clear-value-filters", p)
-                                        .py(px(2.))
-                                        .px(px(8.))
-                                        .border_color(p.acc)
-                                        .text_color(p.acc)
-                                        .text_size(px(12.))
-                                        .on_click(move |_, _, cx| {
-                                            table.update(cx, |s, cx| {
-                                                s.delegate_mut().clear_value_filters();
-                                                s.refresh(cx);
-                                                cx.notify();
-                                            });
-                                        })
-                                        .child(format!("Limpar filtros ({value_filters}) ×")),
-                                )
-                            })
                             .child(div().flex_1())
                             .child(div().w(px(170.)).flex_none().child(Input::new(&g.filter).small()))
                             .children(grid.paging_controls(&g.table, p))
                             .children(extras.actions),
                     )
+                    .children(extras.subbar)
                     .children(extras.notice)
                     .child(match extras.body {
                         Some(body) => body,
@@ -436,10 +433,14 @@ impl Output {
                                         }
                                     });
                             }
+                            let end_drag_table = g.table.clone();
                             let grid_div = div()
                                 .flex()
                                 .flex_col()
                                 .size_full()
+                                .on_mouse_up(MouseButton::Left, move |_, _, cx| {
+                                    end_drag_table.update(cx, |t, _| t.delegate_mut().end_drag_select());
+                                })
                                 .child(
                                     div()
                                         .flex()
@@ -449,7 +450,8 @@ impl Output {
                                         .child(table_area)
                                         .child(g.v_scrollbar.clone()),
                                 )
-                                .child(g.h_scrollbar.clone());
+                                .child(g.h_scrollbar.clone())
+                                .children(extras.statusbar);
                             div()
                                 .flex_1()
                                 .min_h_0()

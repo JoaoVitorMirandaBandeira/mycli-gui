@@ -49,6 +49,10 @@ impl PagedGrid {
         self.offsets.len()
     }
 
+    pub(super) fn has_more(&self) -> bool {
+        self.more
+    }
+
     pub(super) fn cell<T>(&self, row: usize, col: usize, render: impl FnOnce(&str) -> T) -> Option<T> {
         let mut cache = self.cache.borrow_mut();
         if cache.as_ref().is_none_or(|(index, _)| *index != row) {
