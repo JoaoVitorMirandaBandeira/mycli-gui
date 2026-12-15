@@ -24,6 +24,10 @@ modules:
   # shortcut: voltar para org.freedesktop.Sdk.Extension.rust-stable quando ele compilar o gpui-pre.
   - name: rust
     buildsystem: simple
+    # O strip do flatpak-builder corrompe a libLLVM do toolchain (rustc não carrega).
+    build-options:
+      strip: false
+      no-debuginfo: true
     cleanup:
       - '*'
     build-commands:
