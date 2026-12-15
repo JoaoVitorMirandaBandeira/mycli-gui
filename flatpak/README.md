@@ -5,7 +5,7 @@ Manifesto, `.desktop` e metainfo para o Flathub (#239). App ID: `io.github.JoaoV
 ## Montar localmente
 
 ```sh
-flatpak install -y flathub org.freedesktop.Sdk//26.08 org.freedesktop.Sdk.Extension.rust-stable//26.08
+flatpak install -y flathub org.freedesktop.Sdk//26.08
 flatpak-builder --user --install --force-clean build-dir flatpak/io.github.JoaoVitorMirandaBandeira.mycli_gui.yml
 flatpak run io.github.JoaoVitorMirandaBandeira.mycli_gui
 ```

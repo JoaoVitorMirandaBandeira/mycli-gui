@@ -4,8 +4,6 @@ id: io.github.JoaoVitorMirandaBandeira.mycli_gui
 runtime: org.freedesktop.Platform
 runtime-version: '26.08'
 sdk: org.freedesktop.Sdk
-sdk-extensions:
-  - org.freedesktop.Sdk.Extension.rust-stable
 command: my-gui
 finish-args:
   - --share=ipc
@@ -21,10 +19,29 @@ finish-args:
   - --filesystem=~/.var/app/io.dbeaver.DBeaverCommunity/data/DBeaverData:ro
   - --filesystem=~/.var/app/io.beekeeperstudio.Studio/config/beekeeper-studio:ro
 modules:
+  # Toolchain oficial da Rust, só para compilar (some no fim): o GPUI usa `DropGuard`, que o
+  # rust-stable do Flathub (1.98) ainda não tem estável; o CI usa a 1.100.
+  # shortcut: voltar para org.freedesktop.Sdk.Extension.rust-stable quando ele compilar o gpui-pre.
+  - name: rust
+    buildsystem: simple
+    cleanup:
+      - '*'
+    build-commands:
+      - ./install.sh --prefix=/app/rust --without=rust-docs --disable-ldconfig
+    sources:
+      - type: archive
+        only-arches: [x86_64]
+        url: https://static.rust-lang.org/dist/rust-1.100.1-x86_64-unknown-linux-gnu.tar.xz
+        sha256: cf0d1dc00dbccc0bc63ec0bdb3da8bafe3e969cb3fbfa36dc5e6205467a50fea
+      - type: archive
+        only-arches: [aarch64]
+        url: https://static.rust-lang.org/dist/rust-1.100.1-aarch64-unknown-linux-gnu.tar.xz
+        sha256: 480fe52727ce7372f0b2597c24e462bb3f25d1dc534a05c3e003cf7254e69153
+
   - name: my-gui
     buildsystem: simple
     build-options:
-      append-path: /usr/lib/sdk/rust-stable/bin
+      append-path: /app/rust/bin
       env:
         CARGO_HOME: /run/build/my-gui/cargo
     build-commands:
