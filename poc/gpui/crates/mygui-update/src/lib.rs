@@ -61,7 +61,9 @@ pub fn install(pkg: &Package, current_exe: &Path, relaunch: &Relaunch) -> Result
         ));
     }
     if is_store_package(current_exe) {
-        return Err(Error::Install("esta cópia veio de uma loja (Snap Store ou Flatpak), que a atualiza sozinha".into()));
+        return Err(Error::Install(
+            "esta cópia veio de uma loja (Snap Store ou Flatpak), que a atualiza sozinha".into(),
+        ));
     }
     if is_system_package(current_exe) {
         return Err(Error::Install(

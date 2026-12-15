@@ -2,7 +2,7 @@
 # vêm de cargo-sources.json (gere de novo a cada mudança no Cargo.lock; veja flatpak/README.md).
 id: io.github.JoaoVitorMirandaBandeira.mycli_gui
 runtime: org.freedesktop.Platform
-runtime-version: '25.08'
+runtime-version: '26.08'
 sdk: org.freedesktop.Sdk
 sdk-extensions:
   - org.freedesktop.Sdk.Extension.rust-stable

@@ -94,7 +94,10 @@ impl Updater {
         }
         if store_updates() {
             if manual {
-                self.note = Some(Note { text: "a loja (Snap Store ou Flatpak) atualiza este app sozinha".into(), error: false });
+                self.note = Some(Note {
+                    text: "a loja (Snap Store ou Flatpak) atualiza este app sozinha".into(),
+                    error: false,
+                });
                 cx.notify();
             }
             return;

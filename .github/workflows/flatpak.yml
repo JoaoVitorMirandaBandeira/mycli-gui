@@ -23,7 +23,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     container:
-      image: ghcr.io/flathub-infra/flatpak-github-actions:freedesktop-25.08
+      image: ghcr.io/flathub-infra/flatpak-github-actions:freedesktop-26.08
       options: --privileged
     steps:
       - uses: actions/checkout@v4
@@ -42,5 +42,5 @@ jobs:
           cache-key: flatpak-builder-${{ hashFiles('poc/gpui/Cargo.lock') }}
       - name: Programas externos disponíveis na sandbox
         run: |
-          flatpak run --command=sh org.freedesktop.Platform//25.08 -c \
+          flatpak run --command=sh org.freedesktop.Platform//26.08 -c \
             'for p in ssh openssl mysqldump mariadb-dump; do command -v "$p" || echo "ausente: $p"; done'
