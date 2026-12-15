@@ -1,0 +1,45 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>io.github.JoaoVitorMirandaBandeira.mycli_gui</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>GPL-3.0-only</project_license>
+  <name>my-gui</name>
+  <summary>Cliente MySQL e MariaDB leve e nativo</summary>
+  <developer id="io.github.joaovitormirandabandeira">
+    <name>João Vitor Miranda Bandeira</name>
+  </developer>
+  <description>
+    <p>Cliente gráfico nativo para MySQL e MariaDB, compatível com as conexões salvas em ~/.myclirc pelo mycli.</p>
+    <ul>
+      <li>Editor SQL com autocompletar e destaque de sintaxe</li>
+      <li>Navegação de esquemas, tabelas e chaves estrangeiras</li>
+      <li>Grade de resultados com filtros, edição e exportação</li>
+      <li>Túnel SSH e importação de conexões do DBeaver e do Beekeeper Studio</li>
+    </ul>
+  </description>
+  <launchable type="desktop-id">io.github.JoaoVitorMirandaBandeira.mycli_gui.desktop</launchable>
+  <provides>
+    <binary>my-gui</binary>
+  </provides>
+  <url type="homepage">https://github.com/JoaoVitorMirandaBandeira/mycli-gui</url>
+  <url type="bugtracker">https://github.com/JoaoVitorMirandaBandeira/mycli-gui/issues</url>
+  <url type="vcs-browser">https://github.com/JoaoVitorMirandaBandeira/mycli-gui</url>
+  <categories>
+    <category>Development</category>
+    <category>Database</category>
+  </categories>
+  <keywords>
+    <keyword>mysql</keyword>
+    <keyword>mariadb</keyword>
+    <keyword>sql</keyword>
+  </keywords>
+  <supports>
+    <control>pointing</control>
+    <control>keyboard</control>
+  </supports>
+  <content_rating type="oars-1.1"/>
+  <releases>
+    <release version="2.1.0" date="2026-12-14"/>
+    <release version="2.0.0" date="2026-12-11"/>
+  </releases>
+</component>

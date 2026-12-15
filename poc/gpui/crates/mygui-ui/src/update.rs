@@ -9,7 +9,7 @@ use mygui_update::{Checker, Package, Relaunch, Version};
 
 const CHECK_EVERY: Duration = Duration::from_secs(6 * 3600);
 
-/// Veio da Snap Store: a loja atualiza, então o app não consulta releases nem oferece instalar.
+/// Veio da Snap Store ou do Flatpak: a loja atualiza, então o app não consulta releases nem oferece instalar.
 fn store_updates() -> bool {
     std::env::current_exe().is_ok_and(|path| mygui_update::is_store_package(&path))
 }
@@ -94,7 +94,7 @@ impl Updater {
         }
         if store_updates() {
             if manual {
-                self.note = Some(Note { text: "a Snap Store atualiza este app sozinha".into(), error: false });
+                self.note = Some(Note { text: "a loja (Snap Store ou Flatpak) atualiza este app sozinha".into(), error: false });
                 cx.notify();
             }
             return;

@@ -1,0 +1,46 @@
+# Flatpak do my-gui (#239). Compila do código-fonte sem rede, como o Flathub exige; as crates
+# vêm de cargo-sources.json (gere de novo a cada mudança no Cargo.lock; veja flatpak/README.md).
+id: io.github.JoaoVitorMirandaBandeira.mycli_gui
+runtime: org.freedesktop.Platform
+runtime-version: '25.08'
+sdk: org.freedesktop.Sdk
+sdk-extensions:
+  - org.freedesktop.Sdk.Extension.rust-stable
+command: my-gui
+finish-args:
+  - --share=ipc
+  - --share=network
+  - --socket=wayland
+  - --socket=fallback-x11
+  - --device=dri
+  # Compatível com o mycli: lê e grava ~/.myclirc (arquivo temporário + rename na pasta
+  # pessoal), lê ~/.ssh para o túnel, importa DBeaver/Beekeeper e salva backups e exportações.
+  - --filesystem=home
+  - --socket=ssh-auth
+  # A pasta pessoal não inclui ~/.var/app: versões flatpak do DBeaver e do Beekeeper.
+  - --filesystem=~/.var/app/io.dbeaver.DBeaverCommunity/data/DBeaverData:ro
+  - --filesystem=~/.var/app/io.beekeeperstudio.Studio/config/beekeeper-studio:ro
+modules:
+  - name: my-gui
+    buildsystem: simple
+    build-options:
+      append-path: /usr/lib/sdk/rust-stable/bin
+      env:
+        CARGO_HOME: /run/build/my-gui/cargo
+    build-commands:
+      - cargo --offline fetch --manifest-path poc/gpui/Cargo.toml --verbose
+      - cargo --offline build --locked --profile dist --manifest-path poc/gpui/Cargo.toml -p mygui --bin my-gui
+      - install -Dm755 poc/gpui/target/dist/my-gui /app/bin/my-gui
+      - install -Dm644 flatpak/${FLATPAK_ID}.desktop /app/share/applications/${FLATPAK_ID}.desktop
+      - install -Dm644 flatpak/${FLATPAK_ID}.metainfo.xml /app/share/metainfo/${FLATPAK_ID}.metainfo.xml
+      - install -Dm644 my-gui/my-gui.svg /app/share/icons/hicolor/scalable/apps/${FLATPAK_ID}.svg
+      - install -Dm644 -t /app/share/licenses/${FLATPAK_ID} LICENSE THIRD-PARTY-NOTICES.md
+    sources:
+      # No Flathub, trocar por `type: git` com a tag e o commit da release.
+      - type: dir
+        path: ..
+        skip:
+          - .cargo
+          - .flatpak-builder
+          - poc/gpui/target
+      - cargo-sources.json
