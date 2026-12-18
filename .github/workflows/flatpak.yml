@@ -43,6 +43,6 @@ jobs:
       - name: Programas externos dentro do app
         run: |
           # O container não tem machine-id nem FUSE: sem eles o --run não sobe a sandbox.
-          dbus-uuidgen --ensure=/etc/machine-id
+          [ -s /etc/machine-id ] || tr -d - < /proc/sys/kernel/random/uuid > /etc/machine-id
           flatpak-builder --disable-rofiles-fuse --run flatpak_app flatpak/io.github.JoaoVitorMirandaBandeira.mycli_gui.yml sh -c \
             'for p in ssh openssl mariadb-dump mariadb; do command -v "$p" || { echo "::error::ausente: $p"; exit 1; }; done; mariadb-dump --version'
