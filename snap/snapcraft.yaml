@@ -1,0 +1,65 @@
+name: my-gui
+base: core24
+version: '2.0.0'
+summary: Cliente MySQL e MariaDB leve e nativo
+description: |
+  Cliente gráfico nativo para MySQL e MariaDB, compatível com as conexões salvas
+  em ~/.myclirc pelo mycli. Inclui editor SQL, navegação de esquemas e grade
+  de resultados.
+license: GPL-3.0-only
+website: https://github.com/JoaoVitorMirandaBandeira/mycli-gui
+source-code: https://github.com/JoaoVitorMirandaBandeira/mycli-gui
+issues: https://github.com/JoaoVitorMirandaBandeira/mycli-gui/issues
+icon: my-gui/my-gui.svg
+grade: stable
+confinement: strict
+
+platforms:
+  amd64:
+
+apps:
+  my-gui:
+    command: bin/my-gui
+    desktop: snap/gui/my-gui.desktop
+    plugs:
+      - desktop
+      - desktop-legacy
+      - home
+      - network
+      - opengl
+      - wayland
+      - x11
+
+parts:
+  my-gui:
+    plugin: nil
+    source: .
+    override-build: |
+      test -x "$SNAPCRAFT_PROJECT_DIR/dist/my-gui" || {
+        echo "Coloque o binário Linux x86_64 em dist/my-gui antes de executar snapcraft pack." >&2
+        exit 1
+      }
+      install -Dm755 "$SNAPCRAFT_PROJECT_DIR/dist/my-gui" "$CRAFT_PART_INSTALL/bin/my-gui"
+      install -Dm644 "$SNAPCRAFT_PROJECT_DIR/my-gui/my-gui.svg" "$CRAFT_PART_INSTALL/my-gui/my-gui.svg"
+      install -Dm644 "$SNAPCRAFT_PROJECT_DIR/LICENSE" "$CRAFT_PART_INSTALL/LICENSE"
+      install -Dm644 "$SNAPCRAFT_PROJECT_DIR/THIRD-PARTY-NOTICES.md" "$CRAFT_PART_INSTALL/THIRD-PARTY-NOTICES.md"
+    stage:
+      - bin/my-gui
+      - my-gui/my-gui.svg
+      - LICENSE
+      - THIRD-PARTY-NOTICES.md
+    prime:
+      - bin/my-gui
+      - my-gui/my-gui.svg
+      - LICENSE
+      - THIRD-PARTY-NOTICES.md
+
+  desktop-integration:
+    plugin: dump
+    source: snap
+    organize:
+      gui/my-gui.desktop: snap/gui/my-gui.desktop
+    stage:
+      - snap/gui/my-gui.desktop
+    prime:
+      - snap/gui/my-gui.desktop
