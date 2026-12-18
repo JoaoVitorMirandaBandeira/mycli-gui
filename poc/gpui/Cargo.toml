@@ -1,6 +1,7 @@
 [workspace]
 resolver = "3"
 members = ["crates/*"]
+exclude = ["vendor/mysql"]
 default-members = ["crates/mygui"]
 
 [workspace.package]
@@ -72,3 +73,6 @@ panic = "abort"
 [profile.dist-small]
 inherits = "dist"
 opt-level = "s"
+
+[patch.crates-io]
+mysql = { path = "vendor/mysql" }

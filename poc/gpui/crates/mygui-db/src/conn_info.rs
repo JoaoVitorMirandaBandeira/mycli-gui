@@ -155,6 +155,10 @@ pub struct ConnInfo {
     pub ssl_key: Option<PathBuf>,
     /// Túnel SSH (#29): host do `~/.ssh/config` ou `usuário@bastion`; `None` = conexão direta.
     pub ssh_host: Option<String>,
+    /// Permite buscar a chave pública RSA do servidor sem TLS (`sha256_password`).
+    pub allow_public_key_retrieval: bool,
+    /// Caminho local da chave pública RSA do servidor (`.pem`), evitando busca pela rede.
+    pub server_key_path: Option<PathBuf>,
 }
 
 impl fmt::Debug for ConnInfo {
@@ -170,6 +174,8 @@ impl fmt::Debug for ConnInfo {
             .field("ssl_cert", &self.ssl_cert)
             .field("ssl_key", &self.ssl_key)
             .field("ssh_host", &self.ssh_host)
+            .field("allow_public_key_retrieval", &self.allow_public_key_retrieval)
+            .field("server_key_path", &self.server_key_path)
             .finish()
     }
 }
@@ -209,17 +215,15 @@ impl ConnInfo {
         let mut ssl_cert: Option<PathBuf> = None;
         let mut ssl_key: Option<PathBuf> = None;
         let mut ssh_host: Option<String> = None;
+        let mut allow_public_key_retrieval = false;
+        let mut server_key_path: Option<PathBuf> = None;
 
         for kv in query.split('&').filter(|s| !s.is_empty()) {
             let Some((k, v)) = kv.split_once('=') else { continue };
             let v = percent_decode(v);
             match k.to_ascii_lowercase().as_str() {
                 "ssl" => {
-                    ssl_flag = Some(match v.trim().to_ascii_lowercase().as_str() {
-                        "true" | "1" | "yes" | "on" => true,
-                        "false" | "0" | "no" | "off" | "" => false,
-                        _ => return Err(bad("parâmetro ssl inválido")),
-                    });
+                    ssl_flag = Some(parse_bool(&v).ok_or_else(|| bad("parâmetro ssl inválido"))?);
                 }
                 "ssl_mode" | "ssl-mode" => {
                     ssl_mode = Some(SslMode::parse(&v).ok_or_else(|| {
@@ -234,6 +238,13 @@ impl ConnInfo {
                         return Err(bad("ssh_host inválido"));
                     }
                     ssh_host = Some(v);
+                }
+                "allow_public_key_retrieval" | "allow-public-key-retrieval" | "allowpublickeyretrieval" => {
+                    allow_public_key_retrieval =
+                        parse_bool(&v).ok_or_else(|| bad("parâmetro allow_public_key_retrieval inválido"))?;
+                }
+                "server_key_path" | "server-key-path" | "serverrsapublickeyfile" if !v.is_empty() => {
+                    server_key_path = Some(PathBuf::from(v));
                 }
                 _ => {}
             }
@@ -275,6 +286,8 @@ impl ConnInfo {
             ssl_cert,
             ssl_key,
             ssh_host,
+            allow_public_key_retrieval,
+            server_key_path,
         })
     }
 
@@ -317,6 +330,12 @@ impl ConnInfo {
         }
         if let Some(ssh) = &self.ssh_host {
             params.push(format!("ssh_host={}", percent_encode(ssh)));
+        }
+        if self.allow_public_key_retrieval {
+            params.push("allow_public_key_retrieval=true".into());
+        }
+        if let Some(path) = &self.server_key_path {
+            params.push(format!("server_key_path={}", percent_encode(&path.to_string_lossy())));
         }
         url.push('?');
         url.push_str(&params.join("&"));
@@ -396,7 +415,9 @@ impl ConnInfo {
             .write_timeout(Some(write_timeout))
             .tcp_keepalive_time_ms(Some(TCP_KEEPALIVE_TIME_MS))
             .prefer_socket(prefer_socket)
-            .ssl_opts(ssl_opts);
+            .ssl_opts(ssl_opts)
+            .allow_public_key_retrieval(self.allow_public_key_retrieval)
+            .server_key_path(self.server_key_path.clone());
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         let opts = opts
             .tcp_keepalive_probe_interval_secs(Some(TCP_KEEPALIVE_PROBE_INTERVAL_SECS))
@@ -452,6 +473,14 @@ impl ConnInfo {
             }
             Err(e) => Err(e.into()),
         }
+    }
+}
+
+fn parse_bool(s: &str) -> Option<bool> {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "true" | "1" | "yes" | "on" => Some(true),
+        "false" | "0" | "no" | "off" | "" => Some(false),
+        _ => None,
     }
 }
 
@@ -730,6 +759,7 @@ mod tests {
             "mysql://u:p@h:3306/db?ssl=true&ssl_mode=verify-identity&ssl_ca=%2Fetc%2Fssl%2Fca%20x.pem&ssl_cert=%2Ft%2Fc.pem&ssl_key=%2Ft%2Fk.pem",
             "mysql://u:p@h:3306/?ssl_mode=required&ssl_ca=%2Fca.pem",
             "mysql://u:p@db.interno:3306/app?ssl=false&ssh_host=joao%40bastion",
+            "mysql://u:p@h:3306/db?ssl=false&allow_public_key_retrieval=true&server_key_path=%2Fetc%2Fmysql%2Fpub.pem",
         ];
         for url in urls {
             let info = ConnInfo::from_url(url).unwrap();
@@ -817,5 +847,24 @@ mod tests {
         for state in [unknown, TlsState::Plain, aes] {
             assert_eq!(state.badge(SslMode::Disabled), None);
         }
+    }
+
+    #[test]
+    fn public_key_retrieval_e_server_key_path_na_url() {
+        let def = ConnInfo::from_url("mysql://u:p@h/").unwrap();
+        assert!(!def.allow_public_key_retrieval);
+        assert_eq!(def.server_key_path, None);
+        assert_eq!(def.to_url(), "mysql://u:p@h:3306/?ssl=false");
+
+        let c =
+            ConnInfo::from_url("mysql://u:p@h/?allowPublicKeyRetrieval=true&serverRSAPublicKeyFile=%2Ftmp%2Fpub.pem")
+                .unwrap();
+        assert!(c.allow_public_key_retrieval);
+        assert_eq!(c.server_key_path, Some(PathBuf::from("/tmp/pub.pem")));
+        assert_eq!(
+            c.to_url(),
+            "mysql://u:p@h:3306/?ssl=false&allow_public_key_retrieval=true&server_key_path=%2Ftmp%2Fpub.pem"
+        );
+        assert!(ConnInfo::from_url("mysql://u:p@h/?allow_public_key_retrieval=talvez").is_err());
     }
 }

@@ -27,6 +27,10 @@ pub struct ConnDraft {
     pub ssl_key: String,
     /// Túnel SSH (#29): host do `~/.ssh/config` ou `usuário@bastion`; em branco = direto.
     pub ssh_host: String,
+    /// Permite buscar a chave pública RSA do servidor sem TLS (`sha256_password`).
+    pub allow_public_key_retrieval: bool,
+    /// Caminho opcional da chave pública RSA do servidor (`.pem`).
+    pub server_key_path: String,
 }
 
 impl ConnDraft {
@@ -50,6 +54,8 @@ impl ConnDraft {
             ssl_cert: path_text(&saved.info.ssl_cert),
             ssl_key: path_text(&saved.info.ssl_key),
             ssh_host: saved.info.ssh_host.clone().unwrap_or_default(),
+            allow_public_key_retrieval: saved.info.allow_public_key_retrieval,
+            server_key_path: path_text(&saved.info.server_key_path),
         }
     }
 
@@ -87,6 +93,10 @@ impl ConnDraft {
         if ssh_host.as_deref().is_some_and(|s| !crate::tunnel::valid_dest(s)) {
             return Err("Host SSH inválido".into());
         }
+        let allow_rsa = !self.ssl_mode.requires_tls();
+        let allow_public_key_retrieval = allow_rsa && self.allow_public_key_retrieval;
+        let server_key_path =
+            Some(self.server_key_path.trim()).filter(|t| allow_rsa && !t.is_empty()).map(PathBuf::from);
         let info = ConnInfo {
             host: host.to_string(),
             port,
@@ -98,6 +108,8 @@ impl ConnDraft {
             ssl_cert,
             ssl_key,
             ssh_host,
+            allow_public_key_retrieval,
+            server_key_path,
         };
         Ok(info)
     }
@@ -252,5 +264,34 @@ mod tests {
         );
         let err = ConnDraft { ssl_key: " ".into(), ..mtls }.conn_info(None).unwrap_err();
         assert!(err.contains("juntos"), "{err}");
+    }
+
+    #[test]
+    fn chave_publica_rsa_preservada_sem_tls_obrigatorio_e_zerada_com_tls_obrigatorio() {
+        for mode in [SslMode::Disabled, SslMode::Preferred] {
+            let d = ConnDraft {
+                ssl_mode: mode,
+                allow_public_key_retrieval: true,
+                server_key_path: " /etc/mysql/pub.pem ".into(),
+                ..draft()
+            };
+            let info = d.conn_info(None).unwrap();
+            assert!(info.allow_public_key_retrieval, "{mode:?}");
+            assert_eq!(info.server_key_path, Some(PathBuf::from("/etc/mysql/pub.pem")), "{mode:?}");
+            let back = ConnDraft::from_saved(&SavedConnection { alias: "p".into(), info });
+            assert!(back.allow_public_key_retrieval);
+            assert_eq!(back.server_key_path, "/etc/mysql/pub.pem");
+        }
+        for mode in [SslMode::Required, SslMode::VerifyCa, SslMode::VerifyIdentity] {
+            let d = ConnDraft {
+                ssl_mode: mode,
+                allow_public_key_retrieval: true,
+                server_key_path: "/etc/mysql/pub.pem".into(),
+                ..draft()
+            };
+            let info = d.conn_info(None).unwrap();
+            assert!(!info.allow_public_key_retrieval, "{mode:?}");
+            assert_eq!(info.server_key_path, None, "{mode:?}");
+        }
     }
 }

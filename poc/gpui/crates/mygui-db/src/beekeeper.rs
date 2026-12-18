@@ -155,6 +155,8 @@ pub fn parse(rows: Vec<Row>, decrypt: impl Fn(&str) -> Option<String>) -> Vec<Sa
                 ssl_cert,
                 ssl_key,
                 ssh_host,
+                allow_public_key_retrieval: false,
+                server_key_path: None,
             },
         });
     }
