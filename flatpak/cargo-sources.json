@@ -5111,19 +5111,6 @@
     {
         "type": "archive",
         "archive-type": "tar-gzip",
-        "url": "https://static.crates.io/crates/mysql/mysql-28.0.4.crate",
-        "sha256": "ca3de8a73b7c70f76dbcdd4b6abc9b53bbb6c4f7bd6c79d8e8a7ea2157c02487",
-        "dest": "cargo/vendor/mysql-28.0.4"
-    },
-    {
-        "type": "inline",
-        "contents": "{\"package\": \"ca3de8a73b7c70f76dbcdd4b6abc9b53bbb6c4f7bd6c79d8e8a7ea2157c02487\", \"files\": {}}",
-        "dest": "cargo/vendor/mysql-28.0.4",
-        "dest-filename": ".cargo-checksum.json"
-    },
-    {
-        "type": "archive",
-        "archive-type": "tar-gzip",
         "url": "https://static.crates.io/crates/mysql_common/mysql_common-0.37.3.crate",
         "sha256": "0f27695f286b461da077b8c2f72f47feaa04ce3c3f9c0976257410e90e21208a",
         "dest": "cargo/vendor/mysql_common-0.37.3"
