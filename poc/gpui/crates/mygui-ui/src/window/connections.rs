@@ -40,6 +40,8 @@ pub struct ConnectionForm {
     ssl_cert: Entity<InputState>,
     ssl_key: Entity<InputState>,
     ssh_host: Entity<InputState>,
+    allow_public_key_retrieval: bool,
+    server_key_path: Entity<InputState>,
     ask_password: bool,
     /// Somente leitura (#30): fica no `state.json`, não no `~/.myclirc`.
     read_only: bool,
@@ -121,6 +123,7 @@ impl ConnectionForm {
             })
         });
         let ssh_host = field(window, cx, &draft.ssh_host, "em branco = direto; ex.: bastion-prod do ~/.ssh/config");
+        let server_key_path = field(window, cx, &draft.server_key_path, "opcional (.pem, sem buscar pela rede)");
         ConnectionForm {
             win,
             editing,
@@ -134,6 +137,8 @@ impl ConnectionForm {
             ssl_cert,
             ssl_key,
             ssh_host,
+            allow_public_key_retrieval: draft.allow_public_key_retrieval,
+            server_key_path,
             ask_password: draft.ask_password,
             read_only,
             environment,
@@ -163,6 +168,8 @@ impl ConnectionForm {
             ssl_cert: text(&self.ssl_cert),
             ssl_key: text(&self.ssl_key),
             ssh_host: text(&self.ssh_host),
+            allow_public_key_retrieval: self.allow_public_key_retrieval,
+            server_key_path: text(&self.server_key_path),
         }
     }
 
@@ -365,6 +372,13 @@ impl Render for ConnectionForm {
                 this.read_only = *checked;
                 cx.notify();
             }));
+        let allow_public_key_retrieval = Checkbox::new("conn-allow-public-key-retrieval")
+            .label("Permitir buscar chave pública do servidor (sem TLS)")
+            .checked(self.allow_public_key_retrieval)
+            .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                this.allow_public_key_retrieval = *checked;
+                cx.notify();
+            }));
         div()
             .flex()
             .flex_col()
@@ -398,6 +412,13 @@ impl Render for ConnectionForm {
                 d.child(row("CA (arquivo .pem)", &p, Input::new(&self.ssl_ca)))
                     .child(row("Certificado do cliente", &p, Input::new(&self.ssl_cert)))
                     .child(row("Chave do cliente", &p, Input::new(&self.ssl_key)))
+            })
+            .when(!self.ssl_mode.requires_tls(), |d| {
+                d.child(allow_public_key_retrieval).child(row(
+                    "Chave pública do servidor (arquivo .pem)",
+                    &p,
+                    Input::new(&self.server_key_path),
+                ))
             })
             .child(row("Ambiente", &p, environment))
             .child(read_only)
