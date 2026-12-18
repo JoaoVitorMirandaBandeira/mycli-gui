@@ -1,0 +1,46 @@
+name: Flatpak
+
+# Monta o Flatpak (#239) do código-fonte, sem rede, como o Flathub fará: confere o manifesto,
+# o cargo-sources.json e o metainfo. O .flatpak sai como artefato para testar à mão.
+on:
+  pull_request:
+    paths:
+      - flatpak/**
+      - poc/gpui/Cargo.lock
+      - .github/workflows/flatpak.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: flatpak-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  flatpak:
+    name: Montar o Flatpak
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    container:
+      image: ghcr.io/flathub-infra/flatpak-github-actions:freedesktop-26.08
+      options: --privileged
+    steps:
+      - uses: actions/checkout@v4
+      - name: Conferir cargo-sources.json contra o Cargo.lock
+        run: |
+          lock="$(grep -c '^checksum = ' poc/gpui/Cargo.lock)"
+          vendored="$(grep -c '"dest-filename": ".cargo-checksum.json"' flatpak/cargo-sources.json)"
+          if [ "$lock" != "$vendored" ]; then
+            echo "::error::cargo-sources.json tem $vendored crates e o Cargo.lock tem $lock; gere de novo (flatpak/README.md)."
+            exit 1
+          fi
+      - uses: flatpak/flatpak-github-actions/flatpak-builder@v6
+        with:
+          bundle: my-gui.flatpak
+          manifest-path: flatpak/io.github.JoaoVitorMirandaBandeira.mycli_gui.yml
+          cache-key: flatpak-builder-${{ hashFiles('poc/gpui/Cargo.lock') }}
+      - name: Programas externos dentro do app
+        run: |
+          flatpak-builder --run flatpak_app flatpak/io.github.JoaoVitorMirandaBandeira.mycli_gui.yml sh -c \
+            'for p in ssh openssl mariadb-dump mariadb; do command -v "$p" || { echo "::error::ausente: $p"; exit 1; }; done; mariadb-dump --version'

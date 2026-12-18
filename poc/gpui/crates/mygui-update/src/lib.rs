@@ -61,7 +61,9 @@ pub fn install(pkg: &Package, current_exe: &Path, relaunch: &Relaunch) -> Result
         ));
     }
     if is_store_package(current_exe) {
-        return Err(Error::Install("esta cópia veio da Snap Store, que a atualiza sozinha".into()));
+        return Err(Error::Install(
+            "esta cópia veio de uma loja (Snap Store ou Flatpak), que a atualiza sozinha".into(),
+        ));
     }
     if is_system_package(current_exe) {
         return Err(Error::Install(
@@ -106,9 +108,10 @@ pub fn is_system_package(exe: &Path) -> bool {
     exe.starts_with("/usr/bin") || exe.starts_with("/bin")
 }
 
-/// Instalado pela Snap Store (`/snap/my-gui/<rev>/...`, somente leitura): a loja atualiza.
+/// Instalado por loja, em pasta somente leitura: Snap Store (`/snap/my-gui/<rev>/...`) ou
+/// Flatpak (`/app/bin/my-gui` dentro da sandbox). Quem atualiza é a loja.
 pub fn is_store_package(exe: &Path) -> bool {
-    exe.starts_with("/snap/")
+    exe.starts_with("/snap/") || exe.starts_with("/app/")
 }
 
 /// Fonte do repositório apt do projeto (#229), criada pelas instruções do README.
@@ -270,6 +273,8 @@ mod tests {
         assert!(!is_system_package(Path::new("/home/user/.local/bin/my-gui")));
         assert!(is_store_package(Path::new("/snap/my-gui/12/bin/my-gui")));
         assert!(!is_store_package(Path::new("/home/user/snap/my-gui/bin/my-gui")));
+        assert!(is_store_package(Path::new("/app/bin/my-gui")));
+        assert!(!is_store_package(Path::new("/home/user/app/my-gui")));
 
         let pkg = Package {
             tag: "v2.0.0-alpha.99".into(),
