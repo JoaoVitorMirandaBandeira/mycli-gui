@@ -47,7 +47,7 @@ up() {
       -p 127.0.0.1:$PORT:3306 "$IMAGE" >/dev/null
     wait_ready
     echo 'Carregando os dados (uns 30 segundos)…'
-    docker exec -i "$NAME" mysql -uroot -p"$PASS" demo < "$DIR/seed.sql" 2>&1 | grep -v 'Using a password' || true
+    docker exec -i "$NAME" mysql -uroot -p"$PASS" --default-character-set=utf8mb4 demo < "$DIR/seed.sql" 2>&1 | grep -v 'Using a password' || true
   fi
   sql demo -N -e "SELECT CONCAT(table_name, ': ', table_rows, ' linhas (aprox.)') FROM information_schema.tables WHERE table_schema = 'demo'"
   add_alias

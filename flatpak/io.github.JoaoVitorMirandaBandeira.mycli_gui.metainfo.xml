@@ -21,6 +21,20 @@
   <provides>
     <binary>my-gui</binary>
   </provides>
+  <screenshots>
+    <screenshot type="default">
+      <caption>Editor SQL e grade de resultados</caption>
+      <image>https://raw.githubusercontent.com/JoaoVitorMirandaBandeira/mycli-gui/main/flatpak/screenshots/consulta.png</image>
+    </screenshot>
+    <screenshot>
+      <caption>Plano de execução em diagrama</caption>
+      <image>https://raw.githubusercontent.com/JoaoVitorMirandaBandeira/mycli-gui/main/flatpak/screenshots/plano.png</image>
+    </screenshot>
+    <screenshot>
+      <caption>Tema escuro</caption>
+      <image>https://raw.githubusercontent.com/JoaoVitorMirandaBandeira/mycli-gui/main/flatpak/screenshots/consulta-escuro.png</image>
+    </screenshot>
+  </screenshots>
   <url type="homepage">https://github.com/JoaoVitorMirandaBandeira/mycli-gui</url>
   <url type="bugtracker">https://github.com/JoaoVitorMirandaBandeira/mycli-gui/issues</url>
   <url type="vcs-browser">https://github.com/JoaoVitorMirandaBandeira/mycli-gui</url>
