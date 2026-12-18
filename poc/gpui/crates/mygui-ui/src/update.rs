@@ -87,6 +87,22 @@ impl Updater {
         this
     }
 
+    #[cfg(test)]
+    pub(crate) fn idle() -> Self {
+        Updater {
+            phase: Phase::Idle,
+            note: None,
+            checking: false,
+            current: Version::parse(env!("CARGO_PKG_VERSION")).unwrap_or_default(),
+            checker: Some(Checker::default()),
+            check_gen: 0,
+            relaunch: Relaunch { args: Vec::new(), dsn: None },
+            _timer: Task::ready(()),
+            _check: Task::ready(()),
+            _install: Task::ready(()),
+        }
+    }
+
     /// Consulta as releases em segundo plano. `manual` mostra o resultado no cabeçalho.
     pub fn check(&mut self, manual: bool, cx: &mut Context<Self>) {
         if self.checking || matches!(self.phase, Phase::Installing(_)) {

@@ -217,7 +217,7 @@ impl MainWindow {
                 for s in moved.iter().filter(|s| done.contains(&s.alias)) {
                     self.remember_password(&s.alias, &s.info);
                 }
-                self.saved_changed(None, cx);
+                self.saved_changed(cx);
                 let mut t =
                     format!("{} senha(s) movida(s) para o cofre do sistema; o ~/.myclirc ficou sem elas.", done.len());
                 if done.len() < moved.len() {

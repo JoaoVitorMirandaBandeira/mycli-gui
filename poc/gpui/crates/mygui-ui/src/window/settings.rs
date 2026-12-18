@@ -31,6 +31,8 @@ use crate::editor::{ACCEPT_WITH_TAB, AUTO_ALIAS, AliasStyle, HIGH_CONTRAST, Pref
 use crate::theme::{Palette, set_editor_contrast};
 use crate::widgets::{MenuTrigger, button, primary, segmented, select_box};
 
+pub(super) const CONNECTION_NEW_TAB: &str = "connectionNewTab";
+
 /// Estado vivo do Assistente de IA na janela (#209). Fica num `Global` em vez de `OnceLock` para
 /// que ligar, alterar ou desligar nas Configurações valha na hora em todas as abas abertas.
 #[derive(Clone, Default)]
@@ -223,6 +225,7 @@ pub struct SettingsDialog {
     vault_slots: HashMap<Provider, VaultSlot>,
     probe: Probe,
     error: Option<SharedString>,
+    connection_error: Option<SharedString>,
     editor_error: Option<SharedString>,
     saving: bool,
     save_queued: bool,
@@ -366,6 +369,7 @@ impl SettingsDialog {
             vault_slots,
             probe: Probe::Idle,
             error: None,
+            connection_error: None,
             editor_error: None,
             saving: false,
             save_queued: false,
@@ -721,6 +725,53 @@ impl SettingsDialog {
             cx.set_global(prefs);
         }
         cx.notify();
+    }
+
+    fn set_connection_new_tab(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        let result = state_file::path()
+            .ok_or_else(|| "Pasta pessoal indisponível.".to_string())
+            .and_then(|path| state_file::set_pref_flag(&path, CONNECTION_NEW_TAB, enabled).map_err(|e| e.to_string()));
+        match result {
+            Ok(()) => {
+                self.connection_error = None;
+                _ = self.win.update(cx, |win, cx| {
+                    win.connection_new_tab = enabled;
+                    cx.notify();
+                });
+            }
+            Err(error) => {
+                self.connection_error =
+                    Some(format!("Não foi possível salvar a preferência de conexão. {error}").into());
+            }
+        }
+        cx.notify();
+    }
+
+    fn render_connection_preferences(&self, p: &Palette, cx: &mut Context<Self>) -> impl IntoElement {
+        let enabled = self.win.upgrade().is_some_and(|win| win.read(cx).connection_new_tab);
+        let settings = cx.entity();
+        let picker = segmented(
+            "settings-connection-new-tab",
+            &[(false, "Aba atual"), (true, "Nova aba")],
+            enabled,
+            p,
+            move |value, _, cx| {
+                settings.update(cx, |this, cx| this.set_connection_new_tab(value, cx));
+            },
+        );
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(6.))
+            .child(div().font_weight(FontWeight::SEMIBOLD).text_color(p.fg).child("Conexões"))
+            .child(row("Ao trocar de conexão", p, div().flex().child(picker)))
+            .child(
+                div()
+                    .text_size(px(12.))
+                    .text_color(p.mut_)
+                    .child("Em “Nova aba”, a aba atual mantém a conexão e o SQL. Salva ao selecionar."),
+            )
+            .children(self.connection_error.clone().map(|e| div().text_size(px(13.)).text_color(p.err).child(e)))
     }
 
     fn render_editor_preferences(&self, p: &Palette, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1081,6 +1132,8 @@ impl Render for SettingsDialog {
             .flex()
             .flex_col()
             .gap(px(12.))
+            .child(self.render_connection_preferences(&p, cx))
+            .child(div().h(px(1.)).bg(p.line))
             .child(self.render_editor_preferences(&p, cx))
             .child(div().h(px(1.)).bg(p.line))
             .child(
