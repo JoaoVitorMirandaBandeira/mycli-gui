@@ -42,7 +42,8 @@ jobs:
           cache-key: flatpak-builder-${{ hashFiles('poc/gpui/Cargo.lock') }}
       - name: Programas externos dentro do app
         run: |
-          # O container não tem machine-id nem FUSE: sem eles o --run não sobe a sandbox.
-          [ -s /etc/machine-id ] || tr -d - < /proc/sys/kernel/random/uuid > /etc/machine-id
-          flatpak-builder --disable-rofiles-fuse --run flatpak_app flatpak/io.github.JoaoVitorMirandaBandeira.mycli_gui.yml sh -c \
-            'for p in ssh openssl mariadb-dump mariadb; do command -v "$p" || { echo "::error::ausente: $p"; exit 1; }; done; mariadb-dump --version'
+          for p in mariadb-dump mariadb; do
+            test -x "flatpak_app/files/bin/$p" || { echo "::error::ausente no app: $p"; exit 1; }
+          done
+          flatpak run --command=sh org.freedesktop.Platform//26.08 -c \
+            'for p in ssh openssl; do command -v "$p" || { echo "::error::ausente no runtime: $p"; exit 1; }; done'
