@@ -1,0 +1,34 @@
+-----BEGIN PGP SIGNED MESSAGE-----
+Hash: SHA512
+
+Architectures: amd64
+Codename: stable
+Components: main
+Date: Fri, 18 Dec 2026 16:59:00 +0000
+Description: my-gui: cliente MySQL/MariaDB leve e nativo
+Label: my-gui
+Origin: my-gui
+Suite: stable
+MD5Sum:
+ fef9e649345736b8e569b358f10c2a85             2820 main/binary-amd64/Packages
+ 565688a73a45a6651a728a52223babeb             1047 main/binary-amd64/Packages.gz
+ e8bf8b1c316516a9278b1745382f0341             1076 main/binary-amd64/Packages.xz
+SHA1:
+ b4c8410907855c83bb6474f2d56de54de1aef07f             2820 main/binary-amd64/Packages
+ 5c4a6a018f95ad66ee90c22ff9dbe186da4a336d             1047 main/binary-amd64/Packages.gz
+ 7896839e98d353e6307488dae429a70faee6d211             1076 main/binary-amd64/Packages.xz
+SHA256:
+ 2a2586ecc6a45d5f4a9b24e0c26d397577c417fd34b8d13e82ef7ec5422e7752             2820 main/binary-amd64/Packages
+ 18c9a3cf0ec2cde071021410165a2e9f49edc8c22c52f52bc5c8f9a67c06f6ab             1047 main/binary-amd64/Packages.gz
+ 84d6a03c3f1b8384d9077a6003737782bb50bc3561dfddd91e5035df6d1f43e8             1076 main/binary-amd64/Packages.xz
+SHA512:
+ 7f23975941cc1f0a7c4db9ffd36a23c23d1a05bca6dc92cb1b3f25bc3f2ea4045845bae53388645b9b8973dfafaa0e391216729514f60f1d8f5c0b7484be9093             2820 main/binary-amd64/Packages
+ 1b9682410dbc28407cb25ee11d00cc6e24e8423d4349a17bd723dc11a147d6d989b597417ef65809817eab96508179678ad746689dd660052d0dfe42fc65a264             1047 main/binary-amd64/Packages.gz
+ 8929de29d32994f49700805daddb2203ff8b83496b44766fc5e0b7b27a99dcb8634b05c7c2dafc9129e495708c44177293c4ba3d7d4d9ebef2599a2e05413a3d             1076 main/binary-amd64/Packages.xz
+-----BEGIN PGP SIGNATURE-----
+
+iHUEARYKAB0WIQQDy3Yj7wrAWDcV6e2DPyz8dX2JMAUCayVmVQAKCRCDPyz8dX2J
+MLV+AP9LTx+lntoyWwDaTvme1eiqSjojedCGT5tAdiUlsjSVYQEA7CCeE35JoyBs
+AZfr8NcZgPdCqRgl0DKysKDEAHIVhgw=
+=/v8+
+-----END PGP SIGNATURE-----
