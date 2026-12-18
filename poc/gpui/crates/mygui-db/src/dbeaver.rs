@@ -119,6 +119,17 @@ pub fn parse(sources: &str, credentials: Option<&str>) -> Result<Vec<SavedConnec
             alias = format!("{base}_{n}");
             n += 1;
         }
+        let props = cfg.get("properties");
+        let allow_public_key_retrieval = props.and_then(|p| p.get("allowPublicKeyRetrieval")).is_some_and(|v| {
+            v.as_bool() == Some(true)
+                || v.as_str().is_some_and(|s| matches!(s.trim().to_ascii_lowercase().as_str(), "true" | "1"))
+        });
+        let server_key_path = props
+            .and_then(|p| p.get("serverRSAPublicKeyFile"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from);
         out.push(SavedConnection {
             alias,
             info: ConnInfo {
@@ -132,6 +143,8 @@ pub fn parse(sources: &str, credentials: Option<&str>) -> Result<Vec<SavedConnec
                 ssl_cert: None,
                 ssl_key: None,
                 ssh_host: None,
+                allow_public_key_retrieval,
+                server_key_path,
             },
         });
     }
@@ -243,5 +256,22 @@ mod tests {
         let mut raw = vec![0u8; 16];
         raw.extend(cipher);
         assert_eq!(decrypt(&raw).unwrap(), r#"{"a":1}"#);
+    }
+
+    #[test]
+    fn importa_allow_public_key_retrieval_e_server_rsa_key() {
+        let json = r#"{"connections":{
+            "sha-bool":{"provider":"mysql","driver":"mysql8","name":"sha_bool","configuration":{"host":"h1","properties":{"allowPublicKeyRetrieval":true,"serverRSAPublicKeyFile":"/tmp/k1.pem"}}},
+            "sha-str":{"provider":"mysql","driver":"mysql8","name":"sha_str","configuration":{"host":"h2","properties":{"allowPublicKeyRetrieval":"true"}}},
+            "sha-off":{"provider":"mysql","driver":"mysql8","name":"sha_off","configuration":{"host":"h3","properties":{"allowPublicKeyRetrieval":false,"serverRSAPublicKeyFile":""}}}
+        }}"#;
+        let found = parse(json, None).unwrap();
+        let by = |name: &str| &found.iter().find(|s| s.alias == name).unwrap().info;
+        assert!(by("sha_bool").allow_public_key_retrieval);
+        assert_eq!(by("sha_bool").server_key_path, Some(PathBuf::from("/tmp/k1.pem")));
+        assert!(by("sha_str").allow_public_key_retrieval);
+        assert_eq!(by("sha_str").server_key_path, None);
+        assert!(!by("sha_off").allow_public_key_retrieval);
+        assert_eq!(by("sha_off").server_key_path, None);
     }
 }

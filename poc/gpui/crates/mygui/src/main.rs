@@ -44,10 +44,7 @@ fn apply_request(
     window.activate_window();
     let Request::Open(alias) = request else { return };
     if main.read(cx).saved().iter().any(|s| s.alias == alias) {
-        main.update(cx, |main, cx| {
-            main.new_tab("", window, cx);
-            main.choose_alias(&alias, cx);
-        });
+        main.update(cx, |main, cx| main.open_alias_tab(&alias, window, cx));
     } else {
         logfile::warn(&format!("pedido para abrir a conexão '{alias}', que não está salva"));
     }

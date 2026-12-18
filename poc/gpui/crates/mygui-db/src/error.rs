@@ -31,12 +31,25 @@ pub enum DbError {
     /// O túnel SSH não abriu ou caiu (#29), com o que o `ssh` disse.
     #[error("{0}")]
     Tunnel(String),
+    #[error(
+        "O usuário usa sha256_password. Ative TLS ou a busca de chave pública, ou peça ao DBA para migrar o usuário para caching_sha2_password."
+    )]
+    Sha256PasswordNeedsTlsOrPublicKey,
+    #[error("Este servidor não tem TLS habilitado. Use DISABLED.")]
+    TlsNotSupported,
 }
 
 impl From<mysql::Error> for DbError {
     fn from(err: mysql::Error) -> Self {
         match &err {
             mysql::Error::MySqlError(e) if e.code == ER_QUERY_INTERRUPTED => Self::Cancelled,
+            mysql::Error::DriverError(mysql::DriverError::TlsNotSupported) => Self::TlsNotSupported,
+            mysql::Error::DriverError(mysql::DriverError::PublicKeyRetrievalNotAllowed) => {
+                Self::Sha256PasswordNeedsTlsOrPublicKey
+            }
+            mysql::Error::DriverError(mysql::DriverError::UnknownAuthPlugin(name)) if name == "sha256_password" => {
+                Self::Sha256PasswordNeedsTlsOrPublicKey
+            }
             _ => Self::Mysql(err),
         }
     }
@@ -101,5 +114,27 @@ mod tests {
             message: "You have an error in your SQL syntax".into(),
         }));
         assert!(!syntax.is_connectivity_error());
+    }
+
+    #[test]
+    fn mensagens_claras_para_sha256_password_e_tls_nao_suportado() {
+        let sha_blocked = DbError::from(mysql::Error::DriverError(mysql::DriverError::PublicKeyRetrievalNotAllowed));
+        assert!(matches!(sha_blocked, DbError::Sha256PasswordNeedsTlsOrPublicKey));
+        assert_eq!(
+            sha_blocked.to_string(),
+            "O usuário usa sha256_password. Ative TLS ou a busca de chave pública, ou peça ao DBA para migrar o usuário para caching_sha2_password."
+        );
+        assert!(!sha_blocked.is_connectivity_error());
+
+        let sha_unknown =
+            DbError::from(mysql::Error::DriverError(mysql::DriverError::UnknownAuthPlugin("sha256_password".into())));
+        assert!(matches!(sha_unknown, DbError::Sha256PasswordNeedsTlsOrPublicKey));
+        assert_eq!(sha_unknown.to_string(), sha_blocked.to_string());
+        assert!(!sha_unknown.is_connectivity_error());
+
+        let tls_err = DbError::from(mysql::Error::DriverError(mysql::DriverError::TlsNotSupported));
+        assert!(matches!(tls_err, DbError::TlsNotSupported));
+        assert_eq!(tls_err.to_string(), "Este servidor não tem TLS habilitado. Use DISABLED.");
+        assert!(!tls_err.is_connectivity_error());
     }
 }
