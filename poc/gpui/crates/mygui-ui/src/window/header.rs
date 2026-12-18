@@ -317,7 +317,9 @@ fn connection_menu(win: &Entity<MainWindow>, label: String, p: &Palette) -> impl
                 items.into_iter().fold(menu.max_h(px(420.)).scrollable(true), |menu, (alias, text)| {
                     let win = win.clone();
                     menu.item(PopupMenuItem::new(text).checked(current.as_deref() == Some(&alias)).on_click(
-                        move |_, _: &mut Window, cx: &mut App| win.update(cx, |w, cx| w.choose_alias(&alias, cx)),
+                        move |_, window: &mut Window, cx: &mut App| {
+                            win.update(cx, |w, cx| w.choose_alias(&alias, window, cx))
+                        },
                     ))
                 })
             };

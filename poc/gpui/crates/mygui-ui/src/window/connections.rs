@@ -288,7 +288,7 @@ impl ConnectionForm {
                 if remember {
                     w.remember_password(&name, &info);
                 }
-                w.saved_changed(None, cx);
+                w.saved_changed(cx);
             });
             cx.notify();
             return;
@@ -298,7 +298,10 @@ impl ConnectionForm {
             if remember {
                 w.remember_password(&name, &info);
             }
-            w.saved_changed(is_new.then_some(name), cx);
+            w.saved_changed(cx);
+            if is_new {
+                w.choose_alias(&name, window, cx);
+            }
             if let Err(e) = &stored {
                 w.show_connection_error(&unavailable(e), cx);
             }
@@ -467,7 +470,7 @@ impl MainWindow {
 
     fn show_import(&mut self, summary: Result<String, String>, cx: &mut Context<Self>) {
         if summary.is_ok() {
-            self.saved_changed(None, cx);
+            self.saved_changed(cx);
         }
         self.show_connection_error(&summary.unwrap_or_else(|e| e), cx);
     }
@@ -499,7 +502,7 @@ impl MainWindow {
                         Ok(()) => {
                             forget_secret(&name, cx);
                             w.forget_password(&name);
-                            w.saved_changed(None, cx);
+                            w.saved_changed(cx);
                         }
                         Err(e) => w.show_connection_error(&format!("Não deu para apagar “{name}”: {e}"), cx),
                     });

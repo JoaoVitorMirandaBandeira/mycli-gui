@@ -112,6 +112,28 @@ pub(crate) fn bind_keys(cx: &mut App) {
     goto::bind_keys(cx);
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum AliasAction {
+    OpenNewTab,
+    RetargetCurrentTab,
+    BlockTransaction,
+}
+
+fn alias_action(
+    connection_new_tab: bool,
+    current_alias: Option<&str>,
+    target_alias: &str,
+    has_managed_work: bool,
+) -> AliasAction {
+    if connection_new_tab && current_alias != Some(target_alias) {
+        AliasAction::OpenNewTab
+    } else if has_managed_work {
+        AliasAction::BlockTransaction
+    } else {
+        AliasAction::RetargetCurrentTab
+    }
+}
+
 /// Quanto esperar depois da última mudança antes de gravar a sessão.
 const SAVE_DELAY: Duration = Duration::from_millis(300);
 
@@ -130,6 +152,7 @@ struct Target {
 pub struct MainWindow {
     home: Home,
     saved: Vec<SavedConnection>,
+    connection_new_tab: bool,
     /// Último banco escolhido em cada conexão salva (ao trocar de conexão, volta a ele).
     last_db: BTreeMap<String, String>,
     /// Histórico de consultas (chave `hist` do `state.json`), da mais nova para a mais antiga.
@@ -218,6 +241,7 @@ impl MainWindow {
         let mut this = MainWindow {
             home,
             saved,
+            connection_new_tab: state_file::pref_flag(&doc, settings::CONNECTION_NEW_TAB),
             last_db: session.dbs.clone(),
             hist: session.hist.clone(),
             targets: HashMap::new(),
@@ -487,9 +511,8 @@ impl MainWindow {
 
     /// O `~/.myclirc` mudou (criar, editar, apagar): relê as conexões e atualiza o seletor sem
     /// reiniciar. Destinos abertos de uma conexão editada reconectam com os dados novos; os de
-    /// uma conexão apagada saem da lista (as abas que já os usam seguem até fechar). `select` leva a
-    /// aba ativa para a conexão (usado ao criar).
-    pub fn saved_changed(&mut self, select: Option<String>, cx: &mut Context<Self>) {
+    /// uma conexão apagada saem da lista (as abas que já os usam seguem até fechar).
+    pub fn saved_changed(&mut self, cx: &mut Context<Self>) {
         if let Some(path) = mygui_db::saved::myclirc_path() {
             self.saved = mygui_db::saved::load(&path);
         }
@@ -522,10 +545,7 @@ impl MainWindow {
                 }
             }
         }
-        match select {
-            Some(alias) => self.choose_alias(&alias, cx),
-            None => cx.notify(),
-        }
+        cx.notify();
     }
 
     /// Falha ao mexer no `~/.myclirc` fora do formulário (apagar): o recado aparece num alerta.
@@ -538,20 +558,45 @@ impl MainWindow {
         }
     }
 
-    /// Seletor de conexão do cabeçalho: a aba ativa passa para a conexão, no último banco dela.
-    pub fn choose_alias(&mut self, alias: &str, cx: &mut Context<Self>) {
+    /// Seletor de conexão: usa o último banco e respeita a preferência de abrir em nova aba.
+    pub fn choose_alias(&mut self, alias: &str, window: &mut Window, cx: &mut Context<Self>) {
         if !self.saved.iter().any(|s| s.alias == alias) {
             return;
         }
         let db = self.last_db.get(alias).cloned();
         let tab = self.active_tab().clone();
-        if tab.read(cx).has_managed_work() {
-            self.show_connection_error("Encerre a transação antes de trocar a conexão ou o banco.", cx);
-            return;
+        let (current_alias, has_managed_work) = {
+            let t = tab.read(cx);
+            (t.connection().read(cx).alias.clone(), t.has_managed_work())
+        };
+        match alias_action(self.connection_new_tab, current_alias.as_deref(), alias, has_managed_work) {
+            AliasAction::OpenNewTab => {
+                let conn = self.target(Some(alias.to_string()), db, cx);
+                self.open_tab("", conn, window, cx);
+            }
+            AliasAction::BlockTransaction => {
+                self.show_connection_error("Encerre a transação antes de trocar a conexão ou o banco.", cx);
+                return;
+            }
+            AliasAction::RetargetCurrentTab => {
+                self.retarget(&tab, Some(alias.to_string()), db, cx);
+            }
         }
-        self.retarget(&tab, Some(alias.to_string()), db, cx);
         // Escolher de novo uma conexão desconectada no seletor reconecta.
         let conn = self.active_connection(cx);
+        if conn.read(cx).is_disconnected() {
+            conn.update(cx, |c, cx| c.reload(cx));
+        }
+    }
+
+    /// Abre uma aba nova diretamente numa conexão salva (usado por pedidos de instância única).
+    pub fn open_alias_tab(&mut self, alias: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.saved.iter().any(|s| s.alias == alias) {
+            return;
+        }
+        let db = self.last_db.get(alias).cloned();
+        let conn = self.target(Some(alias.to_string()), db, cx);
+        self.open_tab("", conn.clone(), window, cx);
         if conn.read(cx).is_disconnected() {
             conn.update(cx, |c, cx| c.reload(cx));
         }
@@ -1008,5 +1053,148 @@ impl Render for MainWindow {
                         .child(div().flex_1().min_h_0().child(self.active_tab().clone())),
                 ),
             )
+    }
+}
+
+#[cfg(test)]
+impl MainWindow {
+    fn for_test(
+        home: Home,
+        saved: Vec<SavedConnection>,
+        connection_new_tab: bool,
+        initial_sql: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let filter = cx.new(|cx| InputState::new(window, cx));
+        let db_filter = cx.new(|cx| InputState::new(window, cx));
+        let updater = cx.new(|_| Updater::idle());
+        cx.set_global(crate::editor::Preferences::default());
+        cx.set_global(AiRuntime::default());
+        cx.set_global(SidebarOpen(false));
+        cx.set_global(SidebarWidth(SIDEBAR_DEFAULT));
+        let mut this = MainWindow {
+            home,
+            saved,
+            connection_new_tab,
+            last_db: BTreeMap::new(),
+            hist: Vec::new(),
+            targets: HashMap::new(),
+            session_passwords: HashMap::new(),
+            moving_to_vault: false,
+            prompting: HashSet::new(),
+            read_only: HashSet::new(),
+            environments: HashMap::new(),
+            handle: window.window_handle(),
+            db_filter,
+            tabs: Abas::new(),
+            closed: Fechadas::default(),
+            filter,
+            sidebar: false,
+            sidebar_width: SIDEBAR_DEFAULT,
+            resizing_sidebar: false,
+            open_tables: HashSet::new(),
+            sidebar_target: None,
+            tab_subs: HashMap::new(),
+            updater,
+            contributors: None,
+            state_path: None,
+            close_prompt: false,
+            _save: Task::ready(()),
+            _er_map: Task::ready(()),
+            _subs: Vec::new(),
+        };
+        this.new_tab(initial_sql, window, cx);
+        this
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui_kit::{Bounds, TestAppContext, WindowBounds, WindowOptions, point, size};
+
+    #[test]
+    fn alias_action_preserva_aba_e_transacao_ao_trocar_para_outra_conexao() {
+        assert_eq!(alias_action(false, Some("a"), "b", false), AliasAction::RetargetCurrentTab);
+        assert_eq!(alias_action(false, Some("a"), "b", true), AliasAction::BlockTransaction);
+
+        assert_eq!(alias_action(true, Some("a"), "b", false), AliasAction::OpenNewTab);
+        assert_eq!(alias_action(true, Some("a"), "b", true), AliasAction::OpenNewTab);
+        assert_eq!(alias_action(true, None, "b", true), AliasAction::OpenNewTab);
+
+        assert_eq!(alias_action(true, Some("a"), "a", false), AliasAction::RetargetCurrentTab);
+        assert_eq!(alias_action(true, Some("a"), "a", true), AliasAction::BlockTransaction);
+    }
+
+    #[test]
+    fn preferencia_connection_new_tab_persiste_no_state_file() {
+        let dir = std::env::temp_dir().join(format!("mygui-conn-new-tab-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("state.json");
+
+        assert!(!state_file::pref_flag(&state_file::load(&path), settings::CONNECTION_NEW_TAB));
+        state_file::set_pref_flag(&path, settings::CONNECTION_NEW_TAB, true).unwrap();
+        assert!(state_file::pref_flag(&state_file::load(&path), settings::CONNECTION_NEW_TAB));
+        state_file::set_pref_flag(&path, settings::CONNECTION_NEW_TAB, false).unwrap();
+        assert!(!state_file::pref_flag(&state_file::load(&path), settings::CONNECTION_NEW_TAB));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[gpui_kit::test]
+    fn trocar_de_conexao_pode_abrir_nova_aba_preservando_aba_atual(cx: &mut TestAppContext) {
+        let options = WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(Bounds::new(point(px(0.), px(0.)), size(px(900.), px(650.))))),
+            ..Default::default()
+        };
+        let (handle, view) = cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::init(cx);
+            gpui_kit::open_window(options, cx, |window, cx| {
+                let info_a = ConnInfo::from_url("mysql://test@127.0.0.1:1/db_a").unwrap();
+                let info_b = ConnInfo::from_url("mysql://test@127.0.0.1:1/db_b").unwrap();
+                let saved = vec![
+                    SavedConnection { alias: "a".into(), info: info_a.clone() },
+                    SavedConnection { alias: "b".into(), info: info_b },
+                ];
+                let home = Home { alias: Some("a".into()), info: info_a };
+                cx.new(|cx| MainWindow::for_test(home, saved, true, "SELECT 1", window, cx))
+            })
+            .unwrap()
+        });
+
+        cx.update_window(handle, |_, window, cx| {
+            view.update(cx, |win, cx| {
+                win.choose_alias("b", window, cx);
+                assert_eq!(win.tabs.itens().len(), 2);
+                assert_eq!(win.tabs.ativa(), 1);
+                assert_eq!(win.tabs.itens()[0].read(cx).connection().read(cx).alias.as_deref(), Some("a"));
+                assert_eq!(win.tabs.itens()[0].read(cx).editor.read(cx).value(), "SELECT 1");
+                assert_eq!(win.tabs.itens()[1].read(cx).connection().read(cx).alias.as_deref(), Some("b"));
+                assert_eq!(win.tabs.itens()[1].read(cx).editor.read(cx).value(), "");
+
+                // Selecionar a mesma conexão não abre outra aba.
+                win.choose_alias("b", window, cx);
+                assert_eq!(win.tabs.itens().len(), 2);
+
+                // Pedido de instância única abre exatamente uma nova aba na conexão pedida.
+                win.open_alias_tab("a", window, cx);
+                assert_eq!(win.tabs.itens().len(), 3);
+                assert_eq!(win.tabs.ativa(), 2);
+                assert_eq!(win.tabs.itens()[2].read(cx).connection().read(cx).alias.as_deref(), Some("a"));
+
+                // Com a preferência desligada, troca na própria aba e preserva o SQL dela.
+                win.connection_new_tab = false;
+                win.tabs.itens()[2]
+                    .update(cx, |t, cx| t.editor.update(cx, |e, cx| e.set_value("SELECT 2", window, cx)));
+                win.choose_alias("b", window, cx);
+                assert_eq!(win.tabs.itens().len(), 3);
+                assert_eq!(win.tabs.itens()[2].read(cx).connection().read(cx).alias.as_deref(), Some("b"));
+                assert_eq!(win.tabs.itens()[2].read(cx).editor.read(cx).value(), "SELECT 2");
+            });
+        })
+        .unwrap();
     }
 }
