@@ -602,6 +602,31 @@ impl MainWindow {
         }
     }
 
+    /// Abre uma aba NOVA numa conexão salva, com `sql` no editor, e não executa nada: quem roda é o
+    /// usuário (#41). `database` vazio ou ausente usa o banco padrão da conexão. Não mexe nas abas que
+    /// já existem. Recusa conexão não salva e de Produção.
+    pub fn open_sql_tab(
+        &mut self,
+        alias: &str,
+        database: Option<&str>,
+        sql: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        let saved = self.saved.iter().any(|s| s.alias == alias);
+        let production = self.environment(alias) == state_file::Environment::Production;
+        if let Some(motivo) = sql_tab_refusal(saved, production) {
+            return Err(format!("'{alias}': {motivo}"));
+        }
+        let db = database.filter(|d| !d.is_empty()).map(str::to_string);
+        let conn = self.target(Some(alias.to_string()), db, cx);
+        self.open_tab(sql, conn.clone(), window, cx);
+        if conn.read(cx).is_disconnected() {
+            conn.update(cx, |c, cx| c.reload(cx));
+        }
+        Ok(())
+    }
+
     /// Seletor de banco do cabeçalho: a aba ativa passa para o banco, na mesma conexão.
     pub fn choose_db(&mut self, db: &str, cx: &mut Context<Self>) {
         let alias = self.active_connection(cx).read(cx).alias.clone();
@@ -1109,10 +1134,29 @@ impl MainWindow {
     }
 }
 
+/// Por que uma aba com SQL não abre numa conexão: não salva, ou de Produção (#41). `None` = pode abrir.
+fn sql_tab_refusal(saved: bool, production: bool) -> Option<&'static str> {
+    if !saved {
+        Some("a conexão não está salva no ~/.myclirc")
+    } else if production {
+        Some("a conexão é de Produção: o SQL não abre nela pelo MCP")
+    } else {
+        None
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use gpui_kit::{Bounds, TestAppContext, WindowBounds, WindowOptions, point, size};
+
+    #[test]
+    fn sql_tab_recusa_conexao_nao_salva_e_de_producao() {
+        assert!(sql_tab_refusal(false, false).is_some());
+        assert!(sql_tab_refusal(false, true).is_some());
+        assert!(sql_tab_refusal(true, true).is_some());
+        assert_eq!(sql_tab_refusal(true, false), None);
+    }
 
     #[test]
     fn alias_action_preserva_aba_e_transacao_ao_trocar_para_outra_conexao() {
