@@ -772,10 +772,14 @@ impl MainWindow {
         }
     }
 
-    /// Abre uma aba nova diretamente numa conexão salva (usado por pedidos de instância única).
-    pub fn open_alias_tab(&mut self, alias: &str, window: &mut Window, cx: &mut Context<Self>) {
+    /// Abre uma aba nova diretamente numa conexão salva (usado por pedidos de instância única). Devolve
+    /// se abriu: uma conexão salva depois de a janela abrir só vale depois de reler o `~/.myclirc` (#46).
+    pub fn open_alias_tab(&mut self, alias: &str, window: &mut Window, cx: &mut Context<Self>) -> bool {
         if !self.saved.iter().any(|s| s.alias == alias) {
-            return;
+            self.reload_saved();
+        }
+        if !self.saved.iter().any(|s| s.alias == alias) {
+            return false;
         }
         let db = self.last_db.get(alias).cloned();
         let conn = self.target(Some(alias.to_string()), db, cx);
@@ -783,6 +787,7 @@ impl MainWindow {
         if conn.read(cx).is_disconnected() {
             conn.update(cx, |c, cx| c.reload(cx));
         }
+        true
     }
 
     /// Abre uma aba NOVA numa conexão salva, com `sql` no editor, e não executa nada: quem roda é o
@@ -1739,6 +1744,32 @@ mod tests {
         let (handle, _view) = janela_de_estado(cx);
         cx.run_until_parked();
         assert!(!alerta_aberto(cx, handle), "a janela de teste não traz diálogo");
+    }
+
+    /// Pedido de `my -g ALIAS` com a janela aberta: a conexão salva depois de a janela abrir vale, porque
+    /// `open_alias_tab` relê o `~/.myclirc` antes de recusar (#46). O `HOME` é a casa temporária do teste.
+    #[gpui_kit::test]
+    fn open_alias_tab_rele_o_myclirc_antes_de_recusar(cx: &mut TestAppContext) {
+        let Some(casa) =
+            crate::tab::teste_casa::em_casa_temporaria("window::tests::open_alias_tab_rele_o_myclirc_antes_de_recusar")
+        else {
+            return;
+        };
+        let (handle, view) = abre_janela_inicial(cx);
+        // a conexão é salva no ~/.myclirc depois de a janela abrir, como faz o formulário
+        std::fs::write(casa.join(".myclirc"), "[alias_dsn]\nnovo = mysql://test:segredo-de-teste@127.0.0.1:1/demo\n")
+            .unwrap();
+        cx.update_window(handle, |_, window, cx| {
+            view.update(cx, |win, cx| {
+                assert!(!win.open_alias_tab("inexistente", window, cx), "alias que não existe não abre aba");
+                assert_eq!(win.tabs.itens().len(), 1);
+                assert!(win.open_alias_tab("novo", window, cx), "a conexão salva depois de abrir também abre");
+                assert_eq!(win.tabs.itens().len(), 2);
+                let aba = win.tabs.itens()[1].read(cx);
+                assert_eq!(aba.connection().read(cx).alias.as_deref(), Some("novo"));
+            });
+        })
+        .unwrap();
     }
 
     /// Abre de verdade (`MainWindow::new`) a janela com a conexão `local`, como o app abre. O `HOME` é o que o teste

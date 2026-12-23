@@ -39,6 +39,23 @@ fn url_as_argument_is_refused_without_echoing_the_password() {
 }
 
 #[test]
+fn rollback_em_build_de_desenvolvimento_recusa_com_saida_1_e_sem_stdout() {
+    // o binário de teste roda de dentro de `target/`: a regra de build de desenvolvimento recusa a troca
+    let out = my_gui().arg("--rollback").output().unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    assert!(out.stdout.is_empty(), "stdout: {}", String::from_utf8_lossy(&out.stdout));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("desenvolvimento"), "{stderr}");
+}
+
+#[test]
+fn rollback_com_alias_e_erro_de_uso() {
+    let out = my_gui().args(["--rollback", "prod"]).output().unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("--rollback"));
+}
+
+#[test]
 fn unknown_alias_exits_two() {
     let home = std::env::temp_dir().join(format!("mygui-cli-test-{}", std::process::id()));
     std::fs::create_dir_all(&home).unwrap();
