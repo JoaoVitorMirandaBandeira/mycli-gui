@@ -44,6 +44,7 @@ poc/gpui/
     │   ├── src/sql/      lexer · statements (DELIMITER, rotinas) · command · document · editable
     │   ├── src/plan/     json (semântica do JS) · parse · cost · layout · format (pt-BR) · model
     │   ├── src/mcp_log.rs atividade do MCP (#41): lê as linhas `mcp: …` do log, sem executar nada
+    │   ├── src/deadlock.rs último deadlock do InnoDB (#36): transações, travas que seguram e esperam, e a desfeita (MySQL 8.0/8.4 e MariaDB)
     │   ├── src/redact.rs  esconde senhas de URLs e de `password=` (log e tela)
     │   ├── src/cell.rs   detecção e formatação de células longas e JSON
     │   ├── src/export.rs exportação CSV (como na v1)
@@ -58,7 +59,7 @@ poc/gpui/
     │   ├── editor/       recolhimento pela especificação · autocomplete
     │   ├── grid/         grade virtualizada · edit (edição na grade, linha nova, exclusão)
     │   ├── plan_view/    transform (zoom/arrastar) · scene (arestas, losangos) · node (cartões)
-    │   ├── server_view/  painel do servidor (#36): regras puras (filtro, alvo do KILL, sparkline, árvore) · tela · leitura de 2 s
+    │   ├── server_view/  painel do servidor (#36): regras puras (filtro, alvo do KILL, sparkline, árvore, textos do deadlock) · tela (cartões do deadlock) · leitura de 2 s
     │   ├── tab/          estado da aba · runner (sessão própria) · output · edit (ações, salvar, Vertical, CSV) · inspector (painel lateral da célula)
     │   └── window/       janela · header · sidebar · objects (definição dos objetos) · tab_bar · connections (nova/editar/apagar/testar conexão) · settings_mcp (Claude (MCP) em Configurações, #41)
     └── mygui/            o binário `my-gui`: main.rs, medições (measure.rs) e roteiro de cenas (script.rs)
@@ -185,6 +186,7 @@ Abre pela paleta de comandos (“Painel do servidor”) ou pelo menu da conexão
 - Fechar o painel, trocar de aba, trocar o destino da aba ativa (outra conexão ou banco), editar a conexão ou desconectar encerra a leitura, a sessão e a consulta do painel em curso (`KILL QUERY` na própria conexão do painel). Fechar o app faz o mesmo. O painel cobre a lateral e a área das abas; só o cabeçalho segue acessível, e nada por baixo recebe clique.
 - **KILL** e **KILL QUERY** sempre pedem confirmação, com o id, o usuário, a conexão, o SQL cortado e o comando exato. Em produção a confirmação avisa em vermelho. Antes de executar, o servidor é consultado de novo: se o id já não existir ou mudou de usuário ou host, nada é encerrado. Em conexão somente leitura, os botões ficam desligados com o motivo. O próprio processo do painel não pode ser encerrado.
 - “Abrir no editor” (Top consultas) cria uma aba nova com o texto normalizado (digest), sem executar.
+- **Último deadlock** (Bloqueios) é desenhado em cartões, um por transação: o número, o `thread id`, há quanto tempo estava ativa, o SQL (cortado numa linha) e as travas que segura. A transação que o servidor desfez aparece marcada em vermelho, com a palavra “DESFEITA”. Quando a trava que uma transação espera é a mesma (tabela e índice) que outra segura, uma linha com seta liga os dois cartões: “espera `tabela.índice` (modo), que está com a transação N”. Se não der para saber quem segura, a espera aparece dentro do cartão, sem dizer de quem. A leitura sai só do texto que o servidor já devolve, com `SHOW ENGINE INNODB STATUS`, sem consulta nova; é refeita só quando o texto muda. “Ver texto original” mostra o texto inteiro, recolhido por padrão e só leitura. Se o texto não se entender, o texto aparece direto, como antes.
 - Erro de conexão mostra o motivo e o botão “Tentar de novo”; o painel não repete sozinho.
 
 ## Testar
