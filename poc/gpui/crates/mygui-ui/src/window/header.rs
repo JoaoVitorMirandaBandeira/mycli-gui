@@ -30,6 +30,20 @@ pub const CONTROLS_WIDTH: f32 = 100.;
 /// o estado, o limite e o "Executar" vão para uma segunda linha, como na v1.
 const ONE_ROW_MIN: f32 = 1000.;
 
+/// Menor largura do nome da conexão e do banco no cabeçalho. Abaixo dela o texto corta com reticências.
+/// Com esses mínimos, a barra cabe na largura mínima da janela (640 px), conferido no teste de janela.
+const LABEL_MIN_WIDTH: f32 = 80.;
+const DB_MIN_WIDTH: f32 = 64.;
+
+/// Menor largura da versão no cabeçalho: "v2.2.0 · ⚠" (o resto do servidor corta antes disso).
+const VERSAO_MIN_WIDTH: f32 = 76.;
+
+/// Largura do botão de atualizar com folga. No harness de teste, "⬆ Atualizar para v2.0.0-alpha.6" mede 253 px.
+const ATUALIZAR_WIDTH: f32 = 260.;
+
+/// Espaço entre a versão, o recado e o botão de atualizar.
+const ESPACO_VERSAO: f32 = 8.;
+
 /// Posição dos botões do sistema no macOS (o semáforo, à esquerda): centralizados na altura do
 /// cabeçalho (cada botão tem ~14 px). O padrão do `TitleBar` (y = 9) serve a uma barra de 34 px.
 pub const MACOS_TRAFFIC_LIGHTS: (f32, f32) = (12., (HEIGHT - 14.) / 2.);
@@ -40,8 +54,10 @@ pub fn start_inset(macos: bool, fullscreen: bool) -> f32 {
     if macos && !fullscreen { 80. } else { 12. }
 }
 
-pub fn one_row(width: f32) -> bool {
-    width - CONTROLS_WIDTH >= ONE_ROW_MIN
+/// Cabe numa linha só? Com o botão de atualizar no topo (`atualizar`), a barra precisa do espaço dele a mais.
+pub fn one_row(width: f32, atualizar: bool) -> bool {
+    let extra = if atualizar { ESPACO_VERSAO + ATUALIZAR_WIDTH } else { 0. };
+    width - CONTROLS_WIDTH >= ONE_ROW_MIN + extra
 }
 
 pub(super) fn render(
@@ -51,7 +67,9 @@ pub(super) fn render(
     fullscreen: bool,
     cx: &mut Context<MainWindow>,
 ) -> AnyElement {
-    let one_row = one_row(width);
+    // com atualização (ou a instalação em curso) no topo, a versão ocupa o espaço do botão
+    let atualizar = !matches!(this.updater().read(cx).phase, Phase::Idle);
+    let one_row = one_row(width, atualizar);
     let conn_entity = this.active_connection(cx);
     let connection = conn_entity.read(cx);
     let (dot, status, color): (_, SharedString, _) = match &connection.status {
@@ -119,6 +137,8 @@ pub(super) fn render(
     } else {
         warning.map(|w| format!("Conectado, mas faltou ler {w}").into())
     };
+    // sem dica própria, o texto do estado vale de dica: ele corta com reticências quando falta espaço
+    let hint = hint.or_else(|| Some(status.clone()));
     let status_chip = |id: &'static str| {
         let conn = conn_entity.clone();
         let ask_conn = conn_entity.clone();
@@ -129,9 +149,11 @@ pub(super) fn render(
             .flex()
             .items_center()
             .gap(px(6.))
-            .min_w_0()
+            // o ponto do estado (8 px) fica sempre visível; o texto ao lado corta
+            .min_w(px(24.))
             .text_size(px(12.5))
             .text_color(color)
+            .debug_selector(move || id.to_string())
             .when(failed, |d| {
                 d.cursor_pointer()
                     .on_click(move |_, _: &mut Window, cx: &mut App| conn.update(cx, |c, cx| c.reload(cx)))
@@ -162,6 +184,10 @@ pub(super) fn render(
             .child(div().size(px(8.)).rounded_full().bg(dot).flex_none())
     };
 
+    let db_menu = database_menu(&win, &this.db_filter, db, database_hint, p);
+    // a versão fica no topo quando cabe numa linha; senão, na segunda linha, com o estado e o Executar
+    let mut versao = Some(version_and_update(this, mono.clone(), &server, true, p, cx));
+
     // primeira linha: a barra de título (arrasta, e os botões do sistema à direita)
     let bar = TitleBar::new()
         .h(px(HEIGHT))
@@ -186,19 +212,24 @@ pub(super) fn render(
                     button("toggle-side", p).on_click(cx.listener(|this, _, _, cx| this.toggle_sidebar(cx))).child("☰"),
                 )
                 .child(div().text_size(px(15.)).font_weight(FontWeight::BOLD).mr_1().child("my"))
-                .child(connection_menu(&win, label, p))
+                // os gatilhos ficam dentro de um bloco que encolhe: sem ele, o gatilho guarda a largura do nome
+                .child(div().block().min_w_0().flex_shrink(1.).max_w(px(260.)).child(connection_menu(&win, label, p)))
                 .children(via.map(|dest| via_chip(dest, p)))
-                .child(database_menu(&win, &this.db_filter, db, database_hint, p))
-                .children(one_row.then(|| status_chip("status").child(div().truncate().child(status.clone()))))
+                .child(div().block().min_w(px(DB_MIN_WIDTH)).flex_shrink(1.).w(px(200.)).child(db_menu))
+                .children(one_row.then(|| {
+                    status_chip("status")
+                        .child(div().debug_selector(|| "status-texto".into()).truncate().child(status.clone()))
+                }))
                 .children((!one_row).then(|| status_chip("status")))
                 .children(
                     environment.map(|(name, color)| div().flex_none().text_size(px(12.)).text_color(color).child(name)),
                 )
                 .child(div().flex_1())
-                .child(version_and_update(this, mono.clone(), &server, true, p, cx))
+                .children(one_row.then(|| versao.take()).flatten())
                 .child(
                     button("history", p)
                         .on_click(cx.listener(|this, _, window, cx| this.open_history(window, cx)))
+                        .debug_selector(|| "historico".into())
                         .child("Histórico"),
                 )
                 .child(
@@ -214,6 +245,7 @@ pub(super) fn render(
                 .child(
                     button("settings", p)
                         .on_click(cx.listener(|this, _, window, cx| this.open_settings(window, cx)))
+                        .debug_selector(|| "ajustes".into())
                         .child("⚙"),
                 )
                 .children(one_row.then(|| run_button(p, true, running, cx))),
@@ -222,7 +254,8 @@ pub(super) fn render(
     if one_row {
         return bar.into_any_element();
     }
-    // segunda linha, quando não cabe: estado, limite e Executar, quebrando se preciso
+    // segunda linha, quando não cabe: estado, versão e Executar numa linha só. O estado e a versão
+    // encolhem (o estado corta com reticências, a versão cede o resto); os botões não encolhem
     div()
         .flex()
         .flex_col()
@@ -231,7 +264,6 @@ pub(super) fn render(
         .child(
             div()
                 .flex()
-                .flex_wrap()
                 .items_center()
                 .gap_2()
                 .px(px(12.))
@@ -239,7 +271,11 @@ pub(super) fn render(
                 .bg(p.bg2)
                 .border_b_1()
                 .border_color(p.line)
-                .child(status_chip("status-2").child(div().child(status)))
+                .child(
+                    status_chip("status-2")
+                        .child(div().min_w_0().truncate().debug_selector(|| "status-2-texto".into()).child(status)),
+                )
+                .children((!one_row).then(|| versao.take()).flatten())
                 .child(run_button(p, false, running, cx)),
         )
         .into_any_element()
@@ -305,8 +341,30 @@ fn database_hint(c: &crate::connection::Connection) -> SharedString {
     }
 }
 
+/// Fim do texto do servidor quando o certificado não é validado: o que `TlsState::badge` põe depois
+/// da cifra (mygui-db).
+const AVISO_CERTIFICADO_FIM: &str = " · ⚠ certificado não validado";
+
+/// Separa o aviso de certificado do texto do servidor: `(o resto, o aviso)`. O aviso sai à parte para
+/// que o ⚠ continue na tela quando o resto é cortado com reticências.
+fn servidor_partes(server: &str) -> (&str, Option<&str>) {
+    match server.strip_suffix(AVISO_CERTIFICADO_FIM) {
+        Some(resto) => (resto, Some("certificado não validado")),
+        None => (server, None),
+    }
+}
+
+/// Menor largura do bloco da versão: a versão, mais o botão de atualizar se houver, mais um espaço para
+/// cada parte depois da primeira. O recado pode encolher até zero, mas o espaço dele fica.
+fn largura_minima_versao(recado: bool, atualizar: bool) -> f32 {
+    let espacos = usize::from(recado) + usize::from(atualizar);
+    let botao = if atualizar { ATUALIZAR_WIDTH } else { 0. };
+    VERSAO_MIN_WIDTH + botao + ESPACO_VERSAO * espacos as f32
+}
+
 /// Versão (clique = checar atualização), recado da checagem e o botão de atualizar quando há
-/// pacote mais novo para este canal.
+/// pacote mais novo para este canal. Sem espaço, o servidor corta com reticências, e a versão e o ⚠
+/// do certificado ficam de fora do corte; o texto inteiro vai na dica.
 fn version_and_update(
     this: &MainWindow,
     mono: SharedString,
@@ -317,12 +375,16 @@ fn version_and_update(
 ) -> AnyElement {
     let updater = this.updater().read(cx);
     let note = updater.note.as_ref().map(|n| (n.text.clone(), n.error));
-    let version = format!("v{}{server}", env!("CARGO_PKG_VERSION"));
-    let version = show_version.then_some(version);
+    let inteiro = format!("v{}{server}", env!("CARGO_PKG_VERSION"));
+    let (resto, aviso) = servidor_partes(server);
+    // o espaço do começo de cada trecho vira espaço sem quebra: o layout em flex descarta espaços nas pontas
+    let resto = resto.replacen(' ', "\u{a0}", 1);
+    let aviso = aviso.map(|texto| format!("\u{a0}{texto}"));
     let action = match &updater.phase {
         Phase::Available(pkg) => Some(
             primary("update", p)
                 .text_size(px(12.5))
+                .debug_selector(|| "atualizar".into())
                 .on_click(cx.listener(|this, _, window, cx| this.request_update(window, cx)))
                 .child(if crate::update::uses_installer(pkg) && !crate::update::apt_managed() {
                     format!("↓ Baixar v{}", pkg.version)
@@ -334,31 +396,51 @@ fn version_and_update(
         Phase::Installing(label) => Some(div().text_size(px(12.5)).text_color(p.mut_).child(*label).into_any_element()),
         Phase::Idle => None,
     };
-    let note = note.map(|(text, error)| {
+    // a versão cede espaço primeiro: "v2.2.0 · ⚠" fica, e o resto do servidor corta com reticências
+    let version = show_version.then(|| {
         div()
+            .id("version")
+            .debug_selector(|| "versao".into())
+            .flex()
+            .flex_shrink(1.)
+            .min_w_0()
+            .items_center()
+            .cursor_pointer()
+            .font_family(mono)
+            .text_size(px(12.5))
+            .text_color(p.mut_)
+            .tooltip(move |window, cx| Tooltip::new(inteiro.clone()).build(window, cx))
+            .on_click(cx.listener(|this, _, _, cx| this.check_updates(cx)))
+            .child(div().flex_none().child(format!("v{}", env!("CARGO_PKG_VERSION"))))
+            .when(!resto.is_empty(), |d| d.child(div().min_w_0().truncate().child(resto)))
+            .when_some(aviso, |d, texto| {
+                d.child(div().flex_none().debug_selector(|| "aviso-certificado".into()).child("\u{a0}· ⚠"))
+                    .child(div().min_w_0().truncate().child(texto))
+            })
+    });
+    let note = note.map(|(text, error)| {
+        let inteiro = text.clone();
+        div()
+            .id("update-nota")
             .max_w(px(220.))
             .min_w_0()
+            .flex_shrink(1.)
             .text_size(px(12.5))
             .text_color(if error { p.err } else { p.mut_ })
             .truncate()
+            .tooltip(move |window, cx| Tooltip::new(inteiro.clone()).build(window, cx))
             .child(text)
             .into_any_element()
     });
+    // o mínimo cobre o que está dentro (a versão e, com o botão, a largura dele): assim o bloco não cobre o Histórico
+    let minimo = largura_minima_versao(note.is_some(), action.is_some());
     div()
         .flex()
-        .flex_none()
+        .flex_shrink(1000.)
+        .min_w(px(minimo))
         .items_center()
-        .gap(px(8.))
-        .child(
-            div()
-                .id("version")
-                .cursor_pointer()
-                .font_family(mono)
-                .text_size(px(12.5))
-                .text_color(p.mut_)
-                .on_click(cx.listener(|this, _, _, cx| this.check_updates(cx)))
-                .children(version),
-        )
+        .gap(px(ESPACO_VERSAO))
+        .children(version)
         .children(note)
         .children(action)
         .into_any_element()
@@ -367,11 +449,14 @@ fn version_and_update(
 /// Conexões salvas no `~/.myclirc`: a aba ativa passa para a escolhida (no último banco dela).
 fn connection_menu(win: &Entity<MainWindow>, label: String, p: &Palette) -> impl IntoElement {
     let win = win.clone();
+    let inteiro = label.clone();
     MenuTrigger::new(
         select_box("conn", label, p)
-            .min_w(px(120.))
+            .w_full()
+            .min_w(px(LABEL_MIN_WIDTH))
             .max_w(px(260.))
             .flex_shrink(1.)
+            .tooltip(move |window, cx| Tooltip::new(inteiro.clone()).build(window, cx))
             .debug_selector(|| "conn-gatilho".into()),
     )
     .dropdown_menu(move |menu, _, cx| {
@@ -498,7 +583,12 @@ fn database_menu(
             }
         })
         .trigger(MenuTrigger::new(
-            select_box("db", db, p).w(px(200.)).min_w(px(90.)).flex_shrink(1.).debug_selector(|| "db-gatilho".into()),
+            select_box("db", db.clone(), p)
+                .w_full()
+                .min_w(px(DB_MIN_WIDTH))
+                .flex_shrink(1.)
+                .tooltip(move |window, cx| Tooltip::new(db.clone()).build(window, cx))
+                .debug_selector(|| "db-gatilho".into()),
         ))
         .content(move |state, _, cx| {
             let p = Palette::of(cx);
@@ -551,7 +641,27 @@ fn database_menu(
 
 #[cfg(test)]
 mod tests {
-    use super::{CONTROLS_WIDTH, ONE_ROW_MIN, matching_databases, one_row, start_inset};
+    use super::{
+        ATUALIZAR_WIDTH, CONTROLS_WIDTH, ESPACO_VERSAO, ONE_ROW_MIN, largura_minima_versao, matching_databases,
+        one_row, servidor_partes, start_inset,
+    };
+    use mygui_db::{SslMode, TlsState};
+
+    #[test]
+    fn aviso_de_certificado_sai_do_resto_do_texto() {
+        // os textos vêm do `TlsState::badge`, como no cabeçalho: se a frase mudar lá, o teste quebra
+        let cifra = TlsState::Cipher("TLS_AES_256_GCM_SHA384".into());
+        let sem_validar = format!(" · 8.4.13 · {}", cifra.badge(SslMode::Preferred).unwrap());
+        assert_eq!(
+            servidor_partes(&sem_validar),
+            (" · 8.4.13 · 🔒 TLS_AES_256_GCM_SHA384", Some("certificado não validado"))
+        );
+        let validado = format!(" · 8.4.13 · {}", cifra.badge(SslMode::VerifyIdentity).unwrap());
+        assert_eq!(servidor_partes(&validado), (" · 8.4.13 · 🔒 TLS_AES_256_GCM_SHA384", None));
+        let sem_tls = format!(" · 8.4.13 · {}", TlsState::Plain.badge(SslMode::Preferred).unwrap());
+        assert_eq!(servidor_partes(&sem_tls), (" · 8.4.13 · 🔓 sem TLS", None));
+        assert_eq!(servidor_partes(""), ("", None));
+    }
 
     #[test]
     fn no_macos_o_conteudo_comeca_depois_do_semaforo() {
@@ -563,13 +673,29 @@ mod tests {
 
     #[test]
     fn janela_minima_quebra_em_duas_linhas() {
-        assert!(!one_row(640.));
+        assert!(!one_row(640., false));
+        assert!(!one_row(640., true));
     }
 
     #[test]
     fn so_cabe_numa_linha_com_largura_suficiente() {
-        assert!(one_row(ONE_ROW_MIN + CONTROLS_WIDTH));
-        assert!(!one_row(ONE_ROW_MIN + CONTROLS_WIDTH - 1.));
+        assert!(one_row(ONE_ROW_MIN + CONTROLS_WIDTH, false));
+        assert!(!one_row(ONE_ROW_MIN + CONTROLS_WIDTH - 1., false));
+    }
+
+    #[test]
+    fn com_atualizacao_o_limite_de_uma_linha_sobe_pelo_botao() {
+        let limite = ONE_ROW_MIN + CONTROLS_WIDTH + ESPACO_VERSAO + ATUALIZAR_WIDTH;
+        assert!(one_row(limite, true));
+        assert!(!one_row(limite - 1., true));
+    }
+
+    #[test]
+    fn minimo_da_versao_conta_o_botao_e_os_espacos() {
+        let so_versao = largura_minima_versao(false, false);
+        assert_eq!(largura_minima_versao(false, true), so_versao + ESPACO_VERSAO + ATUALIZAR_WIDTH);
+        assert_eq!(largura_minima_versao(true, false), so_versao + ESPACO_VERSAO);
+        assert_eq!(largura_minima_versao(true, true), so_versao + 2. * ESPACO_VERSAO + ATUALIZAR_WIDTH);
     }
 
     fn names(list: &[&String]) -> Vec<String> {

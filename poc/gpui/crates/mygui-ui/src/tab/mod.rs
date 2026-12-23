@@ -889,6 +889,12 @@ impl Tab {
         cx.notify();
     }
 
+    /// Põe a aba em consulta sem rodar nada: o topo mostra "Cancelar" (só para os testes do cabeçalho).
+    #[cfg(test)]
+    pub(crate) fn marca_em_curso_para_teste(&mut self) {
+        self.output = Output::Running { started: Instant::now(), cancelling: false, step: None };
+    }
+
     /// Grade sintética (para medir a rolagem sem depender do banco).
     pub fn show_synthetic(
         &mut self,
