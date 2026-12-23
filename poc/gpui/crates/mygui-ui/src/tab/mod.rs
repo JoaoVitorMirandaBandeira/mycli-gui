@@ -1441,6 +1441,117 @@ mod tests {
         assert_eq!(b, Some(mygui_core::sql::ParamValue::Text("x".into())), "o Tab leva o foco ao segundo campo");
     }
 
+    /// Foca o botão do tipo pelo Tab a partir do primeiro campo de texto.
+    fn foca_botao_do_tipo(cx: &mut TestAppContext, handle: AnyWindowHandle) {
+        cx.simulate_keystrokes(handle, "tab");
+        let focused = cx
+            .update_window(handle, |_, window, cx| {
+                window.render_frame(cx);
+                window.find(("param-kind", 0usize)).focused()
+            })
+            .unwrap();
+        assert_eq!(focused, Some(true), "o botão de tipo recebe o foco pelo Tab");
+    }
+
+    #[gpui_kit::test]
+    fn parametros_botao_de_tipo_muda_com_espaco(cx: &mut TestAppContext) {
+        let sql = "UPDATE t SET a = :v WHERE id = 1";
+        let (handle, tab) = aba_so_leitura(cx, sql);
+        pede_parametros(cx, handle, &tab, sql);
+        foca_botao_do_tipo(cx, handle);
+        cx.simulate_keystrokes(handle, "space");
+        cx.simulate_keystrokes(handle, "shift-tab");
+        cx.simulate_input(handle, "7");
+        cx.simulate_keystrokes(handle, "enter");
+        let (value, running, error) = cx.update(|cx| {
+            let t = tab.read(cx);
+            let value = cx.try_global::<params::Remembered>().and_then(|m| m.0.get("v").cloned());
+            (value, t.is_running(), matches!(t.output, Output::Error(_)))
+        });
+        assert_eq!(
+            value,
+            Some(mygui_core::sql::ParamValue::Number("7".into())),
+            "Espaço no botão de tipo troca texto por número"
+        );
+        assert!(!running && error, "depois o Enter no campo confirma e a leitura recusa a escrita");
+    }
+
+    #[gpui_kit::test]
+    fn parametros_botao_de_tipo_muda_com_enter_sem_enviar(cx: &mut TestAppContext) {
+        let sql = "UPDATE t SET a = :v WHERE id = 1";
+        let (handle, tab) = aba_so_leitura(cx, sql);
+        pede_parametros(cx, handle, &tab, sql);
+        foca_botao_do_tipo(cx, handle);
+        cx.simulate_keystrokes(handle, "enter");
+        let (focused, empty, remembered) = cx
+            .update_window(handle, |_, window, cx| {
+                window.render_frame(cx);
+                let focused = window.find(("param-kind", 0usize)).focused();
+                let t = tab.read(cx);
+                let remembered = cx.try_global::<params::Remembered>().is_some();
+                (focused, matches!(t.output, Output::Empty), remembered)
+            })
+            .unwrap();
+        assert_eq!(focused, Some(true), "o foco fica no botão e continua visível");
+        assert!(empty && !remembered, "Enter no botão não envia nem lembra o formulário");
+
+        // o tipo mudou para Número: o campo recebe 7 e o envio seguinte vai como número
+        cx.simulate_keystrokes(handle, "shift-tab");
+        cx.simulate_input(handle, "7");
+        cx.simulate_keystrokes(handle, "enter");
+        let value = cx.update(|cx| cx.try_global::<params::Remembered>().and_then(|m| m.0.get("v").cloned()));
+        assert_eq!(value, Some(mygui_core::sql::ParamValue::Number("7".into())));
+    }
+
+    /// A recusa de comentário perigoso com parâmetro mostra o erro, não abre o formulário nem executa.
+    fn confere_recusa_de_diretiva(cx: &mut TestAppContext, handle: AnyWindowHandle, tab: &Entity<Tab>) {
+        let (error, running, source, form) = cx
+            .update_window(handle, |_, window, cx| {
+                window.render_frame(cx);
+                let t = tab.read(cx);
+                let error = match &t.output {
+                    Output::Error(e) => e.to_string(),
+                    _ => String::new(),
+                };
+                (error, t.is_running(), t.last_source.clone(), window.try_find("param-form").is_some())
+            })
+            .unwrap();
+        assert!(error.to_lowercase().contains("comentário"), "mensagem clara: {error:?}");
+        assert!(!running, "nada foi executado");
+        assert!(source.is_empty(), "nada foi registrado como executado");
+        assert!(!form, "o formulário não abre");
+    }
+
+    #[gpui_kit::test]
+    fn parametros_com_comentario_perigoso_recusam_no_executar_e_no_ctrl_e(cx: &mut TestAppContext) {
+        let sql = "UPDATE t SET a = :x WHERE (/*! '*/' ':x' */)";
+        let (handle, tab) = aba_so_leitura(cx, sql);
+        cx.update_window(handle, |_, window, cx| {
+            tab.update(cx, |t, cx| t.execute(sql.into(), false, window, cx));
+        })
+        .unwrap();
+        confere_recusa_de_diretiva(cx, handle, &tab);
+
+        // Ctrl+E (plano) usa o mesmo caminho
+        let (handle_e, tab_e) = aba_so_leitura(cx, sql);
+        cx.update_window(handle_e, |_, window, cx| {
+            tab_e.update(cx, |t, cx| t.run(true, window, cx));
+        })
+        .unwrap();
+        confere_recusa_de_diretiva(cx, handle_e, &tab_e);
+    }
+
+    #[gpui_kit::test]
+    fn parametros_com_comentario_perigoso_recusam_no_script_inteiro(cx: &mut TestAppContext) {
+        let sql = "UPDATE t SET a = :x WHERE (/*! '*/' ':x' */);\nSELECT 1";
+        let (handle, tab) = aba_so_leitura(cx, sql);
+        cx.update_window(handle, |_, window, cx| {
+            tab.update(cx, |t, cx| t.run_script(window, cx));
+        })
+        .unwrap();
+        confere_recusa_de_diretiva(cx, handle, &tab);
+    }
+
     #[test]
     fn erro_do_historico_nao_leva_os_valores_digitados() {
         use mygui_core::history::Outcome;

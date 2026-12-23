@@ -4,11 +4,13 @@
 use std::collections::BTreeMap;
 use std::rc::Rc;
 
+use gpui_kit::TestSupportExt as _;
 use gpui_kit::component::WindowExt as _;
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::{
     App, AppContext as _, Context, Entity, FocusHandle, Focusable as _, Global, InteractiveElement as _, IntoElement,
-    ParentElement, Render, SharedString, StatefulInteractiveElement as _, Styled, WeakEntity, Window, div, px,
+    KeyDownEvent, ParentElement, Render, Role, SharedString, StatefulInteractiveElement as _, Styled, WeakEntity,
+    Window, div, px,
 };
 use mygui_core::sql::{ParamError, ParamValue, bind_params, param_fields};
 
@@ -76,6 +78,8 @@ struct Field {
     key: String,
     kind: Kind,
     input: Entity<InputState>,
+    /// Foco do botão do tipo: Tab chega nele e Espaço/Enter o acionam.
+    kind_focus: FocusHandle,
 }
 
 /// Um campo por parâmetro. Enter confirma, Esc cancela (o diálogo fecha sem executar nada).
@@ -125,8 +129,33 @@ fn prepared_from(
     Ok((Prepared { sql: sql_bound, source: sql.to_string() }, values))
 }
 
+impl ParamForm {
+    /// Se o foco está num botão de tipo, muda o tipo desse campo e devolve `true`.
+    fn cycle_focused_kind(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(i) = self.fields.iter().position(|f| f.kind_focus.is_focused(window)) else { return false };
+        self.cycle_kind(i, true, window, cx);
+        true
+    }
+
+    /// Passa o campo `i` para o próximo tipo (Texto → Número → NULL → Texto). No teclado o foco
+    /// fica no botão; no ponteiro, o campo em NULL sai da tela e o foco vai ao formulário ou ao campo.
+    fn cycle_kind(&mut self, i: usize, keyboard: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.fields[i].kind = self.fields[i].kind.next();
+        let focus = if keyboard {
+            self.fields[i].kind_focus.clone()
+        } else {
+            match self.fields[i].kind {
+                Kind::Null => self.focus.clone(),
+                _ => self.fields[i].input.read(cx).focus_handle(cx),
+            }
+        };
+        window.focus(&focus, cx);
+        cx.notify();
+    }
+}
+
 impl Render for ParamForm {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = Palette::of(cx);
         div()
             .id("param-form")
@@ -137,23 +166,48 @@ impl Render for ParamForm {
             .children(self.error.clone().map(|e| div().text_color(p.err).child(e)))
             .children(self.fields.iter().enumerate().map(|(i, field)| {
                 let kind = field.kind;
+                let focused = field.kind_focus.is_focused(window);
+                // campos primeiro (na ordem), botões de tipo depois; o X do diálogo vem por último
+                field.input.read(cx).focus_handle(cx).tab_index(1);
+                let kind_button = div()
+                    .id(("param-kind", i))
+                    .test_support()
+                    .track_focus(&field.kind_focus)
+                    .tab_index(2)
+                    .role(Role::Button)
+                    .aria_label(kind.label())
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .justify_center()
+                    .w(px(96.))
+                    .px(px(9.))
+                    .py(px(5.))
+                    .rounded(px(6.))
+                    .cursor_pointer()
+                    .hover(move |s| s.border_color(p.acc))
+                    .child(kind.label())
+                    .on_key_down(cx.listener(move |form, e: &KeyDownEvent, window, cx| {
+                        let m = e.keystroke.modifiers;
+                        if !m.control && !m.platform && !m.alt && matches!(e.keystroke.key.as_str(), "space" | "enter")
+                        {
+                            cx.stop_propagation();
+                            window.prevent_default();
+                            form.cycle_kind(i, true, window, cx);
+                        }
+                    }))
+                    .on_click(cx.listener(move |form, _, window, cx| form.cycle_kind(i, false, window, cx)));
+                let kind_button = if focused {
+                    kind_button.border_2().border_color(p.acc).bg(p.bg).text_color(p.acc)
+                } else {
+                    kind_button.border_1().border_color(p.line).bg(p.bg3).text_color(p.fg)
+                };
                 div()
                     .flex()
                     .items_center()
                     .gap_2()
                     .child(div().w(px(140.)).font_family(Palette::mono(cx)).child(label(&field.key)))
-                    .child(button(("param-kind", i), &p).w(px(96.)).child(kind.label()).on_click(cx.listener(
-                        move |form, _, window, cx| {
-                            form.fields[i].kind = form.fields[i].kind.next();
-                            // o campo em NULL sai da tela: o foco vai ao formulário; voltando a texto, ao campo
-                            let focus = match form.fields[i].kind {
-                                Kind::Null => form.focus.clone(),
-                                _ => form.fields[i].input.read(cx).focus_handle(cx),
-                            };
-                            window.focus(&focus, cx);
-                            cx.notify();
-                        },
-                    )))
+                    .child(kind_button)
                     .children((kind != Kind::Null).then(|| div().flex_1().child(Input::new(&field.input))))
                     .children((kind == Kind::Null).then(|| div().text_color(p.mut_).child("NULL")))
             }))
@@ -190,7 +244,7 @@ impl Tab {
                     None => (Kind::Text, String::new()),
                 };
                 let input = cx.new(|cx| InputState::new(window, cx).placeholder(label(&key)).default_value(text));
-                Field { key, kind, input }
+                Field { key, kind, input, kind_focus: cx.focus_handle().tab_stop(true).tab_index(2) }
             })
             .collect();
         let form = cx.new(|cx| ParamForm { fields, error: None, focus: cx.focus_handle() });
@@ -205,6 +259,11 @@ impl Tab {
                 .title("Parâmetros da consulta")
                 .w(px(560.))
                 .on_ok(move |_, window, cx| {
+                    // Enter no botão de tipo muda o tipo e não envia o formulário (o Enter vira
+                    // ação de confirmar do diálogo antes dos ouvintes de tecla do botão)
+                    if form_ok.update(cx, |form, cx| form.cycle_focused_kind(window, cx)) {
+                        return false;
+                    }
                     submit(&form_ok, &tab_ok, then_ok.clone(), &sql_ok, window, cx);
                     false
                 })
@@ -274,6 +333,13 @@ mod tests {
         let entries = [entry("n", Kind::Number, "1 OR 1=1")];
         let error = prepared_from("SELECT :n", &entries).unwrap_err();
         assert_eq!(error, ParamError::InvalidNumber("1 OR 1=1".into()));
+    }
+
+    #[test]
+    fn numero_decimal_sem_digito_de_um_lado_e_aceito() {
+        let entries = [entry("a", Kind::Number, ".5"), entry("b", Kind::Number, "1.")];
+        let (prepared, _) = prepared_from("SELECT :a, :b", &entries).unwrap();
+        assert_eq!(prepared.sql, "SELECT .5, 1.");
     }
 
     #[test]

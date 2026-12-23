@@ -98,19 +98,32 @@ fn label(n: usize, sql: &str) -> SharedString {
     format!("{n} · {}{more}", short.trim_end()).into()
 }
 
+/// O SQL e o plano que "Abrir em nova aba" leva. Com parâmetros, se o texto do evento for o próprio
+/// SQL executado, a aba nova recebe o original com os marcadores e sem o plano; qualquer ação
+/// (reescrita sugerida, SQL reescrito, reescrita da IA) abre o texto dela, com o plano dela.
+fn open_plan_target(
+    last_source: &str,
+    last_raw: &str,
+    sql: &str,
+    report: &Option<Arc<PlanReport>>,
+) -> (String, Option<Arc<PlanReport>>) {
+    if last_source != last_raw && sql.trim() == last_raw.trim() {
+        (last_source.to_string(), None)
+    } else {
+        (sql.to_string(), report.clone())
+    }
+}
+
 impl Tab {
     /// O que o plano pede à aba: mensagem, abrir aba nova, achar a tabela no editor.
     pub(super) fn on_plan_event(&mut self, e: &PlanEvent, window: &mut Window, cx: &mut Context<Self>) {
         match e {
             PlanEvent::Toast(text) => self.toast(text.clone(), window, cx),
             PlanEvent::OpenTab { sql, report } => {
-                // com parâmetros, a aba nova leva o texto como foi digitado e sem o plano: a reescrita e o
-                // plano trazem os valores, que não podem chegar ao editor nem ao estado da sessão
-                if self.last_source == self.last_raw {
-                    cx.emit(TabEvent::OpenPlan { sql: sql.clone(), report: report.clone() });
-                } else {
-                    cx.emit(TabEvent::OpenPlan { sql: self.last_source.clone(), report: None });
-                }
+                // com parâmetros, só o próprio SQL executado volta ao texto original (com os marcadores);
+                // reescrita sugerida, SQL reescrito e reescrita da IA abrem o texto da ação, com seu plano
+                let (sql, report) = open_plan_target(&self.last_source, &self.last_raw, sql, report);
+                cx.emit(TabEvent::OpenPlan { sql, report });
             }
             PlanEvent::FindTable { table, alias } => self.find_table(table, alias.as_deref(), window, cx),
         }
@@ -569,6 +582,43 @@ mod tests {
         let e = Executed::new("SELECT\n  a\nFROM t".into(), 1.5);
         assert_eq!(e.sql, "SELECT a FROM t");
         assert_eq!(e.raw, "SELECT\n  a\nFROM t");
+    }
+
+    #[test]
+    fn abrir_em_nova_aba_troca_so_o_sql_executado_pelo_original() {
+        let report = Arc::new(PlanReport {
+            sql: "SELECT * FROM t WHERE id = '7'".into(),
+            plan: serde_json::Value::Null,
+            rewritten: None,
+            notes: vec![],
+            tabular: Default::default(),
+            server: mygui_db::ServerInfo { flavor: "MySQL".into(), version: "8.4.0".into() },
+            ms: 1,
+        });
+        let raw = "SELECT * FROM t WHERE id = '7'";
+        let source = "SELECT * FROM t WHERE id = :id";
+        let (sql, kept) = open_plan_target(source, raw, raw, &Some(report.clone()));
+        assert_eq!(sql, source, "o próprio SQL executado volta ao texto com os marcadores");
+        assert!(kept.is_none(), "o plano do SQL executado não vai junto");
+
+        let suggestion = "SELECT * FROM t WHERE id = 7;\n";
+        let (sql, kept) = open_plan_target(source, raw, suggestion, &Some(report.clone()));
+        assert_eq!(sql, suggestion, "a reescrita sugerida abre o texto dela");
+        assert!(kept.is_some(), "a reescrita sugerida mantém o plano dela");
+
+        let rewritten = "SELECT t.id FROM t WHERE t.id = 7\n";
+        let (sql, kept) = open_plan_target(source, raw, rewritten, &None);
+        assert_eq!(sql, rewritten, "o SQL reescrito abre o texto dele");
+        assert!(kept.is_none());
+
+        let ai = "SELECT * FROM t WHERE id = 7\n";
+        let (sql, kept) = open_plan_target(source, raw, ai, &None);
+        assert_eq!(sql, ai, "a reescrita da IA abre o texto dela");
+        assert!(kept.is_none());
+
+        let (sql, kept) = open_plan_target("SELECT 1", "SELECT 1", "SELECT 1\n", &Some(report.clone()));
+        assert_eq!(sql, "SELECT 1\n", "sem parâmetros nada é trocado");
+        assert!(kept.is_some(), "sem parâmetros o plano é preservado");
     }
 
     #[test]

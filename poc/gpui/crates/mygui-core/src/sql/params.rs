@@ -33,6 +33,12 @@ pub enum ParamError {
     InvalidNumber(String),
     #[error("Falta o valor do parâmetro {0}")]
     Missing(String),
+    #[error("O comentário executável ou dica (/*!, /*M! ou /*+) não fecha com `*/` perto de um parâmetro")]
+    UnclosedDirective,
+    #[error(
+        "O comentário executável ou dica (/*!, /*M! ou /*+) contém aspas, `#`, `--` ou `/*` e não é aceito quando a instrução tem parâmetros"
+    )]
+    UnsafeDirective,
 }
 
 /// Chaves dos campos do formulário, sem repetição e na ordem em que aparecem.
@@ -51,13 +57,21 @@ pub fn markers(sql: &str) -> Result<Vec<Marker>, ParamError> {
     if !sql.contains([':', '?', '$']) {
         return Ok(Vec::new());
     }
-    let parts: Vec<(usize, usize)> = match statements(sql) {
-        Ok(list) => list.iter().map(|s| (s.from, s.body_end)).collect(),
-        Err(_) => vec![(0, sql.len())],
+    let parts: Vec<(usize, usize, usize, usize)> = match statements(sql) {
+        Ok(list) => list
+            .iter()
+            .enumerate()
+            .map(|(i, s)| {
+                let check_from = if i == 0 { 0 } else { list[i - 1].to };
+                let check_to = list.get(i + 1).map_or(sql.len(), |n| n.from);
+                (s.from, s.body_end, check_from, check_to)
+            })
+            .collect(),
+        Err(_) => vec![(0, sql.len(), 0, sql.len())],
     };
     let mut out = Vec::new();
     let mut positional = 0;
-    for (from, to) in parts {
+    for (from, to, check_from, check_to) in parts {
         let body = &sql[from..to];
         let tokens = lex(body);
         if is_routine(&tokens) {
@@ -65,7 +79,13 @@ pub fn markers(sql: &str) -> Result<Vec<Marker>, ParamError> {
         }
         let before = out.len();
         scan(body, &tokens, from, &mut positional, &mut out);
-        check_readings(body, from, &out[before..])?;
+        let found = &out[before..];
+        if found.is_empty() {
+            continue;
+        }
+        // inclui também os comentários antes e depois dos tokens, que o divisor da instrução descartou
+        let full = lex(&sql[check_from..check_to]);
+        check_readings(body, &full, from, found)?;
     }
     Ok(out)
 }
@@ -123,14 +143,14 @@ fn valid_number(text: &str) -> bool {
         Some(i) => (&text[..i], Some(&text[i + 1..])),
         None => (text, None),
     };
-    let (int, frac) = match mantissa.split_once('.') {
-        Some((int, frac)) => (int, Some(frac)),
-        None => (mantissa, None),
-    };
     let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
-    digits(int)
-        && frac.is_none_or(digits)
-        && exponent.is_none_or(|e| digits(e.strip_prefix('+').or_else(|| e.strip_prefix('-')).unwrap_or(e)))
+    let all_digits = |s: &str| s.bytes().all(|b| b.is_ascii_digit());
+    let mantissa_ok = match mantissa.split_once('.') {
+        // `.5` e `1.` são números válidos no MySQL: exige pelo menos um dígito no total
+        Some((int, frac)) => all_digits(int) && all_digits(frac) && (!int.is_empty() || !frac.is_empty()),
+        None => digits(mantissa),
+    };
+    mantissa_ok && exponent.is_none_or(|e| digits(e.strip_prefix('+').or_else(|| e.strip_prefix('-')).unwrap_or(e)))
 }
 
 /// Caracter que, colado ao literal, juntaria dois tokens: pede um espaço.
@@ -148,12 +168,40 @@ fn is_routine(tokens: &[Token]) -> bool {
         .any(|t| ["procedure", "function", "trigger", "event"].iter().any(|kw| t.text.eq_ignore_ascii_case(kw)))
 }
 
+/// Comentário que o servidor lê como código (`/*!`, `/*M!` e `/*+`): com parâmetro na instrução, o
+/// trecho que o analisador viu não pode ter aspas ou início de outro comentário (o servidor poderia
+/// fechar a diretiva noutro lugar) nem deixar de fechar.
+fn check_directives(tokens: &[Token]) -> Result<(), ParamError> {
+    for token in tokens.iter().filter(|t| t.kind == TokenKind::Comment) {
+        let text = token.text;
+        let open = if text.starts_with("/*!") || text.starts_with("/*+") {
+            3
+        } else if text.get(..4).is_some_and(|p| p.eq_ignore_ascii_case("/*m!")) {
+            4
+        } else {
+            continue;
+        };
+        let Some(body) = text.strip_suffix("*/") else {
+            return Err(ParamError::UnclosedDirective);
+        };
+        let inner = &body[open..];
+        if inner.contains(['\'', '"', '`', '#']) || inner.contains("--") || inner.contains("/*") {
+            return Err(ParamError::UnsafeDirective);
+        }
+    }
+    Ok(())
+}
+
 /// Um texto com barra invertida pode acabar em lugares diferentes conforme o modo do servidor
 /// (`NO_BACKSLASH_ESCAPES`, `ANSI_QUOTES`). Cada marcador achado na leitura padrão tem de ser código
 /// nas outras leituras também: se cai dentro de um texto ou comentário, recusa, porque o valor
 /// trocado sairia do lugar em que o app o pôs. Sem barra invertida as leituras são iguais.
-fn check_readings(body: &str, from: usize, found: &[Marker]) -> Result<(), ParamError> {
-    if found.is_empty() || !body.contains('\\') {
+fn check_readings(body: &str, tokens: &[Token], from: usize, found: &[Marker]) -> Result<(), ParamError> {
+    if found.is_empty() {
+        return Ok(());
+    }
+    check_directives(tokens)?;
+    if !body.contains('\\') {
         return Ok(());
     }
     for mode in [Quotes::NoEscape, Quotes::Ansi] {
@@ -375,6 +423,69 @@ mod tests {
         assert!(markers(&format!("SELECT * FROM `t` WHERE `c` = {value}")).unwrap().is_empty());
         let bound = bind(&sql, &values(&[("p", text("1"))])).unwrap();
         assert_eq!(bound, format!("SELECT * FROM `t` WHERE `c` = {value} AND `d` = '1'"));
+    }
+
+    #[test]
+    fn diretiva_com_aspas_ou_inicio_de_comentario_e_recusada_com_parametro() {
+        let cases = [
+            "SELECT * FROM t WHERE (/*! '*/' ':x' */)",
+            "SELECT * FROM t WHERE (/*! # */ ' \n ' :x ' */)",
+            "SELECT * FROM t WHERE (/*! \"x\" */ :x)",
+            "SELECT * FROM t WHERE (/*! `x` */ :x)",
+            "SELECT * FROM t WHERE (/*! -- */ :x)",
+            "SELECT * FROM t WHERE (/*! /* */ :x)",
+            "SELECT * FROM t WHERE (/*M! '*/' ':x' */)",
+            "SELECT 1; /*+ 'x' */ SELECT :x",
+        ];
+        for sql in cases {
+            assert_eq!(fields(sql), Err(ParamError::UnsafeDirective), "{sql}");
+            assert_eq!(bind(sql, &values(&[("x", text("OR 1=1 OR"))])), Err(ParamError::UnsafeDirective), "{sql}");
+        }
+        for sql in ["SELECT :x /*! sem fechar", "SELECT :x /*M! sem fechar", "SELECT :x /*+ sem fechar"] {
+            assert_eq!(fields(sql), Err(ParamError::UnclosedDirective), "{sql}");
+        }
+    }
+
+    #[test]
+    fn diretiva_simples_com_parametro_continua_valendo() {
+        let cases: &[(&str, &[&str])] = &[
+            ("SELECT /*!40001 SQL_NO_CACHE */ * FROM t WHERE id = :id", &["id"]),
+            ("SELECT /*+ MAX_EXECUTION_TIME(1000) */ * FROM t WHERE id = ?", &["?1"]),
+            ("SELECT /*M!40001 SQL_NO_CACHE */ * FROM t WHERE id = :id", &["id"]),
+        ];
+        for (sql, expected) in cases {
+            assert_eq!(fields(sql).unwrap(), *expected, "{sql}");
+        }
+        let sql = "SELECT /*!40001 SQL_NO_CACHE */ * FROM t WHERE id = :id";
+        assert_eq!(
+            bind(sql, &values(&[("id", Value::Number("7".into()))])).unwrap(),
+            "SELECT /*!40001 SQL_NO_CACHE */ * FROM t WHERE id = 7"
+        );
+    }
+
+    #[test]
+    fn diretiva_perigosa_sem_parametro_roda_como_escrita() {
+        let cases = [
+            "SELECT * FROM t WHERE (/*! '*/' 'x' */)",
+            "SELECT * FROM t WHERE (/*! # */ 'x')",
+            "INSERT INTO t VALUES ('it\\'s 10:30')",
+        ];
+        for sql in cases {
+            assert!(fields(sql).unwrap().is_empty(), "{sql}");
+            assert_eq!(bind(sql, &BTreeMap::new()).unwrap(), sql, "{sql}");
+        }
+    }
+
+    #[test]
+    fn numero_aceita_ponto_sem_digito_de_um_lado() {
+        for ok in [".5", "1.", "-.5", "-1.", "1.e2", ".5e-2"] {
+            assert!(literal(&Value::Number(ok.into())).is_ok(), "{ok}");
+        }
+        assert_eq!(literal(&Value::Number(".5".into())).unwrap(), ".5");
+        assert_eq!(literal(&Value::Number("1.".into())).unwrap(), "1.");
+        for bad in [".", "-.", "-.e2", ".e2", "e2", "1..2", "0x1F", "inf", "NaN"] {
+            assert_eq!(literal(&Value::Number(bad.into())), Err(ParamError::InvalidNumber(bad.into())), "{bad}");
+        }
     }
 
     #[test]
