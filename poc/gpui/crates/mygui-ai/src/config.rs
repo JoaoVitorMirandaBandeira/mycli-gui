@@ -4,10 +4,10 @@
 //! |---|---|
 //! | `ANTHROPIC_API_KEY` ou `MYGUI_AI_KEY` | chave; sozinha já liga o assistente com a Anthropic |
 //! | `GEMINI_API_KEY` (ou `GOOGLE_API_KEY`) | chave do Gemini (endpoint compatível com OpenAI) |
-//! | `MYGUI_AI_PROVIDER` | `off`, `claude-cli`, `gemini-cli`, `codex-cli`, `anthropic`, `gemini`, `openai` ou `ollama` |
+//! | `MYGUI_AI_PROVIDER` | `off`, `claude-cli`, `gemini-cli`, `codex-cli`, `grok-cli`, `anthropic`, `gemini`, `openai` ou `ollama` |
 //! | `MYGUI_AI_URL` | endpoint completo (obrigatório em `openai`) |
 //! | `MYGUI_AI_MODEL` | modelo (obrigatório em `openai` e `ollama`; opcional nos CLIs) |
-//! | `MYGUI_AI_CLI` | caminho personalizado do executável do CLI (`claude`, `gemini` ou `codex`) |
+//! | `MYGUI_AI_CLI` | caminho personalizado do executável do CLI (`claude`, `gemini`, `codex` ou `grok`) |
 use std::ffi::OsStr;
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -28,6 +28,8 @@ pub enum Provider {
     GeminiCli,
     /// OpenAI Codex CLI local (`codex exec --json --sandbox read-only … -`): usa a autenticação local.
     CodexCli,
+    /// Grok Build CLI local (`grok --output-format plain --prompt-file …`): usa a conta autenticada.
+    GrokCli,
     /// API Messages da Anthropic (`x-api-key`, eventos `content_block_delta`).
     Anthropic,
     /// Google Gemini via endpoint compatível com OpenAI.
@@ -44,6 +46,7 @@ impl Provider {
             Provider::ClaudeCli => "Claude local (CLI)",
             Provider::GeminiCli => "Gemini local (CLI)",
             Provider::CodexCli => "OpenAI / Codex local (CLI)",
+            Provider::GrokCli => "Grok local (CLI)",
             Provider::Anthropic => "Anthropic",
             Provider::Gemini => "Gemini",
             Provider::OpenAi => "endpoint compatível",
@@ -57,6 +60,7 @@ impl Provider {
             Provider::ClaudeCli => Some("claude"),
             Provider::GeminiCli => Some("gemini"),
             Provider::CodexCli => Some("codex"),
+            Provider::GrokCli => Some("grok"),
             Provider::Anthropic | Provider::Gemini | Provider::OpenAi | Provider::Ollama => None,
         }
     }
@@ -79,6 +83,7 @@ pub enum ProviderChoice {
     ClaudeCli,
     GeminiCli,
     CodexCli,
+    GrokCli,
     Anthropic,
     Gemini,
     OpenAi,
@@ -86,11 +91,12 @@ pub enum ProviderChoice {
 }
 
 impl ProviderChoice {
-    pub const ALL: [ProviderChoice; 8] = [
+    pub const ALL: [ProviderChoice; 9] = [
         ProviderChoice::Off,
         ProviderChoice::ClaudeCli,
         ProviderChoice::GeminiCli,
         ProviderChoice::CodexCli,
+        ProviderChoice::GrokCli,
         ProviderChoice::Anthropic,
         ProviderChoice::Gemini,
         ProviderChoice::OpenAi,
@@ -103,6 +109,7 @@ impl ProviderChoice {
             ProviderChoice::ClaudeCli => "claude-cli",
             ProviderChoice::GeminiCli => "gemini-cli",
             ProviderChoice::CodexCli => "codex-cli",
+            ProviderChoice::GrokCli => "grok-cli",
             ProviderChoice::Anthropic => "anthropic",
             ProviderChoice::Gemini => "gemini",
             ProviderChoice::OpenAi => "openai",
@@ -116,6 +123,7 @@ impl ProviderChoice {
             "claude-cli" | "claude_cli" | "claude-local" | "local-claude" | "cli" => Some(ProviderChoice::ClaudeCli),
             "gemini-cli" | "gemini_cli" | "gemini-local" => Some(ProviderChoice::GeminiCli),
             "codex-cli" | "codex_cli" | "codex" | "openai-cli" | "openai_cli" => Some(ProviderChoice::CodexCli),
+            "grok-cli" | "grok_cli" | "grok-local" => Some(ProviderChoice::GrokCli),
             "anthropic" => Some(ProviderChoice::Anthropic),
             "gemini" => Some(ProviderChoice::Gemini),
             "openai" | "compat" => Some(ProviderChoice::OpenAi),
@@ -130,6 +138,7 @@ impl ProviderChoice {
             ProviderChoice::ClaudeCli => "Claude local (CLI)",
             ProviderChoice::GeminiCli => "Gemini local (CLI)",
             ProviderChoice::CodexCli => "OpenAI / Codex local (CLI)",
+            ProviderChoice::GrokCli => "Grok local (CLI)",
             ProviderChoice::Anthropic => "Anthropic (API Key)",
             ProviderChoice::Gemini => "Gemini (API Key)",
             ProviderChoice::OpenAi => "OpenAI compatível",
@@ -143,6 +152,7 @@ impl ProviderChoice {
             ProviderChoice::ClaudeCli => Some(Provider::ClaudeCli),
             ProviderChoice::GeminiCli => Some(Provider::GeminiCli),
             ProviderChoice::CodexCli => Some(Provider::CodexCli),
+            ProviderChoice::GrokCli => Some(Provider::GrokCli),
             ProviderChoice::Anthropic => Some(Provider::Anthropic),
             ProviderChoice::Gemini => Some(Provider::Gemini),
             ProviderChoice::OpenAi => Some(Provider::OpenAi),
@@ -155,6 +165,7 @@ impl ProviderChoice {
             Provider::ClaudeCli => ProviderChoice::ClaudeCli,
             Provider::GeminiCli => ProviderChoice::GeminiCli,
             Provider::CodexCli => ProviderChoice::CodexCli,
+            Provider::GrokCli => ProviderChoice::GrokCli,
             Provider::Anthropic => ProviderChoice::Anthropic,
             Provider::Gemini => ProviderChoice::Gemini,
             Provider::OpenAi => ProviderChoice::OpenAi,
@@ -223,7 +234,7 @@ impl fmt::Debug for Config {
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum ConfigError {
     #[error(
-        "MYGUI_AI_PROVIDER inválido: {0} (use off, claude-cli, gemini-cli, codex-cli, anthropic, gemini, openai ou ollama)"
+        "MYGUI_AI_PROVIDER inválido: {0} (use off, claude-cli, gemini-cli, codex-cli, grok-cli, anthropic, gemini, openai ou ollama)"
     )]
     Provider(String),
     #[error("falta {0} para o assistente de IA")]
@@ -283,6 +294,7 @@ impl Config {
                 "claude-cli" | "claude_cli" | "claude-local" | "local-claude" | "cli" => Provider::ClaudeCli,
                 "gemini-cli" | "gemini_cli" | "gemini-local" => Provider::GeminiCli,
                 "codex-cli" | "codex_cli" | "codex" | "openai-cli" | "openai_cli" => Provider::CodexCli,
+                "grok-cli" | "grok_cli" | "grok-local" => Provider::GrokCli,
                 "anthropic" | "claude" => Provider::Anthropic,
                 "gemini" => Provider::Gemini,
                 "openai" | "compat" => Provider::OpenAi,
@@ -294,7 +306,9 @@ impl Config {
             Provider::Anthropic => key.or_else(|| var("ANTHROPIC_API_KEY")),
             Provider::Gemini => key.or_else(|| var("GEMINI_API_KEY")).or_else(|| var("GOOGLE_API_KEY")),
             Provider::OpenAi => key,
-            Provider::ClaudeCli | Provider::GeminiCli | Provider::CodexCli | Provider::Ollama => None,
+            Provider::ClaudeCli | Provider::GeminiCli | Provider::CodexCli | Provider::GrokCli | Provider::Ollama => {
+                None
+            }
         };
         Self::build_with(provider, var("MYGUI_AI_URL"), var("MYGUI_AI_MODEL"), var("MYGUI_AI_CLI"), key, &detect_cli)
             .map(Some)
@@ -329,7 +343,9 @@ impl Config {
                 .or_else(|| var("GEMINI_API_KEY"))
                 .or_else(|| var("GOOGLE_API_KEY")),
             Provider::OpenAi => clean(vault_key).or_else(|| var("MYGUI_AI_KEY")),
-            Provider::ClaudeCli | Provider::GeminiCli | Provider::CodexCli | Provider::Ollama => None,
+            Provider::ClaudeCli | Provider::GeminiCli | Provider::CodexCli | Provider::GrokCli | Provider::Ollama => {
+                None
+            }
         };
         Self::build_with(
             provider,
@@ -401,7 +417,9 @@ impl Config {
             (Provider::Gemini, None) => GEMINI_URL.into(),
             (Provider::Ollama, None) => OLLAMA_URL.into(),
             (Provider::OpenAi, None) => return Err(ConfigError::Missing("MYGUI_AI_URL")),
-            (Provider::ClaudeCli | Provider::GeminiCli | Provider::CodexCli, None) => unreachable!(),
+            (Provider::ClaudeCli | Provider::GeminiCli | Provider::CodexCli | Provider::GrokCli, None) => {
+                unreachable!()
+            }
         };
         if !allowed_url(&url) {
             return Err(ConfigError::Url(url));
@@ -430,6 +448,7 @@ impl Config {
             Provider::ClaudeCli => return "claude local",
             Provider::GeminiCli => return "gemini local",
             Provider::CodexCli => return "codex local",
+            Provider::GrokCli => return "grok local",
             _ => {}
         }
         let rest = self.url.split_once("://").map_or(self.url.as_str(), |(_, r)| r);
@@ -456,7 +475,7 @@ fn clean_str(v: &str) -> Option<String> {
     (!trimmed.is_empty()).then(|| trimmed.to_string())
 }
 
-/// Procura o executável `bin` (`claude`, `gemini` ou `codex`) no sistema (`PATH` e
+/// Procura o executável `bin` (`claude`, `gemini`, `codex` ou `grok`) no sistema (`PATH` e
 /// `~/.local/bin/<bin>`), ou valida o caminho personalizado informado.
 pub fn detect_cli(bin: &str, custom: Option<&str>) -> Option<PathBuf> {
     default_detect_cli(bin, custom)
@@ -665,6 +684,7 @@ mod tests {
             ("gemini-cli", Provider::GeminiCli, "gemini", "gemini local"),
             ("codex-cli", Provider::CodexCli, "codex", "codex local"),
             ("openai-cli", Provider::CodexCli, "codex", "codex local"),
+            ("grok-cli", Provider::GrokCli, "grok", "grok local"),
         ] {
             let c = Config::from_vars_with(vars(&[("MYGUI_AI_PROVIDER", prov_env)]), fake_cli).unwrap().unwrap();
             assert_eq!(c.provider, expected_prov);
@@ -712,7 +732,7 @@ mod tests {
             Config::from_vars(vars(&[("ANTHROPIC_API_KEY", "k"), ("MYGUI_AI_URL", "http://exemplo.com/v1")])),
             Err(ConfigError::Url(_))
         ));
-        for prov in ["claude-cli", "gemini-cli", "codex-cli"] {
+        for prov in ["claude-cli", "gemini-cli", "codex-cli", "grok-cli"] {
             assert!(matches!(
                 Config::from_vars_with(vars(&[("MYGUI_AI_PROVIDER", prov)]), |_, _| None),
                 Err(ConfigError::CliNotFound(_))
@@ -738,7 +758,7 @@ mod tests {
     fn deteccao_dos_clis_path_e_home() {
         let home = Path::new("/home/joao");
         let path = OsStr::new("/usr/bin:/bin");
-        for bin in ["claude", "gemini", "codex"] {
+        for bin in ["claude", "gemini", "codex", "grok"] {
             let local = PathBuf::from(format!("/home/joao/.local/bin/{bin}"));
             let usr_bin = PathBuf::from(format!("/usr/bin/{bin}"));
 
@@ -794,6 +814,15 @@ mod tests {
         let codex_ui = AiSettings { provider: ProviderChoice::CodexCli, ..Default::default() };
         let c = Config::resolve_with(Some(&codex_ui), None, vars(&[]), fake_cli).unwrap().unwrap();
         assert_eq!(c.provider, Provider::CodexCli);
+
+        let grok_ui =
+            AiSettings { provider: ProviderChoice::GrokCli, model: "grok-modelo".into(), ..Default::default() };
+        let c = Config::resolve_with(Some(&grok_ui), None, vars(&[("ANTHROPIC_API_KEY", "sk-env")]), fake_cli)
+            .unwrap()
+            .unwrap();
+        assert_eq!(c.provider, Provider::GrokCli);
+        assert_eq!(c.model, "grok-modelo");
+        assert_eq!(c.key(), None);
 
         // 4. UI Anthropic e Gemini usam chave do cofre com prioridade sobre ambiente, sem vazar em Debug
         let ant_ui = AiSettings {
@@ -869,6 +898,19 @@ mod tests {
             ),
             Ok(None)
         );
+    }
+
+    /// Cada escolha da interface vai ao `state.json` e volta igual; o id do Grok é `grok-cli`.
+    #[test]
+    fn escolhas_da_interface_fazem_ida_e_volta_pelo_json() {
+        assert_eq!(ProviderChoice::GrokCli.id(), "grok-cli");
+        for choice in ProviderChoice::ALL {
+            assert_eq!(ProviderChoice::from_id(choice.id()), Some(choice));
+            let s = AiSettings { provider: choice, model: "m".into(), ..Default::default() };
+            assert_eq!(AiSettings::from_doc(&json!({ "ai": s.to_json() })), Some(s));
+        }
+        assert_eq!(ProviderChoice::from_id("grok_cli"), Some(ProviderChoice::GrokCli));
+        assert_eq!(ProviderChoice::from_id("grok-local"), Some(ProviderChoice::GrokCli));
     }
 
     #[test]

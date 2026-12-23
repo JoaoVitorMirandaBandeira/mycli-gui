@@ -72,7 +72,7 @@ pub fn request_body(cfg: &Config, prompt: &Prompt) -> Value {
                 {"role": "user", "content": prompt.user},
             ],
         }),
-        Provider::ClaudeCli | Provider::GeminiCli | Provider::CodexCli => Value::Null,
+        Provider::ClaudeCli | Provider::GeminiCli | Provider::CodexCli | Provider::GrokCli => Value::Null,
     }
 }
 
@@ -96,22 +96,22 @@ pub fn stream_plan(
 ) -> Result<String, AiError> {
     match cfg.provider {
         Provider::ClaudeCli => stream_cli(cfg, prompt, cancel, true, on_text),
-        Provider::GeminiCli | Provider::CodexCli => {
+        Provider::GeminiCli | Provider::CodexCli | Provider::GrokCli => {
             Err(AiError::Server("Selecione Claude local, um provedor por API ou Ollama para analisar o plano.".into()))
         }
         _ => stream(cfg, prompt, cancel, on_text),
     }
 }
 
-/// Se "Perguntar ao resultado" pode mandar linhas a este provedor. Codex e Gemini CLI não garantem o modo
-/// sem ferramentas nem sessão não gravada (só o Claude local tem o modo de `stream_plan`): recusam.
+/// Se "Perguntar ao resultado" pode mandar linhas a este provedor. Codex, Gemini e Grok CLI não garantem o
+/// modo sem ferramentas nem sessão não gravada (só o Claude local tem o modo de `stream_plan`): recusam.
 pub fn permite_linhas(provider: Provider) -> bool {
     recusa_linhas(provider).is_none()
 }
 
 /// A mensagem de recusa de "Perguntar ao resultado" para este provedor, se ele não recebe linhas.
 pub fn recusa_linhas(provider: Provider) -> Option<String> {
-    if matches!(provider, Provider::GeminiCli | Provider::CodexCli) {
+    if matches!(provider, Provider::GeminiCli | Provider::CodexCli | Provider::GrokCli) {
         return Some(format!(
             "Perguntar ao resultado não usa {}: esse CLI não garante o modo sem ferramentas. Use Claude local, um provedor por API ou Ollama.",
             provider.label()
@@ -163,7 +163,7 @@ pub fn stream(
                 req = req.set("authorization", &format!("Bearer {key}"));
             }
         }
-        Provider::ClaudeCli | Provider::GeminiCli | Provider::CodexCli => unreachable!(),
+        Provider::ClaudeCli | Provider::GeminiCli | Provider::CodexCli | Provider::GrokCli => unreachable!(),
     }
     let resp = match req.send_string(&request_body(cfg, prompt).to_string()) {
         Ok(r) => r,
@@ -258,6 +258,42 @@ mod tests {
 
     fn prompt() -> Prompt {
         Prompt { system: "sis".into(), user: "usr".into() }
+    }
+
+    /// O Grok não tem o modo sem ferramentas do plano nem o de "Perguntar ao resultado": as duas
+    /// recusas acontecem antes de abrir processo (o script marcador não pode rodar).
+    #[cfg(unix)]
+    #[test]
+    fn grok_recusado_no_plano_e_em_perguntar_ao_resultado() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let _guard = crate::cli::CLI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!("mygui-ai-grok-recusa-{}", std::process::id()));
+        _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let marcador = dir.join("executou.txt");
+        let script = dir.join("grok_marcador.sh");
+        std::fs::write(&script, format!("#!/bin/sh\necho executou > '{}'\n", marcador.display())).unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let caminho = script.to_string_lossy().into_owned();
+        let cfg = Config::from_vars_with(
+            |k| match k {
+                "MYGUI_AI_PROVIDER" => Some("grok-cli".into()),
+                "MYGUI_AI_CLI" => Some(caminho.clone()),
+                _ => None,
+            },
+            |_, p| Some(std::path::PathBuf::from(p.unwrap_or("grok"))),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(cfg.provider, Provider::GrokCli);
+
+        let plano = stream_plan(&cfg, &prompt(), &Cancel::new(), |_| {});
+        assert!(matches!(plano, Err(AiError::Server(ref m)) if m.contains("analisar o plano")), "{plano:?}");
+        let linhas = stream_com_linhas(&cfg, &prompt(), &Cancel::new(), |_| {});
+        assert!(matches!(linhas, Err(AiError::Recusado(ref m)) if m.contains("Grok local (CLI)")), "{linhas:?}");
+        assert!(!marcador.exists(), "o Grok rodou numa recusa");
+        _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

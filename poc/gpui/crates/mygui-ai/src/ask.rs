@@ -255,6 +255,7 @@ mod tests {
         assert!(crate::permite_linhas(Provider::Ollama));
         assert!(!crate::permite_linhas(Provider::CodexCli));
         assert!(!crate::permite_linhas(Provider::GeminiCli));
+        assert!(!crate::permite_linhas(Provider::GrokCli));
     }
 
     #[test]

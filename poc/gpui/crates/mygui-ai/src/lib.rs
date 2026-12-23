@@ -19,8 +19,8 @@ mod sse;
 
 pub use ask::{AskCell, AskError, AskPrompt, ResultSample, ask_result};
 pub use cli::{
-    Cancel, CliEvent, claude_args, cli_args, close_all, codex_args, gemini_args, parse_codex_stream_json_line,
-    parse_gemini_stream_json_line, parse_stream_json_line,
+    Cancel, CliEvent, claude_args, cli_args, close_all, codex_args, gemini_args, grok_args,
+    parse_codex_stream_json_line, parse_gemini_stream_json_line, parse_stream_json_line,
 };
 pub use client::{AiError, permite_linhas, recusa_linhas, request_body, stream, stream_com_linhas, stream_plan};
 pub use config::{

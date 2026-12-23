@@ -1,6 +1,6 @@
 //! Popup de Configurações (botão ⚙ no cabeçalho, #209):
 //! - "Linhas máx. por resultado" da aba ativa (migrado do dropdown anterior);
-//! - "✨ Assistente de IA" (#40): Desligado, CLIs locais (Claude, Gemini, OpenAI/Codex),
+//! - "✨ Assistente de IA" (#40): Desligado, CLIs locais (Claude, Gemini, OpenAI/Codex, Grok),
 //!   Anthropic (API Key), Gemini (API Key), OpenAI compatível e Ollama (local), com botão
 //!   "Testar", aviso de privacidade e armazenamento exclusivo de chaves no cofre do sistema (#22);
 //! - "Claude (MCP)" (#41): conectar ao Claude Code e ver a atividade do MCP (em `settings_mcp.rs`).
@@ -178,33 +178,45 @@ struct CliSpec {
     provider: Provider,
     bin: &'static str,
     model_hint: &'static str,
-    presets: [(&'static str, &'static str); 3],
+    /// Atalhos de modelo; o Grok só tem o padrão, porque não se sabe a lista de modelos dele.
+    presets: &'static [(&'static str, &'static str)],
     note: &'static str,
 }
 
-const CLI_SPECS: [CliSpec; 3] = [
+const CLI_SPECS: [CliSpec; 4] = [
     CliSpec {
         provider: Provider::ClaudeCli,
         bin: "claude",
         model_hint: "padrão do CLI (ou ex.: sonnet, opus)",
-        presets: [("padrão", ""), ("sonnet", "sonnet"), ("opus", "opus")],
+        presets: &[("padrão", ""), ("sonnet", "sonnet"), ("opus", "opus")],
         note: "Usa a conta autenticada do Claude Code CLI, sem API Key. Prompt via stdin, --tools \"\" e sem histórico de sessão.",
     },
     CliSpec {
         provider: Provider::GeminiCli,
         bin: "gemini",
         model_hint: "padrão do CLI (ou ex.: flash, pro)",
-        presets: [("padrão", ""), ("flash", "flash"), ("pro", "pro")],
+        presets: &[("padrão", ""), ("flash", "flash"), ("pro", "pro")],
         note: "Usa a conta autenticada do Gemini CLI, sem API Key no app. Prompt via stdin em streaming (--output-format stream-json).",
     },
     CliSpec {
         provider: Provider::CodexCli,
         bin: "codex",
         model_hint: "padrão do CLI (ou ex.: gpt-5-codex, o4-mini)",
-        presets: [("padrão", ""), ("gpt-5-codex", "gpt-5-codex"), ("o4-mini", "o4-mini")],
+        presets: &[("padrão", ""), ("gpt-5-codex", "gpt-5-codex"), ("o4-mini", "o4-mini")],
         note: "Usa a conta autenticada do Codex CLI (OpenAI), sem API Key no app. Prompt via stdin com --sandbox read-only e --ephemeral.",
     },
+    CliSpec {
+        provider: Provider::GrokCli,
+        bin: "grok",
+        model_hint: "padrão do CLI (opcional; o mesmo nome que vai em grok -m)",
+        presets: &[("padrão", "")],
+        note: "Usa a conta autenticada do Grok Build, sem API Key no app. O prompt vai num arquivo temporário privado (--prompt-file) e a resposta chega como texto puro.",
+    },
 ];
+
+/// Aviso fixo com o Grok escolhido: as conversas dele ficam em disco e os MCP configurados podem entrar.
+const AVISO_GROK: &str =
+    "O Grok guarda as conversas no disco e pode carregar os servidores MCP que você configurou nele.";
 
 fn cli_spec(provider: Provider) -> Option<&'static CliSpec> {
     CLI_SPECS.iter().find(|s| s.provider == provider)
@@ -874,7 +886,7 @@ impl SettingsDialog {
         };
         let current_model = fields.model.read(cx).value().trim().to_string();
         let model_entity = fields.model.clone();
-        let chips = spec.presets.into_iter().enumerate().map(|(i, (label, value))| {
+        let chips = spec.presets.iter().copied().enumerate().map(|(i, (label, value))| {
             let active = current_model == value;
             let model_entity = model_entity.clone();
             button(("cli-model-preset", (provider as usize) * 8 + i), p)
@@ -910,6 +922,9 @@ impl SettingsDialog {
                     ),
             )
             .child(div().text_size(px(12.)).text_color(p.mut_).child(spec.note))
+            .when(provider == Provider::GrokCli, |d| {
+                d.child(div().text_size(px(12.)).text_color(p.warn).child(AVISO_GROK))
+            })
             .into_any_element()
     }
 
@@ -982,7 +997,7 @@ fn env_key_for(provider: Provider) -> Option<String> {
         Provider::Anthropic => &["MYGUI_AI_KEY", "ANTHROPIC_API_KEY"],
         Provider::Gemini => &["MYGUI_AI_KEY", "GEMINI_API_KEY", "GOOGLE_API_KEY"],
         Provider::OpenAi => &["MYGUI_AI_KEY"],
-        Provider::ClaudeCli | Provider::GeminiCli | Provider::CodexCli | Provider::Ollama => &[],
+        Provider::ClaudeCli | Provider::GeminiCli | Provider::CodexCli | Provider::GrokCli | Provider::Ollama => &[],
     };
     vars.iter().find_map(|k| env_var(k))
 }
@@ -1046,7 +1061,7 @@ fn validate_draft_fields(settings: &AiSettings) -> Result<(), String> {
             "Informe a URL do Ollama.",
             "Informe o modelo do Ollama (ex.: qwen2.5-coder).",
         ),
-        Provider::ClaudeCli | Provider::GeminiCli | Provider::CodexCli => unreachable!(),
+        Provider::ClaudeCli | Provider::GeminiCli | Provider::CodexCli | Provider::GrokCli => unreachable!(),
     }
 }
 
@@ -1131,7 +1146,9 @@ impl Render for SettingsDialog {
                                 .child("Executa localmente pelo Ollama: nada sai da máquina e não usa chave."),
                         )
                         .into_any_element(),
-                    Provider::ClaudeCli | Provider::GeminiCli | Provider::CodexCli => unreachable!(),
+                    Provider::ClaudeCli | Provider::GeminiCli | Provider::CodexCli | Provider::GrokCli => {
+                        unreachable!()
+                    }
                 }
             }
         };
@@ -1374,7 +1391,7 @@ mod tests {
 
     #[test]
     fn runtime_solicita_cofre_apenas_quando_provedor_usa_chave() {
-        for cli_prov in ["claude-cli", "gemini-cli", "codex-cli"] {
+        for cli_prov in ["claude-cli", "gemini-cli", "codex-cli", "grok-cli"] {
             let rt_cli = AiRuntime::from_doc(&json!({ "ai": { "provider": cli_prov } }));
             assert_eq!(rt_cli.vault_lookup_needed_with(vars(&[])), None);
         }
@@ -1391,6 +1408,15 @@ mod tests {
             assert_eq!(cfg.provider, prov);
             assert_eq!(cfg.key(), Some(secret));
         }
+    }
+
+    /// O Grok aparece na lista de CLIs com o executável `grok` e só o atalho "padrão" de modelo.
+    #[test]
+    fn grok_na_lista_de_clis_so_com_o_padrao() {
+        let spec = cli_spec(Provider::GrokCli).expect("Grok na lista de CLIs");
+        assert_eq!(spec.bin, "grok");
+        assert_eq!(spec.presets, &[("padrão", "")]);
+        assert!(cli_spec(Provider::Ollama).is_none());
     }
 
     #[test]
@@ -1419,7 +1445,9 @@ mod tests {
         };
         assert!(validate_draft_fields(&bad_gemini_url).is_err());
 
-        for cli_choice in [ProviderChoice::ClaudeCli, ProviderChoice::GeminiCli, ProviderChoice::CodexCli] {
+        for cli_choice in
+            [ProviderChoice::ClaudeCli, ProviderChoice::GeminiCli, ProviderChoice::CodexCli, ProviderChoice::GrokCli]
+        {
             let good = AiSettings { provider: cli_choice, ..Default::default() };
             assert!(validate_draft_fields(&good).is_ok());
             let bad_path = AiSettings {

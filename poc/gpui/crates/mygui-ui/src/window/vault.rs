@@ -109,6 +109,7 @@ pub(super) fn ai_vault_target(provider: mygui_ai::Provider) -> Option<&'static s
         mygui_ai::Provider::ClaudeCli
         | mygui_ai::Provider::GeminiCli
         | mygui_ai::Provider::CodexCli
+        | mygui_ai::Provider::GrokCli
         | mygui_ai::Provider::Ollama => None,
     }
 }
