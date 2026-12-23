@@ -9,6 +9,7 @@ use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 #[cfg(unix)]
 use std::os::unix::process::CommandExt as _;
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -44,8 +45,20 @@ impl Drop for Tunnel {
 
 static TUNNELS: Mutex<Option<HashMap<Key, Tunnel>>> = Mutex::new(None);
 
+/// Ligada ao fechar o app (ver `close_all`): nenhum túnel novo abre depois disso. Um `ssh` aberto
+/// depois do fechamento ficaria órfão, como o de um `KILL QUERY` ainda em curso.
+static SAINDO: AtomicBool = AtomicBool::new(false);
+
 fn tunnels() -> MutexGuard<'static, Option<HashMap<Key, Tunnel>>> {
     TUNNELS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Recusa abrir túnel quando o app está saindo.
+fn recusar_se_saindo(saindo: &AtomicBool) -> DbResult<()> {
+    if saindo.load(Ordering::SeqCst) {
+        return Err(DbError::Tunnel("o app está fechando: nenhum túnel novo é aberto".into()));
+    }
+    Ok(())
 }
 
 /// Destino aceito para o `ssh`: sem espaço nem controle e sem começar com `-` (seria lido como opção).
@@ -60,7 +73,9 @@ pub(crate) fn local_port(dest: &str, host: &str, port: u16) -> DbResult<u16> {
         return Err(DbError::Tunnel(format!("host SSH inválido: “{dest}”")));
     }
     let key = Key { dest: dest.into(), host: host.into(), port };
+    // o lock segura também a abertura: `close_all` espera por ela e fecha o túnel que ela criou
     let mut guard = tunnels();
+    recusar_se_saindo(&SAINDO)?;
     let map = guard.get_or_insert_with(HashMap::new);
     if let Some(t) = map.get_mut(&key) {
         if matches!(t.child.try_wait(), Ok(None)) {
@@ -74,9 +89,20 @@ pub(crate) fn local_port(dest: &str, host: &str, port: u16) -> DbResult<u16> {
     Ok(local)
 }
 
-/// Encerra todos os túneis (chamado ao fechar o app: nenhum `ssh` fica órfão).
+/// Encerra todos os túneis e recusa abrir outros (chamado ao fechar o app: nenhum `ssh` fica órfão).
 pub fn close_all() {
-    tunnels().take();
+    let mut guard = tunnels();
+    SAINDO.store(true, Ordering::SeqCst);
+    guard.take();
+}
+
+/// Encerra o túnel desse trio, se houver um aberto. Quem ainda usa o trio abre outro na próxima
+/// conexão: só chame quando nenhum destino aberto depende dele.
+pub fn fechar(dest: &str, host: &str, port: u16) {
+    let key = Key { dest: dest.into(), host: host.into(), port };
+    if let Some(map) = tunnels().as_mut() {
+        map.remove(&key);
+    }
 }
 
 /// Os argumentos do `ssh`: só encaminhamento (`-N`), sem perguntar nada no terminal
@@ -153,6 +179,25 @@ fn spawn(mut cmd: Command, key: &Key, local_port: u16, timeout: Duration) -> DbR
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fechar_tunel_que_nao_existe_nao_faz_nada() {
+        // sem túnel aberto para o trio, fechar é no-op (e não abre nenhum processo)
+        fechar("ssh-sintetico", "db-sintetico.invalido", 3306);
+        assert!(tunnels().as_ref().is_none_or(|m| !m.contains_key(&Key {
+            dest: "ssh-sintetico".into(),
+            host: "db-sintetico.invalido".into(),
+            port: 3306,
+        })));
+    }
+
+    #[test]
+    fn recusa_abrir_tunel_so_quando_o_app_esta_saindo() {
+        // o estado é passado por parâmetro: o estático global não pode mudar nos testes paralelos
+        assert!(recusar_se_saindo(&AtomicBool::new(false)).is_ok());
+        let err = recusar_se_saindo(&AtomicBool::new(true)).unwrap_err();
+        assert!(err.to_string().contains("fechando"), "{err}");
+    }
 
     #[test]
     fn destino_valido() {

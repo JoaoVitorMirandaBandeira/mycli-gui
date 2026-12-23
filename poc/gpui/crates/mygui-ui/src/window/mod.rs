@@ -16,6 +16,7 @@ mod help;
 pub(crate) mod history;
 mod objects;
 mod password;
+mod schemas;
 mod settings;
 mod settings_mcp;
 pub(crate) use settings::AiRuntime;
@@ -94,6 +95,7 @@ pub(crate) fn sidebar_extent(cx: &App) -> f32 {
 }
 
 pub(crate) fn bind_keys(cx: &mut App) {
+    schemas::bind_keys(cx);
     // execução (F5, Ctrl+Enter, Ctrl+E, Ctrl+Shift+Enter) não fica na janela: valeria para o filtro
     // da lateral. Quem executa é a aba (`tab::key_bindings`); o mapa só revela o editor.
     cx.bind_keys([
@@ -208,6 +210,10 @@ pub struct MainWindow {
     /// Leitura do mapa do banco (◫ na lateral); um novo clique substitui o anterior.
     _er_map: Task<()>,
     map: Option<er_map::OpenMap>,
+    /// Tela "Comparar schemas" (#37): no lugar do editor enquanto estiver aberta.
+    schemas: Option<schemas::Comparar>,
+    /// Leituras de telas de comparação já fechadas que ainda rodam (ver `schemas::LeiturasSoltas`).
+    leituras_soltas: schemas::LeiturasSoltas,
     /// Leituras de definição de objetos em andamento (#35), uma por pedido; cada uma sai ao
     /// terminar, e fechar a janela cancela todas.
     definitions: HashMap<objects::DefinitionKey, Task<()>>,
@@ -291,6 +297,8 @@ impl MainWindow {
             _save: Task::ready(()),
             _er_map: Task::ready(()),
             map: None,
+            schemas: None,
+            leituras_soltas: Default::default(),
             definitions: HashMap::new(),
             collapsed_groups: HashSet::new(),
             consultas,
@@ -371,6 +379,12 @@ impl MainWindow {
             .filter_map(|t| t.read(cx).kill_on_close())
             .map(|(runner, id)| Box::new(move || runner.kill(id)) as Box<dyn FnOnce() + Send>)
             .collect();
+        // a leitura de "Comparar schemas" tem `KILL QUERY` próprio, no mesmo prazo (também a de uma
+        // tela já fechada que ainda roda)
+        if let Some(cmp) = &self.schemas {
+            jobs.extend(cmp.jobs_de_cancelamento());
+        }
+        jobs.extend(schemas::jobs_de_cancelamento_soltas(&self.leituras_soltas));
         // o `KILL QUERY` da consulta do painel do servidor, se ele estiver lendo
         jobs.extend(self.server_panel_kill_job(cx));
         for tab in self.tabs.itens() {
@@ -1111,6 +1125,7 @@ impl MainWindow {
 impl Render for MainWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.check_map(cx);
+        self.check_comparacao(cx);
         let p = Palette::of(cx);
         let width = f32::from(window.viewport_size().width);
         let header = header::render(self, &p, width, window.is_fullscreen(), cx);
@@ -1212,9 +1227,13 @@ impl Render for MainWindow {
                     .relative()
                     .children(sidebar)
                     .child(div().flex().flex_col().flex_1().min_w_0().child(tab_bar).child(
-                        div().flex_1().min_h_0().child(match &self.map {
-                            Some(map) => map.view.clone().into_any_element(),
-                            None => self.active_tab().clone().into_any_element(),
+                        div().flex_1().min_h_0().child(if self.comparacao_aberta() {
+                            self.render_comparacao(&p, cx)
+                        } else {
+                            match &self.map {
+                                Some(map) => map.view.clone().into_any_element(),
+                                None => self.active_tab().clone().into_any_element(),
+                            }
                         }),
                     ))
                     .when_some(self.server_panel.clone(), |d, panel| d.child(panel)),
@@ -1269,6 +1288,8 @@ impl MainWindow {
             _save: Task::ready(()),
             _er_map: Task::ready(()),
             map: None,
+            schemas: None,
+            leituras_soltas: Default::default(),
             definitions: HashMap::new(),
             collapsed_groups: HashSet::new(),
             consultas: consultas::Painel::novo(None, window, cx),
