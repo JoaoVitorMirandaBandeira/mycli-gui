@@ -3012,6 +3012,89 @@ mod tests {
         })
     }
 
+    /// Cabeçalho com TLS sem validar (cifra e aviso), ambiente de produção e nomes longos, já desenhado
+    /// numa janela de `largura` px. Nas janelas estreitas, `largura` é a área útil (a janela menos os
+    /// 100 px dos botões do sistema, que o harness não desenha).
+    fn topo_com_nomes_longos(cx: &mut TestAppContext, largura: f32) -> gpui_kit::VisualTestContext {
+        use crate::connection::Status;
+        use gpui_kit::test::TestWindowExt as _;
+        use gpui_kit::{Bounds, VisualTestContext, WindowBounds, point, size};
+        use mygui_db::TlsState;
+        use mygui_db::state_file::Environment;
+
+        let options = WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                point(px(0.), px(0.)),
+                size(px(largura), px(700.)),
+            ))),
+            ..Default::default()
+        };
+        let (handle, view) = cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::init(cx);
+            gpui_kit::open_window(options, cx, |window, cx| {
+                let url = "mysql://test:segredo-de-teste@servidor-com-nome-bem-comprido.exemplo.invalid:3306/banco_com_nome_bem_comprido?ssl=true";
+                let mut info = ConnInfo::from_url(url).unwrap();
+                info.ssh_host = Some("bastion-com-nome-bem-comprido.exemplo.invalid".into());
+                let home = Home { alias: Some("conexao-de-producao-com-nome-bem-comprido".into()), info };
+                cx.new(|cx| MainWindow::for_test(home, vec![], false, "SELECT 42", window, cx))
+            })
+            .unwrap()
+        });
+        let mut cx = VisualTestContext::from_window(handle, cx);
+        cx.update(|window, cx| {
+            view.update(cx, |w, cx| {
+                let conn = w.active_connection(cx);
+                let tls = TlsState::Cipher("TLS_AES_256_GCM_SHA384".into());
+                conn.update(cx, |c, _| {
+                    c.status = Status::Connected { version: "8.4.13".into(), tls };
+                    c.environment = Environment::Production;
+                });
+            });
+            window.render_frame(cx);
+        });
+        cx
+    }
+
+    /// O topo cabe em `largura` px: Executar e engrenagem inteiros, e o ⚠ do certificado inteiro antes do
+    /// Executar, numa linha ou na outra (o ⚠ é o que não pode sumir quando o resto corta).
+    fn confere_topo_cabe(cx: &mut gpui_kit::VisualTestContext, largura: f32) {
+        let limite = px(largura);
+        let executar = cx.debug_bounds("executar").expect("Executar na tela");
+        let ajustes = cx.debug_bounds("ajustes").expect("engrenagem na tela");
+        let aviso = cx.debug_bounds("aviso-certificado").expect("⚠ do certificado na tela");
+        assert!(executar.left() >= px(0.) && executar.right() <= limite, "Executar cabe em {largura} px: {executar:?}");
+        assert!(ajustes.left() >= px(0.) && ajustes.right() <= limite, "engrenagem cabe em {largura} px: {ajustes:?}");
+        assert!(aviso.size.width > px(0.), "o ⚠ aparece: {aviso:?}");
+        assert!(aviso.right() <= executar.left(), "o ⚠ fica antes do Executar: {aviso:?} {executar:?}");
+    }
+
+    #[gpui_kit::test]
+    fn topo_com_tls_sem_validar_cabe_na_area_util_da_janela_minima(cx: &mut TestAppContext) {
+        // a janela mínima (640 px) menos os 100 px dos botões do sistema
+        let util = 640. - header::CONTROLS_WIDTH;
+        let mut cx = topo_com_nomes_longos(cx, util);
+        confere_topo_cabe(&mut cx, util);
+    }
+
+    #[gpui_kit::test]
+    fn topo_com_tls_sem_validar_cabe_na_area_util_de_1280_px(cx: &mut TestAppContext) {
+        let util = 1280. - header::CONTROLS_WIDTH;
+        let mut cx = topo_com_nomes_longos(cx, util);
+        confere_topo_cabe(&mut cx, util);
+    }
+
+    #[gpui_kit::test]
+    fn topo_largo_mantem_conexao_e_banco_na_largura_cheia(cx: &mut TestAppContext) {
+        // com espaço de sobra, nada encolhe: a conexão chega ao máximo (260 px) e o banco fica com 200 px
+        let mut cx = topo_com_nomes_longos(cx, 1920.);
+        let conexao = cx.debug_bounds("conn-gatilho").expect("conexão na tela");
+        let banco = cx.debug_bounds("db-gatilho").expect("banco na tela");
+        assert_eq!(f32::from(conexao.size.width), 260., "conexão: {conexao:?}");
+        assert_eq!(f32::from(banco.size.width), 200., "banco: {banco:?}");
+        confere_topo_cabe(&mut cx, 1920.);
+    }
+
     #[gpui_kit::test]
     fn historico_cede_o_editor_sem_executar_e_o_f5_seguinte_executa(cx: &mut TestAppContext) {
         use gpui_kit::test::TestWindowExt as _;
