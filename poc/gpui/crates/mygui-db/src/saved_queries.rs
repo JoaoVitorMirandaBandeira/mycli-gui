@@ -1,6 +1,6 @@
 //! Consultas em arquivos SQL, relativas a uma raiz escolhida pelo chamador.
 //! Links simbólicos são recusados, inclusive os internos, para evitar ciclos e destinos ambíguos.
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read as _, Write as _};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Mutex;
@@ -11,6 +11,10 @@ static GRAVACAO: Mutex<()> = Mutex::new(());
 pub const PROFUNDIDADE_MAXIMA: usize = 8;
 pub const ARQUIVOS_MAXIMOS: usize = 5000;
 pub const BYTES_MAXIMOS: u64 = 8 * 1024 * 1024;
+/// A lista lê só o começo de cada arquivo: a primeira linha traz os metadados.
+const CABECALHO_MAXIMO: u64 = 4096;
+const PREFIXO_METADADOS: &str = "-- my-gui:";
+const BOM: &[u8] = "\u{feff}".as_bytes();
 
 #[derive(Debug, thiserror::Error)]
 pub enum Erro {
@@ -52,17 +56,32 @@ pub struct Aviso {
 #[derive(Debug, Default)]
 pub struct Lista {
     pub consultas: Vec<Consulta>,
+    /// Todas as pastas visitadas, vazias inclusive, relativas à raiz e em ordem.
+    pub pastas: Vec<PathBuf>,
     pub avisos: Vec<Aviso>,
 }
 
 /// A versão original é privada: só uma leitura deste módulo autoriza sobrescrever.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Documento {
     pub sql: String,
     pub conexao: Option<String>,
     pub banco: Option<String>,
     caminho: PathBuf,
     original: String,
+}
+
+impl Documento {
+    /// Caminho absoluto do arquivo, dentro da raiz em que foi lido.
+    pub fn caminho(&self) -> &Path {
+        &self.caminho
+    }
+
+    /// Aponta o documento para o novo caminho depois de um `mover` feito pelo próprio app. A
+    /// versão original continua sendo a base da comparação: o conteúdo no disco não mudou.
+    pub fn apontar(&mut self, caminho: PathBuf) {
+        self.caminho = caminho;
+    }
 }
 
 pub struct ConsultasSalvas {
@@ -79,11 +98,17 @@ impl ConsultasSalvas {
         Ok(Self { raiz })
     }
 
+    /// Raiz canônica: é o prefixo que os caminhos devolvidos por `ler` e `criar` sempre têm.
+    pub fn raiz(&self) -> &Path {
+        &self.raiz
+    }
+
     pub fn listar(&self) -> Result<Lista, Erro> {
         let mut lista = Lista::default();
         let mut encontrados = 0;
         self.visitar(Path::new(""), 0, &mut encontrados, &mut lista)?;
         lista.consultas.sort_by(|a, b| (&a.pasta, &a.nome).cmp(&(&b.pasta, &b.nome)));
+        lista.pastas.sort();
         Ok(lista)
     }
 
@@ -114,16 +139,19 @@ impl ConsultasSalvas {
                 if tipo.is_dir() {
                     if nivel == PROFUNDIDADE_MAXIMA {
                         aviso(lista, &relativo, "Limite de profundidade (8) atingido");
-                    } else if !self.visitar(&relativo, nivel + 1, encontrados, lista)? {
-                        return Ok(false);
+                    } else {
+                        lista.pastas.push(relativo.clone());
+                        if !self.visitar(&relativo, nivel + 1, encontrados, lista)? {
+                            return Ok(false);
+                        }
                     }
                 } else if eh_sql(&relativo) && tipo.is_file() {
-                    let documento = self.ler(&relativo)?;
+                    let (conexao, banco) = self.ler_cabecalho(&relativo)?;
                     lista.consultas.push(Consulta {
                         nome: entrada.file_name().to_string_lossy().into_owned(),
                         pasta: pasta.to_owned(),
-                        conexao: documento.conexao,
-                        banco: documento.banco,
+                        conexao,
+                        banco,
                         data: fs::metadata(caminho)?.modified()?,
                     });
                 }
@@ -144,6 +172,37 @@ impl ConsultasSalvas {
         let texto = original.strip_prefix('\u{feff}').unwrap_or(&original);
         let (conexao, banco, sql) = separar(texto)?;
         Ok(Documento { sql: sql.into(), conexao, banco, caminho, original })
+    }
+
+    /// Conexão e banco da primeira linha, lendo no máximo `CABECALHO_MAXIMO` bytes. O resto do
+    /// arquivo não é validado aqui: abrir a consulta é que confere a codificação inteira.
+    fn ler_cabecalho(&self, relativo: &Path) -> Result<(Option<String>, Option<String>), Erro> {
+        let arquivo = File::open(self.arquivo(relativo)?)?;
+        let tamanho = arquivo.metadata()?.len();
+        if tamanho > BYTES_MAXIMOS {
+            return Err(Erro::Tamanho);
+        }
+        let mut bytes = Vec::new();
+        arquivo.take(CABECALHO_MAXIMO).read_to_end(&mut bytes)?;
+        let (linha, cortada) = match bytes.iter().position(|&b| b == b'\n') {
+            Some(fim) => (&bytes[..fim], false),
+            None => (&bytes[..], tamanho > CABECALHO_MAXIMO),
+        };
+        let linha = linha.strip_prefix(BOM).unwrap_or(linha);
+        let texto = match std::str::from_utf8(linha) {
+            Ok(texto) => texto,
+            // um caractere cortado pelo limite de leitura não é erro; qualquer outro byte inválido é
+            Err(e) if cortada && e.error_len().is_none() => {
+                std::str::from_utf8(&linha[..e.valid_up_to()]).map_err(|_| Erro::Codificacao)?
+            }
+            Err(_) => return Err(Erro::Codificacao),
+        };
+        // uma linha de metadados maior que o limite não pode ser interpretada pela metade
+        if cortada && texto.starts_with(PREFIXO_METADADOS) {
+            return Err(Erro::Metadados);
+        }
+        let (conexao, banco, _) = separar(texto)?;
+        Ok((conexao, banco))
     }
 
     pub fn criar(
@@ -190,16 +249,17 @@ impl ConsultasSalvas {
         Ok(())
     }
 
-    /// Renomeia ou move um arquivo SQL; pastas de destino devem existir.
-    /// Exige suporte a hard links, no mesmo sistema de arquivos.
+    /// Renomeia ou move um arquivo SQL; a pasta de destino deve existir. Nunca sobrescreve: se o
+    /// destino existe, nada muda. Sem hard link (FAT, exFAT), copia antes de remover a origem;
+    /// uma falha antes da remoção deixa o arquivo original no lugar.
     pub fn mover(&self, origem: &Path, destino_relativo: &Path) -> Result<(), Erro> {
         let origem = self.arquivo(origem)?;
         let destino_path = self.caminho(destino_relativo)?;
         if !eh_sql(destino_relativo) {
             return Err(Erro::TipoInvalido);
         }
-        // hard_link cria o destino sem sobrescrever; se a remoção falhar, ambos ficam intactos.
-        fs::hard_link(&origem, &destino_path).map_err(destino)?;
+        let _guarda = GRAVACAO.lock().map_err(|_| io::Error::other("Bloqueio de gravação indisponível"))?;
+        publicar_novo(&origem, &destino_path)?;
         fs::remove_file(origem)?;
         Ok(())
     }
@@ -346,6 +406,49 @@ fn destino(erro: io::Error) -> Erro {
     if erro.kind() == io::ErrorKind::AlreadyExists { Erro::JaExiste } else { Erro::Io(erro) }
 }
 
+/// Põe `origem` em `destino` sem sobrescrever. Com hard link é uma operação só; sem ele (FAT,
+/// exFAT), cai na cópia. Quem chama só remove a origem depois de Ok.
+fn publicar_novo(origem: &Path, destino_path: &Path) -> Result<(), Erro> {
+    match fs::hard_link(origem, destino_path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Err(Erro::JaExiste),
+        Err(_) => copiar_novo(origem, destino_path),
+    }
+}
+
+fn copiar_novo(origem: &Path, destino_path: &Path) -> Result<(), Erro> {
+    let mut entrada = File::open(origem)?;
+    let mut saida = OpenOptions::new().write(true).create_new(true).open(destino_path).map_err(destino)?;
+    let copia = (|| -> io::Result<()> {
+        io::copy(&mut entrada, &mut saida)?;
+        // só troca a permissão se ela difere da do destino: em FAT/exFAT o modo é fixo e a troca
+        // dá EPERM mesmo sem mudança. Se a troca falhar, o conteúdo já está no destino e vale.
+        let desejada = entrada.metadata()?.permissions();
+        if saida.metadata()?.permissions() != desejada {
+            let _ = saida.set_permissions(desejada);
+        }
+        saida.sync_all()
+    })();
+    if let Err(e) = copia {
+        // o destino foi criado agora mesmo por esta função: removê-lo não apaga nada do usuário
+        let _ = fs::remove_file(destino_path);
+        return Err(e.into());
+    }
+    Ok(())
+}
+
+/// Diz se um metadado (`conexao` ou `banco`) é aceito no formato. Para a interface avisar antes.
+pub fn valor_valido(valor_proposto: &str) -> bool {
+    valor(valor_proposto).is_ok()
+}
+
+/// O SQL de um arquivo sem a linha de escopo (`-- my-gui:`). "Abrir consulta SQL…" usa isto:
+/// o cabeçalho do gráfico, se houver, fica no texto, logo abaixo da linha de escopo que sai.
+pub fn corpo_do_arquivo(texto: &str) -> &str {
+    let texto = texto.strip_prefix('\u{feff}').unwrap_or(texto);
+    separar(texto).map_or(texto, |(_, _, sql)| sql)
+}
+
 fn gravar(caminho: &Path, texto: &str, original: Option<&str>) -> Result<(), Erro> {
     let _guarda = GRAVACAO.lock().map_err(|_| io::Error::other("Bloqueio de gravação indisponível"))?;
     let pasta = caminho.parent().ok_or(Erro::CaminhoInvalido)?;
@@ -358,10 +461,16 @@ fn gravar(caminho: &Path, texto: &str, original: Option<&str>) -> Result<(), Err
             Err(Erro::Io(e)) if e.kind() != io::ErrorKind::NotFound => return Err(e.into()),
             _ => return Err(Erro::Conflito),
         }
+        // o rename troca o inode: o temporário (0600) recebe a permissão do arquivo atual
+        let atual = fs::metadata(caminho)?.permissions();
+        if temporario.as_file().metadata()?.permissions() != atual {
+            temporario.as_file().set_permissions(atual)?;
+        }
         // shortcut: comparação e rename não são CAS; usar API transacional se houver escritores simultâneos.
         temporario.persist(caminho).map_err(|e| Erro::Io(e.error))?;
     } else {
-        temporario.persist_noclobber(caminho).map_err(|e| destino(e.error))?;
+        let temporario = temporario.into_temp_path();
+        publicar_novo(temporario.as_ref(), caminho)?;
     }
     if let Ok(d) = File::open(pasta) {
         let _ = d.sync_all();
@@ -659,5 +768,131 @@ mod tests {
         assert_eq!(consultas.ler(p).unwrap().sql, "select 2");
         assert_eq!(fs::metadata(dir.path().join(p)).unwrap().permissions().mode() & 0o777, 0o600);
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn salvar_preserva_a_permissao_do_arquivo() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let (dir, consultas) = ambiente();
+        let p = Path::new("a.sql");
+        let mut doc = consultas.criar(p, "select 1", None, None).unwrap();
+        fs::set_permissions(dir.path().join(p), fs::Permissions::from_mode(0o644)).unwrap();
+        doc.sql = "select 2".into();
+        consultas.salvar(&doc).unwrap();
+        assert_eq!(fs::metadata(dir.path().join(p)).unwrap().permissions().mode() & 0o777, 0o644);
+        assert_eq!(consultas.ler(p).unwrap().sql, "select 2");
+    }
+
+    #[test]
+    fn listar_le_so_o_cabecalho_e_nao_valida_o_resto() {
+        let (dir, consultas) = ambiente();
+        // o conteúdo depois do limite de leitura é inválido em UTF-8: a lista ignora, abrir recusa
+        let mut bytes = b"-- my-gui: conexao=loja banco=vendas\n".to_vec();
+        bytes.resize(20_000, b'a');
+        bytes.extend_from_slice(&[0xff, 0xfe]);
+        fs::write(dir.path().join("grande.sql"), bytes).unwrap();
+        let lista = consultas.listar().unwrap();
+        assert!(lista.avisos.is_empty());
+        assert_eq!(lista.consultas.len(), 1);
+        assert_eq!(lista.consultas[0].conexao.as_deref(), Some("loja"));
+        assert_eq!(lista.consultas[0].banco.as_deref(), Some("vendas"));
+        assert!(matches!(consultas.ler(Path::new("grande.sql")), Err(Erro::Codificacao)));
+    }
+
+    #[test]
+    fn listar_aceita_caractere_cortado_pelo_limite_e_recusa_metadados_cortados() {
+        let (dir, consultas) = ambiente();
+        // o "é" (dois bytes) fica partido no byte 4096: não é erro, porque a linha continua
+        let mut bytes = vec![b'a'; 4095];
+        bytes.extend_from_slice("é".as_bytes());
+        bytes.resize(6000, b'b');
+        fs::write(dir.path().join("cortado.sql"), bytes).unwrap();
+        let lista = consultas.listar().unwrap();
+        assert!(lista.avisos.is_empty());
+        assert_eq!(lista.consultas.len(), 1);
+        // metadados maiores que o limite de leitura não podem ser interpretados pela metade
+        let mut longa = b"-- my-gui: conexao=".to_vec();
+        longa.resize(6000, b'a');
+        fs::write(dir.path().join("longa.sql"), longa).unwrap();
+        let lista = consultas.listar().unwrap();
+        assert_eq!(lista.consultas.len(), 1);
+        assert_eq!(lista.avisos.len(), 1);
+        assert!(lista.avisos[0].mensagem.contains("Metadados"));
+    }
+
+    #[test]
+    fn pastas_vazias_aparecem_na_lista() {
+        let (_dir, consultas) = ambiente();
+        consultas.criar_pasta(Path::new("b")).unwrap();
+        consultas.criar_pasta(Path::new("a")).unwrap();
+        consultas.criar_pasta(Path::new("a/interna")).unwrap();
+        let lista = consultas.listar().unwrap();
+        assert!(lista.consultas.is_empty());
+        assert_eq!(lista.pastas, [PathBuf::from("a"), PathBuf::from("a/interna"), PathBuf::from("b")]);
+    }
+
+    #[test]
+    fn publicar_sem_hard_link_nunca_sobrescreve_e_remove_so_o_proprio_destino() {
+        let (dir, consultas) = ambiente();
+        consultas.criar(Path::new("origem.sql"), "select 1", None, None).unwrap();
+        consultas.criar(Path::new("ocupado.sql"), "select 2", None, None).unwrap();
+        let origem = dir.path().join("origem.sql");
+        // o caminho de cópia, usado quando não há hard link, recusa destino existente
+        assert!(matches!(copiar_novo(&origem, &dir.path().join("ocupado.sql")), Err(Erro::JaExiste)));
+        assert_eq!(fs::read_to_string(dir.path().join("ocupado.sql")).unwrap(), "select 2");
+        // origem ausente: nenhum destino é criado
+        assert!(copiar_novo(&dir.path().join("sumiu.sql"), &dir.path().join("novo.sql")).is_err());
+        assert!(!dir.path().join("novo.sql").exists());
+        copiar_novo(&origem, &dir.path().join("copia.sql")).unwrap();
+        assert_eq!(fs::read_to_string(dir.path().join("copia.sql")).unwrap(), "select 1");
+        assert_eq!(fs::read_to_string(&origem).unwrap(), "select 1");
+    }
+
+    #[test]
+    fn copia_sem_hard_link_mantem_a_permissao_da_origem() {
+        use std::os::unix::fs::PermissionsExt;
+        let (dir, consultas) = ambiente();
+        consultas.criar(Path::new("origem.sql"), "select 1", None, None).unwrap();
+        let origem = dir.path().join("origem.sql");
+        fs::set_permissions(&origem, fs::Permissions::from_mode(0o640)).unwrap();
+        copiar_novo(&origem, &dir.path().join("copia.sql")).unwrap();
+        assert_eq!(fs::metadata(dir.path().join("copia.sql")).unwrap().permissions().mode() & 0o777, 0o640);
+    }
+
+    #[test]
+    fn mover_depois_de_apontar_continua_salvando_no_arquivo_novo() {
+        let (dir, consultas) = ambiente();
+        consultas.criar_pasta(Path::new("pasta")).unwrap();
+        let mut doc = consultas.criar(Path::new("a.sql"), "select 1", None, None).unwrap();
+        consultas.mover(Path::new("a.sql"), Path::new("pasta/b.sql")).unwrap();
+        // a raiz guardada é a canônica: o caminho novo sai dela, não do tempdir original
+        doc.apontar(consultas.raiz.join("pasta/b.sql"));
+        assert_eq!(doc.caminho(), consultas.raiz.join("pasta/b.sql"));
+        doc.sql = "select 2".into();
+        consultas.salvar(&doc).unwrap();
+        assert_eq!(fs::read_to_string(dir.path().join("pasta/b.sql")).unwrap(), "select 2");
+        assert!(!dir.path().join("a.sql").exists());
+    }
+
+    #[test]
+    fn valor_valido_segue_o_formato_dos_metadados() {
+        assert!(valor_valido("loja_1.v-2$"));
+        assert!(!valor_valido("loja banco=outro"));
+        assert!(!valor_valido("usuario@host"));
+        assert!(!valor_valido(""));
+    }
+
+    #[test]
+    fn corpo_tira_so_a_linha_de_escopo_e_mantem_o_cabecalho_do_grafico() {
+        let grafico = "-- my-gui-chart-v1 {\"result\":0}\nselect 1";
+        let com_escopo = format!("-- my-gui: conexao=loja banco=vendas\n{grafico}");
+        assert_eq!(corpo_do_arquivo(&com_escopo), grafico);
+        assert_eq!(corpo_do_arquivo(&format!("\u{feff}{com_escopo}")), grafico);
+        assert_eq!(corpo_do_arquivo(grafico), grafico);
+        // o arquivo salvo com escopo, lido pela aba, devolve o mesmo corpo
+        let (dir, consultas) = ambiente();
+        fs::write(dir.path().join("g.sql"), &com_escopo).unwrap();
+        assert_eq!(consultas.ler(Path::new("g.sql")).unwrap().sql, grafico);
     }
 }

@@ -126,6 +126,14 @@ impl Tab {
         self.saved_chart = state.and_then(|state| SavedChart::deserialize(state).ok());
     }
 
+    /// Texto do arquivo de uma aba ligada (#34): o SQL dado, com a linha do gráfico na frente se a
+    /// aba tem um. É o mesmo formato de "Salvar consulta…", então o arquivo abre nos dois.
+    pub(crate) fn texto_do_arquivo(&self, sql: &str) -> Result<String, serde_json::Error> {
+        let Some(state) = self.saved_chart_state() else { return Ok(sql.to_string()) };
+        let settings = SavedChart::deserialize(&state)?.settings;
+        SavedChart { sql: sql.to_string(), settings }.file()
+    }
+
     fn current_chart_settings(&self, config: Config) -> SavedChart {
         SavedChart { sql: self.last_raw.clone(), settings: Settings { result: self.chart_result_index(), config } }
     }
@@ -461,6 +469,45 @@ mod tests {
         assert!(saved.matches("SELECT 'groups', 42", 1));
         assert!(!saved.matches(sql, 0));
         assert_eq!(SavedChart::parse(sql).0, sql);
+    }
+
+    #[gpui_kit::test]
+    fn texto_do_arquivo_com_grafico_volta_do_disco_com_escopo_e_configuracao(cx: &mut gpui_kit::TestAppContext) {
+        use gpui_kit::WindowOptions;
+        use mygui_db::saved_queries::ConsultasSalvas;
+        use std::path::Path;
+
+        let mut config = Config::suggest(&data::tests::result(&[]), &[]);
+        config.kind = Kind::Line;
+        let state = serde_json::to_value(SavedChart {
+            sql: "select 1".into(),
+            settings: Settings { result: 1, config: config.clone() },
+        })
+        .unwrap();
+        let (handle, tab) = cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::init(cx);
+            gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+                let info = mygui_db::ConnInfo::from_url("mysql://test@localhost").unwrap();
+                let connection = cx.new(|cx| crate::connection::Connection::new(info, None, cx));
+                cx.new(|cx| Tab::new("select 1", &connection, window, cx))
+            })
+            .unwrap()
+        });
+        cx.update_window(handle, |_, _, cx| {
+            tab.update(cx, |t, _| t.set_saved_chart_state(Some(&state)));
+        })
+        .unwrap();
+
+        let texto = tab.read_with(cx, |t, _| t.texto_do_arquivo("select 1")).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let consultas = ConsultasSalvas::abrir(dir.path()).unwrap();
+        consultas.criar(Path::new("grafico.sql"), &texto, Some("loja"), None).unwrap();
+        let lido = consultas.ler(Path::new("grafico.sql")).unwrap();
+        assert_eq!(lido.conexao.as_deref(), Some("loja"));
+        let (sql, saved) = SavedChart::parse(&lido.sql);
+        assert_eq!(sql.trim(), "select 1");
+        assert_eq!(saved.expect("o cabeçalho do gráfico sobrevive ao disco").settings.config, config);
     }
 
     #[test]

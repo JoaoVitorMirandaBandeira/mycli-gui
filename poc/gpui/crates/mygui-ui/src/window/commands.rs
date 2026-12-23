@@ -28,6 +28,8 @@ pub(super) const COMMANDS: &[(&str, &str, CommandFn)] = &[
     ("Formatar SQL", key!("Shift+F"), |w, win, cx| tab(w, win, cx, Tab::format_sql)),
     ("Comentar ou descomentar linha", key!("/"), |w, win, cx| tab(w, win, cx, Tab::toggle_comment)),
     ("Abrir consulta SQL…", "", MainWindow::open_query_file),
+    ("Consultas salvas", "", MainWindow::abrir_consultas_salvas),
+    ("Salvar consulta em arquivo", key!("Shift+S"), MainWindow::salvar_aba),
     ("Nova aba", key!("T / Alt+N"), |w, win, cx| {
         w.new_tab("", win, cx);
     }),
