@@ -21,7 +21,7 @@ const CP1252_80_9F: [char; 32] = [
 /// Colunas numéricas, temporais e `JSON` também trafegam com charset `63` no protocolo texto,
 /// mas seus bytes são texto formatado; `VARCHAR`/`TEXT` com collation `*_bin` têm `BINARY_FLAG`
 /// mas charset textual (!= `63`), então não são binárias.
-fn is_binary(col_type: ColumnType, flags: ColumnFlags, charset: u16) -> bool {
+pub(crate) fn is_binary(col_type: ColumnType, flags: ColumnFlags, charset: u16) -> bool {
     use ColumnType::*;
     match col_type {
         MYSQL_TYPE_BIT | MYSQL_TYPE_GEOMETRY | MYSQL_TYPE_VECTOR => true,
