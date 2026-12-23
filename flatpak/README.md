@@ -27,6 +27,6 @@ python3 flatpak-cargo-generator.py poc/gpui/Cargo.lock -o flatpak/cargo-sources.
 
 - A atualização vem do `flatpak update`; o atualizador interno fica desligado (`/app` é só leitura).
 - `--filesystem=home`: compatibilidade com o mycli (`~/.myclirc`), túnel SSH (`~/.ssh`),
-  importação do DBeaver/Beekeeper e salvar backups e exportações.
+  importação do DBeaver, do Beekeeper Studio e do DataGrip e salvar backups e exportações.
 - Backup e restauração usam o cliente MariaDB 11.4 embutido (`mariadb-dump`/`mariadb`).
 - A IA pelo Claude CLI não funciona (o CLI está fora da sandbox); use o provedor por API.

@@ -14,7 +14,7 @@
       <li>Editor SQL com autocompletar e destaque de sintaxe</li>
       <li>Navegação de esquemas, tabelas e chaves estrangeiras</li>
       <li>Grade de resultados com filtros, edição e exportação</li>
-      <li>Túnel SSH e importação de conexões do DBeaver e do Beekeeper Studio</li>
+      <li>Túnel SSH e importação de conexões do DBeaver, do Beekeeper Studio e do DataGrip</li>
     </ul>
   </description>
   <launchable type="desktop-id">io.github.JoaoVitorMirandaBandeira.mycli_gui.desktop</launchable>

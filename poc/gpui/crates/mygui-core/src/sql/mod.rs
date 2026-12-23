@@ -17,6 +17,7 @@ mod lexer;
 pub mod production;
 mod readonly;
 mod simple_select;
+mod snippets;
 mod statements;
 
 pub use autocomplete::{
@@ -34,6 +35,7 @@ pub use join_links::{JoinLink, SelectItem, join_links, select_items};
 pub use lexer::{is_js_space, trim_js};
 pub use readonly::{allowed_on_read_only, is_read_only, is_read_only_command, is_single_read_only};
 pub use simple_select::{SimpleSelect, simple_select};
+pub use snippets::{ExpandedSnippet, accepted_at, expanded_for, snippet_for};
 pub use statements::{Statement, statements};
 
 /// Acima deste tamanho o editor desliga autocomplete e recolhimento, como na v1.
