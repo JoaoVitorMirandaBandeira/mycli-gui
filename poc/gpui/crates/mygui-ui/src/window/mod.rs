@@ -2068,6 +2068,61 @@ mod tests {
         .unwrap();
     }
 
+    /// Último banco por conexão (`dbs` do `state.json`, #46): o banco escolhido numa conexão volta quando a janela
+    /// reabre, e escolher essa conexão de novo usa esse banco; a outra fica no banco da própria URL. A aba ativa é a
+    /// de `outra`, para que escolher `local` não caia no banco que a aba já tinha.
+    #[gpui_kit::test]
+    fn ultimo_banco_de_cada_conexao_volta_ao_reabrir_a_janela(cx: &mut TestAppContext) {
+        let Some(casa) = crate::tab::teste_casa::em_casa_temporaria(
+            "window::tests::ultimo_banco_de_cada_conexao_volta_ao_reabrir_a_janela",
+        ) else {
+            return;
+        };
+        let state = casa.join(".config").join("my-gui").join("state.json");
+        grava_sessao(&state, &[("local", "SELECT 1"), ("outra", "SELECT 2")], 0);
+        let home = || Home { alias: Some("local".into()), info: conexao_de_teste("local").info };
+        let saved = || vec![conexao_de_teste("local"), conexao_de_teste("outra")];
+
+        let (handle, view) = abre_janela(cx, home(), saved(), false);
+        cx.update_window(handle, |_, window, cx| {
+            view.update(cx, |w, cx| {
+                w.choose_db("vendas", window, cx);
+                w.activate(1, window, cx);
+            })
+        })
+        .unwrap();
+        // a gravação agendada pelas escolhas: é o arquivo que a próxima abertura lê
+        cx.executor().advance_clock(SAVE_DELAY);
+        cx.run_until_parked();
+        let gravada = state_file::load_session(&state);
+        assert_eq!(gravada.dbs.get("local").map(String::as_str), Some("vendas"));
+        assert!(!gravada.dbs.contains_key("outra"), "o banco de `local` não entra em `outra`");
+        assert_eq!(gravada.act, 1);
+
+        cx.update_window(handle, |_, window, _| window.remove_window()).unwrap();
+        drop(view);
+        cx.run_until_parked();
+
+        let (handle, view) = abre_janela(cx, home(), saved(), false);
+        cx.run_until_parked();
+        let (abas, ativa) = estado_das_abas(cx, &view);
+        assert_eq!(abas, [par("local", "SELECT 1"), par("outra", "SELECT 2")]);
+        assert_eq!(ativa, 1, "a aba ativa da sessão volta");
+        assert_eq!(bancos_das_abas(cx, &view), [Some("vendas".to_string()), Some("outra".to_string())]);
+
+        // escolher `local` de novo, na aba de `outra`, põe o banco que ficou escolhido nela
+        cx.update_window(handle, |_, window, cx| view.update(cx, |w, cx| w.choose_alias("local", window, cx))).unwrap();
+        assert_eq!(bancos_das_abas(cx, &view)[1], Some("vendas".to_string()));
+        // e `outra`, que nunca teve banco escolhido, volta ao da própria URL
+        cx.update_window(handle, |_, window, cx| view.update(cx, |w, cx| w.choose_alias("outra", window, cx))).unwrap();
+        assert_eq!(bancos_das_abas(cx, &view), [Some("vendas".to_string()), Some("outra".to_string())]);
+    }
+
+    /// Banco de destino de cada aba, na ordem (`None` quando a conexão não tem banco).
+    fn bancos_das_abas(cx: &mut TestAppContext, view: &Entity<MainWindow>) -> Vec<Option<String>> {
+        cx.read(|cx| view.read(cx).tabs().iter().map(|t| t.read(cx).connection().read(cx).info.db.clone()).collect())
+    }
+
     /// Pedido de `my -g ALIAS` com a janela aberta: a conexão salva depois de a janela abrir vale, porque
     /// `open_alias_tab` relê o `~/.myclirc` antes de recusar (#46). O `HOME` é a casa temporária do teste.
     #[gpui_kit::test]

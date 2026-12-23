@@ -1407,7 +1407,10 @@ fn transacao_aberta_nao_aparece_na_outra_aba() {
     assert_eq!(vista_b[0].rows[0][0].as_deref(), Some("0"), "a aba B viu a transação não confirmada");
     let vista_a = aba_a.query(conta, 1).unwrap();
     assert_eq!(vista_a[0].rows[0][0].as_deref(), Some("1"), "a própria aba não viu a inserção");
-    aba_a.query("ROLLBACK", 0).unwrap();
+    // depois do COMMIT a outra aba passa a ver a linha (a limpeza apaga o banco do teste)
+    aba_a.query("COMMIT", 0).unwrap();
+    let depois_do_commit = aba_b.query(conta, 1).unwrap();
+    assert_eq!(depois_do_commit[0].rows[0][0].as_deref(), Some("1"), "a aba B não viu a linha depois do COMMIT");
 }
 
 #[test]
