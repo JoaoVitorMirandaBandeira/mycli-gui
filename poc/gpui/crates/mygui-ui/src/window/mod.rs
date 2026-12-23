@@ -205,6 +205,9 @@ pub struct MainWindow {
     state_path: Option<PathBuf>,
     /// Última definição vista de cada objeto (`ddl_seen.json`), na mesma pasta do `state.json`.
     definition_history: Option<PathBuf>,
+    /// Definição devolvida no lugar do `SHOW CREATE` nos testes que passam por `open_definition`.
+    #[cfg(test)]
+    definition_for_test: Option<String>,
     /// O aviso de fechar a janela com edições pendentes já está na tela.
     close_prompt: bool,
     /// Gravação pendente: cada mudança substitui a anterior (debounce).
@@ -296,6 +299,8 @@ impl MainWindow {
             contributors: None,
             state_path,
             definition_history: definition_history::path(),
+            #[cfg(test)]
+            definition_for_test: None,
             close_prompt: false,
             _save: Task::ready(()),
             _er_map: Task::ready(()),
@@ -1288,6 +1293,8 @@ impl MainWindow {
             contributors: None,
             state_path: None,
             definition_history: None,
+            #[cfg(test)]
+            definition_for_test: None,
             close_prompt: false,
             _save: Task::ready(()),
             _er_map: Task::ready(()),

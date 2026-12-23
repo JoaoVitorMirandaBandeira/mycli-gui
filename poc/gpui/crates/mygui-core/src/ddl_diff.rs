@@ -231,15 +231,16 @@ pub fn diferencas(antiga: &str, nova: &str) -> Vec<LinhaDiferenca> {
     saida
 }
 
-/// Bloco de comentários para colocar antes do DDL, ou `None` quando nada mudou. `quando` é a data
-/// e hora locais da última vez que o objeto foi visto, já formatadas.
-pub fn bloco_comentario(antiga: &str, nova: &str, quando: &str) -> Option<String> {
+/// Bloco de comentários para colocar antes do DDL, ou `None` quando nada mudou. `nome` é o nome
+/// do objeto e `quando` é a data e hora locais da última vez que ele foi visto, já formatadas.
+pub fn bloco_comentario(antiga: &str, nova: &str, nome: &str, quando: &str) -> Option<String> {
     let linhas = diferencas(antiga, nova);
     if linhas.is_empty() {
         return None;
     }
+    let nome = nome.replace(['\r', '\n'], " ").replace('`', "``");
     let quando = quando.replace(['\r', '\n'], " ");
-    let mut bloco = format!("-- Mudou desde {quando}:");
+    let mut bloco = format!("-- `{nome}` mudou desde {quando}:");
     for linha in linhas.iter().take(MAX_LINHAS_BLOCO) {
         let prefixo = match linha.tipo {
             TipoDiferenca::Removida => "-- - ",
@@ -263,7 +264,7 @@ mod tests {
 
     #[test]
     fn igual_nao_gera_bloco() {
-        assert_eq!(bloco_comentario(TABELA, TABELA, "23/12/2026 10:00:00"), None);
+        assert_eq!(bloco_comentario(TABELA, TABELA, "t", "23/12/2026 10:00:00"), None);
         assert!(diferencas(TABELA, TABELA).is_empty());
     }
 
@@ -302,7 +303,7 @@ mod tests {
     fn ignora_auto_increment_somente_das_opcoes_da_tabela() {
         let outro_numero = TABELA.replace("AUTO_INCREMENT=5", "AUTO_INCREMENT=987");
         assert!(diferencas(TABELA, &outro_numero).is_empty());
-        assert_eq!(bloco_comentario(TABELA, &outro_numero, "23/12/2026 10:00:00"), None);
+        assert_eq!(bloco_comentario(TABELA, &outro_numero, "t", "23/12/2026 10:00:00"), None);
 
         let com_espacos = TABELA.replace("AUTO_INCREMENT=5", "AUTO_INCREMENT = 987");
         assert!(diferencas(TABELA, &com_espacos).is_empty());
@@ -311,7 +312,7 @@ mod tests {
         let normalizada = ignorar_auto_increment(TABELA);
         assert!(!normalizada.contains("AUTO_INCREMENT=5"));
         assert!(normalizada.contains("`id` int NOT NULL AUTO_INCREMENT"));
-        assert!(bloco_comentario(TABELA, &outro_numero, "23/12/2026 10:00:00").is_none());
+        assert!(bloco_comentario(TABELA, &outro_numero, "t", "23/12/2026 10:00:00").is_none());
     }
 
     #[test]
@@ -342,8 +343,8 @@ mod tests {
     fn bloco_comenta_todas_as_linhas_inclusive_corpo_com_ponto_e_virgula_e_diretiva() {
         let antiga = "CREATE PROCEDURE `p`()\nBEGIN\n  SELECT 1;\n  /*! DROP TABLE x */;\n  -- DELIMITER $$\nEND";
         let nova = "CREATE PROCEDURE `p`()\nBEGIN\n  SELECT 2;\n  /*! DROP TABLE y */;\n  -- DELIMITER //\nEND";
-        let bloco = bloco_comentario(antiga, nova, "23/12/2026 10:00:00").unwrap();
-        assert_eq!(bloco.lines().next().unwrap(), "-- Mudou desde 23/12/2026 10:00:00:");
+        let bloco = bloco_comentario(antiga, nova, "p", "23/12/2026 10:00:00").unwrap();
+        assert_eq!(bloco.lines().next().unwrap(), "-- `p` mudou desde 23/12/2026 10:00:00:");
         for linha in bloco.lines() {
             assert!(linha.starts_with("-- "), "linha do bloco sem comentário: {linha:?}");
         }
@@ -356,10 +357,18 @@ mod tests {
     }
 
     #[test]
+    fn cabecalho_escapa_crase_e_nao_quebra_linha_no_nome() {
+        let bloco = bloco_comentario("a", "b", "t`x\nlinha 2", "23/12/2026 10:00\n00").unwrap();
+        let primeira = bloco.lines().next().unwrap();
+        assert_eq!(primeira, "-- `t``x linha 2` mudou desde 23/12/2026 10:00 00:");
+        assert!(bloco.lines().all(|l| l.starts_with("-- ")));
+    }
+
+    #[test]
     fn linha_com_delimiter_no_bloco_continua_comentada() {
         let antiga = "DELIMITER ;\nSELECT 1;";
         let nova = "DELIMITER $$\nSELECT 2;";
-        let bloco = bloco_comentario(antiga, nova, "23/12/2026 10:00:00").unwrap();
+        let bloco = bloco_comentario(antiga, nova, "p", "23/12/2026 10:00:00").unwrap();
         assert!(bloco.contains("-- + DELIMITER $$"));
         assert!(bloco.lines().all(|l| l.starts_with("-- ")));
         let texto = format!("{bloco}\n\nSELECT 1;");
@@ -374,9 +383,9 @@ mod tests {
         let nova: String = (0..250).map(|i| format!("linha nova {i}")).collect::<Vec<_>>().join("\n");
         let dif = diferencas(&antiga, &nova);
         assert_eq!(dif.len(), 500);
-        let bloco = bloco_comentario(&antiga, &nova, "23/12/2026 10:00:00").unwrap();
+        let bloco = bloco_comentario(&antiga, &nova, "p", "23/12/2026 10:00:00").unwrap();
         let linhas: Vec<&str> = bloco.lines().collect();
-        assert_eq!(linhas[0], "-- Mudou desde 23/12/2026 10:00:00:");
+        assert_eq!(linhas[0], "-- `p` mudou desde 23/12/2026 10:00:00:");
         assert_eq!(linhas.len(), 1 + MAX_LINHAS_BLOCO + 1);
         assert!(linhas[1].starts_with("-- - linha antiga 0"));
         assert!(linhas[MAX_LINHAS_BLOCO].starts_with("-- - linha antiga 199"));

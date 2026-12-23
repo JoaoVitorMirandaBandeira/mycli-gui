@@ -5,11 +5,14 @@
 //! Limites: os 500 objetos vistos há mais tempo saem, definições acima de 256 KB não são
 //! guardadas (e removem a anterior do mesmo objeto) e a soma fica em 8 MB, saindo as vistas há
 //! mais tempo. Tabela de motor FEDERATED, CONNECT ou SPIDER, ou com opção `CONNECTION=`, não é
-//! guardada. Arquivo ausente, ilegível, corrompido ou acima de 32 MB é tratado como vazio.
+//! guardada; nem procedure, function, trigger, event ou view com `IDENTIFIED`, `PASSWORD`,
+//! `MASTER_PASSWORD` ou `SOURCE_PASSWORD` fora de comentário comum. Arquivo ausente, ilegível,
+//! corrompido ou acima de 32 MB é tratado como vazio.
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use mygui_core::sql::{TokenKind, lex};
 use serde_json::{Value, json};
@@ -30,6 +33,8 @@ pub const MAX_BYTES_ARQUIVO: u64 = 32 * 1024 * 1024;
 
 /// Serializa as gravações no mesmo arquivo: a atualização lê, troca a entrada e grava de forma atômica.
 static GRAVACAO: Mutex<()> = Mutex::new(());
+/// Muda a cada gravação; um histórico lido antes de outra gravação relê o arquivo ao salvar.
+static GERACAO: AtomicU64 = AtomicU64::new(0);
 
 /// `ddl_seen.json` na mesma pasta do `state.json` (`~/.config/my-gui`).
 pub fn path() -> Option<PathBuf> {
@@ -46,7 +51,7 @@ pub struct DefinicaoSalva {
 /// Identidade do objeto para o histórico: `usuário@host:porta`, túnel SSH se houver, banco, tipo
 /// e nome. Nunca inclui senha, DSN nem outros dados de conexão.
 pub fn chave(info: &ConnInfo, db: &str, kind: ObjectKind, name: &str) -> String {
-    json!([info.user, info.host, info.port, info.ssh_host, db, kind.tag(), name,]).to_string()
+    json!([info.user, info.host, info.port, info.ssh_host, db, kind.keyword(), name,]).to_string()
 }
 
 fn entradas(doc: &Value) -> Vec<Value> {
@@ -65,8 +70,6 @@ fn entradas(doc: &Value) -> Vec<Value> {
 #[derive(Default)]
 struct Arquivo {
     lista: Vec<Value>,
-    /// O arquivo em disco tinha alguma definição proibida (senha em potencial).
-    sensivel: bool,
     /// O arquivo em disco passava de [`MAX_BYTES_ARQUIVO`] e não foi lido.
     grande: bool,
 }
@@ -74,7 +77,7 @@ struct Arquivo {
 /// Tabela cujo DDL pode trazer credencial: motor FEDERATED, CONNECT ou SPIDER, ou opção de
 /// tabela `CONNECTION=`. Analisa os tokens (não texto solto), então `CONNECTION=` dentro do
 /// COMMENT de uma coluna ou opção não conta. Só olha opções no nível de cima, depois do corpo.
-fn definicao_proibida(ddl: &str) -> bool {
+fn tabela_proibida(ddl: &str) -> bool {
     let tokens: Vec<_> = lex(ddl).into_iter().filter(|t| t.kind != TokenKind::Comment).collect();
     let Some(abre) = tokens.iter().position(|t| t.text == "(") else { return false };
     let eh_tabela = tokens[..abre].iter().any(|t| t.kind == TokenKind::Word && t.text.eq_ignore_ascii_case("table"));
@@ -131,6 +134,49 @@ fn definicao_proibida(ddl: &str) -> bool {
     false
 }
 
+const PALAVRAS_CREDENCIAIS: [&str; 4] = ["identified", "password", "master_password", "source_password"];
+
+/// Corpo de rotina, trigger, event ou view com palavra de credencial (`IDENTIFIED`, `PASSWORD`,
+/// `MASTER_PASSWORD` ou `SOURCE_PASSWORD`), sem diferenciar maiúsculas. Olha tokens de palavra,
+/// então nome entre crases, texto entre aspas e comentário comum não contam; comentário
+/// versionado (`/*! */`, `/*M! */`) tem o conteúdo analisado.
+fn contem_credencial(ddl: &str) -> bool {
+    fn tem_palavra(texto: &str) -> bool {
+        for t in lex(texto) {
+            match t.kind {
+                TokenKind::Word => {
+                    if PALAVRAS_CREDENCIAIS.iter().any(|p| t.text.eq_ignore_ascii_case(p)) {
+                        return true;
+                    }
+                }
+                TokenKind::Comment => {
+                    let versionado = t.text.strip_prefix("/*!").or_else(|| t.text.strip_prefix("/*M!"));
+                    if let Some(resto) = versionado {
+                        let interno = resto.strip_suffix("*/").unwrap_or(resto);
+                        if tem_palavra(interno) {
+                            return true;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        false
+    }
+    tem_palavra(ddl)
+}
+
+/// Definição que não pode ser guardada no histórico: tabela com credencial ou rotina, trigger,
+/// event ou view com palavra de credencial no corpo.
+pub fn proibida(kind: ObjectKind, ddl: &str) -> bool {
+    match kind {
+        ObjectKind::Table => tabela_proibida(ddl),
+        ObjectKind::View | ObjectKind::Procedure | ObjectKind::Function | ObjectKind::Trigger | ObjectKind::Event => {
+            contem_credencial(ddl)
+        }
+    }
+}
+
 fn ler_arquivo(path: &Path) -> Arquivo {
     let Ok(meta) = fs::metadata(path) else { return Arquivo::default() };
     if meta.len() > MAX_BYTES_ARQUIVO {
@@ -138,27 +184,20 @@ fn ler_arquivo(path: &Path) -> Arquivo {
     }
     let Ok(texto) = fs::read_to_string(path) else { return Arquivo::default() };
     let Ok(doc) = serde_json::from_str::<Value>(&texto) else { return Arquivo::default() };
-    let mut sensivel = false;
-    let lista = entradas(&doc)
-        .into_iter()
-        .filter(|v| {
-            let proibida = v.get("definicao").and_then(Value::as_str).is_some_and(definicao_proibida);
-            sensivel |= proibida;
-            !proibida
-        })
-        .collect();
-    Arquivo { lista, sensivel, grande: false }
+    Arquivo { lista: entradas(&doc), grande: false }
 }
 
-/// Grava a lista. Se o arquivo antigo era grande (não pode ser lido pelo backup) ou tinha
-/// definição sensível, ele e o `.bak` saem antes, para a senha não ficar guardada no `.bak`.
+/// Grava a lista. Se o arquivo antigo era grande (não pode ser lido pelo backup), ele e o `.bak`
+/// saem antes.
 fn salvar(path: &Path, arquivo: &Arquivo) -> io::Result<()> {
-    if arquivo.sensivel || arquivo.grande {
+    if arquivo.grande {
         let _ = fs::remove_file(path);
         let _ = fs::remove_file(path.with_extension("json.bak"));
     }
     let doc = json!({ "objetos": arquivo.lista });
-    crate::state_file::save(path, &doc)
+    let resultado = crate::state_file::save(path, &doc);
+    GERACAO.fetch_add(1, Ordering::Relaxed);
+    resultado
 }
 
 fn total_bytes(lista: &[Value]) -> usize {
@@ -177,32 +216,65 @@ fn buscar(lista: &[Value], chave: &str) -> Option<DefinicaoSalva> {
     })
 }
 
-/// A última definição guardada de `chave`, se o arquivo existir, for legível e tiver a entrada.
-/// Se o arquivo tiver definição proibida (credencial), ela sai também do disco ao ser lida.
-pub fn obter(path: &Path, chave: &str) -> Option<DefinicaoSalva> {
-    let _guarda = GRAVACAO.lock().unwrap_or_else(|e| e.into_inner());
-    let arquivo = ler_arquivo(path);
-    if arquivo.sensivel {
-        let _ = salvar(path, &arquivo);
-    }
-    buscar(&arquivo.lista, chave)
+/// Histórico lido do disco uma vez, para consultar a última definição e depois registrar a nova
+/// sem ler o arquivo de novo no caminho comum.
+pub struct Historico {
+    arquivo: Arquivo,
+    geracao: u64,
 }
 
-/// Guarda a definição de `chave` como a última vista em `visto_em`. Definição maior que
-/// [`MAX_BYTES_DEFINICAO`] ou tabela com credencial não é guardada, e a entrada anterior do mesmo
-/// objeto é removida. A soma das definições fica em [`MAX_BYTES_TOTAL`], saindo as vistas há mais
-/// tempo (nunca a acabou de ser vista).
-pub fn registrar(path: &Path, chave: &str, definicao: &str, visto_em: u64) -> io::Result<()> {
-    let proibida = definicao_proibida(definicao);
-    let grande = definicao.len() > MAX_BYTES_DEFINICAO;
+impl Historico {
+    /// A última definição guardada de `chave`, se o arquivo tiver a entrada.
+    pub fn anterior(&self, chave: &str) -> Option<DefinicaoSalva> {
+        buscar(&self.arquivo.lista, chave)
+    }
+
+    /// Grava a definição usando a leitura feita em [`carregar`]. Se outra gravação aconteceu
+    /// nesse meio-tempo, relê o arquivo para não perder a entrada nova.
+    pub fn registrar(
+        mut self,
+        path: &Path,
+        kind: ObjectKind,
+        chave: &str,
+        definicao: &str,
+        visto_em: u64,
+    ) -> io::Result<()> {
+        let _guarda = GRAVACAO.lock().unwrap_or_else(|e| e.into_inner());
+        if self.geracao != GERACAO.load(Ordering::Relaxed) {
+            self.arquivo = ler_arquivo(path);
+        }
+        registrar_no_arquivo(path, &mut self.arquivo, kind, chave, definicao, visto_em)
+    }
+}
+
+/// Lê o arquivo uma vez e devolve o histórico em memória.
+pub fn carregar(path: &Path) -> Historico {
     let _guarda = GRAVACAO.lock().unwrap_or_else(|e| e.into_inner());
-    let mut arquivo = ler_arquivo(path);
+    let geracao = GERACAO.load(Ordering::Relaxed);
+    Historico { arquivo: ler_arquivo(path), geracao }
+}
+
+/// A última definição guardada de `chave`, se o arquivo existir, for legível e tiver a entrada.
+pub fn obter(path: &Path, chave: &str) -> Option<DefinicaoSalva> {
+    carregar(path).anterior(chave)
+}
+
+fn registrar_no_arquivo(
+    path: &Path,
+    arquivo: &mut Arquivo,
+    kind: ObjectKind,
+    chave: &str,
+    definicao: &str,
+    visto_em: u64,
+) -> io::Result<()> {
+    let proibida = proibida(kind, definicao);
+    let grande = definicao.len() > MAX_BYTES_DEFINICAO;
     let antes = arquivo.lista.len();
     arquivo.lista.retain(|v| v.get("chave").and_then(Value::as_str) != Some(chave));
     let removeu = arquivo.lista.len() != antes;
     if proibida || grande {
-        if removeu || arquivo.sensivel || arquivo.grande {
-            salvar(path, &arquivo)?;
+        if removeu || arquivo.grande {
+            salvar(path, arquivo)?;
         }
         return Ok(());
     }
@@ -232,7 +304,18 @@ pub fn registrar(path: &Path, chave: &str, definicao: &str, visto_em: u64) -> io
         let Some(indice) = mais_antigo else { break };
         arquivo.lista.remove(indice);
     }
-    salvar(path, &arquivo)
+    salvar(path, arquivo)
+}
+
+/// Guarda a definição de `chave` como a última vista em `visto_em`. Definição maior que
+/// [`MAX_BYTES_DEFINICAO`], tabela com credencial ou rotina, trigger, event ou view com palavra
+/// de credencial não é guardada, e a entrada anterior do mesmo objeto é removida. A soma das
+/// definições fica em [`MAX_BYTES_TOTAL`], saindo as vistas há mais tempo (nunca a acabou de ser
+/// vista).
+pub fn registrar(path: &Path, kind: ObjectKind, chave: &str, definicao: &str, visto_em: u64) -> io::Result<()> {
+    let _guarda = GRAVACAO.lock().unwrap_or_else(|e| e.into_inner());
+    let mut arquivo = ler_arquivo(path);
+    registrar_no_arquivo(path, &mut arquivo, kind, chave, definicao, visto_em)
 }
 
 #[cfg(test)]
@@ -254,7 +337,7 @@ mod tests {
     fn ida_e_volta_e_ausente_ou_corrompido_vira_none() {
         let p = dir("ida").join("ddl_seen.json");
         assert_eq!(obter(&p, "k"), None, "arquivo ausente");
-        registrar(&p, "k", "CREATE TABLE `t` (`id` int)", 100).unwrap();
+        registrar(&p, ObjectKind::Table, "k", "CREATE TABLE `t` (`id` int)", 100).unwrap();
         assert_eq!(
             obter(&p, "k"),
             Some(DefinicaoSalva { definicao: "CREATE TABLE `t` (`id` int)".into(), visto_em: 100 })
@@ -263,7 +346,7 @@ mod tests {
 
         fs::write(&p, "{ truncado").unwrap();
         assert_eq!(obter(&p, "k"), None, "arquivo corrompido não quebra");
-        registrar(&p, "k2", "CREATE TABLE `u` (`id` int)", 200).unwrap();
+        registrar(&p, ObjectKind::Table, "k2", "CREATE TABLE `u` (`id` int)", 200).unwrap();
         assert_eq!(obter(&p, "k2").unwrap().visto_em, 200);
     }
 
@@ -298,7 +381,7 @@ mod tests {
         assert!(!chave_a.contains("mysql://"), "chave não leva DSN: {chave_a}");
 
         let p = dir("conexoes").join("ddl_seen.json");
-        registrar(&p, &chave_a, "CREATE TABLE `pedidos` (`id` int)", 10).unwrap();
+        registrar(&p, ObjectKind::Table, &chave_a, "CREATE TABLE `pedidos` (`id` int)", 10).unwrap();
         assert!(obter(&p, &chave_a).is_some());
         let outro = info("mysql://ana:senha-secreta@db.exemplo:3306/app?ssh_host=bastion");
         assert_eq!(obter(&p, &chave(&outro, "app", ObjectKind::Table, "pedidos")), None);
@@ -308,14 +391,14 @@ mod tests {
     fn limite_de_500_objetos_remove_o_visto_ha_mais_tempo() {
         let p = dir("500").join("ddl_seen.json");
         for i in 0..MAX_OBJETOS {
-            registrar(&p, &format!("k{i}"), &format!("def {i}"), i as u64).unwrap();
+            registrar(&p, ObjectKind::Table, &format!("k{i}"), &format!("def {i}"), i as u64).unwrap();
         }
         // Atualizar um existente não pode envelhecê-lo: k0 continua sendo o mais antigo.
-        registrar(&p, "k1", "def 1 nova", 10_000).unwrap();
-        registrar(&p, "k501", "def 501", 10_001).unwrap();
+        registrar(&p, ObjectKind::Table, "k1", "def 1 nova", 10_000).unwrap();
+        registrar(&p, ObjectKind::Table, "k501", "def 501", 10_001).unwrap();
         assert_eq!(obter(&p, "k0"), None, "o mais antigo saiu");
         // Fora de ordem, sai pelo `visto_em` menor, não pela ordem do arquivo.
-        registrar(&p, "k502", "def 502", 1).unwrap();
+        registrar(&p, ObjectKind::Table, "k502", "def 502", 1).unwrap();
         assert_eq!(obter(&p, "k502"), None, "o visto há mais tempo saiu");
         assert_eq!(obter(&p, "k1").unwrap().definicao, "def 1 nova");
         assert_eq!(obter(&p, "k501").unwrap().definicao, "def 501");
@@ -327,10 +410,10 @@ mod tests {
     fn definicao_maior_que_256_kb_nao_e_guardada() {
         let p = dir("grande").join("ddl_seen.json");
         let limite = "x".repeat(MAX_BYTES_DEFINICAO);
-        registrar(&p, "limite", &limite, 1).unwrap();
+        registrar(&p, ObjectKind::Table, "limite", &limite, 1).unwrap();
         assert_eq!(obter(&p, "limite").unwrap().definicao.len(), MAX_BYTES_DEFINICAO);
         let grande = "x".repeat(MAX_BYTES_DEFINICAO + 1);
-        registrar(&p, "grande", &grande, 2).unwrap();
+        registrar(&p, ObjectKind::Table, "grande", &grande, 2).unwrap();
         assert_eq!(obter(&p, "grande"), None);
         assert!(obter(&p, "limite").is_some());
         assert!(!fs::read_to_string(&p).unwrap().contains(&grande));
@@ -341,7 +424,7 @@ mod tests {
     fn arquivo_fica_so_para_o_dono() {
         use std::os::unix::fs::PermissionsExt as _;
         let p = dir("perm").join("ddl_seen.json");
-        registrar(&p, "k", "def", 1).unwrap();
+        registrar(&p, ObjectKind::Table, "k", "def", 1).unwrap();
         assert_eq!(fs::metadata(&p).unwrap().permissions().mode() & 0o777, 0o600);
         assert!(!p.with_extension("json.tmp").exists(), "temporário não pode ficar para trás");
     }
@@ -361,10 +444,10 @@ mod tests {
     fn innodb_com_connection_em_comentario_e_guardada() {
         let p = dir("comentario").join("ddl_seen.json");
         let ddl = "CREATE TABLE `t` (\n  `id` int NOT NULL,\n  `obs` varchar(64) DEFAULT NULL COMMENT 'CONNECTION=mysql://u:sintetico@h/db',\n  PRIMARY KEY (`id`)\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4";
-        registrar(&p, "t", ddl, 1).unwrap();
+        registrar(&p, ObjectKind::Table, "t", ddl, 1).unwrap();
         assert_eq!(obter(&p, "t").unwrap().definicao, ddl);
         let ddl2 = "CREATE TABLE `u` (`id` int) ENGINE=InnoDB COMMENT='ENGINE=FEDERATED CONNECTION=mysql://u:s@h/d'";
-        registrar(&p, "u", ddl2, 2).unwrap();
+        registrar(&p, ObjectKind::Table, "u", ddl2, 2).unwrap();
         assert_eq!(obter(&p, "u").unwrap().definicao, ddl2);
     }
 
@@ -382,31 +465,72 @@ mod tests {
         ];
         for (i, ddl) in casos.iter().enumerate() {
             let chave = format!("obj{i}");
-            registrar(&p, &chave, "CREATE TABLE `x` (`id` int) ENGINE=InnoDB", i as u64).unwrap();
-            registrar(&p, &chave, ddl, i as u64 + 10).unwrap();
+            registrar(&p, ObjectKind::Table, &chave, "CREATE TABLE `x` (`id` int) ENGINE=InnoDB", i as u64).unwrap();
+            registrar(&p, ObjectKind::Table, &chave, ddl, i as u64 + 10).unwrap();
             assert_eq!(obter(&p, &chave), None, "definição proibida não pode ficar: {ddl}");
             assert_senha_ausente(&pasta, senha);
         }
     }
 
     #[test]
-    fn arquivo_com_credencial_antiga_e_limpo_inclusive_o_bak() {
-        let pasta = dir("vazado");
+    fn rotina_trigger_event_ou_view_com_palavra_de_credencial_nao_e_guardada() {
+        let pasta = dir("credencial-rotina");
         let p = pasta.join("ddl_seen.json");
-        let senha = "SENHA-SINTETICA-BAK-35";
-        let ddl = format!("CREATE TABLE `fed` (`id` int) ENGINE=FEDERATED CONNECTION='mysql://u:{senha}@h/db'");
-        let doc = json!({
-            "objetos": [{ "chave": "fed", "definicao": ddl, "visto_em": 1 }]
-        });
-        let texto = doc.to_string();
-        fs::write(&p, &texto).unwrap();
-        fs::write(p.with_extension("json.bak"), &texto).unwrap();
-        assert_eq!(obter(&p, "fed"), None, "entrada sensível não é devolvida");
-        assert_senha_ausente(&pasta, senha);
-        registrar(&p, "outro", "CREATE TABLE `o` (`id` int) ENGINE=InnoDB", 2).unwrap();
-        assert_eq!(obter(&p, "fed"), None);
-        assert!(obter(&p, "outro").is_some());
-        assert_senha_ausente(&pasta, senha);
+        let senha = "SENHA-SINTETICA-ROTINA-35";
+        let casos = [
+            (ObjectKind::Procedure, format!("CREATE PROCEDURE `p`() IDENTIFIED BY '{senha}'")),
+            (
+                ObjectKind::Function,
+                format!("CREATE FUNCTION `f`() RETURNS int DETERMINISTIC RETURN master_password('{senha}')"),
+            ),
+            (
+                ObjectKind::Trigger,
+                format!("CREATE TRIGGER `tr` BEFORE INSERT ON `t` FOR EACH ROW SET NEW.x = source_password('{senha}')"),
+            ),
+            (
+                ObjectKind::Event,
+                "CREATE EVENT `e` ON SCHEDULE EVERY 1 DAY DO /*!50001 SET @x = IDENTIFIED */".to_string(),
+            ),
+            (ObjectKind::View, format!("CREATE VIEW `v` AS SELECT PASSWORD('{senha}') AS x")),
+        ];
+        for (i, (kind, ddl)) in casos.iter().enumerate() {
+            let chave = format!("rotina{i}");
+            let comum = "CREATE PROCEDURE `p`() BEGIN SELECT 1; END";
+            registrar(&p, *kind, &chave, comum, i as u64).unwrap();
+            registrar(&p, *kind, &chave, ddl, i as u64 + 10).unwrap();
+            assert_eq!(obter(&p, &chave), None, "definição com credencial não pode ficar: {ddl}");
+            assert_senha_ausente(&pasta, senha);
+            assert!(proibida(*kind, ddl));
+        }
+    }
+
+    #[test]
+    fn rotina_com_palavra_em_comentario_comum_entre_crases_ou_aspas_e_guardada() {
+        let p = dir("rotina-comum").join("ddl_seen.json");
+        let casos = [
+            (ObjectKind::Procedure, "CREATE PROCEDURE `p`() BEGIN -- IDENTIFIED BY 'x'\nSELECT 1; END"),
+            (ObjectKind::Function, "CREATE FUNCTION `f`() RETURNS int DETERMINISTIC RETURN 1 /* PASSWORD */"),
+            (ObjectKind::View, "CREATE VIEW `v` AS SELECT 'IDENTIFIED' AS `password`"),
+            (ObjectKind::Trigger, "CREATE TRIGGER `master_password` BEFORE INSERT ON `t` FOR EACH ROW SET NEW.x = 1"),
+            (ObjectKind::Event, "CREATE EVENT `event` ON SCHEDULE EVERY 1 DAY DO SELECT 'source_password'"),
+        ];
+        for (i, (kind, ddl)) in casos.iter().enumerate() {
+            assert!(!proibida(*kind, ddl), "não é credencial: {ddl}");
+            let chave = format!("k{i}");
+            registrar(&p, *kind, &chave, ddl, i as u64).unwrap();
+            assert_eq!(obter(&p, &chave).unwrap().definicao, *ddl);
+        }
+    }
+
+    #[test]
+    fn historico_lido_uma_vez_grava_sem_perder_gravacao_paralela() {
+        let p = dir("snapshot").join("ddl_seen.json");
+        let a = carregar(&p);
+        let b = carregar(&p);
+        a.registrar(&p, ObjectKind::Table, "a", "CREATE TABLE `a` (`id` int)", 1).unwrap();
+        b.registrar(&p, ObjectKind::Table, "b", "CREATE TABLE `b` (`id` int)", 2).unwrap();
+        assert!(obter(&p, "a").is_some(), "a gravação anterior não pode se perder");
+        assert!(obter(&p, "b").is_some());
     }
 
     #[test]
@@ -424,7 +548,7 @@ mod tests {
         fs::write(&p, json!({ "objetos": objetos }).to_string()).unwrap();
         assert_eq!(total_bytes(&ler_arquivo(&p).lista), MAX_BYTES_TOTAL);
         // `visto_em` menor que todos: ainda assim a recém-vista fica.
-        registrar(&p, "novo", "CREATE TABLE `n` (`id` int) ENGINE=InnoDB", 0).unwrap();
+        registrar(&p, ObjectKind::Table, "novo", "CREATE TABLE `n` (`id` int) ENGINE=InnoDB", 0).unwrap();
         assert!(obter(&p, "novo").is_some(), "a recém-vista não pode sair");
         assert_eq!(obter(&p, "k0"), None, "a vista há mais tempo saiu");
         assert!(obter(&p, "k1").is_some());
@@ -434,10 +558,10 @@ mod tests {
     #[test]
     fn definicao_grande_remove_entrada_anterior_do_mesmo_objeto() {
         let p = dir("grande-antiga").join("ddl_seen.json");
-        registrar(&p, "t", "CREATE TABLE `t` (`id` int) ENGINE=InnoDB", 1).unwrap();
-        registrar(&p, "outro", "CREATE TABLE `o` (`id` int) ENGINE=InnoDB", 2).unwrap();
+        registrar(&p, ObjectKind::Table, "t", "CREATE TABLE `t` (`id` int) ENGINE=InnoDB", 1).unwrap();
+        registrar(&p, ObjectKind::Table, "outro", "CREATE TABLE `o` (`id` int) ENGINE=InnoDB", 2).unwrap();
         let grande = "x".repeat(MAX_BYTES_DEFINICAO + 1);
-        registrar(&p, "t", &grande, 3).unwrap();
+        registrar(&p, ObjectKind::Table, "t", &grande, 3).unwrap();
         assert_eq!(obter(&p, "t"), None);
         assert!(obter(&p, "outro").is_some());
         assert!(!fs::read_to_string(&p).unwrap().contains(&grande));
@@ -467,7 +591,7 @@ mod tests {
         drop(f);
         assert!(fs::metadata(&p).unwrap().len() > MAX_BYTES_ARQUIVO);
         assert_eq!(obter(&p, "antigo"), None, "arquivo grande é ignorado sem ler");
-        registrar(&p, "novo", "CREATE TABLE `n` (`id` int) ENGINE=InnoDB", 2).unwrap();
+        registrar(&p, ObjectKind::Table, "novo", "CREATE TABLE `n` (`id` int) ENGINE=InnoDB", 2).unwrap();
         assert!(obter(&p, "novo").is_some());
         assert!(fs::metadata(&p).unwrap().len() <= MAX_BYTES_ARQUIVO);
         assert!(!p.with_extension("json.bak").exists(), "arquivo grande não vira .bak");

@@ -22,8 +22,9 @@ pub enum ObjectKind {
 }
 
 impl ObjectKind {
-    /// Palavra depois de `SHOW CREATE`.
-    fn keyword(self) -> &'static str {
+    /// Palavra depois de `SHOW CREATE`; também é a chave estável do tipo na última definição
+    /// vista (`definition_history`).
+    pub(crate) fn keyword(self) -> &'static str {
         match self {
             Self::Table => "TABLE",
             Self::View => "VIEW",
@@ -31,18 +32,6 @@ impl ObjectKind {
             Self::Function => "FUNCTION",
             Self::Trigger => "TRIGGER",
             Self::Event => "EVENT",
-        }
-    }
-
-    /// Nome estável usado na chave da última definição vista (`definition_history`).
-    pub fn tag(self) -> &'static str {
-        match self {
-            Self::Table => "table",
-            Self::View => "view",
-            Self::Procedure => "procedure",
-            Self::Function => "function",
-            Self::Trigger => "trigger",
-            Self::Event => "event",
         }
     }
 
