@@ -86,9 +86,11 @@ fn usage_error(message: impl std::fmt::Display) -> ! {
 
 /// `--mcp`: atende o cliente MCP pela entrada/saída padrão até ela fechar, sem abrir janela (#41).
 fn run_mcp() {
-    let saved = saved::myclirc_path().map(|p| saved::load(&p)).unwrap_or_default();
-    logfile::info(&format!("my-gui {} em modo MCP ({} conexão(ões) salvas)", env!("CARGO_PKG_VERSION"), saved.len()));
-    let mut server = mygui::mcp::Server::new(saved, logfile::info);
+    // o servidor relê o ~/.myclirc e o state.json a cada chamada (#41): aqui só os caminhos
+    let myclirc = saved::myclirc_path();
+    let count = myclirc.as_deref().map_or(0, |p| saved::load(p).len());
+    logfile::info(&format!("my-gui {} em modo MCP ({count} conexão(ões) salvas)", env!("CARGO_PKG_VERSION")));
+    let mut server = mygui::mcp::Server::new(myclirc, mygui_db::state_file::path(), logfile::info);
     let result = mygui::mcp::serve(&mut server, std::io::stdin().lock(), std::io::stdout().lock());
     match result {
         Ok(()) => logfile::info("modo MCP: entrada fechada, encerrando"),

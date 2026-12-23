@@ -13,6 +13,7 @@ async-channel.workspace = true
 tempfile = "3"
 mygui-core.workspace = true
 mysql.workspace = true
+roxmltree = "0.21"
 rusqlite.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
