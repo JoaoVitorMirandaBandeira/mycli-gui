@@ -12,6 +12,7 @@ pub mod grid_summary;
 pub mod history;
 pub mod num;
 pub mod plan;
+pub mod result_diff;
 pub mod session;
 pub mod sort;
 pub mod sql;
