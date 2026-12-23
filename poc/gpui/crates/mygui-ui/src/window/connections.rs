@@ -308,16 +308,22 @@ impl ConnectionForm {
                 if remember {
                     w.remember_password(&name, &info);
                 }
+                // a conexão foi salva no `~/.myclirc`, só a marca falhou: o alerta dispensado também volta (#274)
+                w.conexao_gravada();
                 w.saved_changed(cx);
             });
             cx.notify();
             return;
         }
         let is_new = self.editing.is_none();
+        let (read_only, environment) = (self.read_only, self.environment);
         _ = self.win.update(cx, |w, cx| {
             if remember {
                 w.remember_password(&name, &info);
             }
+            // a marca gravada vale na tela também, mesmo com a pendência de recuperação (#274)
+            w.protecao_editada(old, &name, read_only, environment);
+            w.conexao_gravada();
             w.saved_changed(cx);
             if is_new {
                 w.choose_alias(&name, window, cx);
@@ -543,6 +549,8 @@ impl MainWindow {
                         Ok(()) => {
                             forget_secret(&name, cx);
                             w.forget_password(&name);
+                            // a conexão sumiu: a marca dela sai da memória, senão o alerta a regravaria (#274)
+                            w.protecao_editada(None, &name, false, Environment::Unspecified);
                             w.saved_changed(cx);
                         }
                         Err(e) => w.show_connection_error(&format!("Não deu para apagar “{name}”: {e}"), cx),
