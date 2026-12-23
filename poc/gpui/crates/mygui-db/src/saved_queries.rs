@@ -849,6 +849,7 @@ mod tests {
         assert_eq!(fs::read_to_string(&origem).unwrap(), "select 1");
     }
 
+    #[cfg(unix)]
     #[test]
     fn copia_sem_hard_link_mantem_a_permissao_da_origem() {
         use std::os::unix::fs::PermissionsExt;

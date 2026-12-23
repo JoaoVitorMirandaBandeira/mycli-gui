@@ -51,6 +51,11 @@ pub(super) struct Dialogo {
     /// Pasta relativa à raiz (vazia é a raiz). Em "Nova pasta", o nome da pasta nova.
     pasta: Entity<InputState>,
     destino: Destino,
+    /// Conexão e banco que o arquivo ligado já tinha (em "Salvar com outro nome" depois de um
+    /// conflito): valem na confirmação até a pessoa mexer no seletor de destino.
+    escopo_inicial: Option<(Option<String>, Option<String>)>,
+    /// A pessoa já mudou a escolha de destino neste diálogo?
+    mexeu_no_seletor: bool,
     erro: Option<SharedString>,
 }
 
@@ -70,7 +75,28 @@ impl Dialogo {
         let pasta =
             cx.new(|cx| InputState::new(window, cx).placeholder("pasta (vazio = raiz)").default_value(pasta_inicial));
         let (alias, banco) = escopo;
-        Dialogo { acao, win, alias, banco, nome, pasta, destino: Destino::Todas, erro: None }
+        Dialogo {
+            acao,
+            win,
+            alias,
+            banco,
+            nome,
+            pasta,
+            destino: Destino::Todas,
+            escopo_inicial: None,
+            mexeu_no_seletor: false,
+            erro: None,
+        }
+    }
+
+    /// Faz o diálogo partir do escopo que o arquivo ligado já tinha no cabeçalho.
+    fn definir_escopo_inicial(&mut self, escopo: (Option<String>, Option<String>)) {
+        self.destino = match (&escopo.0, &escopo.1) {
+            (Some(_), _) => Destino::Conexao,
+            (None, Some(_)) => Destino::Banco,
+            (None, None) => Destino::Todas,
+        };
+        self.escopo_inicial = Some(escopo);
     }
 
     /// Valida o que é de tela e manda a operação para a janela. O diálogo fecha logo depois de
@@ -113,16 +139,21 @@ impl Dialogo {
                 }
                 let arquivo = com_extensao_sql(&nome);
                 let relativo = PathBuf::from(&pasta).join(&arquivo);
-                let (alias, banco_da_aba) = (self.alias.clone(), self.banco.clone());
-                let (conexao, banco) = match (self.destino, alias, banco_da_aba) {
-                    (Destino::Todas, _, _) => (None, None),
-                    (Destino::Conexao, Some(alias), _) => (Some(alias), None),
-                    (Destino::Banco, Some(alias), Some(banco)) => (Some(alias), Some(banco)),
-                    (Destino::Conexao, None, _) => {
-                        return self.recusar("Esta aba não está numa conexão salva: escolha Todas.", cx);
-                    }
-                    (Destino::Banco, _, _) => {
-                        return self.recusar("Esta aba não tem banco escolhido: escolha outro destino.", cx);
+                let inicial = if self.mexeu_no_seletor { None } else { self.escopo_inicial.clone() };
+                let (conexao, banco) = if let Some(escopo) = inicial {
+                    escopo
+                } else {
+                    let (alias, banco_da_aba) = (self.alias.clone(), self.banco.clone());
+                    match (self.destino, alias, banco_da_aba) {
+                        (Destino::Todas, _, _) => (None, None),
+                        (Destino::Conexao, Some(alias), _) => (Some(alias), None),
+                        (Destino::Banco, _, Some(banco)) => (None, Some(banco)),
+                        (Destino::Conexao, None, _) => {
+                            return self.recusar("Esta aba não está numa conexão salva: escolha Todas.", cx);
+                        }
+                        (Destino::Banco, _, None) => {
+                            return self.recusar("Esta aba não tem banco escolhido: escolha outro destino.", cx);
+                        }
                     }
                 };
                 // o formato do arquivo só aceita letras, números e _ . - $ nos metadados
@@ -191,6 +222,7 @@ impl Render for Dialogo {
                     move |destino, _, cx| {
                         dialogo.update(cx, |d, cx| {
                             d.destino = destino;
+                            d.mexeu_no_seletor = true;
                             d.erro = None;
                             cx.notify();
                         });
@@ -226,10 +258,14 @@ fn campo(rotulo: &'static str, entrada: &Entity<InputState>, p: &Palette) -> imp
 impl MainWindow {
     /// Abre o diálogo da ação, com a conexão e o banco da aba ativa (para o destino de "Salvar").
     pub(super) fn abrir_dialogo(&mut self, acao: Acao, window: &mut Window, cx: &mut Context<Self>) {
-        // "Salvar" usa a conexão da própria aba que será gravada; as outras ações, a da aba ativa
-        let conn = match &acao {
-            Acao::Salvar { tab } => tab.read(cx).connection().clone(),
-            _ => self.active_connection(cx),
+        // "Salvar" usa a conexão da própria aba que será gravada; as outras ações, a da aba ativa.
+        // Com arquivo ligado (conflito), o escopo inicial é o que o cabeçalho dele já tinha.
+        let (conn, escopo_inicial) = match &acao {
+            Acao::Salvar { tab } => {
+                let tab = tab.read(cx);
+                (tab.connection().clone(), escopo_do_arquivo_ligado(tab))
+            }
+            _ => (self.active_connection(cx), None),
         };
         let (alias, banco) = {
             let conn = conn.read(cx);
@@ -252,7 +288,13 @@ impl MainWindow {
             _ => (String::new(), String::new()),
         };
         let win = cx.entity().downgrade();
-        let dialogo = cx.new(|cx| Dialogo::new(acao, win, (alias, banco), (nome_inicial, pasta_inicial), window, cx));
+        let dialogo = cx.new(|cx| {
+            let mut dialogo = Dialogo::new(acao, win, (alias, banco), (nome_inicial, pasta_inicial), window, cx);
+            if let Some(escopo) = escopo_inicial {
+                dialogo.definir_escopo_inicial(escopo);
+            }
+            dialogo
+        });
         let (enter, clique) = (dialogo.clone(), dialogo.clone());
         window.open_dialog(cx, move |dialog, _, cx| {
             let p = Palette::of(cx);
@@ -425,7 +467,258 @@ impl MainWindow {
     }
 }
 
+/// O escopo que o arquivo ligado à aba já tinha no cabeçalho, se houver arquivo.
+fn escopo_do_arquivo_ligado(tab: &Tab) -> Option<(Option<String>, Option<String>)> {
+    tab.arquivo.as_ref().map(|ligacao| (ligacao.documento.conexao.clone(), ligacao.documento.banco.clone()))
+}
+
 /// O caminho da pasta de um arquivo relativo, com `/`, para o campo de destino.
 fn caminho_de_pasta(pasta: &Path) -> String {
     super::consultas::caminho_texto(pasta)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui_kit::{AnyWindowHandle, Bounds, TestAppContext, WindowBounds, WindowOptions, point, px, size};
+    use mygui_db::{ConnInfo, SavedConnection};
+
+    use super::super::Home;
+
+    fn abrir_janela(
+        cx: &mut TestAppContext,
+        url: &str,
+        alias: Option<&str>,
+    ) -> (tempfile::TempDir, AnyWindowHandle, Entity<MainWindow>) {
+        let dir = tempfile::tempdir().unwrap();
+        let options = WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(Bounds::new(point(px(0.), px(0.)), size(px(900.), px(650.))))),
+            ..Default::default()
+        };
+        let (handle, view) = cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::init(cx);
+            gpui_kit::open_window(options, cx, |window, cx| {
+                let info = ConnInfo::from_url(url).unwrap();
+                let saved = alias
+                    .map(|alias| vec![SavedConnection { alias: alias.into(), info: info.clone() }])
+                    .unwrap_or_default();
+                let home = Home { alias: alias.map(Into::into), info };
+                cx.new(|cx| MainWindow::for_test(home, saved, true, "select 1", window, cx))
+            })
+            .unwrap()
+        });
+        (dir, handle, view)
+    }
+
+    struct SalvarNoTeste<'a> {
+        escopo: (Option<&'a str>, Option<&'a str>),
+        inicial: Option<(Option<&'a str>, Option<&'a str>)>,
+        destino: Option<Destino>,
+        mexeu_no_seletor: bool,
+        nome: &'a str,
+    }
+
+    fn confirmar_salvar(
+        cx: &mut TestAppContext,
+        handle: AnyWindowHandle,
+        view: Entity<MainWindow>,
+        raiz: &Path,
+        tab: Entity<Tab>,
+        salvar: SalvarNoTeste<'_>,
+    ) -> Entity<Dialogo> {
+        cx.update_window(handle, |_, window, cx| {
+            view.update(cx, |w, _| w.consultas.pasta = Some(raiz.to_path_buf()));
+            let (alias, banco) = (salvar.escopo.0.map(Into::into), salvar.escopo.1.map(Into::into));
+            let inicial = salvar.inicial.map(|(conexao, banco)| (conexao.map(Into::into), banco.map(Into::into)));
+            let nome = salvar.nome.to_string();
+            let dialogo = view.update(cx, |_, cx| {
+                let win = cx.entity().downgrade();
+                cx.new(|cx| {
+                    let mut dialogo =
+                        Dialogo::new(Acao::Salvar { tab }, win, (alias, banco), (nome, String::new()), window, cx);
+                    if let Some(escopo) = inicial {
+                        dialogo.definir_escopo_inicial(escopo);
+                    }
+                    if let Some(destino) = salvar.destino {
+                        dialogo.destino = destino;
+                    }
+                    dialogo.mexeu_no_seletor = salvar.mexeu_no_seletor;
+                    dialogo
+                })
+            });
+            dialogo.update(cx, |dialogo, cx| dialogo.confirmar(window, cx));
+            dialogo
+        })
+        .unwrap()
+    }
+
+    fn conteudo(dir: &Path, nome: &str) -> String {
+        std::fs::read_to_string(dir.join(nome)).unwrap()
+    }
+
+    #[gpui_kit::test]
+    fn cada_destino_grava_no_disco_so_o_que_lhe_cabe(cx: &mut TestAppContext) {
+        // "Este banco" grava só banco=, mesmo sem alias na conexão
+        let (dir, handle, view) = abrir_janela(cx, "mysql://test:senha-sintetica@127.0.0.1:1/vendas", None);
+        let tab = view.read_with(cx, |w, _| w.tabs.ativo().clone());
+        confirmar_salvar(
+            cx,
+            handle,
+            view,
+            dir.path(),
+            tab,
+            SalvarNoTeste {
+                escopo: (None, Some("vendas")),
+                inicial: None,
+                destino: Some(Destino::Banco),
+                mexeu_no_seletor: true,
+                nome: "banco",
+            },
+        );
+        cx.run_until_parked();
+        assert_eq!(conteudo(dir.path(), "banco.sql"), "-- my-gui: banco=vendas\nselect 1");
+
+        // "Esta conexão" grava só conexao=
+        let (dir, handle, view) = abrir_janela(cx, "mysql://test:senha-sintetica@127.0.0.1:1/vendas", Some("loja"));
+        let tab = view.read_with(cx, |w, _| w.tabs.ativo().clone());
+        confirmar_salvar(
+            cx,
+            handle,
+            view,
+            dir.path(),
+            tab,
+            SalvarNoTeste {
+                escopo: (Some("loja"), Some("vendas")),
+                inicial: None,
+                destino: Some(Destino::Conexao),
+                mexeu_no_seletor: true,
+                nome: "conexao",
+            },
+        );
+        cx.run_until_parked();
+        assert_eq!(conteudo(dir.path(), "conexao.sql"), "-- my-gui: conexao=loja\nselect 1");
+
+        // "Todas" não grava linha de escopo
+        let (dir, handle, view) = abrir_janela(cx, "mysql://test:senha-sintetica@127.0.0.1:1/vendas", Some("loja"));
+        let tab = view.read_with(cx, |w, _| w.tabs.ativo().clone());
+        confirmar_salvar(
+            cx,
+            handle,
+            view,
+            dir.path(),
+            tab,
+            SalvarNoTeste {
+                escopo: (Some("loja"), Some("vendas")),
+                inicial: None,
+                destino: Some(Destino::Todas),
+                mexeu_no_seletor: true,
+                nome: "todas",
+            },
+        );
+        cx.run_until_parked();
+        assert_eq!(conteudo(dir.path(), "todas.sql"), "select 1");
+    }
+
+    #[gpui_kit::test]
+    fn faltando_alias_ou_banco_recusa_com_a_mensagem_e_nada_e_gravado(cx: &mut TestAppContext) {
+        let (dir, handle, view) = abrir_janela(cx, "mysql://test:senha-sintetica@127.0.0.1:1/vendas", None);
+        let tab = view.read_with(cx, |w, _| w.tabs.ativo().clone());
+        let dialogo = confirmar_salvar(
+            cx,
+            handle,
+            view,
+            dir.path(),
+            tab,
+            SalvarNoTeste {
+                escopo: (None, Some("vendas")),
+                inicial: None,
+                destino: Some(Destino::Conexao),
+                mexeu_no_seletor: true,
+                nome: "sem_alias",
+            },
+        );
+        cx.run_until_parked();
+        assert_eq!(
+            dialogo.read_with(cx, |d, _| d.erro.as_ref().map(ToString::to_string)),
+            Some("Esta aba não está numa conexão salva: escolha Todas.".into())
+        );
+        assert!(!dir.path().join("sem_alias.sql").exists());
+
+        let (dir, handle, view) = abrir_janela(cx, "mysql://test:senha-sintetica@127.0.0.1:1/", Some("loja"));
+        let tab = view.read_with(cx, |w, _| w.tabs.ativo().clone());
+        let dialogo = confirmar_salvar(
+            cx,
+            handle,
+            view,
+            dir.path(),
+            tab,
+            SalvarNoTeste {
+                escopo: (Some("loja"), None),
+                inicial: None,
+                destino: Some(Destino::Banco),
+                mexeu_no_seletor: true,
+                nome: "sem_banco",
+            },
+        );
+        cx.run_until_parked();
+        assert_eq!(
+            dialogo.read_with(cx, |d, _| d.erro.as_ref().map(ToString::to_string)),
+            Some("Esta aba não tem banco escolhido: escolha outro destino.".into())
+        );
+        assert!(!dir.path().join("sem_banco.sql").exists());
+    }
+
+    #[gpui_kit::test]
+    fn salvar_com_outro_nome_parte_do_escopo_do_arquivo_ligado(cx: &mut TestAppContext) {
+        let (dir, handle, view) = abrir_janela(cx, "mysql://test:senha-sintetica@127.0.0.1:1/atual", Some("atual"));
+        std::fs::write(dir.path().join("original.sql"), "-- my-gui: conexao=loja banco=vendas\nselect 1").unwrap();
+        let (raiz, documento) = {
+            let consultas = ConsultasSalvas::abrir(dir.path()).unwrap();
+            (consultas.raiz().to_path_buf(), consultas.ler(Path::new("original.sql")).unwrap())
+        };
+        let tab = view.read_with(cx, |w, _| w.tabs.ativo().clone());
+        cx.update_window(handle, |_, window, cx| {
+            tab.update(cx, |tab, cx| tab.abrir_arquivo(raiz, "original.sql".into(), documento, None, window, cx));
+        })
+        .unwrap();
+        let escopo = tab.read_with(cx, |tab, _| escopo_do_arquivo_ligado(tab)).unwrap();
+        assert_eq!(escopo, (Some("loja".into()), Some("vendas".into())));
+
+        // sem mexer no seletor, mantém conexão e banco do cabeçalho original
+        confirmar_salvar(
+            cx,
+            handle,
+            view.clone(),
+            dir.path(),
+            tab.clone(),
+            SalvarNoTeste {
+                escopo: (Some("atual"), Some("atual")),
+                inicial: Some((Some("loja"), Some("vendas"))),
+                destino: None,
+                mexeu_no_seletor: false,
+                nome: "copia",
+            },
+        );
+        cx.run_until_parked();
+        assert_eq!(conteudo(dir.path(), "copia.sql"), "-- my-gui: conexao=loja banco=vendas\nselect 1");
+
+        // se mexer no seletor, vale a escolha nova
+        confirmar_salvar(
+            cx,
+            handle,
+            view,
+            dir.path(),
+            tab,
+            SalvarNoTeste {
+                escopo: (Some("atual"), Some("atual")),
+                inicial: Some((Some("loja"), Some("vendas"))),
+                destino: Some(Destino::Conexao),
+                mexeu_no_seletor: true,
+                nome: "outra",
+            },
+        );
+        cx.run_until_parked();
+        assert_eq!(conteudo(dir.path(), "outra.sql"), "-- my-gui: conexao=atual\nselect 1");
+    }
 }

@@ -107,14 +107,15 @@ pub fn arvore(
         por_pasta.entry(componentes(&entradas[i].pasta).join("/")).or_default().push(i);
     }
     let mut linhas = vec![];
+    let filtrando = !filtro.is_empty();
     let consulta = |i: usize, profundidade: usize| Linha::Consulta { indice: i, profundidade };
     linhas.extend(por_pasta.get("").into_iter().flatten().map(|&i| consulta(i, 0)));
     for comps in &nos {
-        if escondida(comps, recolhidas) {
+        if !filtrando && escondida(comps, recolhidas) {
             continue;
         }
         let caminho = comps.join("/");
-        let aberta = !recolhidas.contains(&caminho);
+        let aberta = filtrando || !recolhidas.contains(&caminho);
         let nome = comps.last().copied().unwrap_or_default().to_string();
         linhas.push(Linha::Pasta { caminho: caminho.clone(), nome, profundidade: comps.len() - 1, aberta });
         if aberta {
@@ -227,6 +228,35 @@ mod tests {
                 Linha::Consulta { indice: 0, profundidade: 2 },
             ]
         );
+    }
+
+    #[test]
+    fn filtro_abre_pastas_recolhidas_e_limpar_volta_como_estavam() {
+        let entradas = [entrada("Vendas_Mes", "relatorios/2026", None, None)];
+        let pastas = ["relatorios".to_string(), "relatorios/2026".to_string()];
+        let recolhidas = HashSet::from(["relatorios".to_string(), "relatorios/2026".to_string()]);
+        // com filtro, as pastas que levam ao resultado aparecem abertas mesmo recolhidas
+        let arv = arvore(&entradas, &pastas, &Escopo::Todas, "vendas", &recolhidas);
+        assert_eq!(
+            arv.linhas,
+            vec![
+                Linha::Pasta { caminho: "relatorios".into(), nome: "relatorios".into(), profundidade: 0, aberta: true },
+                Linha::Pasta { caminho: "relatorios/2026".into(), nome: "2026".into(), profundidade: 1, aberta: true },
+                Linha::Consulta { indice: 0, profundidade: 2 },
+            ]
+        );
+        // ao limpar o filtro, voltam recolhidas como estavam
+        let arv = arvore(&entradas, &pastas, &Escopo::Todas, "", &recolhidas);
+        assert_eq!(
+            arv.linhas,
+            vec![Linha::Pasta {
+                caminho: "relatorios".into(),
+                nome: "relatorios".into(),
+                profundidade: 0,
+                aberta: false
+            }]
+        );
+        assert_eq!(arv.consultas, 1);
     }
 
     #[test]

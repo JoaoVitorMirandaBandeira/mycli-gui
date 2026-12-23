@@ -1,17 +1,19 @@
 //! Consultas salvas na lateral (#34): a lista em pastas dos `.sql` da pasta escolhida, com filtro
 //! por nome e escopo "esta conexão e banco" ou "todas". Abrir não executa. A leitura e a gravação
 //! rodam em segundo plano; a lista relê ao abrir a tela, ao voltar o foco para a janela e no ⟳.
-use std::collections::HashSet;
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
 use std::io;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::tooltip::Tooltip;
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, AppContext as _, Context, Entity, FontWeight, InteractiveElement, IntoElement, ParentElement,
-    PathPromptOptions, SharedString, StatefulInteractiveElement, Styled, Subscription, Task, Window, div, px,
-    uniform_list,
+    AnyElement, AppContext as _, Context, Entity, FocusHandle, FontWeight, InteractiveElement, IntoElement,
+    ParentElement, PathPromptOptions, SharedString, StatefulInteractiveElement, Styled, Subscription, Task, Window,
+    div, px, uniform_list,
 };
 use mygui_core::consultas::{self, Arvore, Entrada, Escopo, Linha};
 use mygui_db::saved_queries::{ConsultasSalvas, Erro};
@@ -60,6 +62,11 @@ pub(super) struct Painel {
     /// Mostra as consultas de todas as conexões e bancos, não só as da aba atual.
     pub todas: bool,
     pub recolhidas: HashSet<String>,
+    /// Caminho da consulta sob o mouse (as ações ✎ ⇄ ✕ aparecem só com o mouse sobre a linha ou
+    /// quando ela tem foco).
+    hover: Option<String>,
+    /// Um handle de foco estável por consulta, para a linha aparecer focada entre quadros.
+    focos: RefCell<HashMap<String, FocusHandle>>,
     /// Uma leitura nova substitui a anterior: soltar a tarefa cancela a que ainda corre.
     _leitura: Task<()>,
     _filtro: Subscription,
@@ -82,6 +89,8 @@ impl Painel {
             filtro,
             todas: false,
             recolhidas: HashSet::new(),
+            hover: None,
+            focos: RefCell::new(HashMap::new()),
             _leitura: Task::ready(()),
             _filtro: sub,
         }
@@ -94,12 +103,29 @@ impl Painel {
             Ok(leitura) => {
                 self.leitura = Some(Arc::new(leitura));
                 self.erro = None;
+                self.hover = None;
             }
             Err(motivo) => {
                 self.leitura = None;
                 self.erro = Some(motivo.into());
             }
         }
+    }
+
+    /// As ações da linha aparecem com o mouse sobre ela ou quando ela tem foco.
+    fn acoes_visiveis(&self, chave: &str, focado: bool) -> bool {
+        focado || self.hover.as_deref() == Some(chave)
+    }
+
+    /// Atualiza a linha sob o mouse; devolve se a visibilidade das ações mudou.
+    fn atualizar_hover(&mut self, chave: &str, hovered: bool) -> bool {
+        let antes = self.hover.as_deref().map(str::to_string);
+        if hovered {
+            self.hover = Some(chave.to_string());
+        } else if self.hover.as_deref() == Some(chave) {
+            self.hover = None;
+        }
+        self.hover != antes
     }
 }
 
@@ -200,6 +226,11 @@ fn rotulo_origem(entrada: &Entrada) -> String {
     }
 }
 
+/// A dica da linha mostra o nome inteiro da consulta e a origem.
+fn dica_da_linha(nome: &str, origem: &str) -> SharedString {
+    format!("{nome} · {origem}").into()
+}
+
 /// As linhas da lista para o filtro e o escopo, e quantas consultas casam.
 fn filas(leitura: &Leitura, escopo: &Escopo, filtro: &str, recolhidas: &HashSet<String>) -> (Vec<Fila>, usize) {
     let Arvore { linhas, consultas: casam } =
@@ -265,6 +296,15 @@ impl MainWindow {
 
     /// Pede a pasta das consultas ao sistema e a grava nas preferências.
     pub(super) fn escolher_pasta(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.pedir_pasta(None, window, cx);
+    }
+
+    /// Pede a pasta e, escolhida uma, abre o diálogo de salvar para a mesma aba.
+    fn escolher_pasta_para_salvar(&mut self, tab: Entity<Tab>, window: &mut Window, cx: &mut Context<Self>) {
+        self.pedir_pasta(Some(tab), window, cx);
+    }
+
+    fn pedir_pasta(&mut self, salvar_depois: Option<Entity<Tab>>, window: &mut Window, cx: &mut Context<Self>) {
         let escolha = cx.prompt_for_paths(PathPromptOptions {
             files: false,
             directories: true,
@@ -277,7 +317,14 @@ impl MainWindow {
                 _ => None,
             };
             let Some(pasta) = pasta else { return };
-            _ = this.update_in(cx, |this, window, cx| this.definir_pasta(pasta, window, cx));
+            _ = this.update_in(cx, |this, window, cx| {
+                this.definir_pasta(pasta, window, cx);
+                if let Some(tab) = salvar_depois
+                    && this.tabs.itens().contains(&tab)
+                {
+                    this.abrir_dialogo(Acao::Salvar { tab }, window, cx);
+                }
+            });
         })
         .detach();
     }
@@ -294,6 +341,8 @@ impl MainWindow {
         // a lista da pasta antiga não pode continuar clicável contra a nova
         self.consultas.pasta = Some(pasta);
         self.consultas.recolhidas.clear();
+        self.consultas.hover = None;
+        self.consultas.focos.borrow_mut().clear();
         self.consultas.leitura = None;
         self.consultas.erro = None;
         self.recarregar_consultas(cx);
@@ -361,9 +410,10 @@ impl MainWindow {
         if tab.read(cx).arquivo.is_some() {
             self.gravar_arquivo_da_aba(tab, window, cx);
         } else if self.consultas.pasta.is_none() {
-            // sem pasta não há para onde salvar: escolhe-se a pasta antes de pedir o nome
+            // sem pasta não há para onde salvar: escolhe-se a pasta antes de pedir o nome; escolhida
+            // uma, o diálogo de salvar abre sozinho para esta mesma aba
             self.toast_ativa("Escolha a pasta das consultas primeiro.".into(), window, cx);
-            self.escolher_pasta(window, cx);
+            self.escolher_pasta_para_salvar(tab, window, cx);
         } else {
             self.abrir_dialogo(Acao::Salvar { tab }, window, cx);
         }
@@ -664,10 +714,21 @@ impl MainWindow {
         let mono = Palette::mono(cx);
         // o nome e a origem dividem a largura; a origem não come mais que isso
         let origem_w = width * 0.3;
+        let focos: Vec<Option<FocusHandle>> = linhas
+            .iter()
+            .map(|linha| match linha {
+                Fila::Consulta { relativo, .. } => {
+                    let chave = caminho_texto(relativo);
+                    let mut mapa = self.consultas.focos.borrow_mut();
+                    Some(mapa.entry(chave).or_insert_with(|| cx.focus_handle()).clone())
+                }
+                _ => None,
+            })
+            .collect();
         uniform_list(
             "consultas",
             linhas.len(),
-            cx.processor(move |_, range: std::ops::Range<usize>, _, cx| {
+            cx.processor(move |this, range: std::ops::Range<usize>, window, cx| {
                 range
                     .map(|i| match linhas[i].clone() {
                         Fila::Pasta { caminho, nome, profundidade, aberta } => div()
@@ -690,9 +751,14 @@ impl MainWindow {
                             }))
                             .child(div().flex_1().min_w_0().truncate().font_weight(FontWeight::SEMIBOLD).child(nome)),
                         Fila::Consulta { relativo, nome, profundidade, origem } => {
-                            let tip: SharedString = format!("{} · {origem}", relativo.display()).into();
+                            let chave = caminho_texto(&relativo);
+                            let foco = focos[i].clone().unwrap_or_else(|| cx.focus_handle());
+                            let focado = foco.is_focused(window);
+                            let mostrar_acoes = this.consultas.acoes_visiveis(&chave, focado);
+                            let dica = dica_da_linha(&nome, &origem);
                             let (abrir, renomear, mover, apagar) =
                                 (relativo.clone(), relativo.clone(), relativo.clone(), relativo);
+                            let chave_hover = chave.clone();
                             div()
                                 .id(("consulta", i))
                                 .h(px(ROW_H))
@@ -706,7 +772,14 @@ impl MainWindow {
                                 .text_size(px(12.))
                                 .cursor_pointer()
                                 .hover(|s| s.bg(hover))
-                                .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+                                .track_focus(&foco)
+                                .tab_index(0)
+                                .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                                    if this.consultas.atualizar_hover(&chave_hover, *hovered) {
+                                        cx.notify();
+                                    }
+                                }))
+                                .tooltip(move |window, cx| Tooltip::new(dica.clone()).build(window, cx))
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     this.abrir_consulta(abrir.clone(), window, cx)
                                 }))
@@ -720,42 +793,44 @@ impl MainWindow {
                                         .truncate()
                                         .child(origem),
                                 )
-                                .child(icone(
-                                    ("renomear", i),
-                                    "✎",
-                                    "Renomear",
-                                    mut_,
-                                    fg,
-                                    hover,
-                                    cx.listener(move |this, _, window, cx| {
-                                        cx.stop_propagation();
-                                        this.abrir_dialogo(Acao::Renomear(renomear.clone()), window, cx);
-                                    }),
-                                ))
-                                .child(icone(
-                                    ("mover", i),
-                                    "⇄",
-                                    "Mover para outra pasta",
-                                    mut_,
-                                    fg,
-                                    hover,
-                                    cx.listener(move |this, _, window, cx| {
-                                        cx.stop_propagation();
-                                        this.abrir_dialogo(Acao::Mover(mover.clone()), window, cx);
-                                    }),
-                                ))
-                                .child(icone(
-                                    ("apagar", i),
-                                    "✕",
-                                    "Apagar a consulta",
-                                    mut_,
-                                    err,
-                                    hover,
-                                    cx.listener(move |this, _, window, cx| {
-                                        cx.stop_propagation();
-                                        this.abrir_dialogo(Acao::Apagar(apagar.clone()), window, cx);
-                                    }),
-                                ))
+                                .when(mostrar_acoes, |d| {
+                                    d.child(icone(
+                                        ("renomear", i),
+                                        "✎",
+                                        "Renomear",
+                                        mut_,
+                                        fg,
+                                        hover,
+                                        cx.listener(move |this, _, window, cx| {
+                                            cx.stop_propagation();
+                                            this.abrir_dialogo(Acao::Renomear(renomear.clone()), window, cx);
+                                        }),
+                                    ))
+                                    .child(icone(
+                                        ("mover", i),
+                                        "⇄",
+                                        "Mover para outra pasta",
+                                        mut_,
+                                        fg,
+                                        hover,
+                                        cx.listener(move |this, _, window, cx| {
+                                            cx.stop_propagation();
+                                            this.abrir_dialogo(Acao::Mover(mover.clone()), window, cx);
+                                        }),
+                                    ))
+                                    .child(icone(
+                                        ("apagar", i),
+                                        "✕",
+                                        "Apagar a consulta",
+                                        mut_,
+                                        err,
+                                        hover,
+                                        cx.listener(move |this, _, window, cx| {
+                                            cx.stop_propagation();
+                                            this.abrir_dialogo(Acao::Apagar(apagar.clone()), window, cx);
+                                        }),
+                                    ))
+                                })
                         }
                         Fila::Aviso(texto) => div()
                             .id(("aviso", i))
@@ -900,7 +975,7 @@ mod tests {
             gpui_kit::init(cx);
             crate::init(cx);
             gpui_kit::open_window(options, cx, |window, cx| {
-                let info = ConnInfo::from_url("mysql://test@127.0.0.1:1/db_a").unwrap();
+                let info = ConnInfo::from_url("mysql://test:senha-sintetica@127.0.0.1:1/db_a").unwrap();
                 let saved = vec![SavedConnection { alias: "a".into(), info: info.clone() }];
                 let home = Home { alias: Some("a".into()), info };
                 cx.new(|cx| MainWindow::for_test(home, saved, true, "", window, cx))
@@ -976,6 +1051,88 @@ mod tests {
         cx.run_until_parked();
         assert_eq!(std::fs::read_to_string(raiz.join("nova.sql")).unwrap().trim(), "select 5");
         assert!(nova.read_with(cx, |t, _| t.arquivo.is_some() && !t.modificado_arquivo));
+    }
+
+    #[gpui_kit::test]
+    fn salvar_sem_pasta_abre_o_dialogo_depois_de_escolher_e_cancelar_nao_faz_nada(cx: &mut TestAppContext) {
+        use gpui_kit::component::WindowExt as _;
+        use gpui_kit::{AppContext as _, Bounds, WindowBounds, WindowOptions, point, px, size};
+        use mygui_db::{ConnInfo, SavedConnection};
+
+        use super::super::Home;
+
+        let dir = tempfile::tempdir().unwrap();
+        let options = WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(Bounds::new(point(px(0.), px(0.)), size(px(900.), px(650.))))),
+            ..Default::default()
+        };
+        let (handle, view) = cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::init(cx);
+            gpui_kit::open_window(options, cx, |window, cx| {
+                let info = ConnInfo::from_url("mysql://test:senha-sintetica@127.0.0.1:1/db_a").unwrap();
+                let saved = vec![SavedConnection { alias: "a".into(), info: info.clone() }];
+                let home = Home { alias: Some("a".into()), info };
+                cx.new(|cx| MainWindow::for_test(home, saved, true, "select 1", window, cx))
+            })
+            .unwrap()
+        });
+        let dialogo_aberto =
+            |cx: &mut TestAppContext| cx.update_window(handle, |_, window, cx| window.has_active_dialog(cx)).unwrap();
+
+        // sem pasta: Ctrl+Shift+S pede a pasta; cancelar não abre nada
+        assert!(!dialogo_aberto(cx));
+        cx.update_window(handle, |_, window, cx| {
+            view.update(cx, |w, cx| w.salvar_aba(window, cx));
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert!(cx.did_prompt_for_paths());
+        cx.simulate_path_prompt_response(|_| None);
+        cx.run_until_parked();
+        assert!(!dialogo_aberto(cx));
+        assert!(view.read_with(cx, |w, _| w.consultas.pasta.is_none()));
+
+        // escolhida a pasta, grava a preferência e abre o diálogo de salvar desta aba
+        cx.update_window(handle, |_, window, cx| {
+            view.update(cx, |w, cx| w.salvar_aba(window, cx));
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert!(cx.did_prompt_for_paths());
+        cx.simulate_path_prompt_response(|_| Some(vec![dir.path().to_path_buf()]));
+        cx.run_until_parked();
+        assert_eq!(view.read_with(cx, |w, _| w.consultas.pasta.clone()), Some(dir.path().to_path_buf()));
+        assert!(dialogo_aberto(cx));
+    }
+
+    #[gpui_kit::test]
+    fn acoes_da_consulta_aparecem_so_com_mouse_ou_foco(cx: &mut TestAppContext) {
+        use gpui_kit::{AppContext as _, WindowOptions};
+        use mygui_db::{ConnInfo, SavedConnection};
+
+        use super::super::Home;
+
+        let (_, view) = cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::init(cx);
+            gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+                let info = ConnInfo::from_url("mysql://test:senha-sintetica@127.0.0.1:1/db_a").unwrap();
+                let saved = vec![SavedConnection { alias: "a".into(), info: info.clone() }];
+                let home = Home { alias: Some("a".into()), info };
+                cx.new(|cx| MainWindow::for_test(home, saved, true, "select 1", window, cx))
+            })
+            .unwrap()
+        });
+        let chave = "consulta.sql";
+        assert!(!view.read_with(cx, |w, _| w.consultas.acoes_visiveis(chave, false)));
+        assert!(view.read_with(cx, |w, _| w.consultas.acoes_visiveis(chave, true)));
+        assert!(cx.update(|cx| view.update(cx, |w, _| w.consultas.atualizar_hover(chave, true))));
+        assert!(view.read_with(cx, |w, _| w.consultas.acoes_visiveis(chave, false)));
+        assert!(!view.read_with(cx, |w, _| w.consultas.acoes_visiveis("outra.sql", false)));
+        assert!(cx.update(|cx| view.update(cx, |w, _| w.consultas.atualizar_hover(chave, false))));
+        assert!(!view.read_with(cx, |w, _| w.consultas.acoes_visiveis(chave, false)));
+        assert_eq!(dica_da_linha("consulta_longa.sql", "loja · vendas"), "consulta_longa.sql · loja · vendas");
     }
 
     #[test]
