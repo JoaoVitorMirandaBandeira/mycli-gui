@@ -31,6 +31,7 @@ pub mod server_panel;
 mod session;
 pub mod state_file;
 pub mod transfer;
+pub mod troca_senha;
 pub mod tunnel;
 mod value;
 pub mod vault;

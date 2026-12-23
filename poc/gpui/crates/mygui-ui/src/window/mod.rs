@@ -25,6 +25,7 @@ pub(crate) use settings::AiRuntime;
 mod shutdown;
 mod sidebar;
 mod tab_bar;
+mod troca_senha;
 mod vault;
 pub(crate) use vault::read_ai_secret;
 
@@ -221,6 +222,11 @@ pub struct MainWindow {
     /// Destinos SSH com o pedido de frase aberto ou cancelado (#29), por `ssh_host`. Cancelar (Esc) mantém
     /// o destino aqui: as notificações da conexão não reabrem o pedido; o botão do estado pede de novo.
     prompting_frase: HashSet<String>,
+    /// Conexões (por alias) com o diálogo de troca de senha expirada aberto (#288): não abrir dois.
+    prompting_troca: HashSet<String>,
+    /// Trocas de senha enviadas e sem resposta (#288), por destino (conta e túnel). Não some quando o diálogo
+    /// fecha: só a resposta do servidor tira a chave, e enquanto ela está aqui nenhuma outra troca sai.
+    troca_em_voo: HashSet<String>,
     /// Frases (#29) que o usuário marcou para guardar no cofre, por `ssh_host`, com as conexões que as
     /// esperavam: a frase só vai ao cofre quando uma dessas conexões abrir com ela.
     frases_a_guardar: HashMap<String, (String, Vec<EntityId>)>,
@@ -350,6 +356,8 @@ impl MainWindow {
             moving_to_vault: false,
             prompting: HashSet::new(),
             prompting_frase: HashSet::new(),
+            prompting_troca: HashSet::new(),
+            troca_em_voo: HashSet::new(),
             frases_a_guardar: HashMap::new(),
             senhas_a_guardar: HashMap::new(),
             senhas_tocadas: Default::default(),
@@ -1615,6 +1623,8 @@ impl MainWindow {
             moving_to_vault: false,
             prompting: HashSet::new(),
             prompting_frase: HashSet::new(),
+            prompting_troca: HashSet::new(),
+            troca_em_voo: HashSet::new(),
             frases_a_guardar: HashMap::new(),
             senhas_a_guardar: HashMap::new(),
             senhas_tocadas: Default::default(),
@@ -1765,7 +1775,7 @@ mod tests {
     }
 
     /// Abre a janela de teste com a conexão `local` (sem servidor), como as telas de estado usam.
-    fn janela_de_estado(cx: &mut TestAppContext) -> (gpui_kit::AnyWindowHandle, Entity<MainWindow>) {
+    pub(super) fn janela_de_estado(cx: &mut TestAppContext) -> (gpui_kit::AnyWindowHandle, Entity<MainWindow>) {
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(Bounds::new(point(px(0.), px(0.)), size(px(900.), px(650.))))),
             ..Default::default()
@@ -1790,7 +1800,7 @@ mod tests {
     }
 
     /// Há um diálogo aberto na janela de teste? (Pinta antes: o diálogo que foi fechado só sai no frame seguinte.)
-    fn alerta_aberto(cx: &mut TestAppContext, handle: gpui_kit::AnyWindowHandle) -> bool {
+    pub(super) fn alerta_aberto(cx: &mut TestAppContext, handle: gpui_kit::AnyWindowHandle) -> bool {
         cx.update_window(handle, |_, window, cx| {
             window.render_frame(cx);
             window.has_active_dialog(cx)
@@ -1800,7 +1810,7 @@ mod tests {
 
     /// Fecha o diálogo da janela de teste, como o botão de fechar faria: a saída do diálogo tem animação, então o
     /// relógio do teste anda antes de conferir.
-    fn fecha_alerta(cx: &mut TestAppContext, handle: gpui_kit::AnyWindowHandle) {
+    pub(super) fn fecha_alerta(cx: &mut TestAppContext, handle: gpui_kit::AnyWindowHandle) {
         cx.update_window(handle, |_, window, cx| window.close_dialog(cx)).unwrap();
         cx.executor().advance_clock(Duration::from_secs(1));
         cx.run_until_parked();
@@ -1852,6 +1862,47 @@ mod tests {
         cx.update(|cx| view.update(cx, |w, cx| w.ask_passphrase(conn.clone(), true, cx)));
         cx.run_until_parked();
         assert!(alerta_aberto(cx, handle), "o botão do estado devia pedir a frase de novo");
+        fecha_alerta(cx, handle);
+    }
+
+    /// Senha expirada (#288) abre o diálogo de troca, não o pedido de senha: a chave da troca fica registrada
+    /// para não abrir dois, e o pedido de senha segue fechado.
+    #[gpui_kit::test]
+    fn senha_expirada_abre_a_troca_e_nao_o_pedido_de_senha(cx: &mut TestAppContext) {
+        let (handle, view) = janela_de_estado(cx);
+        let conn = cx.update(|cx| view.read(cx).active_connection(cx));
+        cx.update(|cx| {
+            conn.update(cx, |c, cx| {
+                c.status = Status::SenhaExpirada("A senha do usuário expirou.".into());
+                cx.notify();
+            })
+        });
+        cx.run_until_parked();
+        assert!(alerta_aberto(cx, handle), "a senha expirada devia abrir a troca");
+        assert!(cx.update(|cx| view.read(cx).prompting_troca.contains("local")), "a troca devia ficar registrada");
+        assert!(!cx.update(|cx| view.read(cx).prompting.contains("local")), "a senha expirada não é o pedido de senha");
+        fecha_alerta(cx, handle);
+        // fechada, a troca não volta sozinha a cada notificação da conexão
+        cx.update(|cx| conn.update(cx, |_, cx| cx.notify()));
+        cx.run_until_parked();
+        assert!(!alerta_aberto(cx, handle), "a troca fechada voltou sozinha");
+    }
+
+    /// Recusa de senha (1045) não é a troca: o pedido de senha abre e a troca fica fechada (#288).
+    #[gpui_kit::test]
+    fn recusa_de_senha_pede_a_senha_e_nao_abre_a_troca(cx: &mut TestAppContext) {
+        let (handle, view) = janela_de_estado(cx);
+        let conn = cx.update(|cx| view.read(cx).active_connection(cx));
+        cx.update(|cx| {
+            conn.update(cx, |c, cx| {
+                c.status = Status::Denied("Access denied".into());
+                cx.notify();
+            })
+        });
+        cx.run_until_parked();
+        assert!(alerta_aberto(cx, handle), "a recusa devia pedir a senha");
+        assert!(cx.update(|cx| view.read(cx).prompting.contains("local")), "a recusa devia abrir o pedido de senha");
+        assert!(!cx.update(|cx| view.read(cx).prompting_troca.contains("local")), "a recusa não é a troca de senha");
         fecha_alerta(cx, handle);
     }
 

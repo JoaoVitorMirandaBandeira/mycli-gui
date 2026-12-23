@@ -209,8 +209,11 @@ impl Tab {
         let Some((db, name)) = target else { return };
         let info = self.runner.info().clone();
         let work = cx.background_spawn(async move { edit::insert_fields(&info, &db, &name) });
-        self._edit_task = cx.spawn_in(window, async move |_, cx| {
+        self._edit_task = cx.spawn_in(window, async move |this, cx| {
             let fields = work.await;
+            if let Err(e) = &fields {
+                _ = this.update(cx, |this, cx| this.avisa_senha_expirada(e, cx));
+            }
             _ = table.update_in(cx, |t, window, cx| {
                 match fields {
                     Ok(fields) => {
@@ -258,7 +261,10 @@ impl Tab {
                             // como a v1 faz ao abrir a tabela: o resultado volta atualizado
                             this.execute_again(window, cx);
                         }
-                        Err(e) => this.edit_failed(&table, e.to_string(), cx),
+                        Err(e) => {
+                            this.avisa_senha_expirada(&e, cx);
+                            this.edit_failed(&table, e.to_string(), cx);
+                        }
                     }
                 });
             });
@@ -294,7 +300,10 @@ impl Tab {
                         };
                         this.toast(text, window, cx);
                     }
-                    Err(e) => this.edit_failed(&table, e.to_string(), cx),
+                    Err(e) => {
+                        this.avisa_senha_expirada(&e, cx);
+                        this.edit_failed(&table, e.to_string(), cx);
+                    }
                 }
             });
         });

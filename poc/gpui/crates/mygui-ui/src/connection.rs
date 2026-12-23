@@ -22,6 +22,9 @@ pub enum Status {
     NeedsPassword,
     /// `1045 Access denied`: usuário ou senha recusados; a janela pergunta de novo.
     Denied(SharedString),
+    /// A senha do usuário expirou (`1862` ao conectar, `1820` numa sessão restrita, #288): a janela
+    /// oferece a troca. O texto é o motivo para o usuário (sem senha e sem texto do servidor).
+    SenhaExpirada(SharedString),
     /// A chave SSH do túnel (`destino`) pede frase e a janela precisa perguntá-la (#29). `recusada`:
     /// a frase informada ou a do cofre não abriu a chave. `detalhe`: o que o `ssh` disse.
     NeedsPassphrase {
@@ -42,6 +45,11 @@ impl Status {
     /// A janela precisa pedir a frase da chave SSH do túnel (#29). Não é a senha do banco.
     pub fn needs_passphrase(&self) -> bool {
         matches!(self, Status::NeedsPassphrase { .. })
+    }
+
+    /// A conexão espera a troca da senha expirada (#288). Não é o pedido de senha: ele descartaria a atual.
+    pub fn needs_troca_senha(&self) -> bool {
+        matches!(self, Status::SenhaExpirada(_))
     }
 
     /// A conexão espera a frase deste destino SSH.
@@ -213,6 +221,7 @@ impl Connection {
                         this.warning = (!errors.is_empty()).then(|| errors.join(" · ").into());
                     }
                     Err(e) if e.is_access_denied() => this.status = Status::Denied(e.to_string().into()),
+                    Err(e) if e.is_senha_expirada() => this.status = Status::SenhaExpirada(e.to_string().into()),
                     Err(DbError::TunnelFrasePedida(destino, detalhe)) => {
                         this.status = Status::NeedsPassphrase {
                             destino: destino.into(),
@@ -229,6 +238,17 @@ impl Connection {
                 cx.notify();
             });
         });
+        cx.notify();
+    }
+
+    /// Uma consulta de aba recebeu `1820` (sessão restrita de senha expirada, #288): a conexão passa a
+    /// pedir a troca. Só vale para os dados que a consulta usou; se a conexão foi editada depois, o erro é
+    /// de outra conexão e fica só na aba.
+    pub fn senha_expirou(&mut self, usado: &ConnInfo, motivo: String, cx: &mut Context<Self>) {
+        if *self.info != *usado || !matches!(self.status, Status::Connected { .. }) {
+            return;
+        }
+        self.status = Status::SenhaExpirada(motivo.into());
         cx.notify();
     }
 
@@ -343,6 +363,17 @@ mod tests {
         // desconectar não pede senha: o clique no estado só reconecta
         assert!(!Status::Disconnected.needs_password());
         assert!(!Status::Connected { version: "8".into(), tls: TlsState::Plain }.needs_password());
+    }
+
+    #[test]
+    fn senha_expirada_pede_a_troca_e_nao_a_senha() {
+        let expirou = Status::SenhaExpirada("A senha do usuário expirou.".into());
+        assert!(expirou.needs_troca_senha());
+        // a troca não é o pedido de senha: o pedido descartaria a senha atual, que é a que o servidor recusou
+        assert!(!expirou.needs_password());
+        assert!(!expirou.needs_passphrase());
+        assert!(!Status::Denied("x".into()).needs_troca_senha());
+        assert!(!Status::Connected { version: "8".into(), tls: TlsState::Plain }.needs_troca_senha());
     }
 
     #[test]
