@@ -140,8 +140,21 @@ pub fn diff(origem: &Banco, destino: &Banco) -> Diferencas {
         },
     );
 
+    let mut avisos_indices = Vec::new();
+    let mut vistos: HashSet<(String, String)> = HashSet::new();
+    for t in origem.tabelas.iter().chain(destino.tabelas.iter()) {
+        for nome in &t.indices_nao_comparados {
+            if vistos.insert((t.nome.clone(), chave_nome(nome))) {
+                avisos_indices.push(format!(
+                    "O índice `{nome}` da tabela `{}` é invisível ou ignorado em um dos bancos e não foi comparado nos dois.",
+                    t.nome
+                ));
+            }
+        }
+    }
     let mut dif = Diferencas { tabelas, codigo, avisos: Vec::new() };
-    dif.avisos = avisos(&dif);
+    dif.avisos = avisos_indices;
+    dif.avisos.extend(avisos(&dif));
     dif
 }
 
@@ -214,6 +227,12 @@ fn mudanca_tabela(d: &Tabela, o: &Tabela) -> MudancaTabela {
         d.comentario != o.comentario,
         false,
     );
+    let ignorados: HashSet<String> =
+        o.indices_nao_comparados.iter().chain(&d.indices_nao_comparados).map(|n| chave_nome(n)).collect();
+    let indices_o: Vec<Indice> =
+        o.indices.iter().filter(|i| !ignorados.contains(&chave_nome(&i.nome))).cloned().collect();
+    let indices_d: Vec<Indice> =
+        d.indices.iter().filter(|i| !ignorados.contains(&chave_nome(&i.nome))).cloned().collect();
     let movidas = colunas_movidas(&o.colunas, &d.colunas);
     let mut mudanca = MudancaTabela {
         atributos,
@@ -236,7 +255,7 @@ fn mudanca_tabela(d: &Tabela, o: &Tabela) -> MudancaTabela {
                 (!m.is_empty()).then_some(m)
             },
         ),
-        indices: deltas(&o.indices, &d.indices, |i| chave_nome(&i.nome), false, mudanca_indice),
+        indices: deltas(&indices_o, &indices_d, |i| chave_nome(&i.nome), false, mudanca_indice),
         chaves: deltas(&o.chaves_estrangeiras, &d.chaves_estrangeiras, |f| chave_nome(&f.nome), false, mudanca_chave),
     };
     let conversao = mudanca.colunas.iter().any(|c| {
@@ -1058,6 +1077,24 @@ mod tests {
         assert!(matches!(&mudancas.indices[0], Delta::Alterado { mudancas, .. } if mudancas[0].nome == "único"));
         assert!(matches!(&mudancas.chaves[0], Delta::Criado(f) if f.nome == "fk_cli"));
         assert!(!mudancas.destrutivo());
+    }
+
+    #[test]
+    fn indice_nao_comparado_ignora_os_dois_lados_e_avisa() {
+        let mut origem = tabela("t", vec![coluna("id", "int"), coluna("a", "int")]);
+        origem.indices_nao_comparados = vec!["ix_inv".into()];
+        let destino = tabela("t", vec![coluna("id", "int"), coluna("a", "int")]);
+        let d = diff(&banco(vec![origem]), &banco(vec![destino]));
+        assert!(d.vazia(), "{d:?}");
+        assert!(d.avisos.iter().any(|a| a.contains("ix_inv") && a.contains("invisível")), "{:?}", d.avisos);
+
+        let mut origem = tabela("t", vec![coluna("id", "int"), coluna("a", "int")]);
+        origem.indices = vec![indice("ix_inv", false, &["a"])];
+        let mut destino = tabela("t", vec![coluna("id", "int"), coluna("a", "int")]);
+        destino.indices_nao_comparados = vec!["IX_INV".into()];
+        let d = diff(&banco(vec![origem]), &banco(vec![destino]));
+        assert!(d.vazia(), "{d:?}");
+        assert!(d.avisos.iter().any(|a| a.to_lowercase().contains("ix_inv")), "{:?}", d.avisos);
     }
 
     #[test]

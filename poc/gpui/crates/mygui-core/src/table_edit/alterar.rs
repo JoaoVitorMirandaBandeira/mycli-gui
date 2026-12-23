@@ -115,6 +115,7 @@ fn tabela_do_rascunho(r: &Rascunho) -> Tabela {
         comentario: r.comentario.clone(),
         colunas: Vec::new(),
         indices: Vec::new(),
+        indices_nao_comparados: Vec::new(),
         chaves_estrangeiras: Vec::new(),
     }
 }

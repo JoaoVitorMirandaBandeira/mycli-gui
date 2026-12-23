@@ -1047,10 +1047,7 @@ fn schema_read_de_dois_bancos_iguais_da_diff_vazio() {
             )?;
             s.query(&format!("CREATE VIEW {db}.v_base AS SELECT id, nome FROM {db}.cliente"), 0)?;
             s.query(&format!("CREATE VIEW {db}.v_topo AS SELECT id FROM {db}.v_base"), 0)?;
-            s.query(
-                &format!("CREATE PROCEDURE {db}.p_conta() BEGIN SELECT COUNT(*) FROM {db}.cliente; SELECT 1; END"),
-                0,
-            )?;
+            s.query(&format!("CREATE PROCEDURE {db}.p_conta() BEGIN SELECT COUNT(*) FROM cliente; SELECT 1; END"), 0)?;
         }
         let leitura_a = s.ler_banco(a)?;
         let leitura_b = s.ler_banco(b)?;
@@ -2205,4 +2202,171 @@ fn table_edit_algoritmo_no_servidor() {
         Cenario::novo("renomear tabela", "t", &[tabela_renomear], &inserts_tabela),
         |r| r.nome = "t_novo".into(),
     );
+}
+
+#[test]
+fn schema_read_expressoes_do_show_create_ida_e_volta() {
+    let Some(mut s) = session() else { return };
+    let src = "_mygui_diff_37_expr_src";
+    let dest = "_mygui_diff_37_expr_dest";
+    let _limpeza = LimpezaDeBancos::nova(&s, &[src, dest]);
+    let resultado = (|| -> db::DbResult<(db::Leitura, String, mygui_core::schema_diff::Diferencas)> {
+        for db in [src, dest] {
+            s.query(&format!("DROP DATABASE IF EXISTS {db}"), 0)?;
+            s.query(&format!("CREATE DATABASE {db}"), 0)?;
+        }
+        s.query(
+            &format!(
+                "CREATE TABLE {src}.t (a VARCHAR(20), \
+                 g VARCHAR(80) GENERATED ALWAYS AS (concat(a,'x\\\\y')) VIRTUAL, \
+                 d VARCHAR(80) DEFAULT (concat('it''s','b'))) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4"
+            ),
+            0,
+        )?;
+        let origem = s.ler_banco(src)?;
+        let antes = s.ler_banco(dest)?;
+        let dif = mygui_core::schema_diff::diff(&origem.banco, &antes.banco);
+        let roteiro = mygui_core::schema_diff::script(&dif);
+        aplicar_script(&s, dest, &roteiro)?;
+        let depois = s.ler_banco(dest)?;
+        let novo = mygui_core::schema_diff::diff(&origem.banco, &depois.banco);
+        Ok((origem, roteiro, novo))
+    })();
+    let (origem, roteiro, novo) = resultado.unwrap();
+
+    let t = &origem.banco.tabelas[0];
+    let g = t.colunas.iter().find(|c| c.nome == "g").unwrap();
+    let gexp = &g.gerada.as_ref().expect("expressão gerada").expressao;
+    assert!(gexp.contains("_utf8mb4'"), "{gexp}");
+    let d = t.colunas.iter().find(|c| c.nome == "d").unwrap();
+    let Some(Padrao::Expressao(dexpr)) = &d.padrao else {
+        panic!("padrão de expressão: {:?}", d.padrao);
+    };
+    assert!(dexpr.contains("_utf8mb4'"), "{dexpr}");
+    assert!(!origem.avisos.iter().any(|a| a.contains("SHOW CREATE TABLE")), "{:?}", origem.avisos);
+    assert!(!roteiro.contains("_latin1"), "{roteiro}");
+    assert!(novo.vazia(), "{}", mygui_core::schema_diff::script(&novo));
+}
+
+#[test]
+fn schema_read_spatial_sem_prefixo_ida_e_volta() {
+    let Some(mut s) = session() else { return };
+    let src = "_mygui_diff_37_spatial_src";
+    let dest = "_mygui_diff_37_spatial_dest";
+    let _limpeza = LimpezaDeBancos::nova(&s, &[src, dest]);
+    let resultado = (|| -> db::DbResult<(db::Leitura, String, mygui_core::schema_diff::Diferencas)> {
+        for db in [src, dest] {
+            s.query(&format!("DROP DATABASE IF EXISTS {db}"), 0)?;
+            s.query(&format!("CREATE DATABASE {db}"), 0)?;
+        }
+        s.query(
+            &format!(
+                "CREATE TABLE {src}.local (id INT PRIMARY KEY, p POINT NOT NULL, \
+                 SPATIAL INDEX ix_p (p)) ENGINE=InnoDB"
+            ),
+            0,
+        )?;
+        let origem = s.ler_banco(src)?;
+        let antes = s.ler_banco(dest)?;
+        let dif = mygui_core::schema_diff::diff(&origem.banco, &antes.banco);
+        let roteiro = mygui_core::schema_diff::script(&dif);
+        aplicar_script(&s, dest, &roteiro)?;
+        let depois = s.ler_banco(dest)?;
+        let novo = mygui_core::schema_diff::diff(&origem.banco, &depois.banco);
+        Ok((origem, roteiro, novo))
+    })();
+    let (origem, roteiro, novo) = resultado.unwrap();
+
+    let t = &origem.banco.tabelas[0];
+    let ix = t.indices.iter().find(|i| i.nome == "ix_p").expect("índice espacial");
+    assert_eq!(ix.tipo, "SPATIAL");
+    assert_eq!(ix.colunas[0].prefixo, None);
+    assert!(!roteiro.contains("(32)"), "{roteiro}");
+    assert!(novo.vazia(), "{}", mygui_core::schema_diff::script(&novo));
+}
+
+#[test]
+fn schema_read_indice_invisivel_nao_gera_drop_nem_add() {
+    let Some(mut s) = session() else { return };
+    let src = "_mygui_diff_37_inv_src";
+    let dest = "_mygui_diff_37_inv_dest";
+    let _limpeza = LimpezaDeBancos::nova(&s, &[src, dest]);
+    let resultado = (|| -> db::DbResult<(db::Leitura, db::Leitura, mygui_core::schema_diff::Diferencas)> {
+        for db in [src, dest] {
+            s.query(&format!("DROP DATABASE IF EXISTS {db}"), 0)?;
+            s.query(&format!("CREATE DATABASE {db}"), 0)?;
+        }
+        for sql in [
+            format!("CREATE TABLE {src}.sem_drop (id INT PRIMARY KEY, a INT, INDEX ix (a) INVISIBLE) ENGINE=InnoDB"),
+            format!("CREATE TABLE {dest}.sem_drop (id INT PRIMARY KEY, a INT, INDEX ix (a)) ENGINE=InnoDB"),
+            format!("CREATE TABLE {src}.sem_add (id INT PRIMARY KEY, a INT, INDEX ix (a)) ENGINE=InnoDB"),
+            format!("CREATE TABLE {dest}.sem_add (id INT PRIMARY KEY, a INT, INDEX ix (a) INVISIBLE) ENGINE=InnoDB"),
+        ] {
+            s.query(&sql, 0)?;
+        }
+        let origem = s.ler_banco(src)?;
+        let destino = s.ler_banco(dest)?;
+        let dif = mygui_core::schema_diff::diff(&origem.banco, &destino.banco);
+        Ok((origem, destino, dif))
+    })();
+    let (origem, destino, dif) = resultado.unwrap();
+
+    assert!(origem.avisos.iter().any(|a| a.contains("ix") && a.contains("invisível")), "{:?}", origem.avisos);
+    assert!(destino.avisos.iter().any(|a| a.contains("ix") && a.contains("invisível")), "{:?}", destino.avisos);
+    assert!(dif.vazia(), "{}", mygui_core::schema_diff::script(&dif));
+    assert!(dif.avisos.iter().any(|a| a.contains("ix") && a.contains("invisível")), "{:?}", dif.avisos);
+    let roteiro = mygui_core::schema_diff::script(&dif);
+    assert!(!roteiro.contains("DROP INDEX") && !roteiro.contains("ADD INDEX"), "{roteiro}");
+}
+
+#[test]
+fn schema_read_nome_igual_ao_banco_no_servidor() {
+    let Some(mut s) = session() else { return };
+    let db = "_mygui_diff_37_loja";
+    let _limpeza = LimpezaDeBancos::nova(&s, &[db]);
+    let resultado = (|| -> db::DbResult<db::Leitura> {
+        s.query(&format!("DROP DATABASE IF EXISTS {db}"), 0)?;
+        s.query(&format!("CREATE DATABASE {db}"), 0)?;
+        for sql in [
+            format!("CREATE TABLE `{db}`.`{db}` (`id` INT PRIMARY KEY, `{db}` INT) ENGINE=InnoDB"),
+            format!("CREATE TABLE `{db}`.`t` (`id` INT PRIMARY KEY, `x` INT) ENGINE=InnoDB"),
+            format!("CREATE VIEW `{db}`.`v_tab` AS SELECT `{db}`.`id`, `{db}`.`{db}` FROM `{db}`.`{db}`"),
+            format!("CREATE VIEW `{db}`.`v_alias` AS SELECT `{db}`.`x` FROM `{db}`.`t` AS `{db}`"),
+            format!(
+                "CREATE PROCEDURE `{db}`.`p`(IN `{db}` INT) BEGIN \
+                 UPDATE `{db}` SET `{db}` = `{db}` + 1 WHERE `{db}`.`id` = 1; END"
+            ),
+        ] {
+            s.query(&sql, 0)?;
+        }
+        s.ler_banco(db)
+    })();
+    let leitura = resultado.unwrap();
+
+    let v_tab = leitura.banco.codigo.iter().find(|c| c.nome == "v_tab").expect("view v_tab");
+    assert!(v_tab.definicao.contains(&format!("`{db}`.`id` AS `id`")), "{}", v_tab.definicao);
+    assert!(v_tab.definicao.contains(&format!("`{db}`.`{db}` AS `{db}`")), "{}", v_tab.definicao);
+    assert!(v_tab.definicao.contains(&format!("from `{db}`")), "{}", v_tab.definicao);
+    assert!(!v_tab.definicao.contains(&format!("`{db}`.`{db}`.`id`")), "{}", v_tab.definicao);
+
+    let v_alias = leitura.banco.codigo.iter().find(|c| c.nome == "v_alias").expect("view v_alias");
+    assert!(v_alias.definicao.contains(&format!("`{db}`.`x` AS `x`")), "{}", v_alias.definicao);
+    assert!(v_alias.definicao.contains(&format!("from `t` `{db}`")), "{}", v_alias.definicao);
+
+    let p = leitura.banco.codigo.iter().find(|c| c.nome == "p").expect("procedure p");
+    assert!(p.definicao.contains(&format!("WHERE `{db}`.`id` = 1")), "{}", p.definicao);
+    assert!(!p.definicao.contains("WHERE `id` = 1"), "{}", p.definicao);
+
+    let avisos = leitura.avisos.join("\n");
+    assert!(avisos.contains("v_alias") && avisos.contains(&format!("`{db}.`")), "{avisos}");
+    assert!(avisos.contains("`p`") && avisos.contains("corpo"), "{avisos}");
+}
+
+#[test]
+fn schema_read_banco_de_sistema_e_erro_claro() {
+    let Some(mut s) = session() else { return };
+    for nome in ["mysql", "information_schema"] {
+        let err = s.ler_banco(nome).expect_err("banco de sistema deve ser erro");
+        assert!(err.to_string().contains("sistema") && err.to_string().contains(nome), "{err}");
+    }
 }
