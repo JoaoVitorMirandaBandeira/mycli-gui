@@ -6,8 +6,8 @@
 //! guardadas (e removem a anterior do mesmo objeto) e a soma fica em 8 MB, saindo as vistas há
 //! mais tempo. Tabela de motor FEDERATED, CONNECT ou SPIDER, ou com opção `CONNECTION=`, não é
 //! guardada; nem procedure, function, trigger, event ou view com `IDENTIFIED`, `PASSWORD`,
-//! `MASTER_PASSWORD` ou `SOURCE_PASSWORD` fora de comentário comum. Arquivo ausente, ilegível,
-//! corrompido ou acima de 32 MB é tratado como vazio.
+//! `MASTER_PASSWORD` ou `SOURCE_PASSWORD` em qualquer lugar do texto (código, texto entre aspas ou
+//! comentário). Arquivo ausente, ilegível, corrompido ou acima de 32 MB é tratado como vazio.
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -137,37 +137,15 @@ fn tabela_proibida(ddl: &str) -> bool {
 const PALAVRAS_CREDENCIAIS: [&str; 4] = ["identified", "password", "master_password", "source_password"];
 
 /// Corpo de rotina, trigger, event ou view com palavra de credencial (`IDENTIFIED`, `PASSWORD`,
-/// `MASTER_PASSWORD` ou `SOURCE_PASSWORD`), sem diferenciar maiúsculas. Olha tokens de palavra,
-/// então nome entre crases, texto entre aspas e comentário comum não contam; comentário
-/// versionado (`/*! */`, `/*M! */`) tem o conteúdo analisado.
+/// `MASTER_PASSWORD` ou `SOURCE_PASSWORD`) em qualquer lugar do texto, sem diferenciar
+/// maiúsculas: código, texto entre aspas e comentário contam.
 fn contem_credencial(ddl: &str) -> bool {
-    fn tem_palavra(texto: &str) -> bool {
-        for t in lex(texto) {
-            match t.kind {
-                TokenKind::Word => {
-                    if PALAVRAS_CREDENCIAIS.iter().any(|p| t.text.eq_ignore_ascii_case(p)) {
-                        return true;
-                    }
-                }
-                TokenKind::Comment => {
-                    let versionado = t.text.strip_prefix("/*!").or_else(|| t.text.strip_prefix("/*M!"));
-                    if let Some(resto) = versionado {
-                        let interno = resto.strip_suffix("*/").unwrap_or(resto);
-                        if tem_palavra(interno) {
-                            return true;
-                        }
-                    }
-                }
-                _ => {}
-            }
-        }
-        false
-    }
-    tem_palavra(ddl)
+    let minusculo = ddl.to_ascii_lowercase();
+    PALAVRAS_CREDENCIAIS.iter().any(|p| minusculo.contains(p))
 }
 
 /// Definição que não pode ser guardada no histórico: tabela com credencial ou rotina, trigger,
-/// event ou view com palavra de credencial no corpo.
+/// event ou view com palavra de credencial em qualquer lugar do texto.
 pub fn proibida(kind: ObjectKind, ddl: &str) -> bool {
     match kind {
         ObjectKind::Table => tabela_proibida(ddl),
@@ -505,21 +483,51 @@ mod tests {
     }
 
     #[test]
-    fn rotina_com_palavra_em_comentario_comum_entre_crases_ou_aspas_e_guardada() {
-        let p = dir("rotina-comum").join("ddl_seen.json");
+    fn rotina_com_palavra_em_texto_entre_aspas_comentario_ou_versionado_nao_e_guardada() {
+        let pasta = dir("rotina-sensivel-texto");
+        let p = pasta.join("ddl_seen.json");
+        let senha = "SENHA-SINTETICA-279";
         let casos = [
-            (ObjectKind::Procedure, "CREATE PROCEDURE `p`() BEGIN -- IDENTIFIED BY 'x'\nSELECT 1; END"),
-            (ObjectKind::Function, "CREATE FUNCTION `f`() RETURNS int DETERMINISTIC RETURN 1 /* PASSWORD */"),
-            (ObjectKind::View, "CREATE VIEW `v` AS SELECT 'IDENTIFIED' AS `password`"),
-            (ObjectKind::Trigger, "CREATE TRIGGER `master_password` BEFORE INSERT ON `t` FOR EACH ROW SET NEW.x = 1"),
-            (ObjectKind::Event, "CREATE EVENT `event` ON SCHEDULE EVERY 1 DAY DO SELECT 'source_password'"),
+            (
+                ObjectKind::Procedure,
+                format!(
+                    "CREATE PROCEDURE `p`() BEGIN SET @s = 'CREATE USER `u`@`h` IDENTIFIED BY ''{senha}'''; PREPARE stmt FROM @s; END"
+                ),
+            ),
+            (
+                ObjectKind::Function,
+                format!("CREATE FUNCTION `f`() RETURNS int DETERMINISTIC RETURN 1 /* password {senha} */"),
+            ),
+            (ObjectKind::View, format!("CREATE VIEW `v` AS SELECT 'identified' AS x /* {senha} */")),
+            (
+                ObjectKind::Trigger,
+                format!(
+                    "CREATE TRIGGER `tr` BEFORE INSERT ON `t` FOR EACH ROW SET NEW.x = 1 -- master_password {senha}"
+                ),
+            ),
+            (
+                ObjectKind::Event,
+                format!("CREATE EVENT `e` ON SCHEDULE EVERY 1 DAY DO /*!50001 SET @x = SOURCE_PASSWORD('{senha}') */"),
+            ),
         ];
         for (i, (kind, ddl)) in casos.iter().enumerate() {
-            assert!(!proibida(*kind, ddl), "não é credencial: {ddl}");
+            assert!(proibida(*kind, ddl), "palavra em qualquer texto é credencial: {ddl}");
             let chave = format!("k{i}");
-            registrar(&p, *kind, &chave, ddl, i as u64).unwrap();
-            assert_eq!(obter(&p, &chave).unwrap().definicao, *ddl);
+            let comum = "CREATE PROCEDURE `p`() BEGIN SELECT 1; END";
+            registrar(&p, *kind, &chave, comum, i as u64).unwrap();
+            registrar(&p, *kind, &chave, ddl, i as u64 + 10).unwrap();
+            assert_eq!(obter(&p, &chave), None, "não pode guardar: {ddl}");
+            assert_senha_ausente(&pasta, senha);
         }
+    }
+
+    #[test]
+    fn rotina_sem_palavra_de_credencial_continua_guardada() {
+        let p = dir("rotina-sem-credencial").join("ddl_seen.json");
+        let ddl = "CREATE PROCEDURE `p`() BEGIN SELECT 1; END";
+        assert!(!proibida(ObjectKind::Procedure, ddl));
+        registrar(&p, ObjectKind::Procedure, "p", ddl, 1).unwrap();
+        assert_eq!(obter(&p, "p").unwrap().definicao, ddl);
     }
 
     #[test]
