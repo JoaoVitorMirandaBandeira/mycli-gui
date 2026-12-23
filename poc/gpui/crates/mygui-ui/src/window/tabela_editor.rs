@@ -21,6 +21,11 @@ pub(super) struct OpenTableEditor {
 impl MainWindow {
     /// Abre o editor de `tabela` no banco da conexão ativa; `None` cria uma tabela nova.
     pub fn open_table_editor(&mut self, tabela: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
+        // a comparação cobre a aba ativa: o aviso vai para o topo dela, que é o que a pessoa vê
+        if self.comparacao_aberta() {
+            self.avisar_comparacao("Feche a comparação de schemas antes de abrir o editor de tabela.", cx);
+            return;
+        }
         // um editor por janela; com o mapa aberto, a tela ficaria escondida atrás dele
         if self.editor_tabela.is_some() {
             self.active_tab().update(cx, |t, cx| {
@@ -65,6 +70,8 @@ impl MainWindow {
                 w.finish_history(sql, outcome.clone(), cx);
             }
         });
+        // o painel do servidor cobre a aba: a tela nova não abre por baixo dele
+        self.close_server_panel(cx);
         // o foco é dado pela própria tela no primeiro desenho (`TabelaEditor::render`)
         self.editor_tabela = Some(OpenTableEditor { view, tab: tab_id, connection, _subs: vec![events] });
         cx.notify();
@@ -73,6 +80,31 @@ impl MainWindow {
     /// A tela está aberta e a aba de origem é a ativa: só então ela cobre a aba e segura o teclado.
     pub(super) fn editor_na_aba_ativa(&self) -> bool {
         self.editor_tabela.as_ref().is_some_and(|e| e.tab == self.active_tab().entity_id())
+    }
+
+    /// Recado de um pedido recusado, na própria tela do editor: ela cobre a aba, então o toast da aba
+    /// não apareceria. Não faz nada se a tela não estiver aberta.
+    pub(super) fn avisar_editor(&self, texto: &str, cx: &mut Context<Self>) {
+        if let Some(view) = self.editor_tabela.as_ref().map(|e| e.view.clone()) {
+            view.update(cx, |v, cx| v.avisar(texto, cx));
+        }
+    }
+
+    /// O foco está dentro da tela do editor de tabela (ela pode estar coberta pelo painel do servidor).
+    pub(super) fn foco_na_tela_do_editor(&self, window: &Window, cx: &App) -> bool {
+        self.editor_tabela.as_ref().is_some_and(|e| e.view.read(cx).foco().contains_focused(window, cx))
+    }
+
+    /// Dá o foco a quem a aba ativa mostra: a tela do editor, se ela cobre a aba; senão o editor SQL.
+    pub(super) fn focar_aba_ativa(&self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.editor_na_aba_ativa()
+            && let Some(editor) = &self.editor_tabela
+        {
+            let foco = editor.view.read(cx).foco();
+            window.focus(&foco, cx);
+            return;
+        }
+        window.focus(&self.active_tab().read(cx).editor.focus_handle(cx), cx);
     }
 
     /// Pede o fechamento da tela (com confirmação se houver rascunho). Usado por Ctrl+W, pelo
@@ -647,5 +679,313 @@ mod tests {
             assert!(!t.teste_bloqueio_incerto(), "com a tabela relida, a aplicação segue livre");
             assert!(t.teste_sql().is_empty(), "o que estava no rascunho já está no servidor: nada a aplicar");
         });
+    }
+
+    /// Editor de `pedido` aberto na aba ativa, com um rascunho não aplicado (`total` virou `valor`).
+    fn com_rascunho(
+        cx: &mut TestAppContext,
+        handle: gpui_kit::AnyWindowHandle,
+        view: &Entity<MainWindow>,
+    ) -> Entity<TabelaEditor> {
+        let tela = abrir(cx, handle, view, Some("pedido".into()));
+        na_tela(cx, handle, &tela, |t, window, cx| {
+            t.teste_injetar(Some(pedido(&[("total", "int")])), window, cx);
+            t.teste_selecionar_coluna(0, window, cx);
+        });
+        na_tela(cx, handle, &tela, |t, window, cx| t.teste_digitar_coluna_nome("valor", window, cx));
+        assert!(cx.read(|cx| tela.read(cx).sujo()), "o rascunho precisa estar sujo antes");
+        tela
+    }
+
+    /// Comparação e mapa pedidos com o editor na aba ativa: nenhum abre, o aviso aparece na tela do
+    /// editor, o rascunho segue e nada executa.
+    #[gpui_kit::test]
+    fn comparacao_e_mapa_sao_recusados_com_o_editor_na_aba_ativa(cx: &mut TestAppContext) {
+        let (handle, view) = janela_com_senha(cx);
+        let tela = com_rascunho(cx, handle, &view);
+
+        cx.update_window(handle, |_, window, cx| {
+            view.update(cx, |w, cx| w.open_compare(window, cx));
+            window.render_frame(cx);
+        })
+        .unwrap();
+        cx.read(|cx| {
+            assert!(!view.read(cx).comparacao_aberta(), "a comparação é recusada");
+            let msg = tela.read(cx).teste_mensagem();
+            assert!(msg.as_deref().is_some_and(|m| m.contains("Feche o editor de tabela")), "aviso: {msg:?}");
+        });
+
+        cx.update_window(handle, |_, window, cx| {
+            view.update(cx, |w, cx| w.open_er_map(window, cx));
+            window.render_frame(cx);
+        })
+        .unwrap();
+        cx.read(|cx| {
+            let w = view.read(cx);
+            assert!(w.map.is_none(), "o mapa é recusado");
+            assert!(w.editor_tabela.is_some(), "o editor continua aberto");
+            assert!(w.editor_na_aba_ativa());
+            assert!(w.hist.is_empty(), "nada executou");
+            assert!(!w.active_tab().read(cx).is_running());
+            let msg = tela.read(cx).teste_mensagem();
+            assert!(msg.as_deref().is_some_and(|m| m.contains("mapa do banco")), "aviso: {msg:?}");
+            assert!(tela.read(cx).sujo(), "o rascunho continua");
+            assert!(tela.read(cx).teste_sql().contains("`valor`"));
+        });
+    }
+
+    /// Editor na aba A com rascunho; comparação e mapa abrem na aba B. Voltar à A deixa só a tela do
+    /// editor, com o foco e o rascunho.
+    #[gpui_kit::test]
+    fn comparacao_e_mapa_em_outra_aba_nao_mexem_no_editor_e_voltar_mostra_so_a_tela(cx: &mut TestAppContext) {
+        for mapa in [false, true] {
+            let (handle, view) = janela_com_senha(cx);
+            let tela = com_rascunho(cx, handle, &view);
+            cx.update_window(handle, |_, window, cx| {
+                view.update(cx, |w, cx| {
+                    w.new_tab("", window, cx);
+                    if mapa {
+                        w.open_er_map(window, cx);
+                    } else {
+                        w.open_compare(window, cx);
+                    }
+                });
+                window.render_frame(cx);
+            })
+            .unwrap();
+            cx.read(|cx| {
+                let w = view.read(cx);
+                assert_eq!(w.tabs.itens().len(), 2);
+                assert!(w.hist.is_empty(), "mapa={mapa}: nada executou");
+                assert_eq!(w.comparacao_aberta(), !mapa, "mapa={mapa}: a tela abre na aba nova");
+                assert_eq!(w.map.is_some(), mapa, "mapa={mapa}: a tela abre na aba nova");
+                assert!(w.editor_tabela.is_some(), "mapa={mapa}: o editor segue na aba A");
+            });
+
+            cx.update_window(handle, |_, window, cx| {
+                view.update(cx, |w, cx| w.activate(0, window, cx));
+                window.render_frame(cx);
+                assert!(tela.read(cx).foco().is_focused(window), "mapa={mapa}: o foco vai à tela do editor");
+            })
+            .unwrap();
+            cx.read(|cx| {
+                let w = view.read(cx);
+                assert!(!w.comparacao_aberta(), "mapa={mapa}: a comparação sai ao voltar");
+                assert!(w.map.is_none(), "mapa={mapa}: o mapa sai ao voltar");
+                assert!(w.editor_na_aba_ativa(), "mapa={mapa}");
+                assert!(tela.read(cx).sujo(), "mapa={mapa}: o rascunho continua");
+            });
+        }
+    }
+
+    /// Editor aberto com a comparação na tela: o editor não abre (a comparação diz por quê) e a
+    /// comparação fica como estava.
+    #[gpui_kit::test]
+    fn editor_nao_abre_com_a_comparacao_aberta(cx: &mut TestAppContext) {
+        let (handle, view) = janela_com_senha(cx);
+        cx.update_window(handle, |_, window, cx| {
+            view.update(cx, |w, cx| w.open_compare(window, cx));
+            window.render_frame(cx);
+        })
+        .unwrap();
+        cx.update_window(handle, |_, window, cx| {
+            view.update(cx, |w, cx| w.open_table_editor(Some("pedido".into()), window, cx));
+            window.render_frame(cx);
+        })
+        .unwrap();
+        cx.read(|cx| {
+            let w = view.read(cx);
+            assert!(w.editor_tabela.is_none(), "o editor é recusado");
+            assert!(w.comparacao_aberta(), "a comparação fica como estava");
+            assert!(w.hist.is_empty(), "nada executou");
+            assert!(!w.active_tab().read(cx).is_running());
+        });
+    }
+
+    /// Com o painel do servidor na frente do editor (com rascunho), Esc e Ctrl+W agem no painel: ele
+    /// fecha, sem diálogo, e o editor e o rascunho ficam.
+    #[gpui_kit::test]
+    fn esc_e_ctrl_w_com_o_painel_sobre_o_editor_fecham_so_o_painel(cx: &mut TestAppContext) {
+        for tecla in ["escape", secondary!("w")] {
+            let (handle, view) = janela_com_senha(cx);
+            let tela = com_rascunho(cx, handle, &view);
+            cx.update_window(handle, |_, window, cx| {
+                view.update(cx, |w, cx| w.open_server_panel(window, cx));
+                window.activate_window();
+            })
+            .unwrap();
+            cx.run_until_parked();
+            cx.update_window(handle, |_, window, cx| window.render_frame(cx)).unwrap();
+
+            cx.simulate_keystrokes(handle, tecla);
+            cx.run_until_parked();
+            cx.update_window(handle, |_, window, cx| {
+                let sem_dialogo = !window.has_active_dialog(cx);
+                let w = view.read(cx);
+                assert!(w.server_panel.is_none(), "{tecla}: o painel fecha");
+                assert!(w.editor_tabela.is_some(), "{tecla}: o editor continua");
+                assert!(sem_dialogo, "{tecla}: nenhum diálogo de rascunho");
+                assert!(w.hist.is_empty(), "{tecla}: nada executou");
+                assert!(tela.read(cx).foco().is_focused(window), "{tecla}: o foco volta à tela do editor");
+            })
+            .unwrap();
+            cx.read(|cx| assert!(tela.read(cx).sujo(), "{tecla}: o rascunho continua"));
+        }
+    }
+
+    /// Editor com rascunho na aba A; a comparação está na aba B, e "Criar tabela…" pedido nela é recusado
+    /// com o aviso no topo da comparação (que é o que a pessoa vê). O rascunho de A e a janela ficam.
+    #[gpui_kit::test]
+    fn criar_tabela_com_comparacao_em_outra_aba_avisa_na_comparacao(cx: &mut TestAppContext) {
+        let (handle, view) = janela_com_senha(cx);
+        let tela = com_rascunho(cx, handle, &view);
+        cx.update_window(handle, |_, window, cx| {
+            view.update(cx, |w, cx| {
+                w.new_tab("", window, cx);
+                w.open_compare(window, cx);
+            });
+            window.render_frame(cx);
+        })
+        .unwrap();
+        cx.update_window(handle, |_, window, cx| {
+            view.update(cx, |w, cx| w.open_table_editor(None, window, cx));
+            window.render_frame(cx);
+        })
+        .unwrap();
+        cx.read(|cx| {
+            let w = view.read(cx);
+            let aviso = w.aviso_comparacao_para_teste();
+            assert!(aviso.as_deref().is_some_and(|a| a.contains("Feche a comparação")), "aviso: {aviso:?}");
+            assert!(
+                w.editor_tabela.as_ref().is_some_and(|e| e.view.entity_id() == tela.entity_id()),
+                "o editor de A segue"
+            );
+            assert!(tela.read(cx).sujo(), "o rascunho de A continua");
+            assert!(w.hist.is_empty(), "nada executou");
+            assert!(!w.active_tab().read(cx).is_running());
+        });
+    }
+
+    /// Foco na tela do editor, coberta pelo painel (como um Tab a partir do painel levaria): Esc fecha só
+    /// o painel, sem fechar a tela nem pedir confirmação do rascunho.
+    #[gpui_kit::test]
+    fn esc_com_o_foco_na_tela_coberta_pelo_painel_fecha_so_o_painel(cx: &mut TestAppContext) {
+        for rascunho in [false, true] {
+            let (handle, view) = janela_com_senha(cx);
+            let tela = if rascunho {
+                com_rascunho(cx, handle, &view)
+            } else {
+                abrir(cx, handle, &view, Some("pedido".into()))
+            };
+            cx.update_window(handle, |_, window, cx| {
+                view.update(cx, |w, cx| w.open_server_panel(window, cx));
+                window.activate_window();
+            })
+            .unwrap();
+            cx.run_until_parked();
+            cx.update_window(handle, |_, window, cx| {
+                let foco = tela.read(cx).foco();
+                window.focus(&foco, cx);
+                window.render_frame(cx);
+            })
+            .unwrap();
+
+            cx.simulate_keystrokes(handle, "escape");
+            cx.run_until_parked();
+            cx.update_window(handle, |_, window, cx| {
+                let sem_dialogo = !window.has_active_dialog(cx);
+                let w = view.read(cx);
+                assert!(w.server_panel.is_none(), "rascunho={rascunho}: o Esc fecha o painel");
+                assert!(w.editor_tabela.is_some(), "rascunho={rascunho}: a tela segue aberta");
+                assert!(sem_dialogo, "rascunho={rascunho}: sem diálogo");
+                assert!(w.hist.is_empty(), "rascunho={rascunho}: nada executou");
+            })
+            .unwrap();
+        }
+    }
+
+    /// "Criar tabela…" com o painel aberto: o painel sai e a tela nova leva o foco.
+    #[gpui_kit::test]
+    fn criar_tabela_com_o_painel_aberto_fecha_o_painel(cx: &mut TestAppContext) {
+        let (handle, view) = janela_com_senha(cx);
+        cx.update_window(handle, |_, window, cx| {
+            view.update(cx, |w, cx| w.open_server_panel(window, cx));
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(handle, |_, window, cx| {
+            view.update(cx, |w, cx| w.open_table_editor(None, window, cx));
+            window.render_frame(cx);
+            let tela = view.read(cx).editor_tabela.as_ref().expect("a tela abriu").view.clone();
+            assert!(tela.read(cx).foco().is_focused(window), "o foco vai à tela nova");
+        })
+        .unwrap();
+        cx.read(|cx| {
+            let w = view.read(cx);
+            assert!(w.server_panel.is_none(), "o painel não fica por baixo da tela");
+            assert!(w.hist.is_empty(), "nada executou");
+            assert!(!w.active_tab().read(cx).is_running());
+        });
+    }
+
+    /// Com a lateral aberta em 1000x700 (a janela mais estreita que a pessoa usa), o nome da coluna sobra
+    /// largura para ser lido depois que as marcas tomam o seu espaço.
+    #[gpui_kit::test]
+    fn nome_da_coluna_com_a_lateral_aberta_em_1000x700(cx: &mut TestAppContext) {
+        let options = WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(Bounds::new(point(px(0.), px(0.)), size(px(1000.), px(700.))))),
+            ..Default::default()
+        };
+        let (handle, view) = janela_com(cx, "mysql://test:senha-sintetica@127.0.0.1:1/sintetico", options);
+        let tela = abrir(cx, handle, &view, Some("pedido".into()));
+        cx.update_window(handle, |_, _, cx| {
+            view.update(cx, |w, _| w.sidebar = true);
+            cx.set_global(super::super::SidebarOpen(true));
+        })
+        .unwrap();
+        let mut com_ai = coluna("id", "int");
+        com_ai.extra = "auto_increment".into();
+        let leitura = LeituraTabela {
+            tabela: tabela("pedido", vec![com_ai, coluna("nome_do_cliente_principal", "varchar(120)")]),
+            avisos: vec![],
+            gatilhos: vec![],
+            sobras: Some(vec![]),
+        };
+        na_tela(cx, handle, &tela, |t, window, cx| t.teste_injetar(Some(leitura), window, cx));
+        let mut vcx = VisualTestContext::from_window(handle, cx);
+        vcx.update(|window, cx| window.render_frame(cx));
+        // medido: 72 px com a lateral aberta, antes de qualquer marca; a marca não pode comer o nome
+        let com_ai = vcx.debug_bounds("col-nome-0").expect("nome da linha com AI na tela");
+        let sem_ai = vcx.debug_bounds("col-nome-1").expect("nome da linha sem AI na tela");
+        assert!(com_ai.size.width >= px(60.), "nome com AI: {:?}", com_ai.size.width);
+        assert_eq!(com_ai.size.width, sem_ai.size.width, "a marca não estreita o nome");
+    }
+
+    /// Coluna com AI e coluna sem AI: o tipo e a nulidade começam na mesma posição nas duas linhas.
+    #[gpui_kit::test]
+    fn marca_ai_nao_desloca_o_tipo_nem_a_nulidade(cx: &mut TestAppContext) {
+        let options = WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(Bounds::new(point(px(0.), px(0.)), size(px(1280.), px(800.))))),
+            ..Default::default()
+        };
+        let (handle, view) = janela_com(cx, "mysql://test:senha-sintetica@127.0.0.1:1/sintetico", options);
+        let tela = abrir(cx, handle, &view, Some("pedido".into()));
+        let mut com_ai = coluna("id", "int");
+        com_ai.extra = "auto_increment".into();
+        let leitura = LeituraTabela {
+            tabela: tabela("pedido", vec![com_ai, coluna("nome", "varchar(80)")]),
+            avisos: vec![],
+            gatilhos: vec![],
+            sobras: Some(vec![]),
+        };
+        na_tela(cx, handle, &tela, |t, window, cx| t.teste_injetar(Some(leitura), window, cx));
+        let mut vcx = VisualTestContext::from_window(handle, cx);
+        vcx.update(|window, cx| window.render_frame(cx));
+        for (com_ai, sem_ai) in [("col-tipo-0", "col-tipo-1"), ("col-nulo-0", "col-nulo-1")] {
+            let com = vcx.debug_bounds(com_ai).expect("linha com AI na tela");
+            let sem = vcx.debug_bounds(sem_ai).expect("linha sem AI na tela");
+            assert_eq!(com.origin.x, sem.origin.x, "{com_ai} desalinhado: {com:?} e {sem:?}");
+        }
+        assert!(vcx.debug_bounds("col-marcas-0").is_some(), "a marca tem o seu espaço mesmo com AI");
     }
 }

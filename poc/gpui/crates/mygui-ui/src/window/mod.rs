@@ -35,8 +35,8 @@ use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     App, AppContext as _, ClipboardItem, Context, Entity, EntityId, Focusable as _, Global, InteractiveElement,
-    IntoElement, KeyBinding, MouseButton, MouseMoveEvent, ParentElement, Render, Styled, Subscription, Task, Window,
-    actions, div, px,
+    IntoElement, KeyBinding, KeyDownEvent, MouseButton, MouseMoveEvent, ParentElement, Render, Styled, Subscription,
+    Task, Window, actions, div, px,
 };
 use mygui_core::history::HistEntry;
 use mygui_core::session::{Session, TabState};
@@ -730,8 +730,7 @@ impl MainWindow {
         self.tabs.ativar(i);
         self.sync_sidebar_target(window, cx);
         self.prompt_if_needed(cx);
-        let editor = self.tabs.ativo().read(cx).editor.clone();
-        window.focus(&editor.focus_handle(cx), cx);
+        self.focar_aba_ativa(window, cx);
         self.schedule_save(cx);
         cx.notify();
     }
@@ -934,8 +933,9 @@ impl MainWindow {
 
     /// Ctrl+W: com o mapa aberto, fecha só o mapa; sem ele, fecha a aba ativa.
     fn close_ativa(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        // com o editor de tabela na frente, Ctrl+W fecha a tela (pedindo antes, se houver rascunho)
-        if self.editor_na_aba_ativa() {
+        // com o editor de tabela na frente, Ctrl+W fecha a tela (pedindo antes, se houver rascunho); mas
+        // o painel do servidor, se estiver na frente, é que sai (`revelar_aba` abaixo)
+        if self.server_panel.is_none() && self.editor_na_aba_ativa() {
             self.pedir_fechar_editor(window, cx);
             return;
         }
@@ -1215,6 +1215,16 @@ impl Render for MainWindow {
                 }))
                 .capture_action(cx.listener(|this, _: &crate::tab::RunScript, window, cx| {
                     if this.revelar_aba(window, cx) {
+                        cx.stop_propagation();
+                    }
+                }))
+                // o foco pode estar na tela do editor, coberta pelo painel (um Tab a partir dele): o Esc é do
+                // painel, e a tela não o recebe. Só nesse caso: o Esc dentro do painel segue o caminho dele.
+                .capture_key_down(cx.listener(|this, e: &KeyDownEvent, window, cx| {
+                    if e.keystroke.key == "escape"
+                        && this.foco_na_tela_do_editor(window, cx)
+                        && this.revelar_aba(window, cx)
+                    {
                         cx.stop_propagation();
                     }
                 }))

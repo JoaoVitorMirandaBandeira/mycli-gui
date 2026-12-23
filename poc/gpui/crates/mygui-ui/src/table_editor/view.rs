@@ -20,7 +20,7 @@ use mygui_db::alteracao::Cancelamento;
 use mygui_db::{ConnInfo, LeituraTabela, Session};
 
 use super::aplicar::{Desfecho, Servidor, aplicar};
-use super::modelo::{Aba, Edicao, Resumo, rotulo_algoritmo};
+use super::modelo::{Aba, Edicao, Resumo, aviso_nao_instantaneo, rotulo_algoritmo};
 use crate::connection::Connection;
 use crate::theme::Palette;
 use crate::widgets::{button, primary};
@@ -148,6 +148,9 @@ fn mesmo_destino(a: &ConnInfo, b: &ConnInfo) -> bool {
 
 /// Motivo do rodapé quando não há nada a aplicar (cor neutra: não é erro).
 const SEM_MUDANCAS: &str = "Nada para aplicar: não há mudanças.";
+/// Largura reservada para as marcas da coluna (`AI`, `gerada`), presentes ou não. Cabe a mais larga
+/// (`gerada`): coluna gerada não é AUTO_INCREMENT, então as duas não aparecem juntas.
+const LARGURA_MARCAS: f32 = 56.;
 
 /// Em Produção, o nome digitado na confirmação tem de ser o da tabela. `None` = pode executar.
 fn conferir_nome(digitado: Option<&str>, atual: &str) -> Option<String> {
@@ -968,10 +971,14 @@ impl TabelaEditor {
         });
     }
 
-    /// Foco da tela (o teste confere que ele está com a tela logo ao abrir).
-    #[cfg(test)]
+    /// Foco da tela: a janela o dá quando a tela cobre a aba, e os testes conferem que ele está com a tela.
     pub fn foco(&self) -> FocusHandle {
         self.foco.clone()
+    }
+
+    /// Recado da janela (um pedido recusado, por exemplo) na própria tela, que cobre a aba.
+    pub(crate) fn avisar(&mut self, texto: impl Into<SharedString>, cx: &mut Context<Self>) {
+        self.dizer(true, texto, cx);
     }
 
     /// Fechar (botão, Esc ou Ctrl+W). Com rascunho pendente, pergunta antes; com aplicação em
@@ -1210,16 +1217,45 @@ impl TabelaEditor {
                             .cursor_pointer()
                             .when(sel, |d| d.bg(p.bg3))
                             .on_click(cx.listener(move |this, _, window, cx| this.selecionar_coluna(id, window, cx)))
-                            .child(div().flex_1().min_w_0().truncate().child(nome))
-                            .child(div().w(px(160.)).flex_none().truncate().text_color(p.mut_).child(tipo))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .child(nome)
+                                    .debug_selector(move || format!("col-nome-{i}")),
+                            )
+                            // o tipo tem a sua largura fixa, e as marcas (`AI`, `gerada`) ficam reservadas à
+                            // direita dele, com ou sem marca: a linha com marca não empurra a nulidade dela
+                            .child(
+                                div()
+                                    .w(px(160.))
+                                    .flex_none()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .debug_selector(move || format!("col-tipo-{i}"))
+                                    .child(div().flex_1().min_w_0().truncate().text_color(p.mut_).child(tipo))
+                                    .child(
+                                        div()
+                                            .w(px(LARGURA_MARCAS))
+                                            .flex_none()
+                                            .whitespace_nowrap()
+                                            .debug_selector(move || format!("col-marcas-{i}"))
+                                            .children(ai.then(|| div().text_color(p.ok).child("AI")))
+                                            .children(gerada.then(|| div().text_color(p.warn).child("gerada"))),
+                                    ),
+                            )
                             // "NOT NULL" é a palavra mais larga: largura fixa e sem quebra de linha
-                            .child(div().w(px(80.)).flex_none().whitespace_nowrap().text_color(p.mut_).child(if nulo {
-                                "NULL"
-                            } else {
-                                "NOT NULL"
-                            }))
-                            .children(ai.then(|| div().text_color(p.ok).child("AI")))
-                            .children(gerada.then(|| div().text_color(p.warn).child("gerada")))
+                            .child(
+                                div()
+                                    .w(px(80.))
+                                    .flex_none()
+                                    .whitespace_nowrap()
+                                    .text_color(p.mut_)
+                                    .child(if nulo { "NULL" } else { "NOT NULL" })
+                                    .debug_selector(move || format!("col-nulo-{i}")),
+                            )
                             .into_any_element()
                     })
                     .collect::<Vec<_>>()
@@ -1671,11 +1707,7 @@ impl TabelaEditor {
             if a.nivel == Nivel::Instantaneo {
                 div().text_color(p.ok).child(format!("{}: {}", rotulo_algoritmo(a), a.motivo))
             } else {
-                div().text_color(p.warn).child(format!(
-                    "Não é ALGORITHM=INSTANT. {}: {}",
-                    rotulo_algoritmo(a),
-                    a.motivo
-                ))
+                div().text_color(p.warn).child(aviso_nao_instantaneo(a))
             }
         });
         let sql = r.instrucoes.join("\n\n");

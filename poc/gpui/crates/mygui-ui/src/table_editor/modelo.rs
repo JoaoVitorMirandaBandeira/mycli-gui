@@ -511,11 +511,31 @@ pub fn rotulo_algoritmo(a: &Algoritmo) -> &'static str {
     }
 }
 
+/// Aviso de uma alteração que não é `ALGORITHM=INSTANT` mas também não copia a tabela (o nível
+/// `NoLugar`). Uma frase só, com o motivo no fim entre parênteses (ele já traz a versão do servidor).
+pub fn aviso_nao_instantaneo(a: &Algoritmo) -> String {
+    format!("A alteração não usa ALGORITHM=INSTANT, mas não copia a tabela ({}).", a.motivo)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::table_editor::testes::{coluna as col, indice, tabela};
     use mygui_core::table_edit::Nivel;
+
+    #[test]
+    fn aviso_nao_instantaneo_e_uma_frase_com_o_motivo_no_fim() {
+        let a =
+            Algoritmo { nivel: Nivel::NoLugar, motivo: "MySQL 8.4: trocar o tipo exige reescrever as linhas".into() };
+        let texto = aviso_nao_instantaneo(&a);
+        assert_eq!(
+            texto,
+            "A alteração não usa ALGORITHM=INSTANT, mas não copia a tabela (MySQL 8.4: trocar o tipo exige reescrever as linhas)."
+        );
+        // uma frase só: o motivo (que tem ponto na versão, como 8.4) fica dentro do parêntese
+        assert!(texto.ends_with(")."), "{texto}");
+        assert!(!texto.contains(". "), "uma frase só: {texto}");
+    }
 
     fn lida(avisos: Vec<&str>, gatilhos: Vec<&str>) -> LeituraTabela {
         let mut t = tabela("pedidos", vec![col("id", "int"), col("total", "int")]);
