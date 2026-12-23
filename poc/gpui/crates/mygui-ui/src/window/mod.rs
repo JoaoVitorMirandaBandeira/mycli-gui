@@ -298,16 +298,22 @@ pub struct MainWindow {
 }
 
 impl MainWindow {
-    /// `relaunch` diz como reabrir o app depois de uma atualização (argumentos e DSN).
+    /// `relaunch` diz como reabrir o app depois de uma atualização (argumentos e DSN). `alias_pedido` diz que o
+    /// alias de `home` veio da linha de comando (`my-gui <conexão>`): só ele muda a aba em que a janela abre (#293).
     pub fn new(
         home: Home,
         saved: Vec<SavedConnection>,
         relaunch: mygui_update::Relaunch,
+        alias_pedido: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
         let filter = cx.new(|cx| InputState::new(window, cx).placeholder("filtrar tabelas e objetos…"));
         let db_filter = cx.new(|cx| InputState::new(window, cx).placeholder("filtrar bancos…"));
+        let state_path = state_file::path();
+        // com o `state.json`, a sessão é gravada: o relançamento não repete o alias pedido, e a janela reaberta volta
+        // à aba em que estava (#293)
+        let relaunch = relancamento_sem_alias(relaunch, home.alias.as_deref(), alias_pedido, state_path.is_some());
         let updater = cx.new(|cx| Updater::new(relaunch, cx));
         let subs = vec![
             cx.observe(&updater, |_, _, cx| cx.notify()),
@@ -322,7 +328,6 @@ impl MainWindow {
                 }
             }),
         ];
-        let state_path = state_file::path();
         // antes de qualquer leitura, o `state.json` ilegível ou sumido volta pelo `.bak` (#274)
         let erro_de_recuperacao = state_path.as_deref().and_then(recupera_state);
         let session = state_path.as_deref().map(state_file::load_session).unwrap_or_default();
@@ -405,7 +410,13 @@ impl MainWindow {
             for t in &session.tabs {
                 this.open_saved_tab(t, window, cx);
             }
-            this.activate(session.act, window, cx);
+            // `my-gui <conexão>` abre na conexão pedida (#293); sem pedido, ou sem conexão salva com esse alias,
+            // a aba ativa é a que a sessão diz
+            let pedida = this.home.alias.clone().filter(|_| alias_pedido);
+            let aberta = pedida.is_some_and(|alias| this.ativa_conexao_pedida(&alias, window, cx));
+            if !aberta {
+                this.activate(session.act, window, cx);
+            }
         }
         // o erro de recuperação e a pendência (#274) vão para alertas quando a janela já estiver pronta
         if let Some(erro) = erro_de_recuperacao {
@@ -810,6 +821,22 @@ impl MainWindow {
             conn.update(cx, |c, cx| c.reload(cx));
         }
         true
+    }
+
+    /// `my-gui <conexão>` com sessão restaurada (#293): ativa a primeira aba restaurada vazia nessa conexão. Sem
+    /// ela, abre uma aba nova nela, como `open_alias_tab`. Aba com SQL não é usada. Devolve se a conexão ficou ativa.
+    fn ativa_conexao_pedida(&mut self, alias: &str, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let vazia = self.tabs.itens().iter().position(|t| {
+            let t = t.read(cx);
+            t.connection().read(cx).alias.as_deref() == Some(alias) && t.editor.read(cx).value().trim().is_empty()
+        });
+        match vazia {
+            Some(i) => {
+                self.activate(i, window, cx);
+                true
+            }
+            None => self.open_alias_tab(alias, window, cx),
+        }
     }
 
     /// Abre uma aba NOVA numa conexão salva, com `sql` no editor, e não executa nada: quem roda é o
@@ -1649,6 +1676,20 @@ pub(crate) fn com_banco(base: ConnInfo, db: Option<String>) -> ConnInfo {
     }
 }
 
+/// O relançamento sem o alias pedido (#293). O alias sai só quando a sessão vai ser gravada (há `state.json`): a
+/// janela reaberta volta à aba em que estava. Sem o arquivo não há sessão, e o alias fica para abrir a conexão pedida.
+fn relancamento_sem_alias(
+    mut relaunch: mygui_update::Relaunch,
+    alias: Option<&str>,
+    pedido: bool,
+    com_state: bool,
+) -> mygui_update::Relaunch {
+    if let Some(alias) = alias.filter(|_| pedido && com_state) {
+        relaunch.args.retain(|a| a.as_os_str() != alias);
+    }
+    relaunch
+}
+
 /// Por que uma aba com SQL não abre numa conexão: não salva, ou de Produção (#41). `None` = pode abrir.
 fn sql_tab_refusal(saved: bool, production: bool) -> Option<&'static str> {
     if !saved {
@@ -2052,6 +2093,25 @@ mod tests {
     /// Abre de verdade (`MainWindow::new`) a janela com a conexão `local`, como o app abre. O `HOME` é o que o teste
     /// preparou (`em_casa_temporaria`).
     fn abre_janela_inicial(cx: &mut TestAppContext) -> (gpui_kit::AnyWindowHandle, Entity<MainWindow>) {
+        let local = conexao_de_teste("local");
+        let home = Home { alias: Some("local".into()), info: local.info.clone() };
+        abre_janela(cx, home, vec![local], false)
+    }
+
+    /// Conexão salva de teste, com senha sintética: sem ela, a conexão pede senha e abre um diálogo que não é deste teste.
+    fn conexao_de_teste(alias: &str) -> SavedConnection {
+        let url = format!("mysql://test:segredo-de-teste@127.0.0.1:1/{alias}");
+        SavedConnection { alias: alias.into(), info: ConnInfo::from_url(&url).unwrap() }
+    }
+
+    /// Abre de verdade (`MainWindow::new`) a janela com `home` e as conexões `saved`. `alias_pedido` é o que o `main`
+    /// manda: o alias de `home` veio da linha de comando (`my-gui <conexão>`).
+    fn abre_janela(
+        cx: &mut TestAppContext,
+        home: Home,
+        saved: Vec<SavedConnection>,
+        alias_pedido: bool,
+    ) -> (gpui_kit::AnyWindowHandle, Entity<MainWindow>) {
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(Bounds::new(point(px(0.), px(0.)), size(px(900.), px(650.))))),
             ..Default::default()
@@ -2059,19 +2119,187 @@ mod tests {
         let (handle, view) = cx.update(|cx| {
             gpui_kit::init(cx);
             crate::init(cx);
-            gpui_kit::open_window(options, cx, |window, cx| {
-                // com senha sintética: sem ela, a conexão pede senha e abre um diálogo que não é deste teste
-                let info = ConnInfo::from_url("mysql://test:segredo-de-teste@127.0.0.1:1/demo").unwrap();
-                let saved = vec![SavedConnection { alias: "local".into(), info: info.clone() }];
-                let home = Home { alias: Some("local".into()), info };
+            gpui_kit::open_window(options, cx, move |window, cx| {
                 let relaunch = mygui_update::Relaunch { args: Vec::new(), dsn: None };
-                cx.new(|cx| MainWindow::new(home, saved, relaunch, window, cx))
+                cx.new(|cx| MainWindow::new(home, saved, relaunch, alias_pedido, window, cx))
             })
             .unwrap()
         });
         // a checagem de atualização que a abertura agenda não roda no teste (sem rede): o `Updater` vira o parado
         cx.update(|cx| view.update(cx, |w, cx| w.updater = cx.new(|_| Updater::idle())));
         (handle, view)
+    }
+
+    /// Grava no `state.json` da casa de teste uma sessão com as abas `(alias, sql)`, e `act` como a aba ativa.
+    fn grava_sessao(state: &std::path::Path, abas: &[(&str, &str)], act: usize) {
+        std::fs::create_dir_all(state.parent().unwrap()).unwrap();
+        let tabs = abas
+            .iter()
+            .map(|(alias, sql)| TabState {
+                title: String::new(),
+                sql: sql.to_string(),
+                pinned: false,
+                alias: alias.to_string(),
+                db: String::new(),
+                limit: 200,
+                chart: None,
+            })
+            .collect();
+        let session = Session { alias: abas[act].0.into(), act, tabs, ..Default::default() };
+        state_file::save_session(state, &session).unwrap();
+    }
+
+    /// Alias (vazio sem alias) e SQL de cada aba, na ordem, e a posição da aba ativa. Confere que nenhuma aba executa.
+    fn estado_das_abas(cx: &mut TestAppContext, view: &Entity<MainWindow>) -> (Vec<(String, String)>, usize) {
+        cx.read(|cx| {
+            let w = view.read(cx);
+            let abas = w
+                .tabs()
+                .iter()
+                .map(|t| {
+                    let t = t.read(cx);
+                    assert!(!t.is_running(), "nenhuma aba pode executar sozinha");
+                    let alias = t.connection().read(cx).alias.clone().unwrap_or_default();
+                    (alias, t.editor.read(cx).value().to_string())
+                })
+                .collect();
+            (abas, w.tabs.ativa())
+        })
+    }
+
+    fn par(alias: &str, sql: &str) -> (String, String) {
+        (alias.to_string(), sql.to_string())
+    }
+
+    /// `my-gui outra` com a sessão de `local`: a janela abre numa aba de `outra` (nova, porque não havia uma vazia),
+    /// e as abas de `local` ficam como estavam (#293).
+    #[gpui_kit::test]
+    fn alias_pedido_abre_na_conexao_pedida_sem_perder_as_abas(cx: &mut TestAppContext) {
+        let Some(casa) = crate::tab::teste_casa::em_casa_temporaria(
+            "window::tests::alias_pedido_abre_na_conexao_pedida_sem_perder_as_abas",
+        ) else {
+            return;
+        };
+        // a aba ativa é a primeira: a última, que o laço de restauração deixaria ativa, não pode ser a esperada
+        grava_sessao(
+            &casa.join(".config").join("my-gui").join("state.json"),
+            &[("local", "SELECT 1"), ("local", "SELECT 2")],
+            0,
+        );
+        let home = Home { alias: Some("outra".into()), info: conexao_de_teste("outra").info };
+        let (_handle, view) = abre_janela(cx, home, vec![conexao_de_teste("local"), conexao_de_teste("outra")], true);
+        cx.run_until_parked();
+        let (abas, ativa) = estado_das_abas(cx, &view);
+        assert_eq!(abas, [par("local", "SELECT 1"), par("local", "SELECT 2"), par("outra", "")]);
+        assert_eq!(ativa, 2, "a aba ativa é a da conexão pedida");
+    }
+
+    /// `my-gui outra` com uma aba vazia de `outra` já restaurada: ela é a ativa, e nenhuma aba nova é criada (#293).
+    /// A vazia não é a última, para o laço de restauração não a deixar ativa por acaso.
+    #[gpui_kit::test]
+    fn alias_pedido_ativa_a_aba_vazia_da_conexao_pedida(cx: &mut TestAppContext) {
+        let Some(casa) = crate::tab::teste_casa::em_casa_temporaria(
+            "window::tests::alias_pedido_ativa_a_aba_vazia_da_conexao_pedida",
+        ) else {
+            return;
+        };
+        grava_sessao(
+            &casa.join(".config").join("my-gui").join("state.json"),
+            &[("outra", ""), ("local", "SELECT 1")],
+            1,
+        );
+        let home = Home { alias: Some("outra".into()), info: conexao_de_teste("outra").info };
+        let (_handle, view) = abre_janela(cx, home, vec![conexao_de_teste("local"), conexao_de_teste("outra")], true);
+        cx.run_until_parked();
+        let (abas, ativa) = estado_das_abas(cx, &view);
+        assert_eq!(abas, [par("outra", ""), par("local", "SELECT 1")]);
+        assert_eq!(ativa, 0, "a aba vazia da conexão pedida ficou ativa");
+    }
+
+    /// Sem argumento (o alias é só a primeira conexão salva), a aba ativa é a que a sessão diz, como antes (#293).
+    /// A ativa não é a última: o laço de restauração deixa a última ativa, e o teste só passa se a sessão mandar.
+    #[gpui_kit::test]
+    fn sem_alias_pedido_a_sessao_manda_na_aba_ativa(cx: &mut TestAppContext) {
+        let Some(casa) =
+            crate::tab::teste_casa::em_casa_temporaria("window::tests::sem_alias_pedido_a_sessao_manda_na_aba_ativa")
+        else {
+            return;
+        };
+        grava_sessao(
+            &casa.join(".config").join("my-gui").join("state.json"),
+            &[("outra", "SELECT 2"), ("local", "SELECT 1")],
+            0,
+        );
+        let home = Home { alias: Some("local".into()), info: conexao_de_teste("local").info };
+        let (_handle, view) = abre_janela(cx, home, vec![conexao_de_teste("local"), conexao_de_teste("outra")], false);
+        cx.run_until_parked();
+        let (abas, ativa) = estado_das_abas(cx, &view);
+        assert_eq!(abas, [par("outra", "SELECT 2"), par("local", "SELECT 1")]);
+        assert_eq!(ativa, 0, "sem pedido, a aba ativa é a da sessão");
+    }
+
+    /// `my-gui outra` sem nenhuma aba salva (primeira abertura): a única aba já é da conexão pedida (#293).
+    #[gpui_kit::test]
+    fn alias_pedido_na_primeira_abertura_abre_a_conexao_pedida(cx: &mut TestAppContext) {
+        let Some(_casa) = crate::tab::teste_casa::em_casa_temporaria(
+            "window::tests::alias_pedido_na_primeira_abertura_abre_a_conexao_pedida",
+        ) else {
+            return;
+        };
+        let home = Home { alias: Some("outra".into()), info: conexao_de_teste("outra").info };
+        let (_handle, view) = abre_janela(cx, home, vec![conexao_de_teste("local"), conexao_de_teste("outra")], true);
+        cx.run_until_parked();
+        let (abas, ativa) = estado_das_abas(cx, &view);
+        assert_eq!(abas, [par("outra", "")]);
+        assert_eq!(ativa, 0);
+    }
+
+    /// Com URL pedida de propósito (`MYGUI_DSN`, sem alias), a aba ativa é da URL. As abas restauradas caem no destino
+    /// da janela (`resolve_alias` devolve `None` sem alias), então o caso não precisa da regra do alias pedido (#293).
+    #[gpui_kit::test]
+    fn dsn_pedida_abre_na_propria_url(cx: &mut TestAppContext) {
+        let Some(casa) = crate::tab::teste_casa::em_casa_temporaria("window::tests::dsn_pedida_abre_na_propria_url")
+        else {
+            return;
+        };
+        grava_sessao(
+            &casa.join(".config").join("my-gui").join("state.json"),
+            &[("local", "SELECT 1"), ("local", "SELECT 2")],
+            0,
+        );
+        let info = ConnInfo::from_url("mysql://test:segredo-de-teste@127.0.0.1:1/dsn_db").unwrap();
+        let home = Home { alias: None, info };
+        let (_handle, view) = abre_janela(cx, home, vec![conexao_de_teste("local")], false);
+        cx.run_until_parked();
+        cx.read(|cx| {
+            let w = view.read(cx);
+            let conn = w.active_connection(cx);
+            assert_eq!(conn.read(cx).alias, None, "a aba ativa é da URL, sem alias");
+            assert_eq!(conn.read(cx).info.db.as_deref(), Some("dsn_db"));
+        });
+    }
+
+    /// O relançamento de `my-gui outra` (o `raw` não traz o argv[0]), com o `--new-instance` que o `main` acrescenta.
+    fn relancamento_de_teste() -> mygui_update::Relaunch {
+        mygui_update::Relaunch { args: ["outra", "--new-instance"].map(std::ffi::OsString::from).to_vec(), dsn: None }
+    }
+
+    #[test]
+    fn relancamento_com_state_tira_o_alias_pedido() {
+        let sem = relancamento_sem_alias(relancamento_de_teste(), Some("outra"), true, true);
+        assert_eq!(sem.args, ["--new-instance"].map(std::ffi::OsString::from));
+    }
+
+    #[test]
+    fn relancamento_sem_state_mantem_o_alias_pedido() {
+        let com = relancamento_sem_alias(relancamento_de_teste(), Some("outra"), true, false);
+        assert_eq!(com.args, ["outra", "--new-instance"].map(std::ffi::OsString::from));
+    }
+
+    #[test]
+    fn relancamento_sem_pedido_mantem_os_argumentos() {
+        let com = relancamento_sem_alias(relancamento_de_teste(), Some("outra"), false, true);
+        assert_eq!(com.args, ["outra", "--new-instance"].map(std::ffi::OsString::from));
     }
 
     /// Abrir de verdade (`MainWindow::new`) com o `state.json` ilegível: a recuperação pelo `.bak` acontece antes
