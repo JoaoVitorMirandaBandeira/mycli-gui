@@ -14,10 +14,6 @@ fn store_updates() -> bool {
     std::env::current_exe().is_ok_and(|path| mygui_update::is_store_package(&path))
 }
 
-pub(super) fn uses_installer(pkg: &Package) -> bool {
-    pkg.uses_installer() || std::env::current_exe().is_ok_and(|path| mygui_update::is_system_package(&path))
-}
-
 /// Instalado pelo repositório apt do projeto (#229): atualizar é `apt upgrade`, não baixar a
 /// release. Lido uma vez por execução, porque o cabeçalho consulta a cada renderização.
 pub(super) fn apt_managed() -> bool {
@@ -26,6 +22,27 @@ pub(super) fn apt_managed() -> bool {
         std::env::current_exe()
             .is_ok_and(|path| mygui_update::is_apt_managed(&path, std::path::Path::new(mygui_update::APT_SOURCE)))
     })
+}
+
+/// Pacote do sistema, instalador (.dmg/.msi) ou executável rodando dentro de um AppImage: nesses
+/// casos o botão leva à página da release em vez de baixar e substituir o executável.
+pub(super) fn uses_installer(pkg: &Package) -> bool {
+    let exe = std::env::current_exe().ok();
+    let appimage = std::env::var_os("APPIMAGE").map(std::path::PathBuf::from);
+    let appdir = std::env::var_os("APPDIR").map(std::path::PathBuf::from);
+    uses_installer_for(pkg, exe.as_deref(), appimage.as_deref(), appdir.as_deref())
+}
+
+fn uses_installer_for(
+    pkg: &Package,
+    exe: Option<&std::path::Path>,
+    appimage: Option<&std::path::Path>,
+    appdir: Option<&std::path::Path>,
+) -> bool {
+    pkg.uses_installer()
+        || exe.is_some_and(|path| {
+            mygui_update::is_system_package(path) || mygui_update::is_appimage(path, appimage, appdir)
+        })
 }
 
 pub enum Phase {
@@ -216,7 +233,7 @@ mod tests {
     use mygui_update::release::Asset;
     use mygui_update::{Checker, Error, Package, Relaunch, Version};
 
-    use super::{Note, Phase, Updater};
+    use super::{Note, Phase, Updater, uses_installer_for};
 
     fn sample_pkg() -> Package {
         Package {
@@ -247,6 +264,23 @@ mod tests {
             _check: gpui_kit::Task::ready(()),
             _install: gpui_kit::Task::ready(()),
         }
+    }
+
+    #[test]
+    fn appimage_usa_pagina_da_release_em_vez_de_instalar() {
+        let pkg = sample_pkg();
+        let image = std::path::Path::new("/home/u/Apps/my-gui.AppImage");
+        let dir = std::path::Path::new("/tmp/.mount_myguiX");
+        let inside = std::path::Path::new("/tmp/.mount_myguiX/usr/bin/my-gui");
+        assert!(
+            uses_installer_for(&pkg, Some(inside), Some(image), Some(dir)),
+            "AppImage deve mostrar Baixar e abrir a página da release"
+        );
+        assert!(
+            !uses_installer_for(&pkg, Some(std::path::Path::new("/home/u/bin/my-gui")), Some(image), Some(dir)),
+            "fora do APPDIR a variável herdada não muda o fluxo"
+        );
+        assert!(uses_installer_for(&pkg, Some(std::path::Path::new("/usr/bin/my-gui")), None, None));
     }
 
     #[test]
