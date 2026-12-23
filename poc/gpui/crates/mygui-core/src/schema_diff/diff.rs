@@ -22,7 +22,8 @@ pub struct Atributo {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Delta<T, M = Vec<Atributo>> {
     Criado(T),
-    /// `destrutivo` quando remover o item apaga dados (tabela e coluna).
+    /// `destrutivo` quando remover o item apaga dados: tabela e coluna, e view ou rotina, cuja
+    /// definição sai do banco.
     Removido {
         item: T,
         destrutivo: bool,
@@ -126,7 +127,7 @@ pub fn diff(origem: &Banco, destino: &Banco) -> Diferencas {
         &origem.codigo,
         &destino.codigo,
         |c| format!("{}:{}", c.tipo.palavra(), chave_nome(&c.nome)),
-        false,
+        true,
         |d, o| {
             (chave_definicao(&d.definicao) != chave_definicao(&o.definicao)).then(|| {
                 vec![Atributo {
@@ -811,6 +812,7 @@ fn rank_float(base: &str) -> Option<u8> {
 
 #[cfg(test)]
 mod tests {
+    use super::super::model::TipoCodigo;
     use super::super::model::testes::{chave, coluna, indice, tabela};
     use super::*;
 
@@ -1074,5 +1076,16 @@ mod tests {
         let d = diff(&origem, &destino);
         assert_eq!(d.avisos.len(), 1);
         assert!(matches!(&d.tabelas[1], Delta::Removido { destrutivo: true, .. }));
+    }
+
+    #[test]
+    fn view_e_rotina_so_no_destino_sao_destrutivas() {
+        let codigo = |tipo, nome: &str| Codigo { tipo, nome: nome.into(), definicao: format!("CREATE {nome}") };
+        let mut destino = banco(vec![]);
+        destino.codigo = vec![codigo(TipoCodigo::View, "v"), codigo(TipoCodigo::Procedure, "p")];
+        let d = diff(&banco(vec![]), &destino);
+        assert_eq!(d.codigo.len(), 2);
+        assert!(d.codigo.iter().all(|c| matches!(c, Delta::Removido { destrutivo: true, .. })));
+        assert!(d.codigo.iter().all(Delta::destrutivo));
     }
 }
