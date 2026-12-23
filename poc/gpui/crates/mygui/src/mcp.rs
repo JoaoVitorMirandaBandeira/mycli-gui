@@ -15,8 +15,9 @@
 //! my-gui uma aba NOVA com o SQL no editor, sem executar; quem roda é o usuário, lá (#41).
 //!
 //! Conexão marcada como Produção no `state.json` fica fora de tudo (#41). As conexões e as marcas são
-//! relidas a cada chamada, para o que muda no my-gui valer já. Se o `state.json` existe e não lê, as
-//! ferramentas são recusadas: sem ele não se sabe o que esconder. Toda chamada vai para o log do app.
+//! relidas a cada chamada, para o que muda no my-gui valer já. Se o `state.json` não lê, ou sumiu com o `.bak`
+//! ainda ali, as ferramentas são recusadas: sem ele não se sabe o que esconder. A leitura não usa o `.bak` (a
+//! versão anterior, que pode não ter a marca). Toda chamada vai para o log do app.
 use std::collections::{HashMap, HashSet};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -471,10 +472,11 @@ impl Server {
     }
 }
 
-/// As conexões marcadas como Produção no `state.json` (#41). Sem o arquivo legível, nada se sabe
-/// sobre elas: o erro vai para quem chama, que recusa tudo.
+/// As conexões marcadas como Produção no `state.json` (#41). Lê só o `state.json`, sem o `.bak`: o `.bak` é a
+/// versão anterior e pode não ter a marca. Sem o arquivo legível, nada se sabe sobre elas: o erro vai para
+/// quem chama, que recusa tudo.
 pub fn conexoes_de_producao(state: &Path) -> Result<HashSet<String>, String> {
-    let doc = state_file::load_checked(state).map_err(|e| e.to_string())?;
+    let doc = state_file::load_estrito(state).map_err(|e| e.to_string())?;
     Ok(state_file::environments(&doc)
         .into_iter()
         .filter(|(_, env)| *env == Environment::Production)
@@ -1244,6 +1246,23 @@ mod tests {
             reusable(&old, &old, &hidden),
             HashSet::from(["igual".into(), "host".into(), "senha".into(), "sumiu".into()])
         );
+    }
+
+    #[test]
+    fn bak_sem_marca_de_producao_nao_libera_a_trava() {
+        let (myclirc, state) = files(RC);
+        // a marca de Produção entra no principal; o `.bak` fica com a versão anterior, sem ela
+        state_file::set_pref_flag(&state, "pvInsOpen", true).unwrap();
+        state_file::set_protection(&state, None, "local", false, Environment::Production).unwrap();
+        fs::write(&state, "{ truncado").unwrap();
+        let mut s = Server::new(Some(myclirc.clone()), Some(state.clone()), |_| {});
+        let r = tool(&mut s, "list_connections", json!({}));
+        assert_eq!(r["result"]["isError"], true, "principal ilegível: {r}");
+        // o principal sumiu e o `.bak` existe: também recusa, em vez de ler o `.bak`
+        fs::remove_file(&state).unwrap();
+        let mut s = Server::new(Some(myclirc), Some(state), |_| {});
+        let r = tool(&mut s, "list_connections", json!({}));
+        assert_eq!(r["result"]["isError"], true, "principal ausente: {r}");
     }
 
     #[test]

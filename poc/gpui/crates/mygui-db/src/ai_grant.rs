@@ -91,24 +91,24 @@ pub fn revoke(path: &Path, alias: &str, owner: &str) -> Result<(), StateError> {
 }
 
 fn edit(path: &Path, change: impl FnOnce(&mut Vec<Grant>)) -> Result<(), StateError> {
-    // lê só o `state.json`, com a checagem estrita: um `state.json` ilegível não pode ser regravado sem as
+    // com a trava do processo e a leitura estrita: um `state.json` ilegível não pode ser regravado sem as
     // outras seções, e o `.bak` (o estado anterior) não pode voltar a valer como se fosse o atual
-    let mut doc = state_file::load_estrito(path)?;
-    let mut list = grants(&doc);
-    change(&mut list);
-    let entries: Vec<Value> = list.iter().map(|g| json!({ "alias": g.alias, "owner": g.owner })).collect();
-    let Some(root) = doc.as_object_mut() else {
-        return Err(StateError::Io(io::Error::other("state.json não é um objeto")));
-    };
-    let ai = root.entry("ai").or_insert_with(|| json!({}));
-    if !ai.is_object() {
-        *ai = json!({});
-    }
-    if let Some(ai) = ai.as_object_mut() {
-        ai.insert("result_grants".into(), Value::Array(entries));
-    }
-    state_file::save(path, &doc)?;
-    Ok(())
+    state_file::atualiza_estrito(path, |doc| {
+        let mut list = grants(doc);
+        change(&mut list);
+        let entries: Vec<Value> = list.iter().map(|g| json!({ "alias": g.alias, "owner": g.owner })).collect();
+        let Some(root) = doc.as_object_mut() else {
+            return Err(StateError::Io(io::Error::other("state.json não é um objeto")));
+        };
+        let ai = root.entry("ai").or_insert_with(|| json!({}));
+        if !ai.is_object() {
+            *ai = json!({});
+        }
+        if let Some(ai) = ai.as_object_mut() {
+            ai.insert("result_grants".into(), Value::Array(entries));
+        }
+        Ok(())
+    })
 }
 
 /// As conexões salvas do `~/.myclirc`, com leitura estrita: sem o arquivo (ou sem HOME) é lista vazia;

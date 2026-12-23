@@ -1,12 +1,26 @@
 //! `~/.config/my-gui/state.json`: a sessão da janela, no mesmo arquivo e formato da v1.
-//! Gravação atômica (temporário 0600 + fsync + rename) e `.bak` com a última versão boa.
+//! Gravação atômica (temporário 0600 + fsync + rename) e `.bak` com a última versão boa. Toda gravação passa
+//! por [`atualiza`], com uma trava do processo: ler, mudar e gravar é um passo só, então duas gravações (a da
+//! interface e a das larguras, em segundo plano) não apagam uma à outra.
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use mygui_core::session::{Session, SessionError};
 use serde_json::Value;
+
+/// A trava do processo: toda gravação do `state.json` segura esta trava do "ler" até o "gravar". Não é
+/// reentrante: quem a segura não pode chamar outra gravação.
+static ESCRITA: Mutex<()> = Mutex::new(());
+
+/// Avisos de recuperação ainda não mostrados, com o `state.json` a que se referem (ver [`avisos`]).
+static AVISOS: Mutex<Vec<(PathBuf, String)>> = Mutex::new(Vec::new());
+
+fn trava() -> MutexGuard<'static, ()> {
+    ESCRITA.lock().unwrap_or_else(PoisonError::into_inner)
+}
 
 /// `$HOME/.config/my-gui/state.json`.
 pub fn path() -> Option<PathBuf> {
@@ -24,8 +38,8 @@ pub fn load(path: &Path) -> Value {
 }
 
 /// Como [`load`], mas sem o `{}` silencioso: se `state.json` ou o `.bak` existe e nenhum dos dois lê
-/// como objeto, erro. Sem nenhum dos dois, `{}`. Quem decide por uma marca de segurança (o MCP, #41)
-/// usa esta; o resto do app segue com [`load`].
+/// como objeto, erro. Sem nenhum dos dois, `{}`. Ela aceita o `.bak`, que é a versão anterior: para decidir
+/// por uma marca de segurança use [`load_estrito`] (o MCP, #41, usa essa).
 pub fn load_checked(path: &Path) -> Result<Value, StateError> {
     let mut present = false;
     for p in [path.to_path_buf(), bak(path)] {
@@ -59,10 +73,7 @@ pub fn load_session(path: &Path) -> Session {
 
 /// Grava a sessão (com o histórico) e mantém o resto do documento.
 pub fn save_session(path: &Path, session: &Session) -> Result<(), StateError> {
-    let mut doc = load(path);
-    session.write_into(&mut doc)?;
-    save(path, &doc)?;
-    Ok(())
+    atualiza(path, |doc| Ok(session.write_into(doc)?))
 }
 
 /// Conexões marcadas como somente leitura (#30): `connections.<alias>.read_only` no documento.
@@ -119,25 +130,32 @@ pub fn environments(doc: &Value) -> HashMap<String, Environment> {
         .collect()
 }
 
-pub fn set_read_only(path: &Path, old: Option<&str>, alias: &str, on: bool) -> io::Result<()> {
-    let doc = load(path);
-    let env = environments(&doc).get(old.unwrap_or(alias)).copied().unwrap_or_default();
-    write_protection(path, doc, old, alias, on, env)
+pub fn set_read_only(path: &Path, old: Option<&str>, alias: &str, on: bool) -> Result<(), StateError> {
+    atualiza(path, |doc| {
+        // o ambiente é lido na mesma trava que grava, para não perder a marca de Produção no meio
+        let env = environments(doc).get(old.unwrap_or(alias)).copied().unwrap_or_default();
+        aplica_protecao(doc, old, alias, on, env)
+    })
 }
 
-pub fn set_protection(path: &Path, old: Option<&str>, alias: &str, on: bool, env: Environment) -> io::Result<()> {
-    write_protection(path, load(path), old, alias, on, env)
-}
-
-fn write_protection(
+pub fn set_protection(
     path: &Path,
-    mut doc: Value,
     old: Option<&str>,
     alias: &str,
     on: bool,
     env: Environment,
-) -> io::Result<()> {
-    let root = doc.as_object_mut().expect("load devolve objeto");
+) -> Result<(), StateError> {
+    atualiza(path, |doc| aplica_protecao(doc, old, alias, on, env))
+}
+
+fn aplica_protecao(
+    doc: &mut Value,
+    old: Option<&str>,
+    alias: &str,
+    on: bool,
+    env: Environment,
+) -> Result<(), StateError> {
+    let root = raiz(doc)?;
     let map = root.entry("connections").or_insert_with(|| Value::Object(Default::default()));
     if !map.is_object() {
         *map = Value::Object(Default::default());
@@ -165,7 +183,7 @@ fn write_protection(
             entry.insert("environment".into(), key.into());
         }
     }
-    save(path, &doc)
+    Ok(())
 }
 
 /// Preferência da interface ligada ou não: `prefs.<key>` no documento. Fica fora da seção `ui`,
@@ -179,44 +197,46 @@ pub fn pref<'a>(doc: &'a Value, key: &str) -> Option<&'a Value> {
 }
 
 /// Grava `prefs.<key>` e mantém o resto do documento.
-pub fn set_pref_flag(path: &Path, key: &str, on: bool) -> io::Result<()> {
+pub fn set_pref_flag(path: &Path, key: &str, on: bool) -> Result<(), StateError> {
     set_pref(path, key, Value::Bool(on))
 }
 
 /// Grava um valor em `prefs.<key>`, preservando as outras preferências.
-pub fn set_pref(path: &Path, key: &str, value: Value) -> io::Result<()> {
-    let mut doc = load(path);
-    let root = doc.as_object_mut().expect("load devolve objeto");
-    let prefs = root.entry("prefs").or_insert_with(|| Value::Object(Default::default()));
-    if !prefs.is_object() {
-        *prefs = Value::Object(Default::default());
-    }
-    prefs.as_object_mut().expect("objeto").insert(key.into(), value);
-    save(path, &doc)
+pub fn set_pref(path: &Path, key: &str, value: Value) -> Result<(), StateError> {
+    atualiza(path, |doc| {
+        let root = raiz(doc)?;
+        let prefs = root.entry("prefs").or_insert_with(|| Value::Object(Default::default()));
+        if !prefs.is_object() {
+            *prefs = Value::Object(Default::default());
+        }
+        prefs.as_object_mut().expect("objeto").insert(key.into(), value);
+        Ok(())
+    })
 }
 
 /// Grava uma seção de topo (`<key>`) no `state.json` de forma atômica, mantendo `ui`, `hist` e o resto.
-pub fn set_section(path: &Path, key: &str, value: Value) -> io::Result<()> {
-    let mut doc = load(path);
-    let root = doc.as_object_mut().expect("load devolve objeto");
-    root.insert(key.into(), value);
-    save(path, &doc)
+pub fn set_section(path: &Path, key: &str, value: Value) -> Result<(), StateError> {
+    atualiza(path, |doc| {
+        raiz(doc)?.insert(key.into(), value);
+        Ok(())
+    })
 }
 
 /// Grava a configuração da IA na seção `ai`: troca as chaves de configuração e mantém
 /// `result_grants` (as permissões de "Perguntar ao resultado"), que a tela de configurações não edita.
-pub fn set_ai_settings(path: &Path, settings: Value) -> io::Result<()> {
-    let mut doc = load(path);
-    let root = doc.as_object_mut().expect("load devolve objeto");
-    let mut section = match settings {
-        Value::Object(map) => map,
-        _ => Default::default(),
-    };
-    if let Some(grants) = root.get("ai").and_then(|ai| ai.get("result_grants")) {
-        section.insert("result_grants".into(), grants.clone());
-    }
-    root.insert("ai".into(), Value::Object(section));
-    save(path, &doc)
+pub fn set_ai_settings(path: &Path, settings: Value) -> Result<(), StateError> {
+    atualiza(path, |doc| {
+        let root = raiz(doc)?;
+        let mut section = match settings {
+            Value::Object(map) => map,
+            _ => Default::default(),
+        };
+        if let Some(grants) = root.get("ai").and_then(|ai| ai.get("result_grants")) {
+            section.insert("result_grants".into(), grants.clone());
+        }
+        root.insert("ai".into(), Value::Object(section));
+        Ok(())
+    })
 }
 
 const MIN_COL_WIDTH: f32 = 36.0;
@@ -245,32 +265,35 @@ pub fn table_column_widths(doc: &Value, table_key: &str) -> HashMap<String, f32>
 
 /// Grava as larguras de `table_key` de forma atômica, preservando `ui`, `hist` e o resto.
 /// Mapa vazio remove a entrada da tabela; o histórico de tabelas fica limitado a 200 entradas.
-pub fn set_table_column_widths(path: &Path, table_key: &str, widths: &HashMap<String, f32>) -> io::Result<()> {
-    let mut doc = load(path);
-    let root = doc.as_object_mut().expect("load devolve objeto");
-    let valid: serde_json::Map<String, Value> = widths
-        .iter()
-        .filter(|(_, w)| w.is_finite() && (MIN_COL_WIDTH..=MAX_COL_WIDTH).contains(w))
-        .filter_map(|(k, w)| serde_json::Number::from_f64(f64::from(w.round())).map(|n| (k.clone(), Value::Number(n))))
-        .collect();
-    if valid.is_empty() {
-        if let Some(map) = root.get_mut("grid_widths").and_then(Value::as_object_mut) {
+pub fn set_table_column_widths(path: &Path, table_key: &str, widths: &HashMap<String, f32>) -> Result<(), StateError> {
+    atualiza(path, |doc| {
+        let root = raiz(doc)?;
+        let valid: serde_json::Map<String, Value> = widths
+            .iter()
+            .filter(|(_, w)| w.is_finite() && (MIN_COL_WIDTH..=MAX_COL_WIDTH).contains(w))
+            .filter_map(|(k, w)| {
+                serde_json::Number::from_f64(f64::from(w.round())).map(|n| (k.clone(), Value::Number(n)))
+            })
+            .collect();
+        if valid.is_empty() {
+            if let Some(map) = root.get_mut("grid_widths").and_then(Value::as_object_mut) {
+                map.remove(table_key);
+            }
+        } else {
+            let grid_widths = root.entry("grid_widths").or_insert_with(|| Value::Object(Default::default()));
+            if !grid_widths.is_object() {
+                *grid_widths = Value::Object(Default::default());
+            }
+            let map = grid_widths.as_object_mut().expect("objeto");
             map.remove(table_key);
+            map.insert(table_key.to_string(), Value::Object(valid));
+            while map.len() > MAX_GRID_TABLES {
+                let Some(oldest) = map.keys().next().cloned() else { break };
+                map.remove(&oldest);
+            }
         }
-    } else {
-        let grid_widths = root.entry("grid_widths").or_insert_with(|| Value::Object(Default::default()));
-        if !grid_widths.is_object() {
-            *grid_widths = Value::Object(Default::default());
-        }
-        let map = grid_widths.as_object_mut().expect("objeto");
-        map.remove(table_key);
-        map.insert(table_key.to_string(), Value::Object(valid));
-        while map.len() > MAX_GRID_TABLES {
-            let Some(oldest) = map.keys().next().cloned() else { break };
-            map.remove(&oldest);
-        }
-    }
-    save(path, &doc)
+        Ok(())
+    })
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -279,42 +302,159 @@ pub enum StateError {
     Session(#[from] SessionError),
     #[error(transparent)]
     Io(#[from] io::Error),
-    /// O arquivo existe, mas nem ele nem o `.bak` leem como objeto JSON (#41).
-    #[error("{} existe, mas não pôde ser lido como objeto JSON (nem o .bak)", .0.display())]
+    /// O arquivo existe, mas não lê como objeto JSON (#41). Quem recupera também confere o `.bak`.
+    #[error("{} existe, mas não pôde ser lido como objeto JSON", .0.display())]
     Unreadable(PathBuf),
     /// O arquivo sumiu, mas o `.bak` existe (ex.: no meio de uma gravação): o estado atual não se sabe (#40).
     #[error("{} não existe, mas o .bak existe: o estado atual não se sabe", .0.display())]
     Ausente(PathBuf),
 }
 
-/// Grava o documento de forma atômica. A versão anterior vira `.bak`, mas só se ela for legível:
-/// um arquivo corrompido não substitui o `.bak` bom.
-pub fn save(path: &Path, doc: &Value) -> io::Result<()> {
+/// Caminho comum de toda gravação do `state.json`: com a trava, recupera pelo `.bak` se preciso, lê o
+/// documento com [`load_estrito`], aplica `mudar` e grava. `mudar` não pode chamar outra gravação.
+fn atualiza(path: &Path, mudar: impl FnOnce(&mut Value) -> Result<(), StateError>) -> Result<(), StateError> {
+    edita(path, true, mudar)
+}
+
+/// Como [`atualiza`], sem recuperar pelo `.bak`: se o `state.json` não lê, recusa sem tocar em nada. Quem
+/// decide por uma permissão (`ai_grant`, #40) usa esta.
+pub(crate) fn atualiza_estrito(
+    path: &Path,
+    mudar: impl FnOnce(&mut Value) -> Result<(), StateError>,
+) -> Result<(), StateError> {
+    edita(path, false, mudar)
+}
+
+fn edita(
+    path: &Path,
+    recupera: bool,
+    mudar: impl FnOnce(&mut Value) -> Result<(), StateError>,
+) -> Result<(), StateError> {
+    let _trava = trava();
+    if recupera {
+        recupera_sem_trava(path)?;
+    }
+    let mut doc = load_estrito(path)?;
+    mudar(&mut doc)?;
+    save(path, &doc)?;
+    Ok(())
+}
+
+/// Abre o `state.json` com recuperação: se o arquivo está ilegível (ou sumiu) e o `.bak` lê, o `.bak` vira o
+/// atual, o ilegível é guardado ao lado (`state.json.ilegivel`, 0600) e o aviso fica pendente para [`avisos`].
+/// Se nenhum dos dois lê, erro, e nada é gravado. Com o `state.json` legível, não faz nada.
+pub fn recupera(path: &Path) -> Result<(), StateError> {
+    let _trava = trava();
+    recupera_sem_trava(path)
+}
+
+fn recupera_sem_trava(path: &Path) -> Result<(), StateError> {
+    let Err(erro) = load_estrito(path) else { return Ok(()) };
+    let Some(anterior) = read_object(&bak(path)) else { return Err(erro) };
+    let tmp = grava_temporario(path, &anterior)?;
+    let tinha_arquivo = existe(path);
+    let ilegivel = path.with_extension("json.ilegivel");
+    if tinha_arquivo {
+        // o ilegível sai do caminho antes do rename; a cópia anterior dele (se houver) é substituída
+        fs::rename(path, &ilegivel)?;
+        // depois do rename o principal já saiu do lugar: se o modo não pode ser trocado (dono de outro usuário,
+        // link quebrado), a recuperação segue, e o arquivo guardado fica com a permissão que tinha
+        _ = so_do_dono(&ilegivel);
+    }
+    fs::rename(&tmp, path)?;
+    sincroniza_dir(path);
+    let mensagem = if tinha_arquivo {
+        format!(
+            "O state.json estava ilegível e foi recuperado da cópia anterior (state.json.bak). O arquivo ilegível foi guardado em {}. Confira as marcas de Produção e somente leitura das conexões.",
+            ilegivel.display()
+        )
+    } else {
+        "O state.json não existia e foi recuperado da cópia anterior (state.json.bak). Confira as marcas de Produção e somente leitura das conexões.".to_string()
+    };
+    AVISOS.lock().unwrap_or_else(PoisonError::into_inner).push((path.to_path_buf(), mensagem));
+    Ok(())
+}
+
+/// Os avisos de recuperação de `path` ainda não mostrados. Cada um é entregue uma vez.
+pub fn avisos(path: &Path) -> Vec<String> {
+    let mut lista = AVISOS.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut out = Vec::new();
+    lista.retain(|(p, m)| {
+        if p == path {
+            out.push(m.clone());
+            false
+        } else {
+            true
+        }
+    });
+    out
+}
+
+/// Grava o documento de forma atômica, sem a trava: quem chama já a segura (ou é um teste). A versão anterior
+/// vira `.bak` por cópia, então o `state.json` nunca some no meio; e só se ela for legível: um arquivo corrompido
+/// não substitui o `.bak` bom.
+pub(crate) fn save(path: &Path, doc: &Value) -> io::Result<()> {
+    let tmp = grava_temporario(path, doc)?;
+    if read_object(path).is_some() {
+        // o `.bak` recebe os bytes do principal (lido agora) por um temporário próprio, com o mesmo 0600
+        let anterior = fs::read(path)?;
+        let bak_tmp = path.with_extension("json.bak.tmp");
+        escreve_com_fsync(&bak_tmp, &anterior)?;
+        fs::rename(&bak_tmp, bak(path))?;
+    }
+    fs::rename(&tmp, path)?;
+    sincroniza_dir(path);
+    Ok(())
+}
+
+/// Escreve o documento no temporário (com fsync) e devolve o caminho dele, pronto para o rename.
+fn grava_temporario(path: &Path, doc: &Value) -> io::Result<PathBuf> {
     let dir = path.parent().unwrap_or(Path::new("."));
     fs::create_dir_all(dir)?;
     let raw = serde_json::to_string(doc).map_err(io::Error::other)?;
     let tmp = path.with_extension("json.tmp");
+    escreve_com_fsync(&tmp, raw.as_bytes())?;
+    Ok(tmp)
+}
+
+/// Escreve `raw` em `destino` como arquivo novo só do dono (0600), com fsync. Um temporário antigo sai antes,
+/// para o modo 0600 valer mesmo se ele tinha outra permissão.
+fn escreve_com_fsync(destino: &Path, raw: &[u8]) -> io::Result<()> {
+    _ = fs::remove_file(destino);
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
     {
-        let mut opts = OpenOptions::new();
-        opts.write(true).create(true).truncate(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt as _;
-            opts.mode(0o600);
-        }
-        let mut f = opts.open(&tmp)?;
-        f.write_all(raw.as_bytes())?;
-        f.sync_all()?;
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.mode(0o600);
     }
-    if read_object(path).is_some() {
-        fs::rename(path, bak(path))?;
-    }
-    fs::rename(&tmp, path)?;
-    // fsync do diretório: o rename sobrevive a queda de energia
+    let mut f = opts.open(destino)?;
+    f.write_all(raw)?;
+    f.sync_all()
+}
+
+/// fsync do diretório: o rename sobrevive a queda de energia.
+fn sincroniza_dir(path: &Path) {
+    let dir = path.parent().unwrap_or(Path::new("."));
     if let Ok(d) = fs::File::open(dir) {
         _ = d.sync_all();
     }
+}
+
+#[cfg(unix)]
+fn so_do_dono(path: &Path) -> io::Result<()> {
+    use std::os::unix::fs::PermissionsExt as _;
+    fs::set_permissions(path, fs::Permissions::from_mode(0o600))
+}
+
+#[cfg(not(unix))]
+fn so_do_dono(_path: &Path) -> io::Result<()> {
     Ok(())
+}
+
+/// O documento como objeto. [`load_estrito`] já garante isso; o erro cobre o caso de ele não ser.
+fn raiz(doc: &mut Value) -> io::Result<&mut serde_json::Map<String, Value>> {
+    doc.as_object_mut().ok_or_else(|| io::Error::other("state.json não é um objeto"))
 }
 
 fn bak(path: &Path) -> PathBuf {
@@ -570,5 +710,142 @@ mod tests {
         // principal ausente e sem `.bak`: `{}`
         fs::remove_file(bak(&p)).unwrap();
         assert_eq!(load_estrito(&p).unwrap(), serde_json::json!({}));
+    }
+
+    #[test]
+    fn recupera_pelo_bak_avisa_uma_vez_e_guarda_o_ilegivel() {
+        let p = dir("recupera").join("state.json");
+        save(&p, &serde_json::json!({"connections": {"prod": {"environment": "production"}}})).unwrap();
+        save(&p, &serde_json::json!({"connections": {}})).unwrap(); // o `.bak` tem a marca
+        fs::write(&p, "{ truncado").unwrap();
+        recupera(&p).unwrap();
+        let msgs = avisos(&p);
+        assert_eq!(msgs.len(), 1);
+        assert!(msgs[0].contains("ilegível") && msgs[0].contains("state.json.ilegivel"), "{}", msgs[0]);
+        // o ilegível ficou ao lado (uma cópia só, 0600) e o `.bak` recuperado vale como atual
+        let ilegivel = p.with_extension("json.ilegivel");
+        assert_eq!(fs::read_to_string(&ilegivel).unwrap(), "{ truncado");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            assert_eq!(fs::metadata(&ilegivel).unwrap().permissions().mode() & 0o777, 0o600);
+        }
+        assert_eq!(environments(&load_estrito(&p).unwrap()).get("prod"), Some(&Environment::Production));
+        // de novo: nada a recuperar e nada a avisar
+        recupera(&p).unwrap();
+        assert!(avisos(&p).is_empty());
+    }
+
+    #[test]
+    fn gravar_com_principal_ilegivel_recupera_avisa_e_mantem_o_bak_bom() {
+        let p = dir("grava-recupera").join("state.json");
+        save_session(&p, &session("bom")).unwrap();
+        save_session(&p, &session("mais novo")).unwrap();
+        fs::write(&p, "{ truncado").unwrap();
+        save_session(&p, &session("novo")).unwrap();
+        assert_eq!(avisos(&p).len(), 1);
+        assert_eq!(load_session(&p).tabs[0].sql, "novo");
+        assert_eq!(read_object(&bak(&p)).unwrap()["ui"]["tabs"][0]["sql"], "bom");
+    }
+
+    #[test]
+    fn principal_e_bak_ilegiveis_recusam_gravacao_sem_tocar_em_nada() {
+        let p = dir("ambos-ilegiveis").join("state.json");
+        save_session(&p, &session("bom")).unwrap();
+        save_session(&p, &session("mais novo")).unwrap();
+        fs::write(&p, "{ truncado").unwrap();
+        fs::write(bak(&p), "{ tambem truncado").unwrap();
+        assert!(matches!(recupera(&p), Err(StateError::Unreadable(_))));
+        assert!(matches!(save_session(&p, &session("novo")), Err(StateError::Unreadable(_))));
+        assert!(matches!(set_pref_flag(&p, "pvInsOpen", true), Err(StateError::Unreadable(_))));
+        assert_eq!(fs::read_to_string(&p).unwrap(), "{ truncado");
+        assert_eq!(fs::read_to_string(bak(&p)).unwrap(), "{ tambem truncado");
+        assert!(!p.with_extension("json.ilegivel").exists());
+        assert!(avisos(&p).is_empty());
+    }
+
+    #[test]
+    fn principal_sumido_recupera_do_bak_sem_guardar_nada() {
+        let p = dir("sumido").join("state.json");
+        save_session(&p, &session("bom")).unwrap();
+        save_session(&p, &session("mais novo")).unwrap();
+        fs::remove_file(&p).unwrap();
+        recupera(&p).unwrap();
+        assert_eq!(avisos(&p).len(), 1);
+        assert!(!p.with_extension("json.ilegivel").exists());
+        assert_eq!(load_session(&p).tabs[0].sql, "bom");
+    }
+
+    /// Link quebrado no lugar do principal: o rename leva o próprio link, e o chmod do ilegível (que segue o link)
+    /// falha. A recuperação segue mesmo assim, porque o principal já saiu do caminho.
+    #[cfg(unix)]
+    #[test]
+    fn recupera_mesmo_com_link_quebrado_no_lugar_do_principal() {
+        let d = dir("link-quebrado");
+        let p = d.join("state.json");
+        save_session(&p, &session("bom")).unwrap();
+        save_session(&p, &session("mais novo")).unwrap(); // o `.bak` é "bom"
+        fs::remove_file(&p).unwrap();
+        std::os::unix::fs::symlink(d.join("nao-existe.json"), &p).unwrap();
+        recupera(&p).unwrap();
+        assert_eq!(avisos(&p).len(), 1);
+        assert_eq!(load_session(&p).tabs[0].sql, "bom");
+    }
+
+    #[test]
+    fn larguras_nao_apagam_a_marca_de_producao() {
+        let p = dir("largura-producao").join("state.json");
+        set_protection(&p, None, "prod", false, Environment::Production).unwrap();
+        set_table_column_widths(&p, "app.t", &HashMap::from([("id".into(), 64.0)])).unwrap();
+        assert_eq!(environments(&load(&p)).get("prod"), Some(&Environment::Production));
+        assert_eq!(table_column_widths(&load(&p), "app.t").len(), 1);
+    }
+
+    #[test]
+    fn gravacoes_de_varias_threads_mantem_todas_as_secoes() {
+        let p = dir("threads").join("state.json");
+        save_session(&p, &session("x")).unwrap();
+        let widths: HashMap<String, f32> = HashMap::from([("nome".into(), 240.0)]);
+        std::thread::scope(|s| {
+            for i in 0..4 {
+                let (p, widths) = (p.clone(), widths.clone());
+                s.spawn(move || {
+                    for j in 0..8 {
+                        let alias = format!("conn{i}_{j}");
+                        set_table_column_widths(&p, &format!("db.t{i}_{j}"), &widths).unwrap();
+                        set_protection(&p, None, &alias, false, Environment::Production).unwrap();
+                        set_pref_flag(&p, &format!("pref{i}_{j}"), true).unwrap();
+                        crate::ai_grant::grant(&p, &alias, &format!("u{i}_{j}@host:3306")).unwrap();
+                        save_session(&p, &session("x")).unwrap();
+                    }
+                });
+            }
+        });
+        let doc = load_estrito(&p).unwrap();
+        assert_eq!(doc["grid_widths"].as_object().unwrap().len(), 32);
+        assert_eq!(environments(&doc).len(), 32);
+        assert_eq!(doc["prefs"].as_object().unwrap().len(), 32);
+        assert_eq!(crate::ai_grant::grants(&doc).len(), 32);
+        assert_eq!(load_session(&p).tabs[0].sql, "x");
+    }
+
+    #[test]
+    fn leitor_estrito_nunca_recusa_durante_gravacoes_repetidas() {
+        let p = dir("leitor").join("state.json");
+        // duas gravações antes: o principal e o `.bak` já existem, então não há corrida de criação
+        save_session(&p, &session("a")).unwrap();
+        save_session(&p, &session("b")).unwrap();
+        std::thread::scope(|s| {
+            let p2 = p.clone();
+            let escritor = s.spawn(move || {
+                for i in 0..200 {
+                    set_pref_flag(&p2, "pvInsOpen", i % 2 == 0).unwrap();
+                }
+            });
+            while !escritor.is_finished() {
+                load_estrito(&p).unwrap();
+            }
+        });
+        assert!(load_estrito(&p).is_ok());
     }
 }

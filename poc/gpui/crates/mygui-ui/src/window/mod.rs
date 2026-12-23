@@ -150,6 +150,27 @@ fn alias_action(
 /// Quanto esperar depois da última mudança antes de gravar a sessão.
 const SAVE_DELAY: Duration = Duration::from_millis(300);
 
+/// Recupera o `state.json` pelo `.bak` se ele estiver ilegível ou sumido (#274). Devolve os avisos para a tela:
+/// o recuperado (com o arquivo ilegível guardado ao lado), ou o motivo de não ter recuperado.
+fn recupera_state(path: &std::path::Path) -> Vec<String> {
+    let mut avisos = Vec::new();
+    if let Err(e) = state_file::recupera(path) {
+        avisos.push(match e {
+            state_file::StateError::Unreadable(_) | state_file::StateError::Ausente(_) => "Não consegui ler o state.json nem o .bak. As gravações ficam paradas até o arquivo ser corrigido, e as marcas de Produção e somente leitura não se sabem agora.".to_string(),
+            outro => format!("Não consegui recuperar o state.json pelo .bak ({outro}). As gravações ficam paradas até o problema ser resolvido."),
+        });
+    }
+    avisos.extend(state_file::avisos(path));
+    avisos
+}
+
+/// O alerta do `state.json` (#274), com os avisos em parágrafos. Um alerta, e não um toast, porque pede que
+/// as marcas de Produção sejam conferidas.
+fn alerta_de_estado(avisos: &[String], window: &mut Window, cx: &mut App) {
+    let texto = avisos.join("\n\n");
+    window.open_alert_dialog(cx, move |alert, _, _| alert.title("state.json").description(texto.clone()));
+}
+
 /// De onde a janela abriu: a conexão inicial (alias `None` se veio de `MYGUI_DSN`).
 pub struct Home {
     pub alias: Option<String>,
@@ -252,6 +273,8 @@ impl MainWindow {
             }),
         ];
         let state_path = state_file::path();
+        // antes de qualquer leitura, o `state.json` ilegível ou sumido volta pelo `.bak` (#274)
+        let avisos_de_abertura = state_path.as_deref().map(recupera_state).unwrap_or_default();
         let session = state_path.as_deref().map(state_file::load_session).unwrap_or_default();
         let doc = state_path.as_deref().map(state_file::load).unwrap_or_default();
         let pasta_consultas = state_file::pref(&doc, consultas::PREF_PASTA).and_then(|v| v.as_str()).map(PathBuf::from);
@@ -320,6 +343,10 @@ impl MainWindow {
                 this.open_saved_tab(t, window, cx);
             }
             this.activate(session.act, window, cx);
+        }
+        // o aviso de recuperação vai para um alerta quando a janela já estiver pronta (#274)
+        if !avisos_de_abertura.is_empty() {
+            window.defer(cx, move |window, cx| alerta_de_estado(&avisos_de_abertura, window, cx));
         }
         // fechar a janela grava na hora, sem esperar o debounce, e cancela no servidor as
         // consultas em andamento (senão o MySQL seguiria executando depois que o app saiu)
@@ -579,9 +606,11 @@ impl MainWindow {
             self.saved = mygui_db::saved::load(&path);
         }
         if let Some(path) = &self.state_path {
-            let doc = state_file::load(path);
-            self.read_only = state_file::read_only_aliases(&doc);
-            self.environments = state_file::environments(&doc);
+            // sem ler o `state.json` de verdade, as marcas da memória valem até ele voltar (sem o `.bak`, #274)
+            if let Ok(doc) = state_file::load_estrito(path) {
+                self.read_only = state_file::read_only_aliases(&doc);
+                self.environments = state_file::environments(&doc);
+            }
         }
     }
 
@@ -749,8 +778,17 @@ impl MainWindow {
     fn schedule_save(&mut self, cx: &mut Context<Self>) {
         self._save = cx.spawn(async move |this, cx| {
             cx.background_executor().timer(SAVE_DELAY).await;
-            _ = this.update(cx, |w, cx| w.save_now(cx));
+            let Ok(avisos) = this.update(cx, |w, cx| w.save_now(cx)) else { return };
+            if !avisos.is_empty() {
+                _ = this.update(cx, |w, cx| w.mostra_aviso_de_estado(avisos, cx));
+            }
         });
+    }
+
+    /// Aviso do `state.json` que chegou com a gravação (#274): o arquivo ficou ilegível com o app aberto e foi
+    /// recuperado pelo `.bak`. Vai pelo handle da própria janela, que não depende de ela estar com o foco.
+    fn mostra_aviso_de_estado(&self, avisos: Vec<String>, cx: &mut Context<Self>) {
+        _ = self.handle.update(cx, |_, window, cx| alerta_de_estado(&avisos, window, cx));
     }
 
     /// O que se guarda de uma aba: título, SQL, destino e limite.
@@ -770,10 +808,12 @@ impl MainWindow {
 
     /// Grava abas, SQL, aba ativa e o alias e banco de cada uma. Sem alias (conexão vinda de
     /// `MYGUI_DSN`), não grava: uma URL de teste não deve trocar a sessão salva do dia a dia.
-    fn save_now(&self, cx: &App) {
-        let Some(path) = &self.state_path else { return };
+    /// Devolve os avisos de recuperação do `state.json` que a gravação deixou (#274).
+    fn save_now(&self, cx: &App) -> Vec<String> {
+        let Some(path) = &self.state_path else { return Vec::new() };
+        // sem alias a sessão não é gravada, mas os avisos de recuperação das outras gravações ainda saem
         if self.home.alias.is_none() {
-            return;
+            return state_file::avisos(path);
         }
         let tabs: Vec<TabState> = self.tabs.itens().iter().map(|t| self.tab_state(t, cx)).collect();
         let alias = self.active_connection(cx).read(cx).alias.clone().unwrap_or_default();
@@ -789,6 +829,7 @@ impl MainWindow {
         if let Err(e) = state_file::save_session(path, &session) {
             eprintln!("não foi possível gravar a sessão: {e}");
         }
+        state_file::avisos(path)
     }
 
     pub fn toggle_sidebar(&mut self, cx: &mut Context<Self>) {
@@ -1007,7 +1048,13 @@ impl MainWindow {
     /// Fechar a janela (X, Alt+F4): grava a sessão na hora. Com edições pendentes na grade de
     /// alguma aba, não fecha: pergunta antes. Devolve se a janela pode fechar já.
     fn should_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        self.save_now(cx);
+        // um aviso do `state.json` (recuperado nesta gravação) é mostrado antes de fechar: a janela fica aberta
+        // para o alerta; o próximo fechar já não tem aviso
+        let avisos = self.save_now(cx);
+        if !avisos.is_empty() {
+            alerta_de_estado(&avisos, window, cx);
+            return false;
+        }
         let pending = self
             .tabs
             .itens()
@@ -1373,6 +1420,117 @@ mod tests {
             });
         })
         .unwrap();
+    }
+
+    /// Um `state.json` com a marca de Produção e o principal corrompido: o `.bak` (a gravação anterior) tem a marca.
+    fn state_com_producao_e_principal_corrompido(state: &std::path::Path) {
+        state_file::set_protection(state, None, "local", false, state_file::Environment::Production).unwrap();
+        state_file::set_pref_flag(state, settings::CONNECTION_NEW_TAB, true).unwrap();
+        std::fs::write(state, "{ truncado").unwrap();
+    }
+
+    /// Abre a janela de teste com a conexão `local` (sem servidor), como as telas de estado usam.
+    fn janela_de_estado(cx: &mut TestAppContext) -> (gpui_kit::AnyWindowHandle, Entity<MainWindow>) {
+        let options = WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(Bounds::new(point(px(0.), px(0.)), size(px(900.), px(650.))))),
+            ..Default::default()
+        };
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::init(cx);
+            gpui_kit::open_window(options, cx, |window, cx| {
+                let info = ConnInfo::from_url("mysql://test@127.0.0.1:1/demo").unwrap();
+                let saved = vec![SavedConnection { alias: "local".into(), info: info.clone() }];
+                let home = Home { alias: Some("local".into()), info };
+                cx.new(|cx| MainWindow::for_test(home, saved, true, "SELECT 1", window, cx))
+            })
+            .unwrap()
+        })
+    }
+
+    /// Abrir de verdade (`MainWindow::new`) com o `state.json` ilegível: a recuperação pelo `.bak` acontece antes
+    /// de ler, a marca de Produção volta, o arquivo ilegível fica ao lado e o alerta abre na janela.
+    #[gpui_kit::test]
+    fn abrir_com_state_ilegivel_recupera_pelo_bak_e_abre_o_alerta(cx: &mut TestAppContext) {
+        let Some(casa) = crate::tab::teste_casa::em_casa_temporaria(
+            "window::tests::abrir_com_state_ilegivel_recupera_pelo_bak_e_abre_o_alerta",
+        ) else {
+            return;
+        };
+        // o `new` lê o caminho do `HOME` do teste: o `state.json` fica onde ele espera
+        let state = casa.join(".config").join("my-gui").join("state.json");
+        std::fs::create_dir_all(state.parent().unwrap()).unwrap();
+        state_com_producao_e_principal_corrompido(&state);
+        let options = WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(Bounds::new(point(px(0.), px(0.)), size(px(900.), px(650.))))),
+            ..Default::default()
+        };
+        let (handle, view) = cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::init(cx);
+            gpui_kit::open_window(options, cx, |window, cx| {
+                let info = ConnInfo::from_url("mysql://test@127.0.0.1:1/demo").unwrap();
+                let saved = vec![SavedConnection { alias: "local".into(), info: info.clone() }];
+                let home = Home { alias: Some("local".into()), info };
+                let relaunch = mygui_update::Relaunch { args: Vec::new(), dsn: None };
+                cx.new(|cx| MainWindow::new(home, saved, relaunch, window, cx))
+            })
+            .unwrap()
+        });
+        // a checagem de atualização que a abertura agenda não roda no teste (sem rede): o `Updater` vira o parado
+        cx.update(|cx| view.update(cx, |w, cx| w.updater = cx.new(|_| Updater::idle())));
+        cx.run_until_parked();
+        cx.update_window(handle, |_, window, cx| assert!(window.has_active_dialog(cx), "o alerta abre")).unwrap();
+        cx.read(|cx| {
+            assert_eq!(
+                view.read(cx).environments.get("local"),
+                Some(&state_file::Environment::Production),
+                "a marca de Produção veio do .bak"
+            );
+        });
+        assert!(state.with_extension("json.ilegivel").exists(), "o ilegível foi guardado ao lado");
+        assert!(state_file::load_estrito(&state).is_ok(), "o recuperado vale como atual");
+    }
+
+    /// Fechar com um aviso pendente: a janela não fecha, mostra o alerta; o fechar seguinte fecha.
+    #[gpui_kit::test]
+    fn fechar_com_state_recuperado_mostra_o_alerta_antes_de_fechar(cx: &mut TestAppContext) {
+        let Some(casa) = crate::tab::teste_casa::em_casa_temporaria(
+            "window::tests::fechar_com_state_recuperado_mostra_o_alerta_antes_de_fechar",
+        ) else {
+            return;
+        };
+        let state = casa.join("state.json");
+        state_file::set_protection(&state, None, "local", false, state_file::Environment::Production).unwrap();
+        let (handle, view) = janela_de_estado(cx);
+        cx.update_window(handle, |_, _, cx| view.update(cx, |w, _| w.state_path = Some(state.clone()))).unwrap();
+        // a gravação seguinte põe a marca no `.bak`; depois o principal some do disco, corrompido
+        state_file::set_pref_flag(&state, settings::CONNECTION_NEW_TAB, true).unwrap();
+        std::fs::write(&state, "{ truncado").unwrap();
+
+        let fechar = |cx: &mut TestAppContext| {
+            cx.update_window(handle, |_, window, cx| view.update(cx, |w, cx| w.should_close(window, cx))).unwrap()
+        };
+        assert!(!fechar(cx), "com aviso pendente, a janela não fecha");
+        cx.run_until_parked();
+        cx.update_window(handle, |_, window, cx| assert!(window.has_active_dialog(cx), "o alerta abre")).unwrap();
+        assert!(fechar(cx), "sem aviso pendente, a janela fecha");
+        assert_eq!(
+            state_file::environments(&state_file::load(&state)).get("local"),
+            Some(&state_file::Environment::Production)
+        );
+    }
+
+    /// O aviso que a gravação deixa abre o alerta pelo handle da própria janela.
+    #[gpui_kit::test]
+    fn aviso_da_gravacao_abre_o_alerta_pelo_handle_da_janela(cx: &mut TestAppContext) {
+        let (handle, view) = janela_de_estado(cx);
+        cx.update_window(handle, |_, _, cx| {
+            view.update(cx, |w, cx| w.mostra_aviso_de_estado(vec!["aviso sintético".into()], cx));
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(handle, |_, window, cx| assert!(window.has_active_dialog(cx), "o alerta abre")).unwrap();
     }
 
     #[test]
