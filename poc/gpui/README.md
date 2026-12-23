@@ -13,6 +13,10 @@ marcam chaves primárias e colunas indexadas; linhas cheias são FKs declaradas,
 são deduções pelo nome. Selecione uma ligação para ver colunas e confiança, gerar JOIN ou
 preparar uma FK (o servidor pode recusá-la por tipos, MyISAM ou valores órfãos).
 
+O cartão mostra o tipo base de cada coluna (`enum(...)` aparece como `enum`) e corta com
+reticências o que não cabe. O tipo completo aparece ao passar o mouse sobre a linha; com uma
+tabela selecionada, a faixa de detalhes lista todos os tipos completos.
+
 Busque tabelas pelo nome e clique num resultado para centralizá-lo. Ctrl+clique combina tabelas
 para gerar SELECT pelo caminho mais curto. Foco de 1 ou 2 saltos recorta os vizinhos; Esc
 volta ao mapa inteiro e depois fecha. Arraste para navegar, use a roda ou +/− para zoom,
@@ -21,6 +25,11 @@ mapas acima de 16 milhões de pixels ou 8192 px por lado. Também é possível c
 
 Todo SQL gerado abre em **nova aba, sem executar**, no destino do mapa. Mudar de aba,
 conexão ou banco fecha o mapa e descarta resultados atrasados, preservando o editor original.
+Trocar o servidor, o túnel SSH ou o banco da conexão também fecha o mapa; digitar a senha não.
+Se a leitura falhar, "Tentar de novo" usa a conexão atual, já com a senha digitada.
+Com o mapa aberto, Ctrl+Enter, F5, Ctrl+E e Ctrl+Shift+Enter só levam ao editor, sem executar;
+a próxima tecla executa. Ctrl+W fecha só o mapa. Fechar a aba do mapa fecha o mapa; fechar outra
+aba não. Fora do mapa, o filtro da lateral não executa SQL.
 
 A organização já é a da v2: as regras ficam separadas da interface e são verificadas pelas mesmas fixtures da v1 (`tests/spec/`).
 
@@ -108,7 +117,7 @@ Na paleta de comandos, use **Abrir consulta SQL…** e execute a consulta para r
 | Ctrl+Enter ou F5 | executa a seleção ou a instrução sob o cursor |
 | Ctrl+E | mostra o plano |
 | Esc | cancela (`KILL QUERY` por outra conexão) |
-| Ctrl+T / Ctrl+W | abre / fecha aba |
+| Ctrl+T / Ctrl+W | abre / fecha aba (com o mapa aberto, Ctrl+W fecha só o mapa) |
 | Ctrl+Tab | troca de aba |
 | Alt+Insert | inclui linha nova na grade |
 | Ctrl+S | grava alterações da grade ou a linha nova |

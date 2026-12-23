@@ -1,15 +1,17 @@
 use super::*;
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{Modifiers, TestAppContext, WindowOptions};
+use mygui_db::ConnInfo;
 
 fn preparar(cx: &mut TestAppContext) -> (gpui_kit::AnyWindowHandle, Entity<ErView>) {
     cx.update(|cx| {
         gpui_kit::init(cx);
         crate::init(cx);
         gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+            let info = ConnInfo::from_url("mysql://test@127.0.0.1:1/sintetico").unwrap();
+            let connection = cx.new(|cx| Connection::new(info, None, cx));
             cx.new(|cx| {
-                let info = Arc::new(ConnInfo::from_url("mysql://test@127.0.0.1:1/sintetico").unwrap());
-                let mut v = ErView::new(info, "sintetico".into(), window, cx);
+                let mut v = ErView::new(connection, "sintetico".into(), window, cx);
                 let map = Arc::new(Map::new(
                     ["foo-bar", "outra"].map(|name| ErTable { name: name.into(), columns: vec![] }).into(),
                     vec![],

@@ -284,10 +284,23 @@ fn link_label(r: &Relation) -> String {
     format!("{}({}) → {}({})", r.from, r.from_columns.join(", "), r.to, r.to_columns.join(", "))
 }
 
-/// Texto de uma coluna no cartão e no SVG: nome e tipo base (`enum(...)` vira `enum`).
+/// Texto de uma coluna no SVG: nome e tipo base (`enum(...)` vira `enum`).
 fn column_label(c: &ErColumn) -> String {
     let ty = base_type(&c.ty);
     if ty.is_empty() { c.name.clone() } else { format!("{}  {ty}", c.name) }
+}
+
+/// Linha de uma coluna no cartão da tela, como é desenhada: marcador (`PK`, `IX` ou `·`) e o texto
+/// de `column_label`. O tipo completo não entra aqui; quem quiser vê-lo abre a dica da linha.
+pub fn card_row(c: &ErColumn) -> String {
+    let marker = if c.primary {
+        "PK"
+    } else if c.indexed {
+        "IX"
+    } else {
+        "·"
+    };
+    format!("{marker} {}", column_label(c))
 }
 
 #[cfg(test)]
@@ -326,6 +339,13 @@ mod tests {
 
     fn col(name: &str, ty: &str, primary: bool, indexed: bool) -> ErColumn {
         ErColumn { name: name.into(), ty: ty.into(), primary, indexed }
+    }
+
+    #[test]
+    fn linha_do_cartao_mostra_marcador_e_tipo_base() {
+        assert_eq!(card_row(&col("id", "int(10) unsigned", true, true)), "PK id  int");
+        assert_eq!(card_row(&col("cliente_id", "int(11)", false, true)), "IX cliente_id  int");
+        assert_eq!(card_row(&col("status", "enum('pendente','concluido')", false, false)), "· status  enum");
     }
 
     fn sample() -> Vec<ErTable> {

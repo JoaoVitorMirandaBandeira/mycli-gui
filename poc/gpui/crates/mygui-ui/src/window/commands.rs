@@ -34,7 +34,7 @@ pub(super) const COMMANDS: &[(&str, &str, CommandFn)] = &[
     ("Nova aba", key!("T / Alt+N"), |w, win, cx| {
         w.new_tab("", win, cx);
     }),
-    ("Fechar aba", key!("W / Alt+W"), |w, win, cx| w.close(w.tabs.ativa(), win, cx)),
+    ("Fechar aba", key!("W / Alt+W"), |w, win, cx| w.close_ativa(win, cx)),
     ("Reabrir aba fechada", key!("Shift+T"), MainWindow::reopen_tab),
     ("Próxima aba", "Ctrl+Tab", |w, win, cx| w.cycle(1, win, cx)),
     ("Aba anterior", "Ctrl+Shift+Tab", |w, win, cx| w.cycle(-1, win, cx)),

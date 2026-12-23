@@ -87,11 +87,9 @@ pub(crate) fn sidebar_extent(cx: &App) -> f32 {
 }
 
 pub(crate) fn bind_keys(cx: &mut App) {
+    // execução (F5, Ctrl+Enter, Ctrl+E, Ctrl+Shift+Enter) não fica na janela: valeria para o filtro
+    // da lateral. Quem executa é a aba (`tab::key_bindings`); o mapa só revela o editor.
     cx.bind_keys([
-        KeyBinding::new(secondary!("enter"), crate::tab::RunStatement, Some("MainWindow")),
-        KeyBinding::new("f5", crate::tab::RunStatement, Some("MainWindow")),
-        KeyBinding::new(secondary!("e"), crate::tab::ExplainStatement, Some("MainWindow")),
-        KeyBinding::new(secondary!("shift-enter"), crate::tab::RunScript, Some("MainWindow")),
         KeyBinding::new(secondary!("t"), NewTab, None),
         KeyBinding::new("alt-n", NewTab, None),
         KeyBinding::new(secondary!("w"), CloseTab, None),
@@ -829,9 +827,16 @@ impl MainWindow {
         self.active_tab().clone().update(cx, |t, cx| t.cancel(window, cx));
     }
 
-    /// Fecha a aba `i`; com alterações pendentes na grade, pergunta antes.
+    /// Ctrl+W: com o mapa aberto, fecha só o mapa; sem ele, fecha a aba ativa.
+    fn close_ativa(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.revelar_aba(window, cx) {
+            self.close(self.tabs.ativa(), window, cx);
+        }
+    }
+
+    /// Fecha a aba `i`; com alterações pendentes na grade, pergunta antes. O mapa não sai aqui:
+    /// só sai quando a aba dele fecha de verdade (`close_now`).
     pub fn close(&mut self, i: usize, window: &mut Window, cx: &mut Context<Self>) {
-        self.revelar_aba(window, cx);
         let Some(tab) = self.tabs.get(i) else { return };
         let transaction = tab.read(cx).has_managed_work();
         if !transaction && !tab.read(cx).has_pending_edits(cx) {
@@ -867,6 +872,11 @@ impl MainWindow {
     /// Fechar a última aba abre uma vazia: a janela nunca fica sem editor. Uma consulta em
     /// andamento é cancelada no servidor (`KILL QUERY`) e as assinaturas da aba são soltas.
     fn close_now(&mut self, i: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(id) = self.tabs.get(i).map(|t| t.entity_id()) else { return };
+        // o mapa é da aba ativa: só sai se for a aba dele que fecha, e antes de a lista mudar
+        if self.map.as_ref().is_some_and(|m| m.tab == id) {
+            self.revelar_aba(window, cx);
+        }
         let Some(tab) = self.tabs.remover(i) else { return };
         self.tab_subs.remove(&tab.entity_id());
         // aba sem texto não vale reabrir (como na v1)
@@ -881,8 +891,11 @@ impl MainWindow {
         tab.read(cx).close_runner();
         if self.tabs.is_empty() {
             self.new_tab("", window, cx);
-        } else {
+        } else if self.map.is_none() {
             self.activate(self.tabs.ativa(), window, cx);
+        } else {
+            // com o mapa aberto, a aba ativa é a dele (que não fechou): `activate` o fecharia
+            cx.notify();
         }
         self.schedule_save(cx);
     }
@@ -1015,16 +1028,8 @@ impl Render for MainWindow {
         let tab_bar = tab_bar::render(self.tabs.itens(), self.tabs.ativa(), &p, cx);
         div()
             .key_context("MainWindow")
-            .on_action(cx.listener(|this, _: &crate::tab::RunStatement, window, cx| this.run_active(window, cx)))
-            .on_action(cx.listener(|this, _: &crate::tab::ExplainStatement, window, cx| {
-                this.executar_aba(window, cx, |t, window, cx| t.run(true, window, cx));
-            }))
-            .on_action(cx.listener(|this, _: &crate::tab::RunScript, window, cx| {
-                this.executar_aba(window, cx, Tab::run_script);
-            }))
-            .on_action(cx.listener(|this, _: &crate::tab::CancelRun, window, cx| this.cancel_active(window, cx)))
             .on_action(cx.listener(|this, _: &NewTab, window, cx| _ = this.new_tab("", window, cx)))
-            .on_action(cx.listener(|this, _: &CloseTab, window, cx| this.close(this.tabs.ativa(), window, cx)))
+            .on_action(cx.listener(|this, _: &CloseTab, window, cx| this.close_ativa(window, cx)))
             .on_action(cx.listener(|this, _: &NextTab, window, cx| this.cycle(1, window, cx)))
             .on_action(cx.listener(|this, _: &PrevTab, window, cx| this.cycle(-1, window, cx)))
             .on_action(cx.listener(|this, _: &OpenHistory, window, cx| this.open_history(window, cx)))

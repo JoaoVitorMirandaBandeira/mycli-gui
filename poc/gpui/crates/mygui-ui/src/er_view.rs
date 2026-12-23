@@ -3,20 +3,22 @@ mod export;
 mod scene;
 
 use crate::{
+    connection::Connection,
     plan_view::{minimap, transform::Transform},
+    tab::{ExplainStatement, RunScript, RunStatement},
     theme::Palette,
     widgets::button,
 };
 use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, App, AppContext as _, Bounds, ClipboardItem, Context, Entity, EventEmitter, FocusHandle, Focusable,
     InteractiveElement as _, IntoElement, KeyBinding, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
     ParentElement as _, Pixels, Point, Render, ScrollEvent, StatefulInteractiveElement as _, Styled as _, Subscription,
-    Task, Window, actions, canvas, div, point, px,
+    Task, TestSupportExt as _, Window, actions, canvas, div, point, px,
 };
 use mygui_core::er::{self, ErTable, Layout, Origin, Relation};
-use mygui_db::ConnInfo;
 use std::{cell::Cell, collections::BTreeSet, rc::Rc, sync::Arc};
 
 pub(crate) enum ErEvent {
@@ -32,6 +34,13 @@ pub(crate) fn bind_keys(cx: &mut App) {
         KeyBinding::new("-", ZoomOut, Some("ErView")),
         KeyBinding::new("escape", Back, Some("ErView")),
         KeyBinding::new("escape", VoltarBusca, Some("ErSearch > Input")),
+        // execução: o mapa só revela o editor (ver `render`); quem executa é o próximo acionamento
+        KeyBinding::new("f5", RunStatement, Some("ErView")),
+        KeyBinding::new(secondary!("enter"), RunStatement, Some("ErView")),
+        KeyBinding::new(secondary!("e"), ExplainStatement, Some("ErView")),
+        KeyBinding::new(secondary!("shift-enter"), RunScript, Some("ErView")),
+        // o Input da busca não tem Ctrl+Enter próprio: sem isto ele viraria `PressEnter` e saltaria
+        KeyBinding::new(secondary!("enter"), RunStatement, Some("ErSearch > Input")),
     ]);
 }
 
@@ -51,7 +60,11 @@ impl Map {
 
 pub(crate) struct ErView {
     db: String,
-    info: Arc<ConnInfo>,
+    /// A conexão viva, não uma cópia: "Tentar de novo" usa os dados atuais (com a senha digitada).
+    connection: Entity<Connection>,
+    /// Os dados da última leitura, só para os testes: provam que "Tentar de novo" lê a conexão atual.
+    #[cfg(test)]
+    ultimo_info: Option<Arc<mygui_db::ConnInfo>>,
     whole: Option<Arc<Map>>,
     map: Option<Arc<Map>>,
     focused: bool,
@@ -79,7 +92,7 @@ impl Focusable for ErView {
 }
 
 impl ErView {
-    pub(crate) fn new(info: Arc<ConnInfo>, db: String, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub(crate) fn new(connection: Entity<Connection>, db: String, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let search = cx.new(|cx| InputState::new(window, cx).placeholder("Buscar tabela…"));
         let sub = cx.subscribe_in(&search, window, |v: &mut Self, _, e, window, cx| match e {
             InputEvent::Change => cx.notify(),
@@ -99,7 +112,9 @@ impl ErView {
         });
         Self {
             db,
-            info,
+            connection,
+            #[cfg(test)]
+            ultimo_info: None,
             whole: None,
             map: None,
             focused: false,
@@ -124,7 +139,11 @@ impl ErView {
     pub(crate) fn carregar(&mut self, cx: &mut Context<Self>) {
         self.loading = true;
         self.message.clear();
-        let info = self.info.clone();
+        let info = self.connection.read(cx).info.clone();
+        #[cfg(test)]
+        {
+            self.ultimo_info = Some(info.clone());
+        }
         let target = self.db.clone();
         let work = cx.background_spawn(async move {
             let (tables, relations) = mygui_db::Session::connect(&info)?.er_map(&target)?;
@@ -146,6 +165,24 @@ impl ErView {
             });
         });
         cx.notify();
+    }
+
+    /// O texto da busca (para os testes da janela do mapa).
+    #[cfg(test)]
+    pub(crate) fn texto_da_busca(&self, cx: &App) -> String {
+        self.search.read(cx).value().to_string()
+    }
+
+    /// Os dados com que a última leitura foi feita (para os testes da janela do mapa).
+    #[cfg(test)]
+    pub(crate) fn ultimo_info(&self) -> Option<Arc<mygui_db::ConnInfo>> {
+        self.ultimo_info.clone()
+    }
+
+    /// A leitura ainda está em andamento (para os testes da janela do mapa).
+    #[cfg(test)]
+    pub(crate) fn lendo(&self) -> bool {
+        self.loading
     }
 
     fn voltar_busca(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -357,6 +394,20 @@ impl ErView {
                             .child("Gerar SELECT")
                             .on_click(cx.listener(|v, _, _, cx| v.sql(false, cx))),
                     );
+                // a tabela selecionada mostra os tipos completos, que o cartão corta
+                if let (1, Some(t)) = (self.selected.len(), self.selected.first().and_then(|&i| map.tables.get(i))) {
+                    d = d.child(
+                        div()
+                            .id("er-tipos")
+                            .w_full()
+                            .max_h(px(140.))
+                            .overflow_y_scroll()
+                            .flex()
+                            .flex_col()
+                            .child(format!("{} — tipos completos", t.name))
+                            .children(t.columns.iter().map(|c| format!("{}: {}", c.name, c.ty))),
+                    );
+                }
             }
             if let Some(i) = self.relation {
                 let r = &map.relations[i];
@@ -474,13 +525,19 @@ impl Render for ErView {
                     .border_color(if self.selected.contains(&i) { p.acc } else { p.line })
                     .rounded(px(5.));
                 if scene::intersects([c.x as f32, c.y as f32, c.width as f32, er::CARD_HEADER_HEIGHT as f32], view) {
+                    let nome = table.name.clone();
                     card = card.child(
                         div()
+                            .id(format!("er-titulo-{i}"))
                             .absolute()
+                            // o texto cabe entre as bordas do cartão; o que passa é cortado com reticências
                             .left(px(8. * t.zoom))
+                            .right(px(8. * t.zoom))
                             .top(px(6. * t.zoom))
                             .text_size(px(14. * t.zoom))
                             .text_color(p.acc)
+                            .truncate()
+                            .tooltip(move |window, cx| Tooltip::new(nome.clone()).build(window, cx))
                             .child(table.name.clone()),
                     );
                 }
@@ -492,25 +549,20 @@ impl Render for ErView {
                     ) {
                         continue;
                     }
+                    // a dica traz o tipo completo (`enum(...)`), que a linha do cartão não mostra
+                    let tipo = format!("{}: {}", col.name, col.ty);
                     card = card.child(
                         div()
+                            .id(format!("er-coluna-{i}-{j}"))
                             .absolute()
                             .left(px(8. * t.zoom))
+                            .right(px(8. * t.zoom))
                             .top(px(y * t.zoom))
                             .text_size(px(12. * t.zoom))
                             .text_color(if col.primary || col.indexed { p.acc } else { p.fg })
-                            .child(format!(
-                                "{} {}: {}",
-                                if col.primary {
-                                    "PK"
-                                } else if col.indexed {
-                                    "IX"
-                                } else {
-                                    "·"
-                                },
-                                col.name,
-                                col.ty
-                            )),
+                            .truncate()
+                            .tooltip(move |window, cx| Tooltip::new(tipo.clone()).build(window, cx))
+                            .child(er::card_row(col)),
                     );
                 }
                 body = body.child(card);
@@ -518,7 +570,10 @@ impl Render for ErView {
             body = body.children(self.mini(&map, &p, cx));
         } else if !self.message.is_empty() {
             body = body.child(
-                button("er-retry", &p).child("Tentar de novo").on_click(cx.listener(|v, _, _, cx| v.carregar(cx))),
+                button("er-retry", &p)
+                    .child("Tentar de novo")
+                    .on_click(cx.listener(|v, _, _, cx| v.carregar(cx)))
+                    .test_support(),
             );
         }
         let query = self.search.read(cx).value().to_lowercase();
@@ -546,6 +601,11 @@ impl Render for ErView {
             .flex_col()
             .bg(p.bg)
             .text_color(p.fg)
+            // Ctrl+Enter, F5, Ctrl+E e Ctrl+Shift+Enter, de dentro do mapa ou da busca: só revelam
+            // o editor (ErEvent::Close); executar fica para o próximo acionamento, lá
+            .on_action(cx.listener(|_, _: &RunStatement, _, cx| cx.emit(ErEvent::Close)))
+            .on_action(cx.listener(|_, _: &ExplainStatement, _, cx| cx.emit(ErEvent::Close)))
+            .on_action(cx.listener(|_, _: &RunScript, _, cx| cx.emit(ErEvent::Close)))
             .child(self.toolbar(&p, cx))
             .child(
                 div()
