@@ -15,6 +15,7 @@ use gpui_kit::{
     App, AppContext as _, Context, Entity, EntityId, FocusHandle, KeyBinding, SharedString, Subscription, Task,
     WeakEntity, Window, actions,
 };
+use mygui_core::deadlock::Deadlock;
 use mygui_db::server_panel::{
     self, Amostra, Bloqueio, Cadeias, PainelError, PainelResult, Processo, Pulso, Replica, TopConsultas, kill_processo,
     kill_sql,
@@ -96,6 +97,16 @@ struct Sessao {
     servidor: ServerInfo,
 }
 
+/// O último deadlock como a tela o mostra: o texto, a leitura em cartões (`None` quando o texto não se
+/// entende), quem segura a trava que cada transação espera (na ordem da leitura) e o editor somente leitura
+/// do texto original. Tudo isso é calculado quando o texto muda, não a cada desenho.
+struct DeadlockVista {
+    texto: String,
+    leitura: Option<Deadlock>,
+    donos: Vec<Option<u32>>,
+    editor: Entity<EditorState>,
+}
+
 /// O que uma leitura trouxe. `queda` é a conexão perdida: a leitura para até o "Tentar de novo".
 #[derive(Default)]
 struct Lida {
@@ -141,8 +152,10 @@ pub(crate) struct ServerView {
     processos: Option<Res<Vec<Processo>>>,
     bloqueios: Option<Res<Bloqueios>>,
     deadlock: Option<Res<Option<String>>>,
-    /// O último deadlock e o editor somente leitura que o mostra (refeito só quando o texto muda).
-    deadlock_editor: Option<(String, Entity<EditorState>)>,
+    /// O último deadlock como a tela o mostra (refeito só quando o texto muda).
+    deadlock_vista: Option<DeadlockVista>,
+    /// O texto original do deadlock está aberto (o tique não o fecha).
+    deadlock_original_aberto: bool,
     amostra: Option<Amostra>,
     tendencias: Tendencias,
     pulso: Option<Res<Pulso>>,
@@ -232,7 +245,8 @@ impl ServerView {
             processos: None,
             bloqueios: None,
             deadlock: None,
-            deadlock_editor: None,
+            deadlock_vista: None,
+            deadlock_original_aberto: false,
             amostra: None,
             tendencias: Tendencias::default(),
             pulso: None,
@@ -647,6 +661,10 @@ fn encerra_processo(info: &ConnInfo, alvo: &Alvo, so_consulta: bool) -> Result<(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use gpui_kit::test::TestWindowExt as _;
+    use gpui_kit::{
+        Bounds, Modifiers, TestAppContext, VisualTestContext, WindowBounds, WindowOptions, point, px, size,
+    };
 
     fn replica(atraso_s: Option<u64>) -> Replica {
         Replica { canal: String::new(), atraso_s, io_rodando: "Yes".into(), sql_rodando: "Yes".into() }
@@ -665,5 +683,94 @@ mod tests {
         assert_eq!(atraso_maior(&Some(Ok(vec![replica(None)]))), None);
         assert_eq!(atraso_maior(&Some(Ok(vec![replica(None), replica(Some(3))]))), Some(3.0));
         assert_eq!(atraso_maior(&Some(Ok(vec![replica(Some(2)), replica(Some(7))]))), Some(7.0));
+    }
+
+    /// Um deadlock de duas transações (dados sintéticos): as duas esperam uma pela outra e a (2) é desfeita.
+    /// A (2) tem um SQL longo, para o cartão cortar com reticências.
+    const DEADLOCK: &str = "2026-12-22 10:00:00 0x1
+*** (1) TRANSACTION:
+TRANSACTION 421, ACTIVE 5 sec starting index read
+MySQL thread id 12, query id 345 localhost app updating
+UPDATE conta SET saldo = saldo - 10 WHERE id = 1
+*** (1) HOLDS THE LOCK(S):
+RECORD LOCKS space id 58 page no 3 n bits 72 index ix_cliente_com_nome_comprido_para_teste of table `demo`.`movimentos_financeiros_do_cliente_novo` trx id 421 lock_mode X
+*** (1) WAITING FOR THIS LOCK TO BE GRANTED:
+RECORD LOCKS space id 58 page no 4 n bits 80 index PRIMARY of table `demo`.`movimentos_financeiros_do_cliente_novo` trx id 421 lock_mode X locks rec but not gap waiting
+*** (2) TRANSACTION:
+TRANSACTION 422, ACTIVE 3 sec starting index read
+MySQL thread id 13, query id 346 localhost app updating
+UPDATE conta SET saldo = saldo + 5 WHERE id = 2 AND nome = 'um-nome-bem-comprido-para-o-cartao-cortar-com-reticencias-e-caber-na-janela-de-mil-pixels'
+*** (2) HOLDS THE LOCK(S):
+RECORD LOCKS space id 58 page no 4 n bits 80 index PRIMARY of table `demo`.`movimentos_financeiros_do_cliente_novo` trx id 422 lock_mode X locks rec but not gap
+*** (2) WAITING FOR THIS LOCK TO BE GRANTED:
+RECORD LOCKS space id 58 page no 3 n bits 72 index ix_cliente_com_nome_comprido_para_teste of table `demo`.`movimentos_financeiros_do_cliente_novo` trx id 422 lock_mode X waiting
+*** WE ROLL BACK TRANSACTION (2)
+";
+
+    /// Desenha o painel com a seção de bloqueios e o último deadlock dado (`None`: nenhum).
+    fn desenha(view: &Entity<ServerView>, cx: &mut VisualTestContext, texto: Option<&str>) {
+        cx.update(|window, cx| {
+            view.update(cx, |v, _| {
+                v.secao = Secao::Bloqueios;
+                v.deadlock = Some(Ok(texto.map(str::to_string)));
+            });
+            window.render_frame(cx);
+        });
+    }
+
+    #[gpui_kit::test]
+    fn cartoes_do_deadlock_cabem_em_1000_px_e_o_texto_original_recolhe(cx: &mut TestAppContext) {
+        let options = WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(Bounds::new(point(px(0.), px(0.)), size(px(1000.), px(700.))))),
+            ..Default::default()
+        };
+        let (handle, view) = cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::init(cx);
+            gpui_kit::open_window(options, cx, |window, cx| {
+                let info = ConnInfo::from_url("mysql://test@127.0.0.1:1/sintetico").unwrap();
+                let conn = cx.new(|cx| Connection::new(info, None, cx));
+                cx.new(|cx| ServerView::new(WeakEntity::new_invalid(), conn, window, cx))
+            })
+            .unwrap()
+        });
+        let mut cx = VisualTestContext::from_window(handle, cx);
+        desenha(&view, &mut cx, Some(DEADLOCK));
+        let primeiro = cx.debug_bounds("deadlock-cartao-1").expect("cartão da transação 1 na tela");
+        let segundo = cx.debug_bounds("deadlock-cartao-2").expect("cartão da transação 2 na tela");
+        let cartao = [primeiro, segundo];
+        let sql = cx.debug_bounds("deadlock-sql-2").expect("SQL do cartão 2 na tela");
+        let ligacao = cx.debug_bounds("deadlock-ligacao-1").expect("ligação da transação 1 na tela");
+        assert!(ligacao.right() <= px(1000.), "a ligação cabe em 1000 px: {ligacao:?}");
+        for b in cartao {
+            assert!(b.left() >= px(0.) && b.right() <= px(1000.), "o cartão cabe em 1000 px: {b:?}");
+        }
+        // o SQL longo fica dentro do cartão: corta, não empurra a largura
+        assert!(sql.right() <= cartao[1].right(), "o SQL corta dentro do cartão: {sql:?}");
+        // o texto original começa recolhido
+        assert!(cx.debug_bounds("deadlock-original-texto").is_none());
+        let editor = view.read_with(&cx, |v, _| v.deadlock_vista.as_ref().map(|x| x.editor.entity_id()));
+        assert!(editor.is_some(), "a vista do deadlock existe");
+
+        // o clique abre o texto original, que aparece inteiro e continua aberto no desenho seguinte
+        let botao = cx.debug_bounds("deadlock-original-botao").expect("botão do texto original na tela");
+        cx.simulate_click(botao.center(), Modifiers::default());
+        cx.run_until_parked();
+        desenha(&view, &mut cx, Some(DEADLOCK));
+        let original = cx.debug_bounds("deadlock-original-texto").expect("texto original aberto");
+        assert!(original.right() <= px(1000.), "o texto original cabe em 1000 px: {original:?}");
+        assert_eq!(view.read_with(&cx, |v, _| v.deadlock_vista.as_ref().map(|x| x.editor.entity_id())), editor);
+        assert!(
+            view.read_with(&cx, |v, cx| v
+                .deadlock_vista
+                .as_ref()
+                .is_some_and(|x| x.editor.read(cx).value() == DEADLOCK))
+        );
+
+        // texto que não se entende: sem cartões, o texto aparece direto, como antes
+        desenha(&view, &mut cx, Some("texto cortado sem transação"));
+        assert!(cx.debug_bounds("deadlock-cartao-1").is_none());
+        assert!(cx.debug_bounds("deadlock-original-botao").is_none());
+        assert!(cx.debug_bounds("deadlock-original-texto").is_some());
     }
 }

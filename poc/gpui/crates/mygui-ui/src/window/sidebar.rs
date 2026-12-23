@@ -17,8 +17,8 @@ use mygui_db::DbResult;
 use mygui_db::Schema;
 use mygui_db::objects::{DbObjects, ObjectKind};
 
-use super::MainWindow;
 use super::consultas::Modo;
+use super::{AiRuntime, MainWindow};
 use crate::connection::{Connection, ObjectsRead};
 use crate::theme::Palette;
 use crate::widgets::{button, segmented};
@@ -330,6 +330,30 @@ pub(super) fn render(
                                 }))
                                 .child("DDL")
                         })
+                        // ✨ Documentar com IA: só para tabela, e só com o assistente ligado (#40)
+                        .children((!view && cx.try_global::<AiRuntime>().is_some_and(AiRuntime::is_enabled)).then(
+                            || {
+                                let name = name.clone();
+                                div()
+                                    .id(("doc", i))
+                                    .px(px(4.))
+                                    .rounded(px(4.))
+                                    .text_color(mut_)
+                                    .hover(|s| s.bg(line).text_color(fg))
+                                    .tooltip(|window, cx| {
+                                        Tooltip::new("Documentar com IA (só o schema vai ao modelo)").build(window, cx)
+                                    })
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        cx.stop_propagation();
+                                        this.revelar_aba(window, cx);
+                                        let name = name.clone();
+                                        this.active_tab()
+                                            .clone()
+                                            .update(cx, |t, cx| t.documentar_ai(&name, window, cx));
+                                    }))
+                                    .child("✨")
+                            },
+                        ))
                         .child(
                             div()
                                 .id(("cols", i))

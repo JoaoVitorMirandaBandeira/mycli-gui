@@ -6,18 +6,21 @@ use gpui_kit::component::WindowExt as _;
 use gpui_kit::component::input::{Editor, EditorState, Input};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, AppContext as _, Context, Div, FontWeight, InteractiveElement as _, IntoElement, ParentElement, Render,
-    StatefulInteractiveElement as _, Styled, Window, div, px, uniform_list,
+    AnyElement, App, AppContext as _, Context, Div, FontWeight, InteractiveElement as _, IntoElement, ParentElement,
+    Render, StatefulInteractiveElement as _, Styled, Window, div, px, uniform_list,
 };
+use mygui_core::deadlock::{Deadlock, Transacao, le_deadlock};
 use mygui_db::server_panel::{Processo, Replica, TopConsulta, kill_sql};
 
 use super::regras::{self, Alvo, PONTOS, SQL_VISTO, alturas, corta_sql, e_deste_painel, e_longo, texto_ciclo, valor};
-use super::{Secao, ServerView};
+use super::{DeadlockVista, Secao, ServerView};
 use crate::theme::Palette;
 use crate::widgets::{button, segmented};
 
 /// Caracteres do SQL na linha da tabela (o resto aparece na confirmação, até `SQL_VISTO`).
 const SQL_NA_LINHA: usize = 120;
+/// Caracteres do SQL de cada transação no cartão do deadlock (o texto original tem o inteiro).
+const SQL_CARTAO: usize = 200;
 /// Altura de cada linha de processo (pixels), fixa para a lista virtual.
 const LINHA_PROCESSO: f32 = 34.;
 /// Altura máxima de cada sparkline da pulsação, em pixels.
@@ -27,7 +30,7 @@ impl Render for ServerView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         // a janela desenhou: a próxima leitura pode sair (janela oculta não chega aqui)
         self.desenhou = true;
-        self.atualiza_editor_do_deadlock(window, cx);
+        self.atualiza_vista_do_deadlock(window, cx);
         let p = Palette::of(cx);
         let view = cx.entity();
         let rotulo = self.rotulo_conexao(cx);
@@ -130,22 +133,25 @@ impl Render for ServerView {
 }
 
 impl ServerView {
-    /// O editor do último deadlock só é refeito quando o texto muda: senão a seleção se perde a cada tique.
-    fn atualiza_editor_do_deadlock(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// A vista do último deadlock (a leitura em cartões e o editor do texto original) só é refeita quando o
+    /// texto muda: senão a seleção se perde a cada tique, e a leitura roda de novo sem motivo.
+    fn atualiza_vista_do_deadlock(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let texto = match &self.deadlock {
-            Some(Ok(Some(t))) => t.clone(),
-            _ => String::new(),
+            Some(Ok(Some(t))) if !t.is_empty() => t,
+            _ => {
+                self.deadlock_vista = None;
+                return;
+            }
         };
-        if texto.is_empty() {
-            self.deadlock_editor = None;
-            return;
-        }
-        if self.deadlock_editor.as_ref().is_some_and(|(atual, _)| *atual == texto) {
+        if self.deadlock_vista.as_ref().is_some_and(|v| v.texto == *texto) {
             return;
         }
         let editor = cx.new(|cx| EditorState::new(window, cx).soft_wrap(true).default_value(texto.clone()));
         editor.update(cx, |e, cx| e.set_readonly(true, cx));
-        self.deadlock_editor = Some((texto, editor));
+        let leitura = le_deadlock(texto);
+        let donos = leitura.as_ref().map(|l| l.transacoes.iter().map(|t| l.quem_segura(t.numero)).collect());
+        self.deadlock_vista =
+            Some(DeadlockVista { texto: texto.clone(), donos: donos.unwrap_or_default(), leitura, editor });
     }
 
     fn corpo_processos(&self, p: &Palette, cx: &mut Context<Self>) -> Div {
@@ -298,11 +304,73 @@ impl ServerView {
             None => corpo.child(div().text_color(p.mut_).child("Carregando…")),
             Some(Err(motivo)) => corpo.child(div().text_color(p.err).child(motivo.clone())),
             Some(Ok(None)) => corpo.child(div().text_color(p.mut_).child("Nenhum deadlock registrado.")),
-            Some(Ok(Some(_))) => match &self.deadlock_editor {
-                Some((_, editor)) => corpo.child(div().h(px(220.)).child(Editor::new(editor).h_full().bordered(false))),
+            Some(Ok(Some(_))) => match &self.deadlock_vista {
+                Some(vista) => match &vista.leitura {
+                    Some(leitura) => corpo.child(self.corpo_deadlock(leitura, &vista.donos, p, cx)),
+                    // o texto não se entende: mostra como ele veio, como antes dos cartões
+                    None => corpo.child(editor_do_deadlock(vista)),
+                },
                 None => corpo,
             },
         }
+    }
+
+    /// O último deadlock em cartões: uma transação por cartão, a desfeita marcada, e a espera ligada à
+    /// transação que segura a trava (com seta). Espera sem dono conhecido fica dentro do cartão, sem dizer
+    /// de quem. O texto original fica recolhido embaixo. `donos` vem da leitura (um por transação, já calculado).
+    fn corpo_deadlock(&self, leitura: &Deadlock, donos: &[Option<u32>], p: &Palette, cx: &mut Context<Self>) -> Div {
+        let mut corpo = div().flex().flex_col().gap_2();
+        if let Some(quando) = &leitura.quando {
+            corpo = corpo.child(div().text_size(px(12.)).text_color(p.mut_).child(format!("Quando: {quando}")));
+        }
+        for (i, t) in leitura.transacoes.iter().enumerate() {
+            let dono = donos.get(i).copied().flatten();
+            let espera_solta = t.espera.as_ref().filter(|_| dono.is_none()).map(regras::texto_trava);
+            corpo = corpo.child(cartao_transacao(t, leitura.desfeita == Some(t.numero), espera_solta, p, cx));
+            if let (Some(espera), Some(dono)) = (&t.espera, dono) {
+                // a seta aponta para o cartão de quem segura: para baixo se vem depois, para cima se vem antes
+                let seta = match leitura.transacoes.iter().position(|x| x.numero == dono) {
+                    Some(j) if j > i => "↓",
+                    _ => "↑",
+                };
+                let numero = t.numero;
+                corpo = corpo.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .pl(px(18.))
+                        .child(div().font_weight(FontWeight::BOLD).text_color(p.acc).child(seta))
+                        // o texto quebra dentro da linha: a ligação não empurra a largura da tela
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .debug_selector(move || format!("deadlock-ligacao-{numero}"))
+                                .child(regras::texto_ligacao(espera, dono)),
+                        ),
+                );
+            }
+        }
+        if leitura.desfeita.is_none() {
+            corpo = corpo.child(
+                div().text_size(px(12.)).text_color(p.warn).child("O texto não diz qual transação o servidor desfez."),
+            );
+        }
+        let aberto = self.deadlock_original_aberto;
+        corpo = corpo.child(
+            button("deadlock-original", p)
+                .debug_selector(|| "deadlock-original-botao".into())
+                .on_click(cx.listener(|v, _, _, cx| {
+                    v.deadlock_original_aberto = !v.deadlock_original_aberto;
+                    cx.notify();
+                }))
+                .child(if aberto { "▾ Ocultar texto original" } else { "▸ Ver texto original" }),
+        );
+        if let Some(vista) = self.deadlock_vista.as_ref().filter(|_| aberto) {
+            corpo = corpo.child(editor_do_deadlock(vista));
+        }
+        corpo
     }
 
     fn corpo_pulsacao(&self, p: &Palette) -> Div {
@@ -584,6 +652,75 @@ fn texto_replicas(lista: &[Replica]) -> String {
         })
         .collect::<Vec<_>>()
         .join(" · ")
+}
+
+/// Um cartão de transação do deadlock: número, thread e tempo ativo; o SQL numa linha, cortado; o que
+/// segura; e a espera que não tem dono conhecido (a que tem dono sai como ligação, abaixo do cartão).
+/// Desfeita fica em palavras e em vermelho.
+fn cartao_transacao(t: &Transacao, desfeita: bool, espera_solta: Option<String>, p: &Palette, cx: &App) -> Div {
+    let mut cabeca = div()
+        .flex()
+        .flex_wrap()
+        .items_center()
+        .gap_2()
+        .child(div().font_weight(FontWeight::SEMIBOLD).child(format!("Transação ({})", t.numero)));
+    if desfeita {
+        cabeca = cabeca.child(
+            div().font_weight(FontWeight::BOLD).text_color(p.err).child("DESFEITA: o servidor desfez esta transação"),
+        );
+    }
+    let mut dados = vec![];
+    if let Some(thread) = t.thread {
+        dados.push(format!("thread {thread}"));
+    }
+    if let Some(ativa) = t.ativa_s {
+        dados.push(format!("ativa há {ativa} s"));
+    }
+    let sql = match &t.sql {
+        Some(sql) => regras::sql_numa_linha(sql, SQL_CARTAO),
+        None => "(o SQL não aparece no texto)".to_string(),
+    };
+    // sem trava segurada no texto, não se afirma que não segura nada: só que o texto não diz
+    let segura = if t.segura.is_empty() {
+        "o texto não diz".to_string()
+    } else {
+        t.segura.iter().map(regras::texto_trava).collect::<Vec<_>>().join(" · ")
+    };
+    let numero = t.numero;
+    let mut cartao = div()
+        .flex()
+        .flex_col()
+        .gap_1()
+        .p(px(10.))
+        .rounded(px(6.))
+        .border_1()
+        .border_color(if desfeita { p.err } else { p.line })
+        .bg(p.bg2)
+        .debug_selector(move || format!("deadlock-cartao-{numero}"))
+        .child(cabeca)
+        .child(div().text_size(px(12.)).text_color(p.mut_).child(dados.join(" · ")))
+        // uma linha só: o SQL longo corta com reticências (o texto original mostra o inteiro)
+        .child(
+            div()
+                .min_w_0()
+                .truncate()
+                .font_family(Palette::mono(cx))
+                .debug_selector(move || format!("deadlock-sql-{numero}"))
+                .child(sql),
+        )
+        .child(div().text_size(px(12.)).child(format!("Segura: {segura}")));
+    if let Some(espera) = espera_solta {
+        cartao = cartao.child(div().text_size(px(12.)).child(format!("Espera: {espera}")));
+    }
+    cartao
+}
+
+/// O texto original do deadlock: só leitura e selecionável, como o texto veio do servidor.
+fn editor_do_deadlock(vista: &DeadlockVista) -> Div {
+    div()
+        .debug_selector(|| "deadlock-original-texto".into())
+        .h(px(220.))
+        .child(Editor::new(&vista.editor).h_full().bordered(false))
 }
 
 /// Um valor da pulsação com a sparkline das últimas leituras (quando a métrica tem histórico).

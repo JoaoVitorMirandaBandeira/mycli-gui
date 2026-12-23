@@ -633,7 +633,7 @@ fn sustenta_nomes(indice: &[String], colunas: &[String]) -> bool {
 
 /// Literal de texto para `COMMENT` e `DEFAULT`: `'` dobrado; `\` e byte nulo escapados. Vale
 /// para o `sql_mode` padrão do MySQL e do MariaDB (sem `NO_BACKSLASH_ESCAPES`).
-fn texto_sql(valor: &str) -> String {
+pub(crate) fn texto_sql(valor: &str) -> String {
     let mut out = String::from("'");
     for ch in valor.chars() {
         match ch {
@@ -807,7 +807,7 @@ fn padrao_sql(padrao: &Padrao) -> String {
 
 /// Definição de coluna para `CREATE TABLE`, `MODIFY` e `ADD`. A collation vem logo após o tipo.
 /// Gerada não leva `DEFAULT` (a expressão define o valor) nem `NULL`; `NOT NULL` é mantido.
-fn definicao_coluna(c: &Coluna, t: &Tabela, antes: &Tabela) -> String {
+pub(crate) fn definicao_coluna(c: &Coluna, t: &Tabela, antes: &Tabela) -> String {
     let herdada;
     let c = if chave_charset(&t.collation) != chave_charset(&antes.collation) && c.collation.is_none() {
         herdada = coluna_com_collation(c, t);
@@ -861,7 +861,7 @@ fn colunas_do_indice_sql(i: &Indice) -> String {
 }
 
 /// Definição de índice (`PRIMARY KEY`, `UNIQUE INDEX`, `FULLTEXT INDEX`…), sem o `ADD`.
-fn definicao_indice(i: &Indice) -> String {
+pub(crate) fn definicao_indice(i: &Indice) -> String {
     let colunas = colunas_do_indice_sql(i);
     if i.nome == "PRIMARY" {
         return format!("PRIMARY KEY ({colunas})");
@@ -881,11 +881,11 @@ fn definicao_indice(i: &Indice) -> String {
     s
 }
 
-fn drop_indice(i: &Indice) -> String {
+pub(crate) fn drop_indice(i: &Indice) -> String {
     if i.nome == "PRIMARY" { "DROP PRIMARY KEY".to_string() } else { format!("DROP INDEX {}", ident(&i.nome)) }
 }
 
-fn definicao_chave(f: &ChaveEstrangeira) -> String {
+pub(crate) fn definicao_chave(f: &ChaveEstrangeira) -> String {
     let colunas: Vec<String> = f.colunas.iter().map(|c| ident(c)).collect();
     let refs: Vec<String> = f.colunas_ref.iter().map(|c| ident(c)).collect();
     let mut s = format!(
