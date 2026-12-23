@@ -1,6 +1,6 @@
 //! Objetos do banco na lateral (#35): a definição (`SHOW CREATE`) numa aba nova, sem executar.
 //! O texto vai para o editor como `editor_text` o monta; quem executa é o usuário.
-use gpui_kit::{AppContext as _, Context, Entity, Window};
+use gpui_kit::{AppContext as _, Context, Entity, EntityId, Window};
 use mygui_db::objects::{ObjectKind, editor_text};
 use mygui_db::{ConnInfo, DbResult, Session};
 
@@ -20,10 +20,25 @@ fn ainda_cabe(lida: &ConnInfo, db: &str, atual: &ConnInfo, db_atual: &str, desco
     !desconectada && lida == atual && db == db_atual
 }
 
+/// Identifica uma leitura de definição: mesmo objeto na mesma conexão e banco não pede duas abas.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(super) struct DefinitionKey {
+    conn: EntityId,
+    db: String,
+    kind: u8,
+    name: String,
+}
+
+impl DefinitionKey {
+    fn novo(conn: EntityId, db: &str, kind: ObjectKind, name: &str) -> Self {
+        Self { conn, db: db.to_string(), kind: kind as u8, name: name.to_string() }
+    }
+}
+
 impl MainWindow {
     /// Clique num objeto ou em "Ver DDL": lê a definição em segundo plano e, ao terminar, abre uma
-    /// aba nova na mesma conexão e banco, com o texto no editor. Não executa nada. Um clique novo
-    /// substitui a leitura pendente.
+    /// aba nova na mesma conexão e banco, com o texto no editor. Não executa nada. Pedidos
+    /// diferentes correm em paralelo; o mesmo objeto em andamento não abre outra aba.
     pub(super) fn open_definition(
         &mut self,
         conn: &Entity<Connection>,
@@ -32,6 +47,22 @@ impl MainWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.pedir_definicao(conn, kind, name, window, cx, ler_definicao);
+    }
+
+    /// Agenda a leitura de uma definição. Cada pedido fica guardado até terminar, quando sai da
+    /// lista; fechar a janela descarta a lista e cancela as leituras que ainda estão em andamento.
+    fn pedir_definicao<F>(
+        &mut self,
+        conn: &Entity<Connection>,
+        kind: ObjectKind,
+        name: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        ler: F,
+    ) where
+        F: FnOnce(&ConnInfo, &str, ObjectKind, &str) -> DbResult<String> + Send + 'static,
+    {
         let (info, db) = {
             let c = conn.read(cx);
             (c.info.clone(), c.schema.db.clone())
@@ -41,16 +72,25 @@ impl MainWindow {
             tab.update(cx, |t, cx| t.toast("Escolha um banco para ver a definição", window, cx));
             return;
         }
+        let chave = DefinitionKey::novo(conn.entity_id(), &db, kind, name);
+        if self.definitions.contains_key(&chave) {
+            return;
+        }
+        let tab = self.active_tab().clone();
+        tab.update(cx, |t, cx| t.toast(format!("Lendo a definição de `{name}`…"), window, cx));
         let name = name.to_string();
         let (conn, read_db) = (conn.clone(), db.clone());
         let read_info = info.clone();
-        let work = cx.background_spawn(async move { ler_definicao(&read_info, &db, kind, &name) });
-        self._definition = cx.spawn_in(window, async move |this, cx| {
+        let chave_da_leitura = chave.clone();
+        let work = cx.background_spawn(async move { ler(&read_info, &db, kind, &name) });
+        let task = cx.spawn_in(window, async move |this, cx| {
             let lido = work.await;
             _ = this.update_in(cx, |this, window, cx| {
+                this.definitions.remove(&chave_da_leitura);
                 this.concluir_definicao(&conn, &info, &read_db, lido, window, cx);
             });
         });
+        self.definitions.insert(chave, task);
     }
 
     /// Conclui a leitura de uma definição. Abre a aba na conexão do clique, se ela ainda é a mesma
@@ -172,6 +212,90 @@ mod tests {
                 let sem_permissao = DbError::Edit("Sem permissão para ver a definição da procedure p.".into());
                 win.concluir_definicao(&conn_a, &info_a, "db_a", Err(sem_permissao), window, cx);
                 assert_eq!(win.tabs.itens().len(), 3);
+            });
+        })
+        .unwrap();
+    }
+
+    /// Cada leitura tem o próprio espaço: duas leituras de objetos diferentes terminam e abrem
+    /// duas abas; o mesmo objeto pedido de novo enquanto lê abre uma só; a lista esvazia também
+    /// quando a leitura falha.
+    #[gpui_kit::test]
+    fn definicoes_em_andamento_terminam_sem_duplicar_e_esvaziam_a_lista(cx: &mut TestAppContext) {
+        let options = WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(Bounds::new(point(px(0.), px(0.)), size(px(900.), px(650.))))),
+            ..Default::default()
+        };
+        let (handle, view) = cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::init(cx);
+            gpui_kit::open_window(options, cx, |window, cx| {
+                let info_a = ConnInfo::from_url("mysql://test@127.0.0.1:1/db_a").unwrap();
+                let saved = vec![SavedConnection { alias: "a".into(), info: info_a.clone() }];
+                let home = Home { alias: Some("a".into()), info: info_a };
+                cx.new(|cx| MainWindow::for_test(home, saved, true, "SELECT 1", window, cx))
+            })
+            .unwrap()
+        });
+
+        cx.update_window(handle, |_, window, cx| {
+            view.update(cx, |win, cx| {
+                let conn = win.tabs.itens()[0].read(cx).connection().clone();
+                conn.update(cx, |c, _| Arc::make_mut(&mut c.schema).db = "db_a".into());
+                win.pedir_definicao(&conn, ObjectKind::Table, "t1", window, cx, |_, _, _, _| {
+                    Ok("CREATE TABLE `t1` (`id` int)".into())
+                });
+                win.pedir_definicao(&conn, ObjectKind::Procedure, "p1", window, cx, |_, _, _, _| {
+                    Ok("CREATE PROCEDURE `p1`() SELECT 1".into())
+                });
+                assert_eq!(win.definitions.len(), 2);
+            });
+        })
+        .unwrap();
+        cx.run_until_parked();
+
+        cx.update_window(handle, |_, window, cx| {
+            view.update(cx, |win, cx| {
+                let conn = win.tabs.itens()[0].read(cx).connection().clone();
+                assert!(win.definitions.is_empty());
+                assert_eq!(win.tabs.itens().len(), 3);
+                let textos: Vec<String> =
+                    win.tabs.itens().iter().skip(1).map(|t| t.read(cx).editor.read(cx).value().to_string()).collect();
+                assert!(textos.iter().any(|t| t == "CREATE TABLE `t1` (`id` int)"));
+                assert!(textos.iter().any(|t| t == "CREATE PROCEDURE `p1`() SELECT 1"));
+
+                win.pedir_definicao(&conn, ObjectKind::Table, "t1", window, cx, |_, _, _, _| {
+                    Ok("CREATE TABLE `t1` lida de novo".into())
+                });
+                win.pedir_definicao(&conn, ObjectKind::Table, "t1", window, cx, |_, _, _, _| {
+                    Ok("não deveria ler".into())
+                });
+                assert_eq!(win.definitions.len(), 1);
+            });
+        })
+        .unwrap();
+        cx.run_until_parked();
+
+        cx.update_window(handle, |_, window, cx| {
+            view.update(cx, |win, cx| {
+                let conn = win.tabs.itens()[0].read(cx).connection().clone();
+                assert!(win.definitions.is_empty());
+                assert_eq!(win.tabs.itens().len(), 4);
+                assert_eq!(win.tabs.itens()[3].read(cx).editor.read(cx).value(), "CREATE TABLE `t1` lida de novo");
+
+                win.pedir_definicao(&conn, ObjectKind::Procedure, "p1", window, cx, |_, _, _, _| {
+                    Err(DbError::Edit("Sem permissão para ver a definição da procedure p1.".into()))
+                });
+                assert_eq!(win.definitions.len(), 1);
+            });
+        })
+        .unwrap();
+        cx.run_until_parked();
+
+        cx.update_window(handle, |_, _, cx| {
+            view.update(cx, |win, _| {
+                assert!(win.definitions.is_empty());
+                assert_eq!(win.tabs.itens().len(), 4);
             });
         })
         .unwrap();

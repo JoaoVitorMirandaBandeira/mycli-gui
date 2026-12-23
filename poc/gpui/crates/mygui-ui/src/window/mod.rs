@@ -197,8 +197,9 @@ pub struct MainWindow {
     _save: Task<()>,
     /// Leitura do mapa do banco (◫ na lateral); um novo clique substitui o anterior.
     _er_map: Task<()>,
-    /// Leitura da definição de um objeto (#35); um novo clique substitui a anterior.
-    _definition: Task<()>,
+    /// Leituras de definição de objetos em andamento (#35), uma por pedido; cada uma sai ao
+    /// terminar, e fechar a janela cancela todas.
+    definitions: HashMap<objects::DefinitionKey, Task<()>>,
     /// Grupos de objetos recolhidos na lateral (procedures, functions...).
     collapsed_groups: HashSet<sidebar::Group>,
     _subs: Vec<Subscription>,
@@ -272,7 +273,7 @@ impl MainWindow {
             close_prompt: false,
             _save: Task::ready(()),
             _er_map: Task::ready(()),
-            _definition: Task::ready(()),
+            definitions: HashMap::new(),
             collapsed_groups: HashSet::new(),
             _subs: subs,
         };
@@ -1126,7 +1127,7 @@ impl MainWindow {
             close_prompt: false,
             _save: Task::ready(()),
             _er_map: Task::ready(()),
-            _definition: Task::ready(()),
+            definitions: HashMap::new(),
             collapsed_groups: HashSet::new(),
             _subs: Vec::new(),
         };
