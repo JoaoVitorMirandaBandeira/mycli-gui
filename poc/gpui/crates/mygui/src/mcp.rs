@@ -1,10 +1,11 @@
 //! `my-gui --mcp`: servidor MCP (Model Context Protocol) pela entrada e saída padrão (#41). Leva
 //! as conexões salvas no `~/.myclirc` para o Claude Code/Desktop sem copiar senha para outro lugar.
 //! Sem senha no `~/.myclirc`, a senha vem do cofre do sistema, lida só quando uma ferramenta vai
-//! conectar (`mcp_cofre`, por um processo filho): nunca na inicialização nem em `list_connections`.
+//! conectar (`mcp_cofre`, pelo próprio processo): nunca na inicialização nem em `list_connections`.
 //!
-//! JSON-RPC 2.0, uma mensagem por linha. Sem janela nem GPUI: o processo vive enquanto o cliente
-//! mantém a entrada aberta e sai quando ela fecha (nada fica órfão).
+//! JSON-RPC 2.0, uma mensagem por linha. Sem janela: o processo vive enquanto o cliente mantém a
+//! entrada aberta e sai quando ela fecha (nada fica órfão). O GPUI sem janela só começa no primeiro
+//! pedido de senha, na thread principal; o servidor roda numa thread própria (`main.rs`).
 //!
 //! Leitura somente: `query` e `explain` aceitam uma única instrução de leitura e recusam o resto antes
 //! de ir ao servidor (`mygui_core::sql::is_single_read_only`, nos dois modos de barra invertida), e cada
@@ -17,8 +18,12 @@
 //! relidas a cada chamada, para o que muda no my-gui valer já. Se o `state.json` existe e não lê, as
 //! ferramentas são recusadas: sem ele não se sabe o que esconder. Toda chamada vai para o log do app.
 use std::collections::{HashMap, HashSet};
-use std::io::{self, BufRead, Write};
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc;
+use std::thread;
 
 use mygui_core::plan::{self, Aliases, Insight, Kind, Note, Plan, Severity, fmt_n, real_name};
 use mygui_db::state_file::{self, Environment};
@@ -399,7 +404,10 @@ impl Server {
         if !self.sessions.contains_key(&key) {
             let mut info: ConnInfo = self.connection(alias)?.info.clone();
             if info.password.is_none() {
-                info.password = Some(self.senha_guardada(alias, &info)?);
+                let senha = self.senha_guardada(alias, &info)?;
+                // o cofre pode ter demorado: antes de conectar, a conexão ainda tem de ser a mesma e não de Produção
+                self.confirmar(alias, &info)?;
+                info.password = Some(senha);
             }
             if let Some(db) = db {
                 info.db = Some(db.to_string());
@@ -419,6 +427,19 @@ impl Server {
         })
     }
 
+    /// Depois da leitura do cofre, relê o `~/.myclirc` e o `state.json` (#41): a conexão tem de continuar
+    /// salva com os mesmos dados e não pode ter virado Produção. Senão, a senha que chegou não é usada.
+    fn confirmar(&mut self, alias: &str, antes: &ConnInfo) -> Result<(), String> {
+        self.refresh()?;
+        let agora = self.connection(alias)?;
+        if agora.info != *antes {
+            return Err(format!(
+                "a conexão '{alias}' mudou enquanto o cofre respondia: nada foi conectado. Peça de novo."
+            ));
+        }
+        Ok(())
+    }
+
     /// A senha de `alias` no cofre do sistema, para conectar quando o `~/.myclirc` não tem (#41). Vale
     /// só se o dono guardado é esta conexão (`vault::accept`): outra conta ou outro servidor não recebe
     /// a senha. Só lê; "não há senha" e "o cofre não respondeu" têm mensagens diferentes.
@@ -428,6 +449,12 @@ impl Server {
                 "a conexão '{alias}' não tem senha salva (nem no ~/.myclirc nem no cofre do sistema); salve a senha no my-gui para usá-la pelo MCP"
             )
         };
+        // um nome com `/` pode apontar para outra chave do cofre, como as da IA (`my-gui://ai/…`): não é lido
+        if alias.contains('/') {
+            return Err(format!(
+                "a conexão '{alias}' tem '/' no nome: o MCP não lê o cofre para ela (renomeie a conexão no my-gui, sem '/', ou guarde a senha no ~/.myclirc)"
+            ));
+        }
         let Some(cofre) = self.cofre.as_mut() else {
             return Err(sem_senha());
         };
@@ -455,9 +482,28 @@ pub fn conexoes_de_producao(state: &Path) -> Result<HashSet<String>, String> {
         .collect())
 }
 
-/// Atende até a entrada fechar. Erro só de E/S (a saída fechou, por exemplo).
-pub fn serve(server: &mut Server, input: impl BufRead, mut output: impl Write) -> io::Result<()> {
-    for line in input.lines() {
+/// Lê a entrada padrão numa thread própria e entrega cada linha por um canal. Ao acabar, liga
+/// `fechada`: a espera pelo cofre acaba, e o servidor sai depois das linhas que já chegaram (#41).
+pub fn ler_entrada_em_thread(fechada: Arc<AtomicBool>) -> mpsc::Receiver<io::Result<String>> {
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        for linha in io::stdin().lines() {
+            if tx.send(linha).is_err() {
+                break;
+            }
+        }
+        fechada.store(true, Ordering::SeqCst);
+    });
+    rx
+}
+
+/// Atende as linhas até o fim delas. Erro só de E/S (a saída fechou, por exemplo).
+pub fn serve(
+    server: &mut Server,
+    linhas: impl Iterator<Item = io::Result<String>>,
+    mut output: impl Write,
+) -> io::Result<()> {
+    for line in linhas {
         let line = line?;
         if line.trim().is_empty() {
             continue;
@@ -828,10 +874,14 @@ fn tools() -> Value {
 #[cfg(test)]
 mod tests {
     use std::fs;
+    use std::io::BufRead;
     use std::net::TcpListener;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::sync::{Arc, Mutex};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex, mpsc};
+    use std::thread;
+    use std::time::{Duration, Instant};
 
+    use crate::mcp_cofre::Canal;
     use crate::mcp_cofre::falso::{Falso, Resposta};
 
     use super::*;
@@ -981,7 +1031,7 @@ mod tests {
                      {\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n\
                      {\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}\n";
         let mut out = Vec::new();
-        serve(&mut s, input.as_bytes(), &mut out).unwrap();
+        serve(&mut s, input.as_bytes().lines(), &mut out).unwrap();
         let lines: Vec<Value> =
             String::from_utf8(out).unwrap().lines().map(|l| serde_json::from_str(l).unwrap()).collect();
         assert_eq!(lines.len(), 2);
@@ -1447,7 +1497,7 @@ mod tests {
     fn servidor_com_cofre(rc: &str, resposta: Resposta, log: fn(&str)) -> (Server, Arc<AtomicUsize>, PathBuf, PathBuf) {
         let (myclirc, state) = files(rc);
         let leituras = Arc::new(AtomicUsize::new(0));
-        let cofre = Falso { leituras: leituras.clone(), resposta };
+        let cofre = Falso { leituras: leituras.clone(), resposta, antes: None };
         let s = Server::new(Some(myclirc.clone()), Some(state.clone()), log).with_vault(Box::new(cofre));
         (s, leituras, myclirc, state)
     }
@@ -1568,6 +1618,110 @@ mod tests {
         assert_eq!(novo.accept().unwrap_err().kind(), io::ErrorKind::WouldBlock, "a conexão foi ao servidor novo");
     }
 
+    #[test]
+    fn alias_com_barra_nunca_chega_ao_cofre() {
+        // salvo no ~/.myclirc e sem senha: não pode ler a chave da IA (`my-gui://ai/…`)
+        let (myclirc, state) = files("[alias_dsn]\nai/anthropic = mysql://root@127.0.0.1:1/\n");
+        let leituras = Arc::new(AtomicUsize::new(0));
+        let cofre = Falso {
+            leituras: leituras.clone(),
+            resposta: Resposta::Senha("root@127.0.0.1:1", "segredo-sintetico"),
+            antes: None,
+        };
+        let mut s = Server::new(Some(myclirc), Some(state), |_| {}).with_vault(Box::new(cofre));
+        let r = tool(&mut s, "list_databases", json!({ "connection": "ai/anthropic" }));
+        assert_eq!(r["result"]["isError"], true);
+        assert!(resposta_texto(&r).contains("tem '/' no nome"), "{r}");
+        assert_eq!(lidas(&leituras), 0, "leu o cofre para um nome com '/'");
+    }
+
+    /// Um servidor com `sem_senha` sem senha no arquivo e um cofre que, antes de responder, roda `mudar`
+    /// (como se o usuário mudasse algo durante a espera). Devolve o servidor e os caminhos dos arquivos.
+    fn com_mudanca_no_cofre(mudar: impl Fn(&Path, &Path) + 'static) -> (Server, PathBuf, PathBuf) {
+        let (myclirc, state) = files(RC);
+        let (m, s) = (myclirc.clone(), state.clone());
+        let cofre = Falso {
+            leituras: Arc::new(AtomicUsize::new(0)),
+            resposta: Resposta::Senha("root@127.0.0.1:1", "segredo-sintetico"),
+            antes: Some(Box::new(move || mudar(&m, &s))),
+        };
+        let srv = Server::new(Some(myclirc.clone()), Some(state.clone()), |_| {}).with_vault(Box::new(cofre));
+        (srv, myclirc, state)
+    }
+
+    #[test]
+    fn conexao_que_vira_producao_durante_o_cofre_nao_conecta() {
+        let (mut s, _, _) = com_mudanca_no_cofre(|_, state| {
+            state_file::set_protection(state, None, "sem_senha", false, Environment::Production).unwrap();
+        });
+        let r = tool(&mut s, "list_databases", json!({ "connection": "sem_senha" }));
+        let t = resposta_texto(&r);
+        assert!(t.contains("é de Produção") && !t.starts_with("não conectou"), "{t}");
+        assert!(s.sessions.is_empty());
+    }
+
+    #[test]
+    fn conexao_sumida_durante_o_cofre_nao_conecta() {
+        let (mut s, _, _) = com_mudanca_no_cofre(|myclirc, _| {
+            fs::write(myclirc, "[alias_dsn]\nlocal = mysql://root:demo@127.0.0.1:1/demo\n").unwrap();
+        });
+        let r = tool(&mut s, "list_databases", json!({ "connection": "sem_senha" }));
+        let t = resposta_texto(&r);
+        assert!(t.contains("não encontrada") && !t.starts_with("não conectou"), "{t}");
+        assert!(s.sessions.is_empty());
+    }
+
+    #[test]
+    fn conexao_mudada_durante_o_cofre_nao_conecta() {
+        let (mut s, _, _) = com_mudanca_no_cofre(|myclirc, _| {
+            fs::write(myclirc, "[alias_dsn]\nsem_senha = mysql://root@127.0.0.1:2/\n").unwrap();
+        });
+        let r = tool(&mut s, "list_databases", json!({ "connection": "sem_senha" }));
+        let t = resposta_texto(&r);
+        assert!(t.contains("mudou enquanto o cofre respondia") && !t.starts_with("não conectou"), "{t}");
+        assert!(s.sessions.is_empty());
+    }
+
+    #[test]
+    fn nenhum_pedido_ao_gpui_antes_de_uma_ferramenta_conectar() {
+        let (tx, rx) = async_channel::unbounded();
+        let cofre = Canal::new(tx, Arc::new(AtomicBool::new(false)));
+        let (myclirc, state) = files(RC);
+        let mut s = Server::new(Some(myclirc), Some(state), |_| {}).with_vault(Box::new(cofre));
+        call(&mut s, json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {} }));
+        call(&mut s, json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list" }));
+        call(&mut s, json!({ "jsonrpc": "2.0", "id": 3, "method": "ping" }));
+        tool(&mut s, "list_connections", json!({}));
+        assert!(rx.try_recv().is_err(), "uma chamada que não conecta já pediu o cofre");
+    }
+
+    #[test]
+    fn fechar_a_entrada_acorda_a_espera_pelo_cofre_e_o_servidor_sai() {
+        let (pedidos_tx, pedidos_rx) = async_channel::unbounded();
+        let fechada = Arc::new(AtomicBool::new(false));
+        let cofre = Canal::new(pedidos_tx, fechada.clone());
+        let (myclirc, state) = files(RC);
+        let mut s = Server::new(Some(myclirc), Some(state), |_| {}).with_vault(Box::new(cofre));
+        let (linha_tx, linha_rx) = mpsc::channel::<io::Result<String>>();
+        let pedido = json!({ "jsonrpc": "2.0", "id": 9, "method": "tools/call", "params": { "name": "list_databases", "arguments": { "connection": "sem_senha" } } });
+        linha_tx.send(Ok(pedido.to_string())).unwrap();
+        let gpui = thread::spawn(move || {
+            // o GPUI recebe o pedido e não responde; a entrada fecha logo depois
+            let segurado = pedidos_rx.recv_blocking().unwrap();
+            thread::sleep(Duration::from_millis(100));
+            fechada.store(true, Ordering::SeqCst);
+            drop(linha_tx);
+            segurado
+        });
+        let mut saida = Vec::new();
+        let inicio = Instant::now();
+        serve(&mut s, linha_rx.into_iter(), &mut saida).unwrap();
+        assert!(inicio.elapsed() < Duration::from_secs(5), "o servidor ficou esperando o cofre");
+        drop(gpui.join().unwrap());
+        let texto = String::from_utf8(saida).unwrap();
+        assert!(texto.contains("a entrada do MCP foi fechada"), "{texto}");
+    }
+
     /// Os testes que falam com o socket da instância única (só Unix).
     #[cfg(unix)]
     mod entrega {
@@ -1680,7 +1834,7 @@ mod tests {
         fn open_in_my_com_janela_antiga_pede_para_atualizar() {
             let path = dir().join("my-gui.sock");
             let listener = UnixListener::bind(&path).unwrap();
-            let antiga = std::thread::spawn(move || {
+            let antiga = thread::spawn(move || {
                 let (mut stream, _) = listener.accept().unwrap();
                 // a janela antiga lê só 512 bytes, responde `erro` e fecha com o resto por ler
                 let mut buf = [0u8; 512];
@@ -1700,7 +1854,7 @@ mod tests {
             static SEEN: Mutex<Vec<String>> = Mutex::new(Vec::new());
             let path = dir().join("my-gui.sock");
             let listener = UnixListener::bind(&path).unwrap();
-            let janela = std::thread::spawn(move || {
+            let janela = thread::spawn(move || {
                 let (mut stream, _) = listener.accept().unwrap();
                 let mut line = String::new();
                 BufReader::new(&stream).read_line(&mut line).unwrap();
@@ -1726,7 +1880,7 @@ mod tests {
             static SEEN: Mutex<Vec<String>> = Mutex::new(Vec::new());
             let path = dir().join("my-gui.sock");
             let listener = UnixListener::bind(&path).unwrap();
-            let janela = std::thread::spawn(move || {
+            let janela = thread::spawn(move || {
                 let (stream, _) = listener.accept().unwrap();
                 let mut line = String::new();
                 BufReader::new(&stream).read_line(&mut line).unwrap();
@@ -1750,7 +1904,7 @@ mod tests {
             static SEEN: Mutex<Vec<String>> = Mutex::new(Vec::new());
             let path = dir().join("my-gui.sock");
             let listener = UnixListener::bind(&path).unwrap();
-            let janela = std::thread::spawn(move || {
+            let janela = thread::spawn(move || {
                 let (mut stream, _) = listener.accept().unwrap();
                 let mut line = String::new();
                 BufReader::new(&stream).read_line(&mut line).unwrap();
