@@ -89,19 +89,8 @@ chmod 644 "$pkg_root/usr/share/doc/my-gui/copyright"
 
 # StartupWMClass combina com app_id "my-gui" em poc/gpui/crates/mygui/src/main.rs.
 # Exec chama /usr/bin/my-gui direto (sem script wrapper nem processo intermediário).
-cat > "$pkg_root/usr/share/applications/my-gui.desktop" <<'DESK'
-[Desktop Entry]
-Type=Application
-Name=my-gui
-GenericName=Cliente MySQL
-Comment=Cliente MySQL/MariaDB leve e nativo
-Exec=/usr/bin/my-gui
-Icon=my-gui
-Terminal=false
-Categories=Development;Database;
-Keywords=mysql;mariadb;sql;database;banco;
-StartupWMClass=my-gui
-DESK
+sed 's|@EXEC@|/usr/bin/my-gui|' my-gui/my-gui.desktop.in \
+  > "$pkg_root/usr/share/applications/my-gui.desktop"
 chmod 644 "$pkg_root/usr/share/applications/my-gui.desktop"
 
 if command -v desktop-file-validate >/dev/null; then
