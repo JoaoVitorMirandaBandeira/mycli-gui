@@ -1646,6 +1646,24 @@ mod tests {
         (handle, tab)
     }
 
+    /// Depois de a janela apontar a aba para a conexão com `outro` (`UseDb`), a próxima execução usa o runner
+    /// desse banco: o runner antigo fecha e o novo tem `outro` como banco (o handshake é conferido em `runner`).
+    #[gpui_kit::test]
+    fn conexao_com_outro_banco_vira_o_runner_da_proxima_execucao(cx: &mut TestAppContext) {
+        let (handle, tab) = aba(cx, "SELECT 1");
+        cx.update_window(handle, |_, _, cx| {
+            tab.update(cx, |t, cx| {
+                assert_eq!(t.runner_db().as_deref(), Some("demo"));
+                let outro = cx
+                    .new(|cx| Connection::new(ConnInfo::from_url("mysql://test@127.0.0.1:1/outro").unwrap(), None, cx));
+                t.set_connection(outro, cx);
+                assert!(t.sync_runner(cx));
+                assert_eq!(t.runner_db().as_deref(), Some("outro"));
+            })
+        })
+        .unwrap();
+    }
+
     /// O assistente ligado (sem chamar provedor algum: os testes não enviam nada).
     fn liga_ia(cx: &mut TestAppContext) {
         cx.update(|cx| {

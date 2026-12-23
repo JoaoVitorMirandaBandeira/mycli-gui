@@ -649,7 +649,9 @@ impl Conn {
     }
 
     fn handle_err(&mut self) {
-        self.0.status_flags = StatusFlags::empty();
+        // o ERR não traz o status da sessão: uma transação aberta continua no servidor, então só o bit
+        // de transação fica; o próximo OK (inclusive o do ping) corrige o resto
+        self.0.status_flags &= StatusFlags::SERVER_STATUS_IN_TRANS;
         self.0.has_results = false;
         self.0.ok_packet = None;
     }
@@ -1351,6 +1353,26 @@ impl Conn {
     pub fn ping(&mut self) -> Result<(), Error> {
         self.write_command(Command::COM_PING, &[])?;
         self.drop_packet()
+    }
+
+    /// Como [`Conn::ping`], mas com `timeout` de leitura e escrita só nesta ida e volta: quem
+    /// verifica uma conexão parada não espera o `read_timeout` das consultas longas. Se o ping
+    /// der certo, os timeouts voltam aos de `opts`; se falhar, a conexão não serve mais e fica como
+    /// está (quem chamou a descarta).
+    pub fn ping_within(&mut self, timeout: std::time::Duration) -> Result<(), Error> {
+        let read = self.0.opts.get_read_timeout().copied();
+        let write = self.0.opts.get_write_timeout().copied();
+        self.stream_mut().get_mut().set_timeouts(Some(timeout), Some(timeout)).map_err(Error::IoError)?;
+        self.write_command(Command::COM_PING, &[])?;
+        // o OK do ping também traz o status da sessão (ver `in_transaction`), então passa por `handle_ok`
+        let payload = self.read_packet()?;
+        self.handle_ok::<CommonOkPacket>(&payload)?;
+        self.stream_mut().get_mut().set_timeouts(read, write).map_err(Error::IoError)
+    }
+
+    /// O servidor diz que há transação aberta (`SERVER_STATUS_IN_TRANS` do último pacote de status).
+    pub fn in_transaction(&self) -> bool {
+        self.0.status_flags.contains(StatusFlags::SERVER_STATUS_IN_TRANS)
     }
 
     /// Executes [`COM_INIT_DB`](https://dev.mysql.com/doc/dev/mysql-server/latest/page_protocol_com_init_db.html)
