@@ -11,6 +11,7 @@ mod header;
 pub use header::MACOS_TRAFFIC_LIGHTS;
 mod help;
 mod history;
+mod objects;
 mod password;
 mod settings;
 pub(crate) use settings::AiRuntime;
@@ -197,6 +198,11 @@ pub struct MainWindow {
     _save: Task<()>,
     /// Leitura do mapa do banco (◫ na lateral); um novo clique substitui o anterior.
     _er_map: Task<()>,
+    /// Leituras de definição de objetos em andamento (#35), uma por pedido; cada uma sai ao
+    /// terminar, e fechar a janela cancela todas.
+    definitions: HashMap<objects::DefinitionKey, Task<()>>,
+    /// Grupos de objetos recolhidos na lateral (procedures, functions...).
+    collapsed_groups: HashSet<sidebar::Group>,
     _subs: Vec<Subscription>,
 }
 
@@ -209,7 +215,7 @@ impl MainWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let filter = cx.new(|cx| InputState::new(window, cx).placeholder("filtrar tabelas…"));
+        let filter = cx.new(|cx| InputState::new(window, cx).placeholder("filtrar tabelas e objetos…"));
         let db_filter = cx.new(|cx| InputState::new(window, cx).placeholder("filtrar bancos…"));
         let updater = cx.new(|cx| Updater::new(relaunch, cx));
         let subs = vec![
@@ -268,6 +274,8 @@ impl MainWindow {
             close_prompt: false,
             _save: Task::ready(()),
             _er_map: Task::ready(()),
+            definitions: HashMap::new(),
+            collapsed_groups: HashSet::new(),
             _subs: subs,
         };
         // a sessão anterior volta: cada aba com o próprio alias e banco, e a aba ativa
@@ -996,10 +1004,27 @@ impl Render for MainWindow {
         let width = f32::from(window.viewport_size().width);
         let header = header::render(self, &p, width, window.is_fullscreen(), cx);
         let active = self.active_connection(cx);
+        // os objetos do banco (#35) só são lidos com a lateral aberta: a leitura é preguiçosa
+        if self.sidebar {
+            active.update(cx, |c, cx| c.ensure_objects(cx));
+        }
         let schema = active.read(cx).schema.clone();
         let environment = crate::tab::protection::environment_color(active.read(cx).environment, &p);
+        let objects = sidebar::ObjectsView {
+            read: active.read(cx).objects(),
+            collapsed: self.collapsed_groups.clone(),
+            conn: active.clone(),
+        };
         let sidebar = self.sidebar.then(|| {
-            sidebar::render(&self.filter.clone(), &schema, &self.open_tables.clone(), self.sidebar_width, &p, cx)
+            sidebar::render(
+                &self.filter.clone(),
+                &schema,
+                &self.open_tables.clone(),
+                &objects,
+                self.sidebar_width,
+                &p,
+                cx,
+            )
         });
         let inset = window.client_inset().map_or(0.0, f32::from);
         let tab_bar = tab_bar::render(self.tabs.itens(), self.tabs.ativa(), &p, cx);
@@ -1103,6 +1128,8 @@ impl MainWindow {
             close_prompt: false,
             _save: Task::ready(()),
             _er_map: Task::ready(()),
+            definitions: HashMap::new(),
+            collapsed_groups: HashSet::new(),
             _subs: Vec::new(),
         };
         this.new_tab(initial_sql, window, cx);
