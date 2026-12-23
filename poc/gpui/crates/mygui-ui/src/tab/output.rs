@@ -34,6 +34,9 @@ pub struct GridOutput {
     pub statement_result: usize,
     /// SQL original da aba (antes de reescritas automáticas de filtro/ordenação da grade).
     pub base_sql: String,
+    /// O mesmo SQL como o usuário escreveu (com os marcadores): é o que a grade reescreve no editor
+    /// e o que vai ao histórico. Igual a `base_sql` sem parâmetros.
+    pub base_source: String,
     /// O que vem depois da contagem de linhas na barra (` · 12 ms`); a contagem sai da grade.
     pub tail: SharedString,
     /// "cortado no máximo de linhas", em destaque.
