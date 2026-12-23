@@ -190,6 +190,7 @@ impl Server {
 
     fn list_databases(&mut self, args: &Value) -> Result<Value, String> {
         let alias = text(args, "connection")?;
+        self.checked("list_databases", alias, None)?;
         (self.log)(&format!("mcp: list_databases em '{alias}'"));
         let dbs = self.with_session(alias, None, Session::databases)?;
         Ok(json!(dbs))
@@ -197,6 +198,7 @@ impl Server {
 
     fn list_tables(&mut self, args: &Value) -> Result<Value, String> {
         let alias = text(args, "connection")?;
+        self.checked("list_tables", alias, None)?;
         let db = self.database(alias, args)?;
         (self.log)(&format!("mcp: list_tables em '{alias}' ({db})"));
         let schema = self.with_session(alias, Some(&db), Session::schema)?;
@@ -206,6 +208,7 @@ impl Server {
     fn describe_table(&mut self, args: &Value) -> Result<Value, String> {
         let alias = text(args, "connection")?;
         let table = text(args, "table")?.to_string();
+        self.checked("describe_table", alias, None)?;
         let db = self.database(alias, args)?;
         (self.log)(&format!("mcp: describe_table em '{alias}' ({db}.{table})"));
         let (columns, indexes, fks, incoming) = self.with_session(alias, None, |s| {
@@ -286,7 +289,7 @@ impl Server {
         let alias = text(args, "connection")?;
         let sql = text(args, "sql")?;
         let db = args.get("database").and_then(Value::as_str).filter(|d| !d.is_empty()).map(str::to_string);
-        self.connection(alias)?;
+        self.checked(tool, alias, Some(sql))?;
         if !mygui_core::sql::is_single_read_only(sql) {
             (self.log)(&format!("mcp: {tool} RECUSADA em '{alias}' (não é só leitura): {}", shown_sql(sql)));
             return Err(REFUSED_WRITE.into());
@@ -334,15 +337,24 @@ impl Server {
         entregar(self.socket.as_deref(), alias, db, sql)
     }
 
+    /// `connection` para a ferramenta `tool` que pediu a conexão: a recusa vai para o log com o nome
+    /// dela (a atividade mostra de qual chamada se trata), com o SQL quando há, e a chamada não entra
+    /// como aceita (#41).
+    fn checked(&self, tool: &str, alias: &str, sql: Option<&str>) -> Result<&SavedConnection, String> {
+        self.connection(alias).inspect_err(|_| {
+            let motivo = if self.hidden.contains(alias) { "de Produção" } else { "não encontrada" };
+            let sql = sql.map(|s| format!(": {}", shown_sql(s))).unwrap_or_default();
+            (self.log)(&format!("mcp: {tool} RECUSADA em '{alias}' ({motivo}){sql}"));
+        })
+    }
+
     fn connection(&self, alias: &str) -> Result<&SavedConnection, String> {
         if self.hidden.contains(alias) {
-            (self.log)(&format!("mcp: recusado: '{alias}' é de Produção"));
             return Err(format!(
                 "a conexão '{alias}' é de Produção: conexões de Produção ficam fora do MCP. Para usá-la, mude o ambiente dela no my-gui; o MCP não altera isso."
             ));
         }
         self.saved.iter().find(|s| s.alias == alias).ok_or_else(|| {
-            (self.log)(&format!("mcp: recusado: conexão '{alias}' não encontrada"));
             let names: Vec<&str> =
                 self.saved.iter().filter(|s| !self.hidden.contains(&s.alias)).map(|s| s.alias.as_str()).collect();
             format!("conexão '{alias}' não encontrada (salvas: {})", names.join(", "))
@@ -1012,6 +1024,41 @@ mod tests {
         let seen = SEEN.lock().unwrap();
         assert_eq!(seen[0], "mcp: list_connections");
         assert!(seen[1].contains("RECUSADA") && seen[1].contains("DELETE FROM t"), "{seen:?}");
+    }
+
+    #[test]
+    fn recusa_de_producao_leva_o_nome_da_ferramenta_e_nao_conta_como_aceita() {
+        static SEEN: Mutex<Vec<String>> = Mutex::new(Vec::new());
+        let (myclirc, state) = files(RC);
+        state_file::set_protection(&state, None, "local", false, Environment::Production).unwrap();
+        let mut s = Server::new(Some(myclirc), Some(state), |m| SEEN.lock().unwrap().push(m.to_string()));
+        let chamadas = [
+            ("list_databases", json!({ "connection": "local" })),
+            ("list_tables", json!({ "connection": "local", "database": "demo" })),
+            ("describe_table", json!({ "connection": "local", "database": "demo", "table": "t" })),
+            ("query", json!({ "connection": "local", "sql": "SELECT 1" })),
+            ("list_connections", json!({})),
+        ];
+        for (name, args) in chamadas.clone() {
+            tool(&mut s, name, args);
+        }
+        let seen = SEEN.lock().unwrap().clone();
+        assert_eq!(seen.len(), chamadas.len(), "{seen:?}");
+        for (line, (name, _)) in seen.iter().zip(&chamadas) {
+            if *name == "list_connections" {
+                assert_eq!(line, "mcp: list_connections");
+            } else if *name == "query" {
+                // a consulta recusada leva o SQL, para a atividade mostrar o que foi pedido
+                assert_eq!(line, "mcp: query RECUSADA em 'local' (de Produção): SELECT 1");
+            } else {
+                assert_eq!(line, &format!("mcp: {name} RECUSADA em 'local' (de Produção)"));
+            }
+        }
+        // o que o servidor grava é o que a atividade do app lê: recusada e aceita nas linhas certas
+        let lida = |line: &str| mygui_core::mcp_log::parse_line(&format!("2026-12-22T10:00:00Z INFO {line}")).unwrap();
+        assert!(!lida(&seen[0]).accepted);
+        assert_eq!(lida(&seen[0]).tool, "list_databases");
+        assert!(lida(&seen[4]).accepted);
     }
 
     #[test]
