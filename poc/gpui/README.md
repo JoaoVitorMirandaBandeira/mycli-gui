@@ -46,6 +46,23 @@ Com o mapa aberto, Ctrl+Enter, F5, Ctrl+E e Ctrl+Shift+Enter só levam ao editor
 a próxima tecla executa. Ctrl+W fecha só o mapa. Fechar a aba do mapa fecha o mapa; fechar outra
 aba não. Fora do mapa, o filtro da lateral não executa SQL.
 
+**Comparar schemas** (paleta, ou "Comparar schemas…" no menu da conexão) lê dois bancos e lista
+as diferenças de tabelas, views e rotinas, com criado, removido e alterado e o antes e o depois de
+cada atributo. Origem e destino começam na conexão e no banco da aba; cada lado pode ser outra
+conexão salva ou outro banco da mesma, e "⇄ Trocar lados" inverte os dois. O script altera só o
+**destino**, para ficar igual à origem. Blocos que perdem dados vêm comentados em `DESTRUTIVO`, e os
+que dependem deles, em `PENDENTE`; o script nunca é executado pela tela. "Abrir em nova aba" abre
+o script no destino, sem executar, e avisa se a conexão salva mudou depois da leitura. Destino em
+Produção ou somente leitura aparece na tela (e a aba aberta também mostra o aviso). Cada lado é lido
+em segundo plano, numa sessão própria com limite de 2 minutos; cancelar, trocar a escolha ou fechar
+a tela manda `KILL QUERY`. Os destinos que a tela abriu saem junto com ela quando nenhuma aba os usa,
+e o túnel deles fecha depois que as leituras param, sem travar a janela. Trocar de aba ou abrir o
+mapa também fecha a tela. Objeto que a leitura deixou de fora (sem permissão, ou que não deu para
+ler) sai dos dois lados só pelo que o aviso aponta: índice ou FK só ele, view e rotina só o código,
+coluna gerada a tabela inteira. Aviso que não diz o que saiu esconde os removidos. Com a tela aberta,
+F5, Ctrl+Enter, Ctrl+E e Ctrl+Shift+Enter só voltam ao editor, sem executar, inclusive com o foco no
+filtro.
+
 A organização já é a da v2: as regras ficam separadas da interface e são verificadas pelas mesmas fixtures da v1 (`tests/spec/`).
 
 ## Organização

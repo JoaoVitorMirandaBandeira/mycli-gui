@@ -1317,7 +1317,7 @@ fn schema_read_de_dois_bancos_iguais_da_diff_vazio() {
     assert_eq!(leitura_a.banco.codigo.len(), 3);
     let dif = mygui_core::schema_diff::diff(&leitura_a.banco, &leitura_b.banco);
     assert!(dif.vazia(), "{}", mygui_core::schema_diff::script(&dif));
-    assert!(leitura_a.avisos.iter().any(|aviso| aviso.contains("DEFINER")), "avisos: {:?}", leitura_a.avisos);
+    assert!(leitura_a.avisos.iter().any(|aviso| aviso.texto.contains("DEFINER")), "avisos: {:?}", leitura_a.avisos);
     let cliente = leitura_a.banco.tabelas.iter().find(|t| t.nome == "cliente").unwrap();
     assert_eq!(cliente.comentario, "d'água \\ fim");
     let nome = cliente.colunas.iter().find(|c| c.nome == "nome").unwrap();
@@ -1431,7 +1431,7 @@ fn schema_read_script_ativo_no_destino_deixa_so_o_comentado() {
         origem.banco.codigo.iter().all(|c| !c.definicao.contains(&format!("`{src}`."))),
         "sobrou qualificador do banco de origem"
     );
-    assert!(origem.avisos.iter().any(|aviso| aviso.contains("DEFINER")), "avisos: {:?}", origem.avisos);
+    assert!(origem.avisos.iter().any(|aviso| aviso.texto.contains("DEFINER")), "avisos: {:?}", origem.avisos);
 
     for leitura in [&depois, &depois2] {
         assert!(leitura.banco.tabelas.iter().any(|t| t.nome == "sobra"), "tabela só do destino sumiu");
@@ -2521,7 +2521,7 @@ fn schema_read_expressoes_do_show_create_ida_e_volta() {
     if !mariadb {
         assert!(dexpr.contains("_utf8mb4'"), "{dexpr}");
     }
-    assert!(!origem.avisos.iter().any(|a| a.contains("SHOW CREATE TABLE")), "{:?}", origem.avisos);
+    assert!(!origem.avisos.iter().any(|a| a.texto.contains("SHOW CREATE TABLE")), "{:?}", origem.avisos);
     assert!(!roteiro.contains("_latin1"), "{roteiro}");
     assert!(novo.vazia(), "{}", mygui_core::schema_diff::script(&novo));
 }
@@ -2593,8 +2593,16 @@ fn schema_read_indice_invisivel_nao_gera_drop_nem_add() {
     })();
     let (origem, destino, dif) = resultado.unwrap();
 
-    assert!(origem.avisos.iter().any(|a| a.contains("ix") && a.contains(aviso_indice)), "{:?}", origem.avisos);
-    assert!(destino.avisos.iter().any(|a| a.contains("ix") && a.contains(aviso_indice)), "{:?}", destino.avisos);
+    assert!(
+        origem.avisos.iter().any(|a| a.texto.contains("ix") && a.texto.contains(aviso_indice)),
+        "{:?}",
+        origem.avisos
+    );
+    assert!(
+        destino.avisos.iter().any(|a| a.texto.contains("ix") && a.texto.contains(aviso_indice)),
+        "{:?}",
+        destino.avisos
+    );
     assert!(dif.vazia(), "{}", mygui_core::schema_diff::script(&dif));
     assert!(dif.avisos.iter().any(|a| a.contains("ix") && a.contains(aviso_diff)), "{:?}", dif.avisos);
     let roteiro = mygui_core::schema_diff::script(&dif);
@@ -2639,7 +2647,8 @@ fn schema_read_nome_igual_ao_banco_no_servidor() {
     assert!(p.definicao.contains(&format!("WHERE `{db}`.`id` = 1")), "{}", p.definicao);
     assert!(!p.definicao.contains("WHERE `id` = 1"), "{}", p.definicao);
 
-    let avisos = leitura.avisos.join("\n");
+    let avisos: Vec<&str> = leitura.avisos.iter().map(|a| a.texto.as_str()).collect();
+    let avisos = avisos.join("\n");
     assert!(avisos.contains("v_alias") && avisos.contains(&format!("`{db}.`")), "{avisos}");
     assert!(avisos.contains("`p`") && avisos.contains("corpo"), "{avisos}");
 }

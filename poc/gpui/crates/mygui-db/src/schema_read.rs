@@ -5,6 +5,7 @@
 //! de view e rotina pedem um `SHOW CREATE` por objeto. Nada é escrito no servidor.
 use std::collections::HashMap;
 
+use mygui_core::schema_compare::{Alvo, AvisoLeitura, Efeito};
 use mygui_core::schema_diff::{
     Banco, ChaveEstrangeira, Codigo, Coluna, ColunaGerada, ColunaIndice, Indice, Padrao, Tabela, TipoCodigo,
 };
@@ -17,11 +18,16 @@ use crate::objects::{ObjectKind, show_create_sql};
 use crate::{DbError, DbResult, ServerInfo, Session};
 
 /// Modelo de um banco e os avisos do que ficou de fora (sem permissão, outro banco ou recurso
-/// que o modelo não representa).
+/// que o modelo não representa). Cada aviso diz o efeito dele na comparação.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Leitura {
     pub banco: Banco,
-    pub avisos: Vec<String>,
+    pub avisos: Vec<AvisoLeitura>,
+}
+
+/// Erro de leitura cancelada: para antes da próxima consulta quando `cancelado` já é `true`.
+fn parar_se_cancelado(cancelado: &dyn Fn() -> bool) -> DbResult<()> {
+    if cancelado() { Err(DbError::Cancelled) } else { Ok(()) }
 }
 
 /// Códigos do servidor para "sem permissão": banco (1044), tabela (1142), privilégio específico
@@ -242,17 +248,25 @@ impl Session {
     /// Lê um banco inteiro para o modelo de comparação (`mygui_core::schema_diff`). Só consulta;
     /// banco inexistente ou sem permissão é erro, não um banco vazio.
     pub fn ler_banco(&mut self, db: &str) -> DbResult<Leitura> {
+        self.ler_banco_cancelavel(db, &|| false)
+    }
+
+    /// Como `ler_banco`, mas confere `cancelado` antes de cada consulta: quando ele vira `true`, a
+    /// leitura para com `DbError::Cancelled` e não manda mais nenhuma consulta.
+    pub fn ler_banco_cancelavel(&mut self, db: &str, cancelado: &dyn Fn() -> bool) -> DbResult<Leitura> {
         if db.is_empty() || db.contains('\0') {
             return Err(DbError::Edit("Nome de banco inválido.".into()));
         }
         if banco_de_sistema(db) {
             return Err(erro_banco_de_sistema(db));
         }
+        parar_se_cancelado(cancelado)?;
         let server = self.server_info()?;
         let mariadb = server.is_mariadb();
         let caps = capacidades(&server);
         let conn = self.conn()?;
 
+        parar_se_cancelado(cancelado)?;
         let existe: Option<String> = conn.exec_first(
             "SELECT schema_name FROM information_schema.schemata \
              WHERE schema_name = ? AND BINARY schema_name = ?",
@@ -262,6 +276,7 @@ impl Session {
             return Err(erro_banco_indisponivel(db));
         }
 
+        parar_se_cancelado(cancelado)?;
         let rows: Vec<TabelaRow> = conn.exec(
             "SELECT table_schema, table_name, table_type, engine, table_collation, table_comment \
                  FROM information_schema.tables \
@@ -283,6 +298,7 @@ impl Session {
             })
             .collect();
         if tabelas.is_empty() {
+            parar_se_cancelado(cancelado)?;
             confirmar_acesso_a_banco_vazio(conn, db)?;
         }
 
@@ -300,6 +316,7 @@ impl Session {
              WHERE table_schema = ? AND BINARY table_schema = ? \
              ORDER BY table_name, BINARY table_name, ordinal_position"
         );
+        parar_se_cancelado(cancelado)?;
         let rows: Vec<ColunaRow> = conn.exec(&sql, (db, db))?;
         let colunas: Vec<ColunaBruta> = rows
             .into_iter()
@@ -342,6 +359,7 @@ impl Session {
         };
         let mut expressoes = HashMap::new();
         for tabela in tabelas_com_expressao {
+            parar_se_cancelado(cancelado)?;
             let texto = match show_create_table_sql(Some(db), &tabela) {
                 Some(sql) => ler_show_create_tabela(conn, &sql)?,
                 None => None,
@@ -364,6 +382,7 @@ impl Session {
              WHERE table_schema = ? AND BINARY table_schema = ? \
              ORDER BY table_name, BINARY table_name, index_name, BINARY index_name, seq_in_index"
         );
+        parar_se_cancelado(cancelado)?;
         let rows: Vec<IndiceRow> = conn.exec(&sql, (db, db))?;
         let indices: Vec<IndiceBruto> = rows
             .into_iter()
@@ -405,6 +424,7 @@ impl Session {
             )
             .collect();
 
+        parar_se_cancelado(cancelado)?;
         let rows: Vec<FkRow> = conn.exec(
             "SELECT k.table_schema, k.table_name, k.constraint_name, k.column_name, k.ordinal_position, \
                     k.referenced_table_schema, k.referenced_table_name, k.referenced_column_name, \
@@ -439,6 +459,7 @@ impl Session {
             )
             .collect();
 
+        parar_se_cancelado(cancelado)?;
         let rows: Vec<ParRow> = conn.exec(
             "SELECT DISTINCT table_schema, table_name FROM information_schema.partitions \
              WHERE table_schema = ? AND BINARY table_schema = ? AND partition_name IS NOT NULL \
@@ -450,6 +471,7 @@ impl Session {
             .filter_map(|(schema, tabela)| Some(ParticaoBruta { schema: schema?, tabela: tabela? }))
             .collect();
 
+        parar_se_cancelado(cancelado)?;
         let rows: Vec<TriplaRow> = conn.exec(
             "SELECT table_schema, table_name, constraint_name FROM information_schema.table_constraints \
              WHERE table_schema = ? AND BINARY table_schema = ? AND constraint_type = 'CHECK' \
@@ -461,6 +483,7 @@ impl Session {
             .filter_map(|(schema, tabela, nome)| Some(CheckBruto { schema: schema?, tabela: tabela?, nome: nome? }))
             .collect();
 
+        parar_se_cancelado(cancelado)?;
         let rows: Vec<TriplaRow> = conn.exec(
             "SELECT trigger_schema, event_object_table, trigger_name FROM information_schema.triggers \
              WHERE trigger_schema = ? AND BINARY trigger_schema = ? \
@@ -472,6 +495,7 @@ impl Session {
             .filter_map(|(schema, tabela, nome)| Some(TriggerBruto { schema: schema?, tabela: tabela?, nome: nome? }))
             .collect();
 
+        parar_se_cancelado(cancelado)?;
         let rows: Vec<ParRow> = conn.exec(
             "SELECT event_schema, event_name FROM information_schema.events \
              WHERE event_schema = ? AND BINARY event_schema = ? \
@@ -483,9 +507,11 @@ impl Session {
 
         let mut definicoes = Vec::new();
         for nome in vistas {
+            parar_se_cancelado(cancelado)?;
             let resultado = ler_definicao(conn, db, TipoCodigo::View, &nome)?;
             definicoes.push(DefinicaoBruta { tipo: TipoCodigo::View, nome, resultado });
         }
+        parar_se_cancelado(cancelado)?;
         let rows: Vec<TriplaRow> = conn.exec(
             "SELECT routine_schema, routine_name, routine_type FROM information_schema.routines \
              WHERE routine_schema = ? AND BINARY routine_schema = ? \
@@ -505,6 +531,7 @@ impl Session {
             } else {
                 continue;
             };
+            parar_se_cancelado(cancelado)?;
             let resultado = ler_definicao(conn, db, tipo, &nome)?;
             definicoes.push(DefinicaoBruta { tipo, nome, resultado });
         }
@@ -855,7 +882,10 @@ fn montar_banco(db: &str, mariadb: bool, dados: DadosDoBanco) -> Leitura {
         {
             // views entram em `codigo`; views de sistema e temporárias ficam de fora
         } else {
-            avisos.push(format!("Objeto `{}` do tipo `{}` não é representado no modelo.", row.nome, row.tipo));
+            avisos.push(AvisoLeitura::new(
+                format!("Objeto `{}` do tipo `{}` não é representado no modelo.", row.nome, row.tipo),
+                Efeito::Fora(Alvo::Ambos(row.nome.clone())),
+            ));
         }
     }
 
@@ -877,17 +907,24 @@ fn montar_banco(db: &str, mariadb: bool, dados: DadosDoBanco) -> Leitura {
             if let Some(expressao) = do_show {
                 gerada = Some(ColunaGerada { expressao: expressao.to_string(), armazenada });
             } else if let Some(bruto) = row.geracao.as_deref().map(str::trim).filter(|e| !e.is_empty()) {
-                avisos.push(format!(
-                    "Não foi possível extrair a expressão gerada da coluna `{}`.`{}` do SHOW CREATE TABLE; o escape do information_schema foi desfeito.",
-                    row.tabela, row.nome
+                avisos.push(AvisoLeitura::new(
+                    format!(
+                        "Não foi possível extrair a expressão gerada da coluna `{}`.`{}` do SHOW CREATE TABLE; o escape do information_schema foi desfeito.",
+                        row.tabela, row.nome
+                    ),
+                    Efeito::Nada,
                 ));
                 gerada = Some(ColunaGerada { expressao: desfazer_escape_mysql(bruto), armazenada });
             }
         }
         if faltou_gerada && gerada.is_none() {
-            avisos.push(format!(
-                "A expressão da coluna gerada `{}`.`{}` não pôde ser lida: atributo gerado ignorado.",
-                row.tabela, row.nome
+            // a coluna fica sem a expressão: comparar a tabela com ela daria uma alteração falsa
+            avisos.push(AvisoLeitura::new(
+                format!(
+                    "A expressão da coluna gerada `{}`.`{}` não pôde ser lida: atributo gerado ignorado.",
+                    row.tabela, row.nome
+                ),
+                Efeito::Fora(Alvo::Tabela(row.tabela.clone())),
             ));
         }
         let padrao = if default_gerado {
@@ -895,9 +932,12 @@ fn montar_banco(db: &str, mariadb: bool, dados: DadosDoBanco) -> Leitura {
             if let Some(expressao) = do_show {
                 Some(Padrao::Expressao(expressao.to_string()))
             } else if let Some(bruto) = row.padrao.as_deref() {
-                avisos.push(format!(
-                    "Não foi possível extrair a expressão padrão da coluna `{}`.`{}` do SHOW CREATE TABLE; o escape do information_schema foi desfeito.",
-                    row.tabela, row.nome
+                avisos.push(AvisoLeitura::new(
+                    format!(
+                        "Não foi possível extrair a expressão padrão da coluna `{}`.`{}` do SHOW CREATE TABLE; o escape do information_schema foi desfeito.",
+                        row.tabela, row.nome
+                    ),
+                    Efeito::Nada,
                 ));
                 Some(Padrao::Expressao(desfazer_escape_mysql(bruto)))
             } else {
@@ -957,7 +997,12 @@ struct GrupoIndice {
     linhas: Vec<IndiceBruto>,
 }
 
-fn montar_indices(db: &str, banco: &mut Banco, indices: Vec<IndiceBruto>, avisos: &mut Vec<String>) {
+/// O que um aviso de índice ignorado tira da comparação: só o índice, da tabela dele.
+fn efeito_indice(grupo: &GrupoIndice) -> Efeito {
+    Efeito::Fora(Alvo::Indice { tabela: grupo.tabela.clone(), nome: grupo.nome.clone() })
+}
+
+fn montar_indices(db: &str, banco: &mut Banco, indices: Vec<IndiceBruto>, avisos: &mut Vec<AvisoLeitura>) {
     let mut grupos: Vec<GrupoIndice> = Vec::new();
     for row in indices {
         if row.schema != db || banco_de_sistema(&row.schema) {
@@ -980,21 +1025,30 @@ fn montar_indices(db: &str, banco: &mut Banco, indices: Vec<IndiceBruto>, avisos
         let invisivel = grupo.linhas.iter().any(|r| r.invisivel);
         let ignorado = grupo.linhas.iter().any(|r| r.ignorado);
         if expressao {
-            avisos.push(format!(
-                "O índice `{}` da tabela `{}` usa expressão, que não é representada no modelo: índice ignorado.",
-                grupo.nome, grupo.tabela
+            avisos.push(AvisoLeitura::new(
+                format!(
+                    "O índice `{}` da tabela `{}` usa expressão, que não é representada no modelo: índice ignorado.",
+                    grupo.nome, grupo.tabela
+                ),
+                efeito_indice(&grupo),
             ));
         }
         if invisivel {
-            avisos.push(format!(
-                "O índice `{}` da tabela `{}` é invisível, que não é representado no modelo: índice ignorado.",
-                grupo.nome, grupo.tabela
+            avisos.push(AvisoLeitura::new(
+                format!(
+                    "O índice `{}` da tabela `{}` é invisível, que não é representado no modelo: índice ignorado.",
+                    grupo.nome, grupo.tabela
+                ),
+                efeito_indice(&grupo),
             ));
         }
         if ignorado {
-            avisos.push(format!(
-                "O índice `{}` da tabela `{}` é IGNORED (ignorado), que não é representado no modelo: índice ignorado.",
-                grupo.nome, grupo.tabela
+            avisos.push(AvisoLeitura::new(
+                format!(
+                    "O índice `{}` da tabela `{}` é IGNORED (ignorado), que não é representado no modelo: índice ignorado.",
+                    grupo.nome, grupo.tabela
+                ),
+                efeito_indice(&grupo),
             ));
         }
         if expressao || invisivel || ignorado {
@@ -1033,7 +1087,12 @@ struct GrupoFk {
     linhas: Vec<FkBruta>,
 }
 
-fn montar_chaves(db: &str, banco: &mut Banco, chaves: Vec<FkBruta>, avisos: &mut Vec<String>) {
+/// O que um aviso de FK ignorada tira da comparação: só a FK, da tabela dela.
+fn efeito_fk(grupo: &GrupoFk) -> Efeito {
+    Efeito::Fora(Alvo::ChaveEstrangeira { tabela: grupo.tabela.clone(), nome: grupo.nome.clone() })
+}
+
+fn montar_chaves(db: &str, banco: &mut Banco, chaves: Vec<FkBruta>, avisos: &mut Vec<AvisoLeitura>) {
     let mut grupos: Vec<GrupoFk> = Vec::new();
     for row in chaves {
         if row.schema != db || banco_de_sistema(&row.schema) {
@@ -1055,16 +1114,22 @@ fn montar_chaves(db: &str, banco: &mut Banco, chaves: Vec<FkBruta>, avisos: &mut
                 Some(outro) => format!("banco `{outro}`"),
                 None => "um banco desconhecido".into(),
             };
-            avisos.push(format!(
-                "A chave estrangeira `{}` da tabela `{}` aponta para outro ({alvo}) e não é representada no modelo.",
-                grupo.nome, grupo.tabela
+            avisos.push(AvisoLeitura::new(
+                format!(
+                    "A chave estrangeira `{}` da tabela `{}` aponta para outro ({alvo}) e não é representada no modelo.",
+                    grupo.nome, grupo.tabela
+                ),
+                efeito_fk(&grupo),
             ));
             continue;
         }
         let Some(tabela_ref) = primeira.ref_tabela.clone() else {
-            avisos.push(format!(
-                "A chave estrangeira `{}` da tabela `{}` não tem tabela referenciada e foi ignorada.",
-                grupo.nome, grupo.tabela
+            avisos.push(AvisoLeitura::new(
+                format!(
+                    "A chave estrangeira `{}` da tabela `{}` não tem tabela referenciada e foi ignorada.",
+                    grupo.nome, grupo.tabela
+                ),
+                efeito_fk(&grupo),
             ));
             continue;
         };
@@ -1084,9 +1149,12 @@ fn montar_chaves(db: &str, banco: &mut Banco, chaves: Vec<FkBruta>, avisos: &mut
             colunas_ref.push(ref_coluna.to_string());
         }
         if !completa {
-            avisos.push(format!(
-                "A chave estrangeira `{}` da tabela `{}` tem metadados incompletos e foi ignorada.",
-                grupo.nome, grupo.tabela
+            avisos.push(AvisoLeitura::new(
+                format!(
+                    "A chave estrangeira `{}` da tabela `{}` tem metadados incompletos e foi ignorada.",
+                    grupo.nome, grupo.tabela
+                ),
+                efeito_fk(&grupo),
             ));
             continue;
         }
@@ -1111,7 +1179,7 @@ fn montar_recursos_nao_representados(
     checks: &[CheckBruto],
     triggers: &[TriggerBruto],
     eventos: &[EventoBruto],
-    avisos: &mut Vec<String>,
+    avisos: &mut Vec<AvisoLeitura>,
 ) {
     let mut particoes_vistas: Vec<String> = Vec::new();
     for p in particoes {
@@ -1120,7 +1188,10 @@ fn montar_recursos_nao_representados(
         }
         if banco.tabelas.iter().any(|t| t.nome == p.tabela) {
             particoes_vistas.push(p.tabela.clone());
-            avisos.push(format!("A tabela `{}` tem partição, recurso que o modelo não representa.", p.tabela));
+            avisos.push(AvisoLeitura::new(
+                format!("A tabela `{}` tem partição, recurso que o modelo não representa.", p.tabela),
+                Efeito::Nada,
+            ));
         }
     }
     for c in checks {
@@ -1128,8 +1199,10 @@ fn montar_recursos_nao_representados(
             continue;
         }
         if banco.tabelas.iter().any(|t| t.nome == c.tabela) {
-            avisos
-                .push(format!("A restrição CHECK `{}` da tabela `{}` não é representada no modelo.", c.nome, c.tabela));
+            avisos.push(AvisoLeitura::new(
+                format!("A restrição CHECK `{}` da tabela `{}` não é representada no modelo.", c.nome, c.tabela),
+                Efeito::Nada,
+            ));
         }
     }
     for t in triggers {
@@ -1137,47 +1210,64 @@ fn montar_recursos_nao_representados(
             continue;
         }
         if banco.tabelas.iter().any(|tab| tab.nome == t.tabela) {
-            avisos.push(format!("O trigger `{}` da tabela `{}` não é representado no modelo.", t.nome, t.tabela));
+            avisos.push(AvisoLeitura::new(
+                format!("O trigger `{}` da tabela `{}` não é representado no modelo.", t.nome, t.tabela),
+                Efeito::Nada,
+            ));
         }
     }
     for e in eventos {
         if e.schema != db || banco_de_sistema(&e.schema) {
             continue;
         }
-        avisos.push(format!("O event `{}` não é representado no modelo.", e.nome));
+        avisos.push(AvisoLeitura::new(format!("O event `{}` não é representado no modelo.", e.nome), Efeito::Nada));
     }
 }
 
-fn montar_definicoes(db: &str, banco: &mut Banco, definicoes: Vec<DefinicaoBruta>, avisos: &mut Vec<String>) {
+fn montar_definicoes(db: &str, banco: &mut Banco, definicoes: Vec<DefinicaoBruta>, avisos: &mut Vec<AvisoLeitura>) {
     for definicao in definicoes {
+        // o objeto de fora da leitura: só ele sai da comparação, pelo nome e pelo tipo
+        let fora = Efeito::Fora(Alvo::Codigo { tipo: definicao.tipo, nome: definicao.nome.clone() });
         match definicao.resultado {
             Ok(texto) => {
                 let (limpo, tirou_definer, avisos_definicao) =
                     limpar_definicao(db, definicao.tipo, &definicao.nome, &texto);
                 if tirou_definer {
-                    avisos.push(format!(
-                        "A definição da {} `{}` usava DEFINER; o DEFINER foi removido.",
-                        nome_tipo(definicao.tipo),
-                        definicao.nome
+                    avisos.push(AvisoLeitura::new(
+                        format!(
+                            "A definição da {} `{}` usava DEFINER; o DEFINER foi removido.",
+                            nome_tipo(definicao.tipo),
+                            definicao.nome
+                        ),
+                        Efeito::Nada,
                     ));
                 }
                 avisos.extend(avisos_definicao);
                 banco.codigo.push(Codigo { tipo: definicao.tipo, nome: definicao.nome, definicao: limpo });
             }
-            Err(MotivoFalha::SemPermissao) => avisos.push(format!(
-                "Sem permissão para ver a definição da {} `{}`: objeto ignorado.",
-                nome_tipo(definicao.tipo),
-                definicao.nome
+            Err(MotivoFalha::SemPermissao) => avisos.push(AvisoLeitura::new(
+                format!(
+                    "Sem permissão para ver a definição da {} `{}`: objeto ignorado.",
+                    nome_tipo(definicao.tipo),
+                    definicao.nome
+                ),
+                fora,
             )),
-            Err(MotivoFalha::Sumiu) => avisos.push(format!(
-                "A {} `{}` sumiu entre a listagem e o SHOW CREATE: objeto ignorado.",
-                nome_tipo(definicao.tipo),
-                definicao.nome
+            Err(MotivoFalha::Sumiu) => avisos.push(AvisoLeitura::new(
+                format!(
+                    "A {} `{}` sumiu entre a listagem e o SHOW CREATE: objeto ignorado.",
+                    nome_tipo(definicao.tipo),
+                    definicao.nome
+                ),
+                fora,
             )),
-            Err(MotivoFalha::Ilegivel) => avisos.push(format!(
-                "Não foi possível ler a definição da {} `{}`: objeto ignorado.",
-                nome_tipo(definicao.tipo),
-                definicao.nome
+            Err(MotivoFalha::Ilegivel) => avisos.push(AvisoLeitura::new(
+                format!(
+                    "Não foi possível ler a definição da {} `{}`: objeto ignorado.",
+                    nome_tipo(definicao.tipo),
+                    definicao.nome
+                ),
+                fora,
             )),
         }
     }
@@ -1399,8 +1489,13 @@ fn posicoes_de_tabela(tokens: &[Token<'_>]) -> Vec<bool> {
     out
 }
 
-fn aviso_qualificador_view(nome: &str, db: &str) -> String {
-    format!("Na definição da view `{nome}`, o qualificador `{db}.` estava em posição ambígua e foi mantido como está.")
+fn aviso_qualificador_view(nome: &str, db: &str) -> AvisoLeitura {
+    AvisoLeitura::new(
+        format!(
+            "Na definição da view `{nome}`, o qualificador `{db}.` estava em posição ambígua e foi mantido como está."
+        ),
+        Efeito::Nada,
+    )
 }
 
 /// Em view, só tira `banco.` quando é o banco com certeza: três partes (`banco`.`tabela`.`coluna`)
@@ -1412,7 +1507,7 @@ fn remover_qualificador_da_view(
     inicio: usize,
     posicoes: &[bool],
     ranges: &mut Vec<TrechoRemovido>,
-    avisos: &mut Vec<String>,
+    avisos: &mut Vec<AvisoLeitura>,
 ) {
     let mut i = inicio;
     while i < tokens.len() {
@@ -1469,7 +1564,7 @@ fn remover_qualificador_da_view(
     }
 }
 
-fn limpar_definicao(db: &str, tipo: TipoCodigo, nome: &str, definicao: &str) -> (String, bool, Vec<String>) {
+fn limpar_definicao(db: &str, tipo: TipoCodigo, nome: &str, definicao: &str) -> (String, bool, Vec<AvisoLeitura>) {
     let tokens = lex(definicao);
     let (mut ranges, removeu_definer) = remover_definer(definicao, &tokens);
     let mut avisos = Vec::new();
@@ -1479,16 +1574,22 @@ fn limpar_definicao(db: &str, tipo: TipoCodigo, nome: &str, definicao: &str) -> 
         TipoCodigo::Function => "FUNCTION",
     };
     let Some(kw) = tokens.iter().position(|t| eh_palavra_token(t, palavra)) else {
-        avisos.push(format!(
-            "Não foi possível identificar o cabeçalho da {} `{nome}`: definição mantida como está.",
-            nome_tipo(tipo)
+        avisos.push(AvisoLeitura::new(
+            format!(
+                "Não foi possível identificar o cabeçalho da {} `{nome}`: definição mantida como está.",
+                nome_tipo(tipo)
+            ),
+            Efeito::Nada,
         ));
         return (aplicar_remocoes(definicao, ranges), removeu_definer, avisos);
     };
     let Some(primeiro) = proximo_token(&tokens, kw + 1, tokens.len()) else {
-        avisos.push(format!(
-            "Não foi possível identificar o nome da {} `{nome}`: definição mantida como está.",
-            nome_tipo(tipo)
+        avisos.push(AvisoLeitura::new(
+            format!(
+                "Não foi possível identificar o nome da {} `{nome}`: definição mantida como está.",
+                nome_tipo(tipo)
+            ),
+            Efeito::Nada,
         ));
         return (aplicar_remocoes(definicao, ranges), removeu_definer, avisos);
     };
@@ -1505,9 +1606,12 @@ fn limpar_definicao(db: &str, tipo: TipoCodigo, nome: &str, definicao: &str) -> 
             }
             nome_idx = segundo;
         } else if valor == db {
-            avisos.push(format!(
-                "Na definição da {} `{nome}`, o qualificador `{db}.` do cabeçalho estava ambíguo e foi mantido.",
-                nome_tipo(tipo)
+            avisos.push(AvisoLeitura::new(
+                format!(
+                    "Na definição da {} `{nome}`, o qualificador `{db}.` do cabeçalho estava ambíguo e foi mantido.",
+                    nome_tipo(tipo)
+                ),
+                Efeito::Nada,
             ));
         }
     }
@@ -1521,9 +1625,12 @@ fn limpar_definicao(db: &str, tipo: TipoCodigo, nome: &str, definicao: &str) -> 
                 && proximo_token(&tokens, i + 1, tokens.len()).is_some_and(|j| eh_op(&tokens[j], "."))
         });
         if cita {
-            avisos.push(format!(
-                "A definição da {} `{nome}` cita o banco `{db}` no corpo; o corpo foi mantido como está.",
-                nome_tipo(tipo)
+            avisos.push(AvisoLeitura::new(
+                format!(
+                    "A definição da {} `{nome}` cita o banco `{db}` no corpo; o corpo foi mantido como está.",
+                    nome_tipo(tipo)
+                ),
+                Efeito::Nada,
             ));
         }
     }
@@ -1769,7 +1876,8 @@ mod tests {
         assert!(cod.definicao.contains("`clientes`.`id`"));
         assert!(cod.definicao.contains("'app.clientes'"));
 
-        let avisos = leitura.avisos.join("\n");
+        let avisos: Vec<&str> = leitura.avisos.iter().map(|a| a.texto.as_str()).collect();
+        let avisos = avisos.join("\n");
         for trecho in [
             "sequencia",
             "falta",
@@ -1790,7 +1898,27 @@ mod tests {
         ] {
             assert!(avisos.contains(trecho), "faltou {trecho:?} em:\n{avisos}");
         }
-        assert_eq!(leitura.avisos.iter().filter(|a| a.contains("partição")).count(), 1);
+        assert_eq!(leitura.avisos.iter().filter(|a| a.texto.contains("partição")).count(), 1);
+        // o efeito é o que quem escreveu o aviso disse, não o que o texto parece dizer
+        let efeito = |trecho: &str| {
+            leitura.avisos.iter().find(|a| a.texto.contains(trecho)).map(|a| a.efeito.clone()).expect(trecho)
+        };
+        assert_eq!(efeito("sequencia"), Efeito::Fora(Alvo::Ambos("sequencia".into())));
+        assert_eq!(efeito("falta"), Efeito::Fora(Alvo::Tabela("clientes".into())));
+        assert_eq!(efeito("ix_expr"), Efeito::Fora(Alvo::Indice { tabela: "clientes".into(), nome: "ix_expr".into() }));
+        assert_eq!(
+            efeito("fk_outro"),
+            Efeito::Fora(Alvo::ChaveEstrangeira { tabela: "clientes".into(), nome: "fk_outro".into() })
+        );
+        assert_eq!(efeito("partição"), Efeito::Nada);
+        assert_eq!(efeito("ck_id"), Efeito::Nada);
+        assert_eq!(efeito("trg"), Efeito::Nada);
+        assert_eq!(efeito("usava DEFINER"), Efeito::Nada);
+        assert_eq!(
+            efeito("Sem permissão"),
+            Efeito::Fora(Alvo::Codigo { tipo: TipoCodigo::Procedure, nome: "p".into() })
+        );
+        assert_eq!(efeito("sumiu"), Efeito::Fora(Alvo::Codigo { tipo: TipoCodigo::Function, nome: "f".into() }));
         assert!(!avisos.contains("v_sistema") && !avisos.contains("temporaria"));
     }
 
@@ -1856,12 +1984,12 @@ mod tests {
         assert!(!limpa.contains("from `loja`.`loja`"), "{limpa}");
         assert!(!limpa.contains(", `loja`.`t`"), "{limpa}");
         assert!(!avisos.is_empty(), "esperava aviso para os qualificadores ambíguos");
-        assert!(avisos.iter().all(|a| a.contains("v") && a.contains("loja")), "{avisos:?}");
+        assert!(avisos.iter().all(|a| a.texto.contains("v") && a.texto.contains("loja")), "{avisos:?}");
 
         let alias = "CREATE VIEW `loja`.`v_alias` AS select `loja`.`id` from `loja`.`t` as `loja`";
         let (limpa, _, avisos) = limpar_definicao("loja", TipoCodigo::View, "v_alias", alias);
         assert!(limpa.contains("select `loja`.`id` from `t` as `loja`"), "{limpa}");
-        assert!(avisos.iter().any(|a| a.contains("v_alias") && a.contains("loja")), "{avisos:?}");
+        assert!(avisos.iter().any(|a| a.texto.contains("v_alias") && a.texto.contains("loja")), "{avisos:?}");
     }
 
     #[test]
@@ -1923,7 +2051,7 @@ mod tests {
         assert!(limpa.contains("from (`app` join `u` on((`u`.`app_id` = `app`.`id`)))"), "{limpa}");
         assert!(limpa.contains("select `app`.`id` AS `id`"), "{limpa}");
         assert!(!limpa.contains("`app`.`app`"), "{limpa}");
-        assert!(avisos.iter().any(|a| a.contains("v") && a.contains("app")), "{avisos:?}");
+        assert!(avisos.iter().any(|a| a.texto.contains("v") && a.texto.contains("app")), "{avisos:?}");
     }
 
     #[test]
@@ -1932,13 +2060,13 @@ mod tests {
                    from (`app`.`t` join `app`.`u` on((coalesce(`app`.`flag`, 0) = `app`.`u`.`flag`)))";
         let (limpa, _, avisos) = limpar_definicao("app", TipoCodigo::View, "v", def);
         assert!(limpa.contains("from (`t` join `u` on((coalesce(`app`.`flag`, 0) = `u`.`flag`)))"), "{limpa}");
-        assert!(avisos.iter().any(|a| a.contains("v") && a.contains("app")), "{avisos:?}");
+        assert!(avisos.iter().any(|a| a.texto.contains("v") && a.texto.contains("app")), "{avisos:?}");
 
         let alias = "CREATE VIEW `app`.`v` AS select `app`.`id` from (select `app`.`id` from `app`.`t`) `app`";
         let (limpa, _, avisos) = limpar_definicao("app", TipoCodigo::View, "v", alias);
         assert!(limpa.contains("from (select `app`.`id` from `t`) `app`"), "{limpa}");
         assert!(limpa.contains("select `app`.`id`"), "{limpa}");
-        assert!(avisos.iter().any(|a| a.contains("app")), "{avisos:?}");
+        assert!(avisos.iter().any(|a| a.texto.contains("app")), "{avisos:?}");
     }
 
     #[test]
@@ -1952,12 +2080,12 @@ mod tests {
             "CREATE PROCEDURE `p`(IN `loja` INT) BEGIN UPDATE `loja` SET `loja` = `loja` + 1 WHERE `loja`.`id` = `loja`; END"
         );
         assert_eq!(avisos.len(), 1, "{avisos:?}");
-        assert!(avisos[0].contains("p") && avisos[0].contains("loja") && avisos[0].contains("corpo"));
+        assert!(avisos[0].texto.contains("p") && avisos[0].texto.contains("loja") && avisos[0].texto.contains("corpo"));
 
         let exato = "CREATE PROCEDURE `loja`.`p2`() BEGIN UPDATE loja SET x=1 WHERE loja.id = id; END";
         let (limpa, _, avisos) = limpar_definicao("loja", TipoCodigo::Procedure, "p2", exato);
         assert_eq!(limpa, "CREATE PROCEDURE `p2`() BEGIN UPDATE loja SET x=1 WHERE loja.id = id; END");
-        assert!(avisos.iter().any(|a| a.contains("p2")), "{avisos:?}");
+        assert!(avisos.iter().any(|a| a.texto.contains("p2")), "{avisos:?}");
 
         let func = "CREATE FUNCTION `loja`.`f`(`loja` INT) RETURNS INT DETERMINISTIC RETURN `loja` + 1";
         let (limpa, removeu, avisos) = limpar_definicao("loja", TipoCodigo::Function, "f", func);
@@ -2019,7 +2147,7 @@ mod tests {
         assert_eq!(t.colunas[1].padrao, Some(Padrao::Expressao(r"concat(_utf8mb4'it\'s',_utf8mb4'b')".into())));
         assert_eq!(t.colunas[2].gerada.as_ref().map(|g| g.expressao.as_str()), Some(r"concat(_latin1'y')"));
         assert!(
-            leitura.avisos.iter().any(|a| a.contains("m") && a.contains("SHOW CREATE TABLE")),
+            leitura.avisos.iter().any(|a| a.texto.contains("m") && a.texto.contains("SHOW CREATE TABLE")),
             "{:?}",
             leitura.avisos
         );
@@ -2064,5 +2192,81 @@ mod tests {
         assert_eq!(charset_de_collation(""), "");
         assert_eq!(normalizar_tipo_indice("rtree"), "SPATIAL");
         assert_eq!(normalizar_tipo_indice("btree"), "BTREE");
+    }
+
+    #[test]
+    fn view_com_qualificador_ambiguo_nos_dois_lados_mostra_a_diferenca_real() {
+        let lido = |definicao: &str| {
+            montar_banco(
+                "app",
+                false,
+                DadosDoBanco {
+                    tabelas: vec![tabela("app", "v", "VIEW")],
+                    definicoes: vec![DefinicaoBruta {
+                        tipo: TipoCodigo::View,
+                        nome: "v".into(),
+                        resultado: Ok(definicao.into()),
+                    }],
+                    ..Default::default()
+                },
+            )
+        };
+        // `app.id` no SELECT é ambíguo: fica como está e avisa; a view não sai da comparação
+        let origem = lido("CREATE VIEW `app`.`v` AS select `app`.`id` AS `id` from `app`.`t`");
+        let destino = lido("CREATE VIEW `app`.`v` AS select `app`.`id` AS `id`, 1 AS `x` from `app`.`t`");
+        assert!(origem.avisos.iter().all(|a| a.efeito == Efeito::Nada), "{:?}", origem.avisos);
+        let c = mygui_core::schema_compare::comparar(origem.banco, &origem.avisos, destino.banco, &destino.avisos);
+        assert!(
+            c.dif
+                .codigo
+                .iter()
+                .any(|d| matches!(d, mygui_core::schema_diff::Delta::Alterado { antes, .. } if antes.nome == "v")),
+            "{:?}",
+            c.dif
+        );
+        assert!(c.script.contains("`v`"), "{}", c.script);
+        assert!(!c.incompleta());
+    }
+
+    #[test]
+    fn aviso_de_escape_nao_esconde_remocao_de_tabela() {
+        let escape = |tabelas: Vec<&str>, com_gerada: bool| {
+            let mut colunas = Vec::new();
+            if com_gerada {
+                let mut g = coluna("app", "a", "g");
+                g.tipo = "varchar(80)".into();
+                g.extra = "VIRTUAL GENERATED".into();
+                g.geracao = Some(r"concat(_latin1\'x\')".into());
+                colunas.push(g);
+            }
+            montar_banco(
+                "app",
+                false,
+                DadosDoBanco {
+                    tabelas: tabelas.into_iter().map(|t| tabela("app", t, "BASE TABLE")).collect(),
+                    colunas,
+                    ..Default::default()
+                },
+            )
+        };
+        // a origem tem o escape desfeito (aviso que não tira nada); o destino tem uma tabela a mais
+        let origem = escape(vec!["a"], true);
+        let destino = escape(vec!["a", "sumiu"], false);
+        assert!(
+            origem.avisos.iter().any(|a| a.efeito == Efeito::Nada && a.texto.contains("escape")),
+            "{:?}",
+            origem.avisos
+        );
+        let c = mygui_core::schema_compare::comparar(origem.banco, &origem.avisos, destino.banco, &destino.avisos);
+        assert!(!c.sem_removidos, "{:?}", c.avisos);
+        assert!(
+            c.dif
+                .tabelas
+                .iter()
+                .any(|d| matches!(d, mygui_core::schema_diff::Delta::Removido { item, .. } if item.nome == "sumiu")),
+            "{:?}",
+            c.dif
+        );
+        assert!(c.script.contains("DROP TABLE `sumiu`"), "{}", c.script);
     }
 }
