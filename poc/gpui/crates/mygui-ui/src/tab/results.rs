@@ -17,6 +17,7 @@ use mygui_db::{DbError, DbResult, ForeignKey, LinkKind, PlanReport, ResultSet};
 
 use super::grid_controls::{load_table_widths, restore_pending_grid_state};
 use super::output::{GridOutput, GridScrollbar, Output};
+use super::params::Prepared;
 use super::runner::{Answer, Editable, Request};
 use super::{Tab, TabEvent, grid_width};
 use crate::grid::{FollowFk, InspectCell, ResultGrid, Source, Toast};
@@ -35,8 +36,10 @@ pub(super) enum Health {
 /// Um resultado à espera na sub-aba. O que está na tela fica em `Tab::output` (aqui, `Empty`).
 pub(super) struct ResultTab {
     label: SharedString,
-    /// O SQL como veio da instrução (alimenta o "Gravar" e as FKs ao voltar a este resultado).
+    /// O SQL enviado ao servidor (alimenta o "Gravar" e as FKs ao voltar a este resultado).
     pub raw: String,
+    /// O SQL como o usuário escreveu, com os marcadores (vai ao editor e ao histórico).
+    pub source: String,
     pub sql: SharedString,
     health: Health,
     pub(super) output: Output,
@@ -51,8 +54,8 @@ pub(super) struct Built {
 }
 
 impl Built {
-    pub fn push_output(&mut self, raw: String, sql: SharedString, health: Health, output: Output) {
-        self.tabs.push(ResultTab { label: SharedString::default(), raw, sql, health, output });
+    pub fn push_output(&mut self, raw: String, source: String, sql: SharedString, health: Health, output: Output) {
+        self.tabs.push(ResultTab { label: SharedString::default(), raw, source, sql, health, output });
     }
 
     /// O texto do último resultado, se for um erro (o script põe "Comando n de m:" na frente).
@@ -66,7 +69,10 @@ impl Built {
 
 /// O que uma instrução enviada ao servidor deixou para mostrar: o texto, como aparece e o tempo.
 pub(super) struct Executed {
+    /// O SQL enviado ao servidor.
     pub raw: String,
+    /// O mesmo SQL como o usuário escreveu (com os marcadores).
+    pub source: String,
     pub sql: SharedString,
     pub ms: f64,
 }
@@ -74,7 +80,13 @@ pub(super) struct Executed {
 impl Executed {
     pub fn new(raw: String, ms: f64) -> Self {
         let sql = raw.split_whitespace().collect::<Vec<_>>().join(" ").into();
-        Executed { raw, sql, ms }
+        Executed { source: raw.clone(), raw, sql, ms }
+    }
+
+    /// Quando o texto digitado é diferente do enviado (parâmetros).
+    pub fn with_source(mut self, source: String) -> Self {
+        self.source = source;
+        self
     }
 }
 
@@ -86,13 +98,32 @@ fn label(n: usize, sql: &str) -> SharedString {
     format!("{n} · {}{more}", short.trim_end()).into()
 }
 
+/// O SQL e o plano que "Abrir em nova aba" leva. Com parâmetros, se o texto do evento for o próprio
+/// SQL executado, a aba nova recebe o original com os marcadores e sem o plano; qualquer ação
+/// (reescrita sugerida, SQL reescrito, reescrita da IA) abre o texto dela, com o plano dela.
+fn open_plan_target(
+    last_source: &str,
+    last_raw: &str,
+    sql: &str,
+    report: &Option<Arc<PlanReport>>,
+) -> (String, Option<Arc<PlanReport>>) {
+    if last_source != last_raw && sql.trim() == last_raw.trim() {
+        (last_source.to_string(), None)
+    } else {
+        (sql.to_string(), report.clone())
+    }
+}
+
 impl Tab {
     /// O que o plano pede à aba: mensagem, abrir aba nova, achar a tabela no editor.
     pub(super) fn on_plan_event(&mut self, e: &PlanEvent, window: &mut Window, cx: &mut Context<Self>) {
         match e {
             PlanEvent::Toast(text) => self.toast(text.clone(), window, cx),
             PlanEvent::OpenTab { sql, report } => {
-                cx.emit(TabEvent::OpenPlan { sql: sql.clone(), report: report.clone() });
+                // com parâmetros, só o próprio SQL executado volta ao texto original (com os marcadores);
+                // reescrita sugerida, SQL reescrito e reescrita da IA abrem o texto da ação, com seu plano
+                let (sql, report) = open_plan_target(&self.last_source, &self.last_raw, sql, report);
+                cx.emit(TabEvent::OpenPlan { sql, report });
             }
             PlanEvent::FindTable { table, alias } => self.find_table(table, alias.as_deref(), window, cx),
         }
@@ -102,11 +133,11 @@ impl Tab {
     /// texto do editor.
     fn find_table(&mut self, table: &str, alias: Option<&str>, window: &mut Window, cx: &mut Context<Self>) {
         let text = self.editor.read(cx).value().to_string();
-        let Some(base) = text.find(&self.last_raw).filter(|_| !self.last_raw.is_empty()) else {
+        let Some(base) = text.find(&self.last_source).filter(|_| !self.last_source.is_empty()) else {
             self.toast("A consulta mudou no editor", window, cx);
             return;
         };
-        let Some(found) = plan::locate_table(&self.last_raw, table, alias) else {
+        let Some(found) = plan::locate_table(&self.last_source, table, alias) else {
             self.toast("Tabela não encontrada no texto da consulta", window, cx);
             return;
         };
@@ -125,14 +156,15 @@ impl Tab {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.begin_execution(&shown_sql, cx);
+        self.begin_execution(&Prepared::plain(shown_sql), cx);
         self.show_with(Ok(Answer::Plan(Box::new((*report).clone()))), 0.0, window, cx);
     }
 
     /// Mostra a resposta da última instrução enviada (`last_sql`), que levou `ms`.
     pub(super) fn show_with(&mut self, answer: DbResult<Answer>, ms: f64, window: &mut Window, cx: &mut Context<Self>) {
         let mut built = Built::default();
-        let done = Executed { raw: self.last_raw.clone(), sql: self.last_sql.clone(), ms };
+        let done =
+            Executed { raw: self.last_raw.clone(), source: self.last_source.clone(), sql: self.last_sql.clone(), ms };
         self.push_answer(&mut built, answer, done, window, cx);
         self.set_results(built, cx);
     }
@@ -147,9 +179,9 @@ impl Tab {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Executed { raw, sql, ms } = &done;
+        let Executed { raw, source, sql, ms } = &done;
         let ms = *ms;
-        let mut add = |health, output| built.push_output(raw.clone(), sql.clone(), health, output);
+        let mut add = |health, output| built.push_output(raw.clone(), source.clone(), sql.clone(), health, output);
         match answer {
             Err(DbError::Cancelled) => add(
                 Health::Cancelled,
@@ -198,7 +230,7 @@ impl Tab {
                     if let Output::Grid(grid) = &mut output {
                         grid.statement_result = result;
                     }
-                    built.push_output(raw.clone(), sql.clone(), Health::Ok, output);
+                    built.push_output(raw.clone(), source.clone(), sql.clone(), Health::Ok, output);
                 }
             }
         }
@@ -214,6 +246,7 @@ impl Tab {
         let Some(last) = tabs.len().checked_sub(1) else { return };
         self.active = last;
         self.last_raw = tabs[last].raw.clone();
+        self.last_source = tabs[last].source.clone();
         self.last_sql = tabs[last].sql.clone();
         self.output = std::mem::replace(&mut tabs[last].output, Output::Empty);
         for (i, t) in tabs.iter_mut().enumerate() {
@@ -253,6 +286,7 @@ impl Tab {
         self.output = std::mem::replace(&mut self.results[index].output, Output::Empty);
         self.active = index;
         self.last_raw = self.results[index].raw.clone();
+        self.last_source = self.results[index].source.clone();
         self.last_sql = self.results[index].sql.clone();
         self.inspector = None;
         self.restore_saved_chart(cx);
@@ -313,7 +347,7 @@ impl Tab {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Output {
-        let Executed { raw, sql, ms } = done;
+        let Executed { raw, source, sql, ms } = done;
         let mut set = set;
         let db = self.runner_db();
         let links = query_links(&mut set, raw, db.as_deref());
@@ -335,12 +369,12 @@ impl Tab {
         }
         grid.set_editable(editable);
         load_table_widths(&mut grid, editable_table.as_ref().map(|(d, t)| (d.as_str(), t.as_str())));
-        let base_sql = if let Some(pending) = self.pending_grid_state.take() {
-            let (base, reason) = restore_pending_grid_state(&mut grid, pending);
+        let (base_sql, base_source) = if let Some(pending) = self.pending_grid_state.take() {
+            let (base, base_source, reason) = restore_pending_grid_state(&mut grid, pending);
             self.toast(reason, window, cx);
-            base
+            (base, base_source)
         } else {
-            raw.clone()
+            (raw.clone(), source.clone())
         };
         grid.set_toast(toast);
         grid.set_inspect(inspect);
@@ -433,6 +467,7 @@ impl Tab {
             sql: sql.clone(),
             statement_result: 0,
             base_sql,
+            base_source,
             tail,
             warn,
             find_open: false,
@@ -547,6 +582,43 @@ mod tests {
         let e = Executed::new("SELECT\n  a\nFROM t".into(), 1.5);
         assert_eq!(e.sql, "SELECT a FROM t");
         assert_eq!(e.raw, "SELECT\n  a\nFROM t");
+    }
+
+    #[test]
+    fn abrir_em_nova_aba_troca_so_o_sql_executado_pelo_original() {
+        let report = Arc::new(PlanReport {
+            sql: "SELECT * FROM t WHERE id = '7'".into(),
+            plan: serde_json::Value::Null,
+            rewritten: None,
+            notes: vec![],
+            tabular: Default::default(),
+            server: mygui_db::ServerInfo { flavor: "MySQL".into(), version: "8.4.0".into() },
+            ms: 1,
+        });
+        let raw = "SELECT * FROM t WHERE id = '7'";
+        let source = "SELECT * FROM t WHERE id = :id";
+        let (sql, kept) = open_plan_target(source, raw, raw, &Some(report.clone()));
+        assert_eq!(sql, source, "o próprio SQL executado volta ao texto com os marcadores");
+        assert!(kept.is_none(), "o plano do SQL executado não vai junto");
+
+        let suggestion = "SELECT * FROM t WHERE id = 7;\n";
+        let (sql, kept) = open_plan_target(source, raw, suggestion, &Some(report.clone()));
+        assert_eq!(sql, suggestion, "a reescrita sugerida abre o texto dela");
+        assert!(kept.is_some(), "a reescrita sugerida mantém o plano dela");
+
+        let rewritten = "SELECT t.id FROM t WHERE t.id = 7\n";
+        let (sql, kept) = open_plan_target(source, raw, rewritten, &None);
+        assert_eq!(sql, rewritten, "o SQL reescrito abre o texto dele");
+        assert!(kept.is_none());
+
+        let ai = "SELECT * FROM t WHERE id = 7\n";
+        let (sql, kept) = open_plan_target(source, raw, ai, &None);
+        assert_eq!(sql, ai, "a reescrita da IA abre o texto dela");
+        assert!(kept.is_none());
+
+        let (sql, kept) = open_plan_target("SELECT 1", "SELECT 1", "SELECT 1\n", &Some(report.clone()));
+        assert_eq!(sql, "SELECT 1\n", "sem parâmetros nada é trocado");
+        assert!(kept.is_some(), "sem parâmetros o plano é preservado");
     }
 
     #[test]

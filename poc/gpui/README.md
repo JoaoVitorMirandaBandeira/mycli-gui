@@ -118,6 +118,8 @@ Use **Exportar SVG**, **Exportar PNG** ou **Copiar imagem** para compartilhar o 
 **Salvar consulta…** grava o SQL executado e a configuração do gráfico em um arquivo `.sql`.
 Na paleta de comandos, use **Abrir consulta SQL…** e execute a consulta para restaurar o gráfico.
 
+**Parâmetros:** `:cliente_id`, `${data}` e `?` na consulta abrem um formulário antes de executar (Ctrl+Enter, F5, Ctrl+E ou script). Os últimos valores ficam só na memória do app, nunca no `state.json`; o histórico guarda o SQL com os marcadores.
+
 **Atalhos**
 
 | Atalho | Ação |
