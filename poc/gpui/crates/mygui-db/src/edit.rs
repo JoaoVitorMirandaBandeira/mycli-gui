@@ -290,6 +290,14 @@ impl Session {
     /// traz o motivo, como a v1 mostra em "Edição indisponível"; `Err(DbError::Cancelled)` preserva
     /// o cancelamento (`KILL QUERY` / erro 1317) sem mascará-lo.
     pub fn check_edit_table(&mut self, db: Option<&str>, table: &str) -> DbResult<()> {
+        self.check_no_open_transaction()?;
+        self.check_permanent_table(db, table)
+    }
+
+    /// A tabela é permanente? (`SHOW CREATE TABLE`: view e tabela temporária não trazem `CREATE TABLE `.)
+    /// Mesmos `Err` de [`Session::check_edit_table`]. Não olha transação: a pré-checagem da consulta
+    /// usa só isto, porque o `innodb_trx` tem cache e a conferência depois do `SELECT` é a que vale.
+    pub fn check_permanent_table(&mut self, db: Option<&str>, table: &str) -> DbResult<()> {
         let Some(sql) = show_create_table_sql(db, table) else {
             return Err(err("A definição da tabela está indisponível."));
         };
@@ -297,20 +305,6 @@ impl Session {
             DbError::Cancelled => DbError::Cancelled,
             _ => err("A definição da tabela está indisponível."),
         })?;
-        // Transação aberta na aba: a gravação, por outra conexão, esperaria os locks dela.
-        // Sem `PROCESS`, o servidor recusa `innodb_trx` (1227) até para a própria sessão: aí
-        // segue, e a espera por lock aparece na gravação como erro 1205 (`explain_lock`).
-        match conn.query_first::<u8, _>(
-            "SELECT 1 FROM information_schema.innodb_trx WHERE trx_mysql_thread_id = CONNECTION_ID()",
-        ) {
-            Ok(Some(_)) => return Err(err("Finalize a transação do editor antes de editar pela tabela.")),
-            Ok(None) => {}
-            Err(e) => {
-                if matches!(DbError::from(e), DbError::Cancelled) {
-                    return Err(DbError::Cancelled);
-                }
-            }
-        }
         // view devolve 4 colunas; tabela, 2: a definição é sempre a segunda
         match conn.query_first::<mysql::Row, _>(sql) {
             Ok(Some(r)) => match r.get_opt::<String, _>(1).and_then(Result::ok) {
@@ -322,6 +316,29 @@ impl Session {
             Err(e) => match DbError::from(e) {
                 DbError::Cancelled => Err(DbError::Cancelled),
                 _ => Err(err("A definição da tabela está indisponível.")),
+            },
+        }
+    }
+
+    /// Não há transação aberta nesta sessão? Uma gravação por outra conexão esperaria os locks dela.
+    /// `Err(DbError::Edit)` traz o motivo; `Err(DbError::Cancelled)` preserva o cancelamento. Sem
+    /// `PROCESS`, o servidor recusa `innodb_trx` (1227) até para a própria sessão: aí segue, e a
+    /// espera por lock aparece na gravação como erro 1205 (`explain_lock`). A aba só a usa depois de
+    /// uma consulta sem corte: o `BEGIN` só entra no `innodb_trx` com a primeira leitura, e com corte
+    /// o socket fechado já desfaz a transação da aba.
+    pub fn check_no_open_transaction(&mut self) -> DbResult<()> {
+        let conn = self.conn().map_err(|e| match e {
+            DbError::Cancelled => DbError::Cancelled,
+            _ => err("A definição da tabela está indisponível."),
+        })?;
+        match conn.query_first::<u8, _>(
+            "SELECT 1 FROM information_schema.innodb_trx WHERE trx_mysql_thread_id = CONNECTION_ID()",
+        ) {
+            Ok(Some(_)) => Err(err("Finalize a transação do editor antes de editar pela tabela.")),
+            Ok(None) => Ok(()),
+            Err(e) => match DbError::from(e) {
+                DbError::Cancelled => Err(DbError::Cancelled),
+                _ => Ok(()),
             },
         }
     }

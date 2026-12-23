@@ -1060,7 +1060,7 @@ impl MainWindow {
         }
     }
 
-    /// ≡ na lateral: mostra ou esconde as colunas da tabela.
+    /// ▥ na lateral: mostra ou esconde as colunas da tabela.
     pub fn toggle_columns(&mut self, table: &str, cx: &mut Context<Self>) {
         if !self.open_tables.remove(table) {
             self.open_tables.insert(table.to_string());
