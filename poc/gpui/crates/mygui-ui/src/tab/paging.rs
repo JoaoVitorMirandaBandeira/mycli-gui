@@ -5,8 +5,9 @@ use mygui_core::history::Outcome;
 use mygui_db::{DbError, paging::PagedQuery};
 
 use super::output::Output;
+use super::params::Prepared;
 use super::results::{Built, Executed, Health};
-use super::{Editable, Tab, TabEvent};
+use super::{Editable, Tab, TabEvent, history_error};
 use crate::connection::PAGED;
 use crate::grid::paging::PagedGrid;
 
@@ -15,9 +16,12 @@ impl Tab {
         if self.limit == PAGED { 20_000 } else { self.limit }
     }
 
-    pub(super) fn start_paged(&mut self, sql: String, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn start_paged(&mut self, prepared: Prepared, window: &mut Window, cx: &mut Context<Self>) {
+        let sql = prepared.sql.clone();
+        let source = prepared.source.clone();
+        let holds_values = sql != source;
         let cursor = PagedQuery::open(self.runner.info().clone(), sql.clone());
-        self.begin_execution(&sql, cx);
+        self.begin_execution(&prepared, cx);
         let (cursor, ready) = match cursor {
             Ok(opening) => opening,
             Err(error) => {
@@ -26,7 +30,7 @@ impl Tab {
                 return;
             }
         };
-        cx.emit(TabEvent::Ran { sql: sql.clone() });
+        cx.emit(TabEvent::Ran { sql: source.clone() });
         self.opening_page = Some(cursor);
         let started = Instant::now();
         self.output = Output::Running { started, cancelling: false, step: None };
@@ -40,7 +44,7 @@ impl Tab {
                 match opened {
                     Ok(opened) => {
                         let (paged, set) = PagedGrid::new(cursor, opened);
-                        let done = Executed::new(sql.clone(), ms);
+                        let done = Executed::new(sql.clone(), ms).with_source(source.clone());
                         let mut built = Built::default();
                         let editable = Editable {
                             reason: Some("Use o editor SQL para gravar em resultados paginados".into()),
@@ -54,15 +58,16 @@ impl Tab {
                             });
                         }
                         cx.emit(TabEvent::Finished {
-                            sql: sql.clone(),
+                            sql: source.clone(),
                             outcome: Outcome::Ok { ms: ms.round() as u64, rows: None },
                         });
-                        built.push_output(sql, done.sql, Health::Ok, output);
+                        built.push_output(sql, source, done.sql, Health::Ok, output);
                         tab.set_results(built, cx);
                     }
                     Err(error) => {
                         let message = error.to_string();
-                        cx.emit(TabEvent::Finished { sql, outcome: Outcome::Error(message.clone()) });
+                        let outcome = history_error(Outcome::Error(message.clone()), holds_values);
+                        cx.emit(TabEvent::Finished { sql: source, outcome });
                         tab.output = Output::Error(message.into());
                         cx.notify();
                     }

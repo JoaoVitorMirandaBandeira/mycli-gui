@@ -73,7 +73,7 @@ impl Tab {
     /// Roda o `SHOW INDEX` de novo, depois de criar ou excluir um índice.
     fn refresh_indexes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(t) = self.index_target.clone() {
-            self.start(show_index_sql(&t.db, &t.table), false, window, cx);
+            self.start(super::params::Prepared::plain(show_index_sql(&t.db, &t.table)), false, window, cx);
         }
     }
 

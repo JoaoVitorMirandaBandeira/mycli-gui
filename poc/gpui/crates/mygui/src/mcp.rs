@@ -4,18 +4,19 @@
 //! JSON-RPC 2.0, uma mensagem por linha. Sem janela nem GPUI: o processo vive enquanto o cliente
 //! mantém a entrada aberta e sai quando ela fecha (nada fica órfão).
 //!
-//! Tudo aqui é somente leitura: `query` e `explain` aceitam uma única instrução de leitura e recusam o
-//! resto antes de ir ao servidor (`mygui_core::sql::is_single_read_only`, nos dois modos de barra
-//! invertida), e cada sessão roda sem `NO_BACKSLASH_ESCAPES`/`ANSI_QUOTES`, com `SET SESSION
-//! TRANSACTION READ ONLY` e teto de tempo por instrução, para o servidor recusar o que escapar do
-//! filtro. `explain` só pede o plano (`EXPLAIN`, sem `ANALYZE`): a consulta não roda.
+//! Leitura somente: `query` e `explain` aceitam uma única instrução de leitura e recusam o resto antes
+//! de ir ao servidor (`mygui_core::sql::is_single_read_only`, nos dois modos de barra invertida), e cada
+//! sessão roda sem `NO_BACKSLASH_ESCAPES`/`ANSI_QUOTES`, com `SET SESSION TRANSACTION READ ONLY` e teto
+//! de tempo por instrução, para o servidor recusar o que escapar do filtro. `explain` só pede o plano
+//! (`EXPLAIN`, sem `ANALYZE`): a consulta não roda. `open_in_my` não lê nem escreve no banco: pede ao
+//! my-gui uma aba NOVA com o SQL no editor, sem executar; quem roda é o usuário, lá (#41).
 //!
 //! Conexão marcada como Produção no `state.json` fica fora de tudo (#41). As conexões e as marcas são
 //! relidas a cada chamada, para o que muda no my-gui valer já. Se o `state.json` existe e não lê, as
 //! ferramentas são recusadas: sem ele não se sabe o que esconder. Toda chamada vai para o log do app.
 use std::collections::{HashMap, HashSet};
 use std::io::{self, BufRead, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use mygui_core::plan::{self, Aliases, Insight, Kind, Note, Plan, Severity, fmt_n, real_name};
 use mygui_db::state_file::{self, Environment};
@@ -36,6 +37,9 @@ const MAX_CELL: usize = 2000;
 pub const MAX_RESPONSE: usize = 200_000;
 /// Tamanho máximo do SQL repetido no log.
 const MAX_LOGGED_SQL: usize = 500;
+/// Tamanho máximo (bytes) do SQL de `open_in_my` (#41). O socket da instância aceita linhas maiores
+/// que isto só para caber o escape do JSON.
+pub const MAX_OPEN_SQL: usize = 256 * 1024;
 
 const PARSE_ERROR: i64 = -32700;
 const INVALID_REQUEST: i64 = -32600;
@@ -45,7 +49,7 @@ const INVALID_PARAMS: i64 = -32602;
 /// Mensagem devolvida quando `query` recebe algo que não é só leitura.
 pub const REFUSED_WRITE: &str = "Recusado: pelo MCP do my-gui só passa uma instrução de leitura por vez (SELECT, SHOW, \
      EXPLAIN, DESCRIBE, WITH…), sem SLEEP, locks, LOAD_FILE, INTO OUTFILE nem comentário executável. \
-     Para alterar dados, abra a consulta no my-gui e execute lá.";
+     Para alterar dados, use open_in_my: ele abre a consulta numa aba do my-gui, sem executar, e quem roda é o usuário.";
 
 /// O servidor: as conexões salvas e as sessões já abertas (uma por conexão e banco). Antes de cada
 /// chamada, `refresh` relê o `~/.myclirc` e as marcas de ambiente do `state.json`.
@@ -58,12 +62,29 @@ pub struct Server {
     /// Conexões marcadas como Produção no `state.json` (#41): fora de tudo.
     hidden: HashSet<String>,
     sessions: HashMap<(String, Option<String>), Session>,
+    /// Socket da instância única, por onde `open_in_my` entrega o pedido à janela (#41). Sem ele, a
+    /// ferramenta recusa. Só é usado para entregar: o servidor nunca cria, apaga nem assume o socket.
+    socket: Option<PathBuf>,
     log: fn(&str),
 }
 
 impl Server {
     pub fn new(myclirc: Option<PathBuf>, state: Option<PathBuf>, log: fn(&str)) -> Self {
-        Server { myclirc, state, saved: Vec::new(), hidden: HashSet::new(), sessions: HashMap::new(), log }
+        Server {
+            myclirc,
+            state,
+            saved: Vec::new(),
+            hidden: HashSet::new(),
+            sessions: HashMap::new(),
+            socket: None,
+            log,
+        }
+    }
+
+    /// O socket da instância única por onde `open_in_my` entrega seus pedidos.
+    pub fn with_socket(mut self, socket: Option<PathBuf>) -> Self {
+        self.socket = socket;
+        self
     }
 
     /// Uma linha recebida → a resposta (nenhuma para notificações).
@@ -106,6 +127,7 @@ impl Server {
             "describe_table" => self.refresh().and_then(|()| self.describe_table(&args)),
             "query" => self.refresh().and_then(|()| self.query(&args)),
             "explain" => self.refresh().and_then(|()| self.explain(&args)),
+            "open_in_my" => self.refresh().and_then(|()| self.open_in_my(&args)),
             _ => return Err(format!("ferramenta desconhecida: {name}")),
         };
         Ok(match outcome {
@@ -226,10 +248,15 @@ impl Server {
 
     fn query(&mut self, args: &Value) -> Result<Value, String> {
         let (alias, sql, db) = self.read_request(args, "query")?;
-        let max_rows = match args.get("max_rows") {
-            None | Some(Value::Null) => DEFAULT_ROWS,
-            Some(v) => v.as_u64().ok_or("max_rows precisa ser um número inteiro")?.clamp(1, MAX_ROWS as u64) as usize,
+        // o `max_rows` inválido recusa antes de a consulta entrar no log como aceita (#41)
+        let max_rows = match max_rows_of(args) {
+            Ok(n) => n,
+            Err(e) => {
+                (self.log)(&format!("mcp: query RECUSADA em '{alias}' ({e}): {}", shown_sql(sql)));
+                return Err(e);
+            }
         };
+        (self.log)(&format!("mcp: query em '{alias}': {}", shown_sql(sql)));
         let sets = self.with_session(alias, db.as_deref(), |s| s.query(sql, max_rows))?;
         let mut budget = MAX_RESPONSE;
         Ok(Value::Array(sets.iter().map(|set| result_json(set, &mut budget)).collect()))
@@ -239,6 +266,7 @@ impl Server {
     /// e diagnósticos da janela do plano (#41).
     fn explain(&mut self, args: &Value) -> Result<Value, String> {
         let (alias, sql, db) = self.read_request(args, "explain")?;
+        (self.log)(&format!("mcp: explain em '{alias}': {}", shown_sql(sql)));
         let report = self.with_session(alias, db.as_deref(), |s| s.explain(sql))?;
         let plan = plan::parse(&report.plan).map_err(|e| format!("plano ilegível: {e}"))?;
         let notes: Vec<Note> = report
@@ -253,18 +281,57 @@ impl Server {
 
     /// O que `query` e `explain` têm em comum: a conexão (que não pode ser de Produção), o SQL, que
     /// tem de ser uma única leitura, e o banco opcional. A recusa de escrita vem antes de conectar.
+    /// Quem chama registra a aceitação no log, depois de as próprias checagens passarem.
     fn read_request<'a>(&self, args: &'a Value, tool: &str) -> Result<(&'a str, &'a str, Option<String>), String> {
         let alias = text(args, "connection")?;
         let sql = text(args, "sql")?;
         let db = args.get("database").and_then(Value::as_str).filter(|d| !d.is_empty()).map(str::to_string);
         self.connection(alias)?;
-        let shown = clip(sql, MAX_LOGGED_SQL);
         if !mygui_core::sql::is_single_read_only(sql) {
-            (self.log)(&format!("mcp: {tool} RECUSADA em '{alias}' (não é só leitura): {shown}"));
+            (self.log)(&format!("mcp: {tool} RECUSADA em '{alias}' (não é só leitura): {}", shown_sql(sql)));
             return Err(REFUSED_WRITE.into());
         }
-        (self.log)(&format!("mcp: {tool} em '{alias}': {shown}"));
         Ok((alias, sql, db))
+    }
+
+    /// `open_in_my`: pede ao my-gui uma aba NOVA na conexão, com o SQL no editor, e a janela para frente.
+    /// Não executa nada e não mexe em aba que já existe: quem roda é o usuário, no app, com as travas
+    /// normais. Aceita qualquer SQL, escrita inclusive, por isso não passa pelo filtro de leitura (#41).
+    fn open_in_my(&mut self, args: &Value) -> Result<Value, String> {
+        let alias = args.get("connection").and_then(Value::as_str).unwrap_or_default();
+        let sql = args.get("sql").and_then(Value::as_str).unwrap_or_default();
+        let shown = shown_sql(sql);
+        match self.send_to_window(args) {
+            Ok(()) => {
+                (self.log)(&format!("mcp: open_in_my em '{alias}' (aba nova, sem executar): {shown}"));
+                Ok(Value::String(format!(
+                    "Pedido entregue ao my-gui: ele abre uma aba nova em '{alias}' com o SQL no editor e traz a janela para frente. Nada foi executado; o usuário revisa e roda lá."
+                )))
+            }
+            Err(message) => {
+                // o motivo pode vir de uma janela que repete trecho do SQL: passa pelo mesmo corte
+                let motivo = shown_sql(&message);
+                (self.log)(&format!("mcp: open_in_my RECUSADA em '{alias}' ({motivo}): {shown}"));
+                Err(message)
+            }
+        }
+    }
+
+    /// As checagens de `open_in_my` e a entrega: conexão salva e não de Produção, SQL dentro do teto, e
+    /// a janela do my-gui recebe o pedido. Não inicia o app nem mexe no socket.
+    fn send_to_window(&self, args: &Value) -> Result<(), String> {
+        let alias = text(args, "connection")?;
+        let sql = text(args, "sql")?;
+        let db = args.get("database").and_then(Value::as_str).filter(|d| !d.is_empty());
+        self.connection(alias)?;
+        if sql.len() > MAX_OPEN_SQL {
+            return Err(format!(
+                "o SQL tem {} bytes, e o teto de open_in_my é {} KB. Nada foi aberto.",
+                sql.len(),
+                MAX_OPEN_SQL / 1024
+            ));
+        }
+        entregar(self.socket.as_deref(), alias, db, sql)
     }
 
     fn connection(&self, alias: &str) -> Result<&SavedConnection, String> {
@@ -363,8 +430,9 @@ fn initialize(params: &Value) -> Value {
         "capabilities": { "tools": {} },
         "serverInfo": { "name": "my-gui", "version": env!("CARGO_PKG_VERSION") },
         "instructions": "Conexões MySQL/MariaDB salvas no my-gui. Comece por list_connections. \
-            Tudo é somente leitura: query e explain recusam INSERT/UPDATE/DELETE/DDL. Conexões marcadas \
-            como Produção no my-gui ficam fora.",
+            Leitura somente: query e explain recusam INSERT/UPDATE/DELETE/DDL. Para propor uma alteração, \
+            open_in_my abre uma aba no my-gui com o SQL, sem executar: quem roda é o usuário. Conexões \
+            marcadas como Produção no my-gui ficam fora.",
     })
 }
 
@@ -374,6 +442,123 @@ fn text<'a>(args: &'a Value, key: &str) -> Result<&'a str, String> {
 
 fn clip(s: &str, max: usize) -> String {
     if s.chars().count() <= max { s.to_string() } else { s.chars().take(max).chain(['…']).collect() }
+}
+
+/// O `max_rows` do pedido: um inteiro, entre 1 e `MAX_ROWS` (padrão `DEFAULT_ROWS`).
+fn max_rows_of(args: &Value) -> Result<usize, String> {
+    match args.get("max_rows") {
+        None | Some(Value::Null) => Ok(DEFAULT_ROWS),
+        Some(v) => Ok(v.as_u64().ok_or("max_rows precisa ser um número inteiro")?.clamp(1, MAX_ROWS as u64) as usize),
+    }
+}
+
+/// O SQL como vai para o log: texto literal e comentário omitidos, instrução de conta fora, e
+/// cortado em `MAX_LOGGED_SQL` (#41).
+fn shown_sql(sql: &str) -> String {
+    clip(&sem_senha(sql), MAX_LOGGED_SQL)
+}
+
+/// O SQL sem texto literal/hexadecimal e sem comentário; instrução de conta fica fora do log.
+fn sem_senha(sql: &str) -> String {
+    if is_account_sql(sql) { "*** (omitido: pode ter senha)".to_string() } else { redigir_sql(sql) }
+}
+
+/// Instrução que mexe em conta ou senha (`IDENTIFIED`, `SET PASSWORD`, `CREATE/ALTER USER`…):
+/// fica fora do log inteira, mesmo com o literal já trocado.
+fn is_account_sql(sql: &str) -> bool {
+    let words: Vec<String> = mygui_core::sql::lex(sql)
+        .into_iter()
+        .filter(|t| t.kind == mygui_core::sql::TokenKind::Word)
+        .map(|t| t.text.to_ascii_lowercase())
+        .collect();
+    for (i, word) in words.iter().enumerate() {
+        match word.as_str() {
+            "identified" => return true,
+            "set" if words.get(i + 1).is_some_and(|w| w == "password") => return true,
+            "alter" | "drop" | "rename" if words.get(i + 1).is_some_and(|w| w == "user") => return true,
+            "create" => {
+                let mut j = i + 1;
+                if words.get(j).is_some_and(|w| w == "or") && words.get(j + 1).is_some_and(|w| w == "replace") {
+                    j += 2;
+                }
+                if words.get(j).is_some_and(|w| w == "user") {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Troca todo literal de texto (e hexadecimal) por `'…'` e omite comentários, usando o analisador
+/// léxico do editor: aspas simples/duplas, escapes, literal não terminado e hexadecimal seguem o
+/// mesmo que o usuário vê no editor. O resto do SQL permanece como veio.
+fn redigir_sql(sql: &str) -> String {
+    let tokens = mygui_core::sql::lex(sql);
+    let mut out = String::new();
+    let mut last = 0;
+    for token in tokens {
+        out.push_str(&sql[last..token.pos]);
+        match token.kind {
+            mygui_core::sql::TokenKind::Comment => {
+                // um comentário de bloco no meio de dois tokens não pode colar um no outro
+                if token.text.starts_with("/*") && out.chars().next_back().is_some_and(|c| !c.is_whitespace()) {
+                    out.push(' ');
+                }
+            }
+            mygui_core::sql::TokenKind::Str => out.push_str("'…'"),
+            mygui_core::sql::TokenKind::Num
+                if token.text.len() >= 2
+                    && token.text.as_bytes()[0] == b'0'
+                    && matches!(token.text.as_bytes()[1], b'x' | b'X') =>
+            {
+                out.push_str("'…'");
+            }
+            _ => out.push_str(token.text),
+        }
+        last = token.pos + token.text.len();
+    }
+    out.push_str(&sql[last..]);
+    out
+}
+
+/// Entrega o pedido à janela do my-gui pelo socket da instância única. Sem janela ou sem socket, recusa:
+/// o servidor MCP nunca inicia o app nem assume o socket (#41).
+#[cfg(unix)]
+fn entregar(socket: Option<&Path>, alias: &str, db: Option<&str>, sql: &str) -> Result<(), String> {
+    use crate::instance::{self, DeliverError, Request};
+    let Some(path) = socket else {
+        return Err("não sei onde fica o socket do my-gui (não há HOME nem XDG_RUNTIME_DIR). Nada foi aberto.".into());
+    };
+    let request = Request::OpenSql { alias: alias.into(), database: db.map(Into::into), sql: sql.into() };
+    instance::deliver(path, &request, instance::OPEN_SQL_TIMEOUT).map_err(|e| match e {
+        DeliverError::NoWindow => {
+            "o my-gui não está aberto: abra o my-gui e peça de novo. Nada foi aberto nem executado.".to_string()
+        }
+        DeliverError::Refused => "a janela do my-gui não entendeu o pedido: ou ela é de uma versão antiga (atualize ou reabra o app), ou recusou o nome da conexão ou do banco. Nada foi aberto.".to_string(),
+        DeliverError::Denied(motivo) => format!(
+            "a janela do my-gui recusou abrir a aba: {motivo} Se nada foi aberto, confira a conexão e o banco no my-gui."
+        ),
+        DeliverError::Closed => {
+            "a janela do my-gui fechou antes de abrir a aba. Nada foi aberto nem executado.".to_string()
+        }
+        DeliverError::Io(e) if e.kind() == io::ErrorKind::TimedOut || e.kind() == io::ErrorKind::WouldBlock => {
+            format!(
+                "a janela do my-gui não respondeu a tempo ({e}): o pedido foi cancelado sem abrir a aba. Nada foi executado."
+            )
+        }
+        DeliverError::Io(e) => format!(
+            "a janela do my-gui não respondeu ({e}). Se ela for de uma versão antiga, atualize ou reabra o app. Confira no my-gui antes de pedir de novo: a aba pode ter sido aberta."
+        ),
+    })
+}
+
+/// Sem socket da instância única (Windows), `open_in_my` não tem como entregar o pedido.
+#[cfg(not(unix))]
+fn entregar(_socket: Option<&Path>, _alias: &str, _db: Option<&str>, _sql: &str) -> Result<(), String> {
+    Err("open_in_my precisa do socket da instância única, que só existe em Unix: neste sistema a aba não foi aberta."
+        .into())
 }
 
 /// Um resultado em JSON, com as linhas que cabem em `budget` (bytes, descontados conforme entram).
@@ -564,6 +749,23 @@ fn tools() -> Value {
             },
             "annotations": { "readOnlyHint": true },
         },
+        {
+            "name": "open_in_my",
+            "description": format!(
+                "Abre uma aba NOVA no my-gui, na conexão, com o SQL no editor, e traz a janela para frente. \
+                 SÓ ABRE A ABA: NÃO executa o SQL e não mexe em abas que já existem. Quem revisa e roda é o \
+                 usuário, lá, com as travas normais do app (inclusive para escrita). Use para propor uma \
+                 consulta ou alteração. Até {} KB de SQL. Precisa do my-gui aberto.",
+                MAX_OPEN_SQL / 1024
+            ),
+            "inputSchema": {
+                "type": "object",
+                "properties": { "connection": conn, "sql": { "type": "string" }, "database": db },
+                "required": ["connection", "sql"],
+            },
+            // muda o que o app mostra (uma aba nova, salva na sessão), mas não o banco
+            "annotations": { "readOnlyHint": false, "destructiveHint": false },
+        },
     ])
 }
 
@@ -653,16 +855,22 @@ mod tests {
     }
 
     #[test]
-    fn lista_as_ferramentas_somente_leitura() {
+    fn lista_as_ferramentas_so_open_in_my_nao_e_so_leitura() {
         let mut s = server();
         let r = call(&mut s, json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" }));
         let names: Vec<&str> =
             r["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
-        assert_eq!(names, ["list_connections", "list_databases", "list_tables", "describe_table", "query", "explain"]);
+        assert_eq!(
+            names,
+            ["list_connections", "list_databases", "list_tables", "describe_table", "query", "explain", "open_in_my"]
+        );
         for t in r["result"]["tools"].as_array().unwrap() {
-            assert_eq!(t["annotations"]["readOnlyHint"], true, "{t}");
+            // só `open_in_my` muda o que o app mostra; as demais leem o banco
+            assert_eq!(t["annotations"]["readOnlyHint"], t["name"] != "open_in_my", "{t}");
             assert_eq!(t["inputSchema"]["type"], "object");
         }
+        let descricao = r["result"]["tools"][6]["description"].as_str().unwrap();
+        assert!(descricao.contains("NÃO executa"), "{descricao}");
     }
 
     #[test]
@@ -997,5 +1205,346 @@ mod tests {
     fn corta_celula_grande() {
         assert_eq!(clip("abc", 5), "abc");
         assert_eq!(clip("áéíóú!", 3), "áéí…");
+    }
+
+    #[test]
+    fn max_rows_invalido_nao_entra_no_log_como_aceito() {
+        static SEEN: Mutex<Vec<String>> = Mutex::new(Vec::new());
+        let (myclirc, state) = files(RC);
+        let mut s = Server::new(Some(myclirc), Some(state), |m| SEEN.lock().unwrap().push(m.to_string()));
+        let r = tool(&mut s, "query", json!({ "connection": "local", "sql": "SELECT 1", "max_rows": "dez" }));
+        assert_eq!(r["result"]["isError"], true);
+        let seen = SEEN.lock().unwrap();
+        assert!(!seen.iter().any(|m| m.starts_with("mcp: query em")), "{seen:?}");
+        assert!(
+            seen.iter().any(|m| m.starts_with("mcp: query RECUSADA em 'local'") && m.contains("SELECT 1")),
+            "{seen:?}"
+        );
+        assert!(s.sessions.is_empty(), "não pode ter conectado");
+    }
+
+    #[test]
+    fn log_troca_todo_literal_e_omite_comentario_e_instrucao_de_conta() {
+        assert_eq!(shown_sql("SELECT * FROM t WHERE passwd = 'x'"), "SELECT * FROM t WHERE passwd = '…'");
+        assert_eq!(shown_sql("SELECT * FROM t WHERE token = \"x\""), "SELECT * FROM t WHERE token = '…'");
+        // escapes, aspas dobradas, literal não terminado e hexadecimal não vazam
+        assert_eq!(shown_sql("SELECT 'a\\'b', 'c''d', \"e\\\"f\""), "SELECT '…', '…', '…'");
+        assert_eq!(shown_sql("SELECT 'segredo sem fechar"), "SELECT '…'");
+        assert_eq!(shown_sql("SELECT 0x736563726574, 10"), "SELECT '…', 10");
+        // comentários de linha, de bloco e `#` também saem
+        let com_comentario = shown_sql("SELECT 1 -- segredo\nFROM t /* outro segredo */ WHERE x = 2 # fim");
+        assert!(!com_comentario.contains("segredo"), "{com_comentario}");
+        assert!(!com_comentario.contains("outro"), "{com_comentario}");
+        assert!(!com_comentario.contains("fim"), "{com_comentario}");
+        assert!(com_comentario.contains("SELECT 1"), "{com_comentario}");
+        // instrução de conta fica fora do log inteira, com o literal já trocado ou não
+        for sql in [
+            "CREATE USER 'u' IDENTIFIED BY 'segredo'",
+            "CREATE USER u",
+            "ALTER USER u IDENTIFIED BY 'segredo'",
+            "SET PASSWORD = PASSWORD('x''y')",
+            "SET PASSWORD FOR 'u'@'h' = 'segredo'",
+            "CREATE OR REPLACE USER u",
+            "SELECT 'segredo' /* identificado */",
+        ] {
+            let out = shown_sql(sql);
+            assert!(!out.contains("segredo") && !out.contains("CREATE") && !out.contains("ALTER"), "{sql}: {out}");
+        }
+        // fora de conta e sem literal, o SQL sai como veio (comentário omitido)
+        assert_eq!(shown_sql("SELECT a + 1 FROM t"), "SELECT a + 1 FROM t");
+    }
+
+    #[test]
+    fn log_corta_depois_de_redigir_e_nao_vaza_literal_no_limite() {
+        let sql = format!("SELECT {} FROM t WHERE passwd = 'segredo'", "a".repeat(MAX_LOGGED_SQL + 100));
+        let out = shown_sql(&sql);
+        assert!(!out.contains("segredo"), "{out}");
+        assert!(out.chars().count() <= MAX_LOGGED_SQL + 1, "{}", out.chars().count());
+        assert!(out.ends_with('…'), "{out}");
+
+        let sql =
+            format!("SELECT {} FROM t WHERE token = '{}'", "a".repeat(MAX_LOGGED_SQL / 2), "x".repeat(MAX_LOGGED_SQL));
+        let out = shown_sql(&sql);
+        assert!(!out.contains(&"x".repeat(20)), "{out}");
+        assert!(out.contains("'…'"), "{out}");
+        assert!(out.chars().count() <= MAX_LOGGED_SQL + 1, "{}", out.chars().count());
+    }
+
+    #[test]
+    fn query_e_open_in_my_gravam_sql_redigido_mesmo_recusados() {
+        static SEEN: Mutex<Vec<String>> = Mutex::new(Vec::new());
+        let (myclirc, state) = files(RC);
+        let mut s = Server::new(Some(myclirc), Some(state), |m| SEEN.lock().unwrap().push(m.to_string()));
+        let segredos = ["passwd = 'x'", "token = \"x\"", "SELECT 'sem fechar", "SELECT 1 -- segredo"];
+        for sql in segredos {
+            tool(&mut s, "query", json!({ "connection": "local", "sql": sql }));
+            tool(&mut s, "open_in_my", json!({ "connection": "local", "sql": sql }));
+        }
+        // um literal que atravessaria o corte também sai inteiro como `'…'`
+        let longo = format!("SELECT '{}'", "s3cr3t".repeat(MAX_LOGGED_SQL / 6 + 20));
+        tool(&mut s, "query", json!({ "connection": "local", "sql": longo }));
+        tool(&mut s, "open_in_my", json!({ "connection": "local", "sql": longo }));
+        let seen = SEEN.lock().unwrap();
+        let tudo = seen.join("\n");
+        for segredo in ["'x'", "\"x\"", "sem fechar", "segredo", "s3cr3t"] {
+            assert!(!tudo.contains(segredo), "vazou {segredo:?} em:\n{tudo}");
+        }
+        assert!(tudo.contains("passwd = '…'"), "{tudo}");
+        assert!(tudo.contains("token = '…'"), "{tudo}");
+        assert!(seen.iter().any(|m| m.starts_with("mcp: query RECUSADA")), "{seen:?}");
+        assert!(seen.iter().any(|m| m.starts_with("mcp: open_in_my RECUSADA")), "{seen:?}");
+    }
+
+    #[test]
+    fn log_de_erro_nao_repete_o_sql() {
+        static SEEN: Mutex<Vec<String>> = Mutex::new(Vec::new());
+        let (myclirc, state) = files(RC);
+        let mut s = Server::new(Some(myclirc), Some(state), |m| SEEN.lock().unwrap().push(m.to_string()));
+        tool(&mut s, "open_in_my", json!({ "connection": "local", "sql": "SELECT 'segredo'" }));
+        let seen = SEEN.lock().unwrap();
+        let tudo = seen.join("\n");
+        assert!(!tudo.contains("segredo"), "{tudo}");
+    }
+
+    #[test]
+    fn max_rows_padrao_entre_1_e_o_teto() {
+        assert_eq!(max_rows_of(&json!({})), Ok(DEFAULT_ROWS));
+        assert_eq!(max_rows_of(&json!({ "max_rows": null })), Ok(DEFAULT_ROWS));
+        assert_eq!(max_rows_of(&json!({ "max_rows": 0 })), Ok(1));
+        assert_eq!(max_rows_of(&json!({ "max_rows": 100_000 })), Ok(MAX_ROWS));
+        assert!(max_rows_of(&json!({ "max_rows": "dez" })).is_err());
+    }
+
+    #[test]
+    fn open_in_my_recusa_conexao_inexistente_e_falta_de_sql() {
+        let mut s = server();
+        let r = tool(&mut s, "open_in_my", json!({ "connection": "nenhuma", "sql": "SELECT 1" }));
+        assert_eq!(r["result"]["isError"], true);
+        assert!(r["result"]["content"][0]["text"].as_str().unwrap().contains("salvas: local, sem_senha"));
+        let r = tool(&mut s, "open_in_my", json!({ "connection": "local" }));
+        assert_eq!(r["result"]["content"][0]["text"], "falta sql");
+        assert!(s.sessions.is_empty());
+    }
+
+    #[test]
+    fn open_in_my_vai_para_o_log_com_o_sql_cortado_e_sem_senha() {
+        static SEEN: Mutex<Vec<String>> = Mutex::new(Vec::new());
+        let (myclirc, state) = files(RC);
+        let mut s = Server::new(Some(myclirc), Some(state), |m| SEEN.lock().unwrap().push(m.to_string()));
+        // sem socket configurado: recusada, com o motivo; o SQL aparece no log, sem a senha
+        tool(&mut s, "open_in_my", json!({ "connection": "local", "sql": "CREATE USER 'u' IDENTIFIED BY 'segredo'" }));
+        tool(&mut s, "query", json!({ "connection": "local", "sql": "CREATE USER 'u' IDENTIFIED BY 'segredo'" }));
+        // um SQL longo sai cortado no log, como nas outras ferramentas
+        let longo = format!("SELECT {}", "x".repeat(600));
+        tool(&mut s, "open_in_my", json!({ "connection": "local", "sql": longo }));
+        let seen = SEEN.lock().unwrap();
+        assert!(
+            seen.iter().any(|m| m.starts_with("mcp: open_in_my RECUSADA em 'local' (") && m.contains("omitido")),
+            "{seen:?}"
+        );
+        assert!(seen.iter().any(|m| m.starts_with("mcp: query RECUSADA em 'local'")), "{seen:?}");
+        assert!(!seen.iter().any(|m| m.contains("segredo")), "{seen:?}");
+        assert!(!seen.iter().any(|m| m.contains(&"x".repeat(MAX_LOGGED_SQL + 1))), "{seen:?}");
+        assert!(seen.iter().any(|m| m.contains('…')), "{seen:?}");
+    }
+
+    /// Os testes que falam com o socket da instância única (só Unix).
+    #[cfg(unix)]
+    mod entrega {
+        use std::io::{BufReader, Read as _};
+        use std::os::unix::net::UnixListener;
+        use std::time::Duration;
+
+        use crate::instance::{Claim, Guard, Request, claim};
+
+        use super::*;
+
+        /// Uma janela falsa: a instância única escutando num socket temporário, e o que chega num canal.
+        fn janela_falsa() -> (PathBuf, Guard, async_channel::Receiver<Request>) {
+            let path = dir().join("my-gui.sock");
+            let (tx, rx) = async_channel::unbounded();
+            let Claim::Primary(primary) = claim(&path, &Request::Focus, false, Duration::from_millis(300)).unwrap()
+            else {
+                panic!("esperava ser a janela")
+            };
+            (path, primary.serve(tx), rx)
+        }
+
+        #[test]
+        fn open_in_my_recusa_producao_e_estado_ilegivel_sem_tocar_no_socket() {
+            let path = dir().join("my-gui.sock");
+            let listener = UnixListener::bind(&path).unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let (myclirc, state) = files(RC);
+            state_file::set_protection(&state, None, "local", false, Environment::Production).unwrap();
+            let args = json!({ "connection": "local", "sql": "DELETE FROM t" });
+            let mut s = Server::new(Some(myclirc.clone()), Some(state.clone()), |_| {}).with_socket(Some(path.clone()));
+            let r = tool(&mut s, "open_in_my", args.clone());
+            assert_eq!(r["result"]["isError"], true);
+            assert!(r["result"]["content"][0]["text"].as_str().unwrap().contains("é de Produção"));
+            // estado ilegível: nenhuma ferramenta passa, nem esta
+            fs::write(&state, "{ truncado").unwrap();
+            let mut s = Server::new(Some(myclirc), Some(state), |_| {}).with_socket(Some(path.clone()));
+            let r = tool(&mut s, "open_in_my", args);
+            assert_eq!(r["result"]["isError"], true);
+            assert!(r["result"]["content"][0]["text"].as_str().unwrap().contains("ficam recusadas"));
+            // nenhuma das duas chegou ao socket
+            assert_eq!(listener.accept().unwrap_err().kind(), io::ErrorKind::WouldBlock);
+            assert!(path.exists());
+        }
+
+        #[test]
+        fn open_in_my_entrega_o_sql_a_janela_sem_executar() {
+            static SEEN: Mutex<Vec<String>> = Mutex::new(Vec::new());
+            let (path, _guard, rx) = janela_falsa();
+            let (myclirc, state) = files(RC);
+            let mut s = Server::new(Some(myclirc), Some(state), |m| SEEN.lock().unwrap().push(m.to_string()))
+                .with_socket(Some(path));
+            let sql = "DELETE FROM pedidos WHERE id = 1;\n-- 'ação' \"aspas\"";
+            let r = tool(&mut s, "open_in_my", json!({ "connection": "local", "sql": sql, "database": "demo" }));
+            assert!(r["result"]["isError"].is_null(), "{r}");
+            assert!(r["result"]["content"][0]["text"].as_str().unwrap().contains("Nada foi executado"));
+            let entregue = rx.recv_blocking().unwrap();
+            assert_eq!(
+                entregue,
+                Request::OpenSql { alias: "local".into(), database: Some("demo".into()), sql: sql.into() }
+            );
+            assert!(s.sessions.is_empty(), "não pode conectar ao banco");
+            let seen = SEEN.lock().unwrap();
+            assert!(seen.iter().any(|m| m.starts_with("mcp: open_in_my em 'local' (aba nova, sem executar): DELETE")));
+        }
+
+        #[test]
+        fn open_in_my_sql_no_teto_passa_e_acima_nao_sai_do_mcp() {
+            let (path, _guard, rx) = janela_falsa();
+            let mut s = server().with_socket(Some(path));
+            let grande = "x".repeat(MAX_OPEN_SQL + 1);
+            let r = tool(&mut s, "open_in_my", json!({ "connection": "local", "sql": grande }));
+            assert_eq!(r["result"]["isError"], true);
+            assert!(r["result"]["content"][0]["text"].as_str().unwrap().contains("256 KB"));
+            assert!(rx.try_recv().is_err(), "acima do teto não pode chegar à janela");
+            let no_teto = "x".repeat(MAX_OPEN_SQL);
+            let r = tool(&mut s, "open_in_my", json!({ "connection": "local", "sql": no_teto }));
+            assert!(r["result"]["isError"].is_null(), "{r}");
+            match rx.recv_blocking().unwrap() {
+                Request::OpenSql { sql, .. } => assert_eq!(sql.len(), MAX_OPEN_SQL),
+                outro => panic!("pedido inesperado: {outro:?}"),
+            }
+        }
+
+        #[test]
+        fn open_in_my_sem_janela_pede_para_abrir_o_my_gui_sem_mexer_no_socket() {
+            let path = dir().join("my-gui.sock");
+            let mut s = server().with_socket(Some(path.clone()));
+            let args = json!({ "connection": "local", "sql": "SELECT 1" });
+            let r = tool(&mut s, "open_in_my", args.clone());
+            assert_eq!(r["result"]["isError"], true);
+            assert!(r["result"]["content"][0]["text"].as_str().unwrap().contains("abra o my-gui"));
+            assert!(!path.exists(), "não pode criar o socket");
+            // arquivo de um processo que morreu: fica no lugar
+            drop(UnixListener::bind(&path).unwrap());
+            let r = tool(&mut s, "open_in_my", args);
+            assert!(r["result"]["content"][0]["text"].as_str().unwrap().contains("abra o my-gui"));
+            assert!(path.exists(), "não pode apagar o socket");
+        }
+
+        #[test]
+        fn open_in_my_sem_socket_configurado_recusa() {
+            let mut s = server();
+            let r = tool(&mut s, "open_in_my", json!({ "connection": "local", "sql": "SELECT 1" }));
+            assert_eq!(r["result"]["isError"], true);
+            assert!(r["result"]["content"][0]["text"].as_str().unwrap().contains("não sei onde fica"));
+        }
+
+        #[test]
+        fn open_in_my_com_janela_antiga_pede_para_atualizar() {
+            let path = dir().join("my-gui.sock");
+            let listener = UnixListener::bind(&path).unwrap();
+            let antiga = std::thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                // a janela antiga lê só 512 bytes, responde `erro` e fecha com o resto por ler
+                let mut buf = [0u8; 512];
+                _ = stream.read(&mut buf);
+                _ = stream.write_all(b"erro\n");
+            });
+            let mut s = server().with_socket(Some(path));
+            let r = tool(&mut s, "open_in_my", json!({ "connection": "local", "sql": "x".repeat(100_000) }));
+            antiga.join().unwrap();
+            assert_eq!(r["result"]["isError"], true);
+            let text = r["result"]["content"][0]["text"].as_str().unwrap();
+            assert!(text.contains("atualize ou reabra o app"), "{text}");
+        }
+
+        #[test]
+        fn open_in_my_recusada_pela_janela_devolve_erro_e_nao_registra_aceita() {
+            static SEEN: Mutex<Vec<String>> = Mutex::new(Vec::new());
+            let path = dir().join("my-gui.sock");
+            let listener = UnixListener::bind(&path).unwrap();
+            let janela = std::thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut line = String::new();
+                BufReader::new(&stream).read_line(&mut line).unwrap();
+                stream.write_all(b"erro 'local': a conexao nao abriu\n").unwrap();
+            });
+            let (myclirc, state) = files(RC);
+            let mut s = Server::new(Some(myclirc), Some(state), |m| SEEN.lock().unwrap().push(m.to_string()))
+                .with_socket(Some(path));
+            let r = tool(&mut s, "open_in_my", json!({ "connection": "local", "sql": "SELECT 'segredo'" }));
+            janela.join().unwrap();
+            assert_eq!(r["result"]["isError"], true);
+            let text = r["result"]["content"][0]["text"].as_str().unwrap();
+            assert!(text.contains("a conexao nao abriu"), "{text}");
+            let seen = SEEN.lock().unwrap();
+            assert!(seen.iter().any(|m| m.starts_with("mcp: open_in_my RECUSADA")), "{seen:?}");
+            assert!(!seen.iter().any(|m| m.starts_with("mcp: open_in_my em")), "{seen:?}");
+            assert!(!seen.iter().any(|m| m.contains("segredo")), "{seen:?}");
+            assert!(seen.iter().any(|m| m.contains("'…'")), "{seen:?}");
+        }
+
+        #[test]
+        fn open_in_my_com_janela_que_fecha_antes_devolve_erro() {
+            static SEEN: Mutex<Vec<String>> = Mutex::new(Vec::new());
+            let path = dir().join("my-gui.sock");
+            let listener = UnixListener::bind(&path).unwrap();
+            let janela = std::thread::spawn(move || {
+                let (stream, _) = listener.accept().unwrap();
+                let mut line = String::new();
+                BufReader::new(&stream).read_line(&mut line).unwrap();
+                drop(stream);
+            });
+            let (myclirc, state) = files(RC);
+            let mut s = Server::new(Some(myclirc), Some(state), |m| SEEN.lock().unwrap().push(m.to_string()))
+                .with_socket(Some(path));
+            let r = tool(&mut s, "open_in_my", json!({ "connection": "local", "sql": "SELECT 1" }));
+            janela.join().unwrap();
+            assert_eq!(r["result"]["isError"], true);
+            let text = r["result"]["content"][0]["text"].as_str().unwrap();
+            assert!(text.contains("fechou antes"), "{text}");
+            let seen = SEEN.lock().unwrap();
+            assert!(seen.iter().any(|m| m.starts_with("mcp: open_in_my RECUSADA")), "{seen:?}");
+            assert!(!seen.iter().any(|m| m.starts_with("mcp: open_in_my em")), "{seen:?}");
+        }
+
+        #[test]
+        fn open_in_my_erro_no_log_nao_repete_sql_do_motivo() {
+            static SEEN: Mutex<Vec<String>> = Mutex::new(Vec::new());
+            let path = dir().join("my-gui.sock");
+            let listener = UnixListener::bind(&path).unwrap();
+            let janela = std::thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut line = String::new();
+                BufReader::new(&stream).read_line(&mut line).unwrap();
+                stream.write_all(b"erro CREATE USER 'u' IDENTIFIED BY 'segredo'\n").unwrap();
+            });
+            let (myclirc, state) = files(RC);
+            let mut s = Server::new(Some(myclirc), Some(state), |m| SEEN.lock().unwrap().push(m.to_string()))
+                .with_socket(Some(path));
+            let r = tool(&mut s, "open_in_my", json!({ "connection": "local", "sql": "SELECT 1" }));
+            janela.join().unwrap();
+            assert_eq!(r["result"]["isError"], true);
+            let seen = SEEN.lock().unwrap();
+            let tudo = seen.join("\n");
+            assert!(!tudo.contains("segredo") && !tudo.contains("CREATE USER"), "{tudo}");
+        }
     }
 }

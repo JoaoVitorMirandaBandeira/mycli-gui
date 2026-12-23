@@ -30,7 +30,6 @@ struct DatagripDialog {
     win: WeakEntity<MainWindow>,
     home: Option<PathBuf>,
     path: Option<PathBuf>,
-    existing: HashSet<String>,
     items: Vec<Item>,
     without_tunnel: Vec<String>,
     warnings: Vec<String>,
@@ -46,7 +45,6 @@ impl DatagripDialog {
             win,
             home: None,
             path: None,
-            existing: HashSet::new(),
             items: Vec::new(),
             without_tunnel: Vec::new(),
             warnings: Vec::new(),
@@ -64,30 +62,27 @@ impl DatagripDialog {
         let work = cx.background_spawn(async move {
             let home = saved::user_home();
             let path = saved::myclirc_path();
-            let existing: HashSet<String> =
-                path.as_deref().map(|p| saved::load(p).into_iter().map(|s| s.alias).collect()).unwrap_or_default();
+            let taken = taken_names(path.as_deref());
             let report = match (&home, &path) {
                 (Some(home), Some(_)) => datagrip::read_home(home),
                 _ => Err("Não achei a pasta pessoal (HOME) para ler o DataGrip e gravar o ~/.myclirc.".to_string()),
             };
-            (home, path, existing, report)
+            (home, path, taken, report)
         });
         self.task = cx.spawn(async move |this, cx| {
-            let (home, path, existing, report) = work.await;
+            let (home, path, taken, report) = work.await;
             _ = this.update(cx, |dialog, cx| {
                 dialog.loading = false;
                 dialog.home = home;
                 dialog.path = path;
-                dialog.existing = existing;
-                match report {
-                    Ok(report) => {
-                        dialog.set_report(report);
+                match (report, taken) {
+                    (Ok(report), Ok(taken)) => {
+                        dialog.set_report(report, &taken);
                         dialog.error = None;
                     }
-                    Err(e) => {
-                        dialog.items.clear();
-                        dialog.without_tunnel.clear();
-                        dialog.warnings.clear();
+                    // nomes que não se leem não viram "nenhum nome existente": a lista não aparece
+                    (Err(e), _) | (_, Err(e)) => {
+                        dialog.clear_report();
                         dialog.error = Some(e.into());
                     }
                 }
@@ -96,19 +91,17 @@ impl DatagripDialog {
         });
     }
 
-    fn set_report(&mut self, report: datagrip::Report) {
+    fn set_report(&mut self, report: datagrip::Report, taken: &HashSet<String>) {
         let datagrip::Report { connections, names, without_tunnel, warnings } = report;
-        let mut names = names.into_iter();
-        self.items = connections
-            .into_iter()
-            .map(|conn| {
-                let name = names.next().unwrap_or_else(|| conn.alias.clone());
-                let exists = self.existing.contains(&conn.alias);
-                Item { name, conn, selected: !exists, exists }
-            })
-            .collect();
+        self.items = build_items(connections, names, taken);
         self.without_tunnel = without_tunnel;
         self.warnings = warnings;
+    }
+
+    fn clear_report(&mut self) {
+        self.items.clear();
+        self.without_tunnel.clear();
+        self.warnings.clear();
     }
 
     /// Escolhe a pasta de um projeto (o `.idea` dela ou a raiz do projeto) e relê em segundo plano.
@@ -151,25 +144,20 @@ impl DatagripDialog {
                 return;
             };
             let label = chosen.display().to_string();
-            let work = cx.background_spawn(async move {
-                let idea = idea_dir_for(&chosen)?;
-                datagrip::read_report_in(&idea, &home)
-            });
+            let work = cx.background_spawn(async move { read_project(&chosen, &home) });
             let result = work.await;
             _ = this.update(cx, |dialog, cx| {
                 dialog.loading = false;
                 match result {
-                    Ok(report) => {
-                        dialog.set_report(report);
+                    Ok((report, taken)) => {
+                        dialog.set_report(report, &taken);
                         dialog.error = dialog
                             .items
                             .is_empty()
                             .then(|| format!("Nenhuma conexão MySQL/MariaDB em {label}.").into());
                     }
                     Err(e) => {
-                        dialog.items.clear();
-                        dialog.without_tunnel.clear();
-                        dialog.warnings.clear();
+                        dialog.clear_report();
                         dialog.error = Some(e.into());
                     }
                 }
@@ -242,6 +230,35 @@ fn idea_dir_for(chosen: &Path) -> Result<PathBuf, String> {
         return Ok(idea);
     }
     Err(format!("Não achei dataSources.xml em {} nem em {}.", chosen.display(), idea.display()))
+}
+
+/// Lê a pasta escolhida e os nomes já ocupados no `~/.myclirc` (em segundo plano).
+fn read_project(chosen: &Path, home: &Path) -> Result<(datagrip::Report, HashSet<String>), String> {
+    let idea = idea_dir_for(chosen)?;
+    let report = datagrip::read_report_in(&idea, home)?;
+    Ok((report, taken_names(saved::myclirc_path().as_deref())?))
+}
+
+/// Nomes ocupados no `~/.myclirc`, legíveis ou não. Sem caminho, nenhum; arquivo ilegível é erro.
+fn taken_names(path: Option<&Path>) -> Result<HashSet<String>, String> {
+    match path {
+        Some(path) => saved::read_taken_aliases(path).map_err(|e| format!("{}: {e}", path.display())),
+        None => Ok(HashSet::new()),
+    }
+}
+
+/// Um item por conexão do relatório, com o nome exibido. Quem já existe no `~/.myclirc` (legível ou
+/// não) vem marcado como "já existe" e desmarcado.
+fn build_items(connections: Vec<SavedConnection>, names: Vec<String>, taken: &HashSet<String>) -> Vec<Item> {
+    let mut names = names.into_iter();
+    connections
+        .into_iter()
+        .map(|conn| {
+            let name = names.next().unwrap_or_else(|| conn.alias.clone());
+            let exists = taken.contains(&conn.alias);
+            Item { name, conn, selected: !exists, exists }
+        })
+        .collect()
 }
 
 impl Render for DatagripDialog {
@@ -371,5 +388,28 @@ impl MainWindow {
                 )
         });
         window.focus(&focus, cx);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mygui_db::ConnInfo;
+
+    fn conn(alias: &str) -> SavedConnection {
+        SavedConnection { alias: alias.into(), info: ConnInfo::from_url("mysql://u@h/").unwrap() }
+    }
+
+    #[test]
+    fn nome_ilegivel_ja_existe_e_vem_desmarcado() {
+        // `ruim` está no arquivo com uma URL que o app não lê: conta como existente, desmarcado
+        let taken = saved::taken_aliases("[alias_dsn]\nruim = http://x\nlocal = mysql://u@h/\n");
+        let items = build_items(
+            vec![conn("ruim"), conn("nova"), conn("local")],
+            vec!["Ruim".into(), "nova".into(), "Local".into()],
+            &taken,
+        );
+        let state: Vec<(&str, bool, bool)> = items.iter().map(|i| (i.name.as_str(), i.exists, i.selected)).collect();
+        assert_eq!(state, [("Ruim", true, false), ("nova", false, true), ("Local", true, false)]);
     }
 }

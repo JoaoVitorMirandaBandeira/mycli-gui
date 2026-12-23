@@ -1,12 +1,55 @@
 //! Chaves de comparação: o que MySQL 5.7/8 e MariaDB mostram de jeitos diferentes mas significa
 //! o mesmo. Só a comparação usa estas chaves; o script e o relatório usam o texto original.
+//! Trechos de SQL são separados em tokens pelo analisador da `sql`: textos, crases e comentários
+//! saem como estão, e só o espaço entre os demais tokens é normalizado.
 use super::model::Padrao;
+use crate::sql::{Token, TokenKind, lex};
 
 const INTEIROS: [&str; 6] = ["tinyint", "smallint", "mediumint", "int", "integer", "bigint"];
 
-/// Espaços colapsados e aparados.
+/// Espaços colapsados e aparados, fora de textos, crases e comentários.
 fn compacta(texto: &str) -> String {
-    texto.split_whitespace().collect::<Vec<_>>().join(" ")
+    chave_de_tokens(&lex(texto), false)
+}
+
+/// Junta os tokens: cada um sai como está, com um espaço onde o texto tinha espaço. Depois de
+/// comentário de linha vai quebra de linha, para o código seguinte não cair dentro do comentário.
+/// Com `timestamp`, `current_timestamp()` e `CURRENT_TIMESTAMP` viram o mesmo `current_timestamp`.
+fn chave_de_tokens(tokens: &[Token<'_>], timestamp: bool) -> String {
+    let mut out = String::new();
+    let mut apos_comentario_de_linha = false;
+    let mut i = 0;
+    while i < tokens.len() {
+        let t = &tokens[i];
+        let (texto, ocupados) = match current_timestamp_em(tokens, i) {
+            Some(ocupados) if timestamp => ("current_timestamp", ocupados),
+            _ => (t.text, 1),
+        };
+        if !out.is_empty() {
+            if apos_comentario_de_linha {
+                out.push('\n');
+            } else if t.sp {
+                out.push(' ');
+            }
+        }
+        out.push_str(texto);
+        apos_comentario_de_linha =
+            t.kind == TokenKind::Comment && (t.text.starts_with("--") || t.text.starts_with('#'));
+        i += ocupados;
+    }
+    out
+}
+
+/// `current_timestamp` (sem diferença de caixa) com `()` logo depois, se houver: quantos tokens ocupa.
+/// `current_timestamp(6)` fica como está, com o argumento.
+fn current_timestamp_em(tokens: &[Token<'_>], i: usize) -> Option<usize> {
+    let t = tokens.get(i)?;
+    if t.kind != TokenKind::Word || !t.text.eq_ignore_ascii_case("current_timestamp") {
+        return None;
+    }
+    let abre = tokens.get(i + 1).is_some_and(|x| x.kind == TokenKind::Op && x.text == "(");
+    let fecha = tokens.get(i + 2).is_some_and(|x| x.kind == TokenKind::Op && x.text == ")");
+    Some(if abre && fecha { 3 } else { 1 })
 }
 
 /// Tipo sem largura de inteiro: `int(11)` e `int` são iguais. Com `zerofill` a largura é o
@@ -62,42 +105,35 @@ pub fn chave_nome(nome: &str) -> String {
 }
 
 /// Expressão SQL: espaços colapsados; `current_timestamp()` e `CURRENT_TIMESTAMP` são o mesmo
-/// token. Literais mantêm a caixa, porque `'A'` e `'a'` são valores diferentes.
+/// token, fora de textos e crases. Literais mantêm a caixa, porque `'A'` e `'a'` são valores
+/// diferentes.
 pub fn chave_expressao(expressao: &str) -> String {
-    let compactada = compacta(expressao);
-    let interna = sem_parenteses_externos(&compactada);
-    let sem_parenteses = substitui_ci(interna, "current_timestamp()", "current_timestamp");
-    substitui_ci(&sem_parenteses, "current_timestamp", "current_timestamp")
-}
-
-/// Tira o par de parênteses que envolve a expressão toda: MySQL mostra `(`n` * 2)` e MariaDB
-/// `` `n` * 2 ``. Só tira quando o `(` inicial fecha no último caractere.
-fn sem_parenteses_externos(expressao: &str) -> &str {
-    let mut atual = expressao.trim();
-    while atual.starts_with('(') && fecha_no_fim(atual) {
-        atual = atual[1..atual.len() - 1].trim();
+    let tokens = lex(expressao);
+    let mut interna: &[Token<'_>] = &tokens;
+    // MySQL mostra `(`n` * 2)` e MariaDB `` `n` * 2 ``: tira o par que envolve a expressão toda.
+    while interna.len() >= 2 && interna[0].kind == TokenKind::Op && interna[0].text == "(" && fecha_no_fim(interna) {
+        interna = &interna[1..interna.len() - 1];
     }
-    atual
+    chave_de_tokens(interna, true)
 }
 
-/// `true` quando o primeiro `(` de `s` fecha exatamente no último caractere. Parênteses dentro de
-/// aspas ou de crases não contam.
-fn fecha_no_fim(s: &str) -> bool {
+/// `true` quando o primeiro `(` de `tokens` fecha no último token. Parênteses dentro de textos,
+/// crases e comentários não são tokens de parêntese, então não contam.
+fn fecha_no_fim(tokens: &[Token<'_>]) -> bool {
     let mut profundidade = 0usize;
-    let mut aspas: Option<char> = None;
-    for (i, c) in s.char_indices() {
-        match (aspas, c) {
-            (Some(a), _) if c == a => aspas = None,
-            (Some(_), _) => {}
-            (None, '\'' | '"' | '`') => aspas = Some(c),
-            (None, '(') => profundidade += 1,
-            (None, ')') => {
+    for (i, t) in tokens.iter().enumerate() {
+        if t.kind != TokenKind::Op {
+            continue;
+        }
+        match t.text {
+            "(" => profundidade += 1,
+            ")" => {
                 profundidade = profundidade.saturating_sub(1);
                 if profundidade == 0 {
-                    return i + c.len_utf8() == s.len();
+                    return i + 1 == tokens.len();
                 }
             }
-            (None, _) => {}
+            _ => {}
         }
     }
     false
@@ -140,7 +176,15 @@ pub fn chave_acao(acao: &str) -> String {
 
 /// Definição de view ou rotina: espaços e `;` final não contam.
 pub fn chave_definicao(definicao: &str) -> String {
-    compacta(definicao).trim_end_matches(';').trim_end().to_string()
+    let tokens = lex(definicao);
+    let mut sem_fim: &[Token<'_>] = &tokens;
+    while let Some((ultimo, antes)) = sem_fim.split_last() {
+        if ultimo.kind != TokenKind::Op || ultimo.text != ";" {
+            break;
+        }
+        sem_fim = antes;
+    }
+    chave_de_tokens(sem_fim, false)
 }
 
 #[cfg(test)]
@@ -218,5 +262,50 @@ mod tests {
     #[test]
     fn definicao_ignora_espacos_e_ponto_e_virgula_final() {
         assert_eq!(chave_definicao("CREATE VIEW v AS\n  SELECT 1;"), chave_definicao("CREATE VIEW v AS SELECT 1"));
+        assert_eq!(chave_definicao("SELECT 1;;"), chave_definicao("SELECT 1"));
+    }
+
+    #[test]
+    fn espacos_dentro_de_texto_e_crase_contam() {
+        assert_ne!(chave_definicao("SELECT 'a  b'"), chave_definicao("SELECT 'a b'"));
+        assert_ne!(chave_definicao("SELECT \"a  b\""), chave_definicao("SELECT \"a b\""));
+        assert_ne!(chave_definicao("SELECT `a  b` FROM t"), chave_definicao("SELECT `a b` FROM t"));
+        assert_ne!(chave_expressao("'a  b'"), chave_expressao("'a b'"));
+        assert_ne!(chave_expressao("`a  b`"), chave_expressao("`a b`"));
+        assert_ne!(chave_tipo("enum('a  b')"), chave_tipo("enum('a b')"));
+        // o texto sai como está, inclusive a caixa e as aspas dobradas
+        assert_eq!(chave_definicao("SELECT 'It''s  X'"), "SELECT 'It''s  X'");
+    }
+
+    #[test]
+    fn espacos_fora_de_texto_nao_contam() {
+        assert_eq!(chave_definicao("SELECT  1,\n  2 FROM   t"), chave_definicao("SELECT 1, 2 FROM t"));
+        assert_eq!(chave_expressao("(`a`  +\n `b`)"), chave_expressao("`a` + `b`"));
+        assert_eq!(chave_definicao("SELECT 1"), "SELECT 1");
+    }
+
+    #[test]
+    fn comentario_de_linha_nao_engole_o_codigo() {
+        // sem quebra de linha, o `FROM` cairia dentro do comentário: as chaves têm de diferir
+        assert_ne!(chave_definicao("SELECT 1 -- x\nFROM t"), chave_definicao("SELECT 1 -- x FROM t"));
+        assert_ne!(chave_definicao("SELECT 1 # x\nFROM t"), chave_definicao("SELECT 1 # x FROM t"));
+        // a quebra de linha depois do comentário não muda nada
+        assert_eq!(chave_definicao("SELECT 1 -- x\n  FROM t"), chave_definicao("SELECT 1 -- x\nFROM t"));
+        assert_eq!(chave_definicao("SELECT 1 -- x"), chave_definicao("SELECT 1 -- x\n"));
+        // comentário de bloco não quebra a linha: o código segue na mesma linha
+        assert_eq!(chave_definicao("SELECT 1 /* x */ FROM t"), "SELECT 1 /* x */ FROM t");
+    }
+
+    #[test]
+    fn current_timestamp_so_fora_de_texto() {
+        assert_eq!(chave_expressao("CURRENT_TIMESTAMP()"), "current_timestamp");
+        assert_eq!(chave_expressao("current_timestamp ()"), "current_timestamp");
+        assert_eq!(chave_expressao("current_timestamp(6)"), "current_timestamp(6)");
+        // dentro de texto ou de crase, o nome fica como está
+        assert_eq!(chave_expressao("'CURRENT_TIMESTAMP()'"), "'CURRENT_TIMESTAMP()'");
+        assert_eq!(chave_expressao("`current_timestamp`"), "`current_timestamp`");
+        assert_ne!(chave_expressao("'current_timestamp'"), chave_expressao("current_timestamp"));
+        // identificador que só contém o nome não é trocado
+        assert_eq!(chave_expressao("my_current_timestamp_col"), "my_current_timestamp_col");
     }
 }

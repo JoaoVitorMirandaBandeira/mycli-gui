@@ -22,7 +22,8 @@ pub struct Atributo {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Delta<T, M = Vec<Atributo>> {
     Criado(T),
-    /// `destrutivo` quando remover o item apaga dados (tabela e coluna).
+    /// `destrutivo` quando remover o item apaga dados: tabela e coluna, e view ou rotina, cuja
+    /// definição sai do banco.
     Removido {
         item: T,
         destrutivo: bool,
@@ -126,7 +127,7 @@ pub fn diff(origem: &Banco, destino: &Banco) -> Diferencas {
         &origem.codigo,
         &destino.codigo,
         |c| format!("{}:{}", c.tipo.palavra(), chave_nome(&c.nome)),
-        false,
+        true,
         |d, o| {
             (chave_definicao(&d.definicao) != chave_definicao(&o.definicao)).then(|| {
                 vec![Atributo {
@@ -214,7 +215,7 @@ fn mudanca_tabela(d: &Tabela, o: &Tabela) -> MudancaTabela {
         false,
     );
     let movidas = colunas_movidas(&o.colunas, &d.colunas);
-    MudancaTabela {
+    let mut mudanca = MudancaTabela {
         atributos,
         colunas: deltas(
             &o.colunas,
@@ -222,7 +223,8 @@ fn mudanca_tabela(d: &Tabela, o: &Tabela) -> MudancaTabela {
             |c| chave_nome(&c.nome),
             true,
             |dc, oc| {
-                let mut m = mudanca_coluna(dc, oc).unwrap_or_default();
+                let mut m =
+                    mudanca_coluna(&coluna_com_collation(dc, d), &coluna_com_collation(oc, o)).unwrap_or_default();
                 if movidas.contains(&chave_nome(&oc.nome)) {
                     m.push(Atributo {
                         nome: "posição",
@@ -236,7 +238,32 @@ fn mudanca_tabela(d: &Tabela, o: &Tabela) -> MudancaTabela {
         ),
         indices: deltas(&o.indices, &d.indices, |i| chave_nome(&i.nome), false, mudanca_indice),
         chaves: deltas(&o.chaves_estrangeiras, &d.chaves_estrangeiras, |f| chave_nome(&f.nome), false, mudanca_chave),
+    };
+    let conversao = mudanca.colunas.iter().any(|c| {
+        matches!(c, Delta::Alterado { mudancas, .. } if mudancas.iter().any(|a| a.nome == "collation" && a.destrutivo))
+    });
+    for a in &mut mudanca.atributos {
+        if matches!(a.nome, "charset" | "collation") {
+            a.destrutivo = conversao;
+        }
     }
+    mudanca
+}
+
+/// Coluna textual sem collation explícita herda a da tabela, inclusive ao comparar defaults.
+pub(super) fn coluna_com_collation(c: &Coluna, t: &Tabela) -> Coluna {
+    let mut c = c.clone();
+    let tipo = c.tipo.split(['(', ' ']).next().unwrap_or_default().to_ascii_lowercase();
+    if c.collation.is_none()
+        && !t.collation.is_empty()
+        && matches!(
+            tipo.as_str(),
+            "char" | "varchar" | "tinytext" | "text" | "mediumtext" | "longtext" | "enum" | "set"
+        )
+    {
+        c.collation = Some(t.collation.clone());
+    }
+    c
 }
 
 /// Coluna que vem antes de `nome` na tabela, ou `(início)`.
@@ -811,6 +838,7 @@ fn rank_float(base: &str) -> Option<u8> {
 
 #[cfg(test)]
 mod tests {
+    use super::super::model::TipoCodigo;
     use super::super::model::testes::{chave, coluna, indice, tabela};
     use super::*;
 
@@ -922,7 +950,7 @@ mod tests {
         let mut origem = tabela("t", vec![coluna("s", "varchar(10)")]);
         origem.colunas[0].padrao = Some(Padrao::Texto("abc".into()));
         let mut destino = tabela("t", vec![coluna("s", "varchar(10)")]);
-        destino.colunas[0].padrao = Padrao::do_servidor(Some("'abc'"), "", true);
+        destino.colunas[0].padrao = Padrao::do_servidor(Some("'abc'"), "", "varchar(80)", true);
         assert!(diff(&banco(vec![origem]), &banco(vec![destino])).vazia());
     }
 
@@ -1074,5 +1102,16 @@ mod tests {
         let d = diff(&origem, &destino);
         assert_eq!(d.avisos.len(), 1);
         assert!(matches!(&d.tabelas[1], Delta::Removido { destrutivo: true, .. }));
+    }
+
+    #[test]
+    fn view_e_rotina_so_no_destino_sao_destrutivas() {
+        let codigo = |tipo, nome: &str| Codigo { tipo, nome: nome.into(), definicao: format!("CREATE {nome}") };
+        let mut destino = banco(vec![]);
+        destino.codigo = vec![codigo(TipoCodigo::View, "v"), codigo(TipoCodigo::Procedure, "p")];
+        let d = diff(&banco(vec![]), &destino);
+        assert_eq!(d.codigo.len(), 2);
+        assert!(d.codigo.iter().all(|c| matches!(c, Delta::Removido { destrutivo: true, .. })));
+        assert!(d.codigo.iter().all(Delta::destrutivo));
     }
 }
