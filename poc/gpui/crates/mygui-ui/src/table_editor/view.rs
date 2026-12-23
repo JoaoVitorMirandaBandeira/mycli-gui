@@ -141,6 +141,8 @@ fn mesmo_destino(a: &ConnInfo, b: &ConnInfo) -> bool {
 
 /// Motivo do rodapé quando não há nada a aplicar (cor neutra: não é erro).
 const SEM_MUDANCAS: &str = "Nada para aplicar: não há mudanças.";
+/// Rascunho diferente da tabela que não gera SQL (ex.: só a grafia de um tipo). Não é "sem mudanças".
+const SEM_SQL_COM_MUDANCA: &str = "Nada para aplicar: as mudanças não geram SQL.";
 /// Largura reservada para as marcas da coluna (`AI`, `gerada`), presentes ou não. Cabe a mais larga
 /// (`gerada`): coluna gerada não é AUTO_INCREMENT, então as duas não aparecem juntas.
 const LARGURA_MARCAS: f32 = 56.;
@@ -468,6 +470,10 @@ impl TabelaEditor {
         if self.aplicando.is_some() {
             return Some("Já há uma aplicação em andamento.".into());
         }
+        // o SQL que sairia errado é o primeiro a corrigir: vem antes das recusas de conexão
+        if let Some(m) = self.bloqueio_do_sql() {
+            return Some(m);
+        }
         let conexao = self.connection.read(cx);
         if conexao.read_only {
             return Some("Conexão somente leitura: use Copiar SQL ou Abrir numa aba. Nada é executado.".into());
@@ -481,9 +487,13 @@ impl TabelaEditor {
         if let Some(m) = &self.bloqueio_incerto {
             return Some(m.clone());
         }
-        let Some(r) = self.resumo() else {
-            return Some("A tabela ainda não carregou.".into());
-        };
+        self.motivo_do_sql()
+    }
+
+    /// Motivo de o SQL sair errado: problema de validação ou bloqueio do modelo (perda que o editor não
+    /// lê). Copiar, abrir e aplicar se recusam por ele, com o mesmo texto. `None` quando não há.
+    fn bloqueio_do_sql(&self) -> Option<String> {
+        let r = self.resumo()?;
         // o primeiro problema diz o campo e o motivo, para a pessoa achar sem procurar na tela
         if let Some(p) = r.problemas.first() {
             let onde = match p.onde {
@@ -493,13 +503,22 @@ impl TabelaEditor {
                 }
                 _ => p.campo.clone(),
             };
-            return Some(format!("Aplicar bloqueado: corrija {onde}: {}", p.mensagem));
+            return Some(format!("corrija {onde}: {}", p.mensagem));
         }
-        if let Some(b) = r.bloqueios.first() {
-            return Some(b.clone());
+        r.bloqueios.first().cloned()
+    }
+
+    /// Motivo de o SQL não sair: o bloqueio dele, ou não haver nada a gerar. `None` = o SQL está completo.
+    fn motivo_do_sql(&self) -> Option<String> {
+        let Some(r) = self.resumo() else {
+            return Some("A tabela ainda não carregou.".into());
+        };
+        if let Some(b) = self.bloqueio_do_sql() {
+            return Some(b);
         }
         if r.instrucoes.is_empty() {
-            return Some(SEM_MUDANCAS.into());
+            // rascunho sujo que não gera SQL não é "sem mudanças"
+            return Some(if self.sujo() { SEM_SQL_COM_MUDANCA } else { SEM_MUDANCAS }.into());
         }
         None
     }
@@ -508,10 +527,12 @@ impl TabelaEditor {
         self.connection.read(cx).environment == mygui_db::state_file::Environment::Production
     }
 
-    /// SQL inteiro, para copiar ou abrir numa aba. `None` sem instruções.
-    pub fn sql_completo(&self) -> Option<String> {
-        let r = self.resumo()?;
-        (!r.instrucoes.is_empty()).then(|| r.instrucoes.join("\n\n"))
+    /// SQL inteiro para copiar ou abrir numa aba. `Err` com o motivo quando ele não sai completo.
+    fn sql_para_copiar(&self) -> Result<String, String> {
+        if let Some(motivo) = self.motivo_do_sql() {
+            return Err(motivo);
+        }
+        Ok(self.resumo().and_then(|r| r.sql()).unwrap_or_default())
     }
 
     /// O plano do que está na tela agora (o que a confirmação mostra e a execução roda).
@@ -1023,10 +1044,19 @@ impl TabelaEditor {
         });
     }
 
-    /// Abre o SQL atual numa aba nova, sem executar.
+    /// Abre o SQL atual numa aba nova, sem executar. Recusa, com o motivo, se o SQL não sai completo.
     fn abrir_sql(&mut self, cx: &mut Context<Self>) {
-        if let Some(sql) = self.sql_completo() {
-            cx.emit(EditorEvent::Sql(sql));
+        match self.sql_para_copiar() {
+            Ok(sql) => cx.emit(EditorEvent::Sql(sql)),
+            Err(motivo) => self.dizer(true, motivo, cx),
+        }
+    }
+
+    /// Copia o SQL atual. Recusa, com o motivo, se o SQL não sai completo.
+    fn copiar_sql(&mut self, cx: &mut Context<Self>) {
+        match self.sql_para_copiar() {
+            Ok(sql) => cx.write_to_clipboard(ClipboardItem::new_string(sql)),
+            Err(motivo) => self.dizer(true, motivo, cx),
         }
     }
 
@@ -1115,12 +1145,34 @@ impl Render for TabelaEditor {
 }
 
 impl TabelaEditor {
+    /// Cabeçalho: quantas instruções saem, ou por que não saem. "Sem mudanças" só quando não há edição
+    /// nenhuma: rascunho sujo que não sai diz o problema.
     fn estado_texto(&self) -> String {
-        match self.resumo() {
-            Some(r) if r.instrucoes.is_empty() => "sem mudanças".into(),
-            Some(r) => format!("{} instrução(ões) no ALTER", r.instrucoes.len()),
-            None => String::new(),
+        let Some(r) = self.resumo() else { return String::new() };
+        if r.sql().is_some() {
+            return format!("{} instrução(ões) no ALTER", r.instrucoes.len());
         }
+        if !self.sujo() {
+            return "sem mudanças".into();
+        }
+        if !r.problemas.is_empty() {
+            "mudanças com erro".into()
+        } else if !r.bloqueios.is_empty() {
+            "mudanças bloqueadas".into()
+        } else {
+            "mudanças sem SQL".into()
+        }
+    }
+
+    /// Caixa de SQL do painel: o SQL quando ele sai completo; senão, o motivo (nunca o SQL incompleto).
+    fn texto_sql_painel(&self, r: &Resumo) -> String {
+        if let Some(sql) = r.sql() {
+            return sql;
+        }
+        if !self.sujo() {
+            return "-- sem mudanças".into();
+        }
+        format!("-- {}", self.motivo_do_sql().unwrap_or_default())
     }
 
     fn corpo_pronto(&mut self, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
@@ -1761,7 +1813,7 @@ impl TabelaEditor {
                 div().text_color(p.warn).child(aviso_nao_instantaneo(a))
             }
         });
-        let sql = r.instrucoes.join("\n\n");
+        let sql = self.texto_sql_painel(r);
         div()
             .id("painel-editor")
             .w(px(360.))
@@ -1790,7 +1842,7 @@ impl TabelaEditor {
                     .bg(p.bg2)
                     .font_family(Palette::mono(cx))
                     .text_size(px(12.5))
-                    .child(if sql.is_empty() { "-- sem mudanças".to_string() } else { sql }),
+                    .child(sql),
             )
             .into_any_element()
     }
@@ -1799,7 +1851,8 @@ impl TabelaEditor {
         let aplicando = self.aplicando.is_some();
         let motivo = self.motivo_de_nao_aplicar(cx);
         let pode = motivo.is_none();
-        let tem_sql = self.sql_completo().is_some();
+        // Copiar e Abrir ficam juntos: o SQL sai completo ou nenhum dos dois sai (o motivo vai no painel)
+        let pode_sql = self.motivo_do_sql().is_none();
         let mensagem = self.mensagem.clone();
         let recarregar = self.recarregar_oferecido && !aplicando;
         div()
@@ -1815,7 +1868,7 @@ impl TabelaEditor {
             .children(mensagem.map(|(erro, t)| div().text_color(if erro { p.err } else { p.mut_ }).child(t)))
             // "sem mudanças" não é erro: cor neutra, e aparece uma vez só (o painel não repete)
             .children(motivo.filter(|_| !aplicando).map(|m| {
-                let neutro = m == SEM_MUDANCAS;
+                let neutro = m == SEM_MUDANCAS || m == SEM_SQL_COM_MUDANCA;
                 div().text_color(if neutro { p.mut_ } else { p.warn }).child(m)
             }))
             .child(
@@ -1835,17 +1888,18 @@ impl TabelaEditor {
                     }))
                     .child(
                         button("abrir-sql", p)
-                            .when(!tem_sql, |b| b.opacity(0.5))
-                            .child("Abrir numa aba")
-                            .on_click(cx.listener(|this, _, _, cx| this.abrir_sql(cx))),
+                            .debug_selector(|| "abrir-sql".into())
+                            .when(!pode_sql, |b| b.opacity(0.5).cursor_default())
+                            .when(pode_sql, |b| b.on_click(cx.listener(|this, _, _, cx| this.abrir_sql(cx))))
+                            .child("Abrir numa aba"),
                     )
-                    .child(button("copiar-sql", p).child("Copiar SQL").when(!tem_sql, |b| b.opacity(0.5)).on_click(
-                        cx.listener(|this, _, _, cx| {
-                            if let Some(sql) = this.sql_completo() {
-                                cx.write_to_clipboard(ClipboardItem::new_string(sql));
-                            }
-                        }),
-                    ))
+                    .child(
+                        button("copiar-sql", p)
+                            .debug_selector(|| "copiar-sql".into())
+                            .when(!pode_sql, |b| b.opacity(0.5).cursor_default())
+                            .when(pode_sql, |b| b.on_click(cx.listener(|this, _, _, cx| this.copiar_sql(cx))))
+                            .child("Copiar SQL"),
+                    )
                     .child(
                         primary("aplicar-editor", p)
                             .child("Aplicar…")
@@ -1900,7 +1954,37 @@ impl TabelaEditor {
     }
 
     pub(crate) fn teste_sql(&self) -> String {
-        self.sql_completo().unwrap_or_default()
+        self.sql_para_copiar().unwrap_or_default()
+    }
+
+    /// Copiar e Abrir como os botões chamam (a recusa vai para a barra de baixo).
+    pub(crate) fn teste_copiar(&mut self, cx: &mut Context<Self>) {
+        self.copiar_sql(cx);
+    }
+
+    pub(crate) fn teste_abrir(&mut self, cx: &mut Context<Self>) {
+        self.abrir_sql(cx);
+    }
+
+    /// Cabeçalho do editor (o texto que a pessoa lê no topo).
+    pub(crate) fn teste_estado_texto(&self) -> String {
+        self.estado_texto()
+    }
+
+    /// Caixa de SQL do painel: o SQL, ou o motivo de ele não sair.
+    pub(crate) fn teste_texto_sql_painel(&self) -> String {
+        self.resumo().map(|r| self.texto_sql_painel(&r)).unwrap_or_default()
+    }
+
+    /// Marca uma aplicação em andamento (sem executar nada), como a da execução real.
+    pub(crate) fn teste_aplicando(&mut self) {
+        self.aplicando = Some(Arc::new(Cancelamento::default()));
+    }
+
+    /// Liga ou desliga UNIQUE do índice `i`, como o campo do índice faz.
+    pub(crate) fn teste_definir_unico(&mut self, i: usize, unico: bool, cx: &mut Context<Self>) {
+        self.alterar(|e| e.definir_unico(i, unico));
+        cx.notify();
     }
 
     pub(crate) fn teste_motivo(&self, cx: &App) -> Option<String> {

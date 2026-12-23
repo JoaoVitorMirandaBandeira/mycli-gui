@@ -33,7 +33,8 @@ pub struct Resumo {
     pub mudancas: Vec<Mudanca>,
     /// Nível do `ALTER` e o motivo. `None` sem SQL.
     pub algoritmo: Option<Algoritmo>,
-    /// Motivos que impedem aplicar. Copiar o SQL e abri-lo numa aba continuam possíveis.
+    /// Motivos em que o SQL sairia incompleto (ex.: perda numa recriação que o editor não lê). Enquanto
+    /// houver algum, o SQL não sai: não se aplica, não se copia e não se abre numa aba (ver `sql`).
     pub bloqueios: Vec<String>,
     /// Avisos que não impedem aplicar (ex.: trigger que pode citar a coluna renomeada).
     pub avisos: Vec<String>,
@@ -43,6 +44,13 @@ impl Resumo {
     /// Alguma mudança apaga dados ou converte valores que podem não caber.
     pub fn perde_dados(&self) -> bool {
         self.mudancas.iter().any(|m| m.perde_dados)
+    }
+
+    /// O SQL inteiro, na ordem, quando ele sai completo: sem problema de validação, sem bloqueio e com
+    /// alguma instrução. Copiar e abrir numa aba usam só este texto.
+    pub fn sql(&self) -> Option<String> {
+        let sai = self.problemas.is_empty() && self.bloqueios.is_empty() && !self.instrucoes.is_empty();
+        sai.then(|| self.instrucoes.join("\n\n"))
     }
 
     /// `ALTER` copia a tabela inteira (o servidor reconstrói todos os dados).
@@ -717,6 +725,29 @@ mod tests {
         let mut e = Edicao::de("loja", l, v());
         e.adicionar_coluna();
         assert!(e.resumo().bloqueios.is_empty(), "{:?}", e.resumo().bloqueios);
+    }
+
+    #[test]
+    fn sql_so_sai_sem_bloqueio_nem_problema() {
+        use mygui_core::table_edit::{Item, Sobra};
+        // recriar um índice com sobra (um COMMENT que o editor não lê) bloqueia o SQL inteiro
+        let mut l = lida(vec![], vec![]);
+        l.tabela.indices.push(indice("ix_total", false, &["total"]));
+        l.sobras = Some(vec![Sobra { item: Item::Indice("ix_total".into()), texto: "COMMENT 'x'".into() }]);
+        let mut e = Edicao::de("loja", l, v());
+        let pos = e.rascunho.indices.iter().position(|ix| ix.nome == "ix_total").unwrap();
+        e.definir_unico(pos, true);
+        let r = e.resumo();
+        assert!(!r.instrucoes.is_empty());
+        assert!(r.sql().is_none(), "a perda bloqueia o SQL inteiro: {:?}", r.bloqueios);
+        // mudança sem perda sai inteira
+        let mut e = Edicao::de("loja", lida(vec![], vec![]), v());
+        let id = e.rascunho.colunas[1].id;
+        e.renomear_coluna(id, "valor");
+        assert!(e.resumo().sql().is_some_and(|s| s.contains("RENAME COLUMN `total` TO `valor`")));
+        // campo inválido: o SQL não sai
+        e.renomear_coluna(id, "");
+        assert!(e.resumo().sql().is_none());
     }
 
     #[test]

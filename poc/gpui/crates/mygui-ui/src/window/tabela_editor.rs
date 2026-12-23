@@ -122,11 +122,13 @@ mod tests {
     use gpui_kit::component::WindowExt as _;
     use gpui_kit::test::TestWindowExt as _;
     use gpui_kit::{
-        Bounds, Modifiers, TestAppContext, VisualTestContext, WindowBounds, WindowOptions, point, px, size,
+        Bounds, ClipboardItem, Modifiers, TestAppContext, VisualTestContext, WindowBounds, WindowOptions, point, px,
+        size,
     };
+    use mygui_core::table_edit::{Item, Sobra};
     use mygui_db::{ConnInfo, LeituraTabela};
 
-    use crate::table_editor::testes::{coluna, tabela};
+    use crate::table_editor::testes::{coluna, indice, tabela};
 
     /// Janela de teste numa conexão sem senha, no banco `sintetico` (`127.0.0.1:1` recusa na hora).
     fn janela(cx: &mut TestAppContext) -> (gpui_kit::AnyWindowHandle, Entity<MainWindow>) {
@@ -1169,5 +1171,184 @@ mod tests {
         vcx.run_until_parked();
         assert!(vcx.read(|cx| tela.read(cx).sujo()));
         assert!(vcx.update(|window, cx| window.has_active_dialog(cx)), "fechar pergunta antes de descartar");
+    }
+
+    /// Põe um texto conhecido no clipboard: se Copiar recusado não mexer nele, ele continua igual.
+    fn sentinela(cx: &mut TestAppContext) {
+        cx.update(|cx| cx.write_to_clipboard(ClipboardItem::new_string("SENTINELA".into())));
+    }
+
+    /// Perda numa recriação (índice com um COMMENT que o editor não lê): o SQL não sai por nenhum
+    /// caminho. Copiar e Abrir recusam com o motivo (botão e ação), o painel mostra o motivo no lugar
+    /// do SQL, e o cabeçalho diz que as mudanças estão bloqueadas.
+    #[gpui_kit::test]
+    fn perda_nao_deixa_o_sql_sair_por_copiar_nem_abrir(cx: &mut TestAppContext) {
+        let (handle, view) = janela_alta(cx);
+        let tela = abrir(cx, handle, &view, Some("pedido".into()));
+        let mut l = pedido(&[("id", "int"), ("total", "int")]);
+        l.tabela.indices.push(indice("ix_total", false, &["total"]));
+        l.sobras = Some(vec![Sobra { item: Item::Indice("ix_total".into()), texto: "COMMENT 'x'".into() }]);
+        na_tela(cx, handle, &tela, |t, window, cx| t.teste_injetar(Some(l), window, cx));
+        na_tela(cx, handle, &tela, |t, _, cx| t.teste_definir_unico(0, true, cx));
+
+        let m = motivo(cx, &tela).expect("aplicar bloqueado pela perda");
+        assert!(m.contains("COMMENT 'x'"), "{m}");
+        assert!(sql(cx, &tela).is_empty(), "o SQL incompleto não sai");
+        assert_eq!(cx.read(|cx| tela.read(cx).teste_estado_texto()), "mudanças bloqueadas");
+        let painel = cx.read(|cx| tela.read(cx).teste_texto_sql_painel());
+        assert!(painel.starts_with("-- ") && painel.contains("COMMENT 'x'"), "o painel mostra o motivo: {painel}");
+
+        // pelos botões: desabilitados, sem efeito
+        sentinela(cx);
+        let abas = cx.read(|cx| view.read(cx).tabs.itens().len());
+        let mut vcx = VisualTestContext::from_window(handle, cx);
+        clicar(&mut vcx, "copiar-sql");
+        clicar(&mut vcx, "abrir-sql");
+        assert_eq!(vcx.read(|cx| cx.read_from_clipboard()).and_then(|i| i.text()).as_deref(), Some("SENTINELA"));
+        assert_eq!(vcx.read(|cx| view.read(cx).tabs.itens().len()), abas, "Abrir não cria aba");
+
+        // pela ação, como um atalho ou a paleta faria: a recusa diz o motivo
+        na_tela(cx, handle, &tela, |t, _, cx| t.teste_copiar(cx));
+        na_tela(cx, handle, &tela, |t, _, cx| t.teste_abrir(cx));
+        assert_eq!(cx.read(|cx| cx.read_from_clipboard()).and_then(|i| i.text()).as_deref(), Some("SENTINELA"));
+        assert_eq!(cx.read(|cx| view.read(cx).tabs.itens().len()), abas, "a ação não cria aba");
+        let recusa = cx.read(|cx| tela.read(cx).teste_mensagem());
+        assert!(recusa.as_deref().is_some_and(|t| t.contains("COMMENT 'x'")), "a recusa diz o motivo: {recusa:?}");
+
+        // somente leitura não troca o motivo: a perda continua sendo o que bloqueia
+        na_tela(cx, handle, &tela, |t, _, cx| t.teste_somente_leitura(true, cx));
+        let m = motivo(cx, &tela).expect("a perda segue bloqueando");
+        assert!(m.contains("COMMENT 'x'") && !m.contains("somente leitura"), "{m}");
+    }
+
+    /// Motivos que não tornam o SQL errado (somente leitura, Produção, aplicação em curso) não tiram
+    /// Copiar nem Abrir: o SQL completo sai pelos dois botões.
+    #[gpui_kit::test]
+    fn somente_leitura_producao_e_aplicacao_em_curso_mantem_copiar_e_abrir(cx: &mut TestAppContext) {
+        for cenario in ["somente leitura", "producao", "aplicando"] {
+            let (handle, view) = janela_com_senha(cx);
+            let tela = com_rascunho(cx, handle, &view);
+            na_tela(cx, handle, &tela, |t, _, cx| match cenario {
+                "somente leitura" => t.teste_somente_leitura(true, cx),
+                "producao" => t.teste_producao(cx),
+                _ => t.teste_aplicando(),
+            });
+            let esperado = sql(cx, &tela);
+            assert!(esperado.contains("`valor`"), "{cenario}: o SQL sai: {esperado}");
+
+            sentinela(cx);
+            let abas = cx.read(|cx| view.read(cx).tabs.itens().len());
+            let mut vcx = VisualTestContext::from_window(handle, cx);
+            clicar(&mut vcx, "copiar-sql");
+            let copiado = vcx.read(|cx| cx.read_from_clipboard()).and_then(|i| i.text());
+            assert_eq!(copiado.as_deref(), Some(esperado.as_str()), "{cenario}: Copiar leva o SQL");
+            clicar(&mut vcx, "abrir-sql");
+            assert_eq!(vcx.read(|cx| view.read(cx).tabs.itens().len()), abas + 1, "{cenario}: Abrir cria a aba");
+        }
+    }
+
+    /// Rascunho sujo que não sai (nome apagado): não diz "sem mudanças" no cabeçalho nem na caixa de SQL,
+    /// e Copiar e Abrir ficam sem efeito.
+    #[gpui_kit::test]
+    fn rascunho_com_erro_nao_diz_sem_mudancas_e_nao_copia_nem_abre(cx: &mut TestAppContext) {
+        let (handle, view) = janela_alta(cx);
+        let tela = abrir(cx, handle, &view, Some("pedido".into()));
+        na_tela(cx, handle, &tela, |t, window, cx| t.teste_injetar(Some(pedido(&[("total", "int")])), window, cx));
+        let mut vcx = VisualTestContext::from_window(handle, cx);
+        assert_eq!(vcx.read(|cx| tela.read(cx).teste_estado_texto()), "sem mudanças");
+        assert_eq!(vcx.read(|cx| tela.read(cx).teste_texto_sql_painel()), "-- sem mudanças");
+
+        focar(&mut vcx, &tela, "nome");
+        apagar(&mut vcx, "pedido".len());
+        assert!(vcx.read(|cx| tela.read(cx).sujo()), "o rascunho está sujo");
+        assert_eq!(vcx.read(|cx| tela.read(cx).teste_estado_texto()), "mudanças com erro");
+        let painel = vcx.read(|cx| tela.read(cx).teste_texto_sql_painel());
+        assert!(painel.starts_with("-- ") && painel.contains("corrija tabela"), "{painel}");
+        assert!(!painel.contains("sem mudanças"), "{painel}");
+
+        sentinela(cx);
+        let abas = cx.read(|cx| view.read(cx).tabs.itens().len());
+        let mut vcx = VisualTestContext::from_window(handle, cx);
+        clicar(&mut vcx, "copiar-sql");
+        clicar(&mut vcx, "abrir-sql");
+        assert_eq!(vcx.read(|cx| cx.read_from_clipboard()).and_then(|i| i.text()).as_deref(), Some("SENTINELA"));
+        assert_eq!(vcx.read(|cx| view.read(cx).tabs.itens().len()), abas, "Abrir não cria aba");
+    }
+
+    /// Tabela nova, sem nada digitado: não está suja, e o cabeçalho e a caixa dizem "sem mudanças".
+    #[gpui_kit::test]
+    fn tabela_nova_intacta_diz_sem_mudancas(cx: &mut TestAppContext) {
+        let (handle, view) = janela_alta(cx);
+        let tela = abrir(cx, handle, &view, None);
+        na_tela(cx, handle, &tela, |t, window, cx| t.teste_injetar(None, window, cx));
+        cx.read(|cx| assert!(!tela.read(cx).sujo()));
+        assert_eq!(cx.read(|cx| tela.read(cx).teste_estado_texto()), "sem mudanças");
+        assert_eq!(cx.read(|cx| tela.read(cx).teste_texto_sql_painel()), "-- sem mudanças");
+    }
+
+    /// Mudar o tipo de uma coluna com um atributo que o editor não lê (um binário, que o `MODIFY` apagaria)
+    /// não deixa o SQL sair por Copiar nem por Abrir. Sem o atributo, o mesmo `MODIFY` sai normalmente.
+    #[gpui_kit::test]
+    fn modify_com_atributo_que_nao_se_le_nao_sai_por_copiar_nem_abrir(cx: &mut TestAppContext) {
+        for com_atributo in [true, false] {
+            let (handle, view) = janela_alta(cx);
+            let tela = abrir(cx, handle, &view, Some("pedido".into()));
+            let mut l = pedido(&[("id", "int"), ("total", "int")]);
+            if com_atributo {
+                l.sobras =
+                    Some(vec![Sobra { item: Item::Coluna("total".into()), texto: "CHARACTER SET binary".into() }]);
+            }
+            na_tela(cx, handle, &tela, |t, window, cx| t.teste_injetar(Some(l), window, cx));
+            na_tela(cx, handle, &tela, |t, window, cx| {
+                t.teste_selecionar_coluna(1, window, cx);
+                t.teste_digitar_coluna_tipo("bigint", window, cx);
+            });
+            let sql_da_mudanca = sql(cx, &tela);
+            let mut vcx = VisualTestContext::from_window(handle, cx);
+            if com_atributo {
+                assert!(sql_da_mudanca.is_empty(), "o MODIFY sem o atributo não sai: {sql_da_mudanca}");
+                let m = motivo_de(&mut vcx, &tela).expect("aplicar bloqueado pelo atributo");
+                assert!(m.contains("CHARACTER SET binary"), "{m}");
+            } else {
+                assert!(sql_da_mudanca.contains("MODIFY COLUMN `total` bigint"), "controle: {sql_da_mudanca}");
+            }
+
+            sentinela(cx);
+            let abas = cx.read(|cx| view.read(cx).tabs.itens().len());
+            let mut vcx = VisualTestContext::from_window(handle, cx);
+            clicar(&mut vcx, "copiar-sql");
+            clicar(&mut vcx, "abrir-sql");
+            let copiado = vcx.read(|cx| cx.read_from_clipboard()).and_then(|i| i.text());
+            let abas_depois = vcx.read(|cx| view.read(cx).tabs.itens().len());
+            if com_atributo {
+                assert_eq!(copiado.as_deref(), Some("SENTINELA"), "Copiar recusado");
+                assert_eq!(abas_depois, abas, "Abrir recusado");
+            } else {
+                assert_eq!(copiado.as_deref(), Some(sql_da_mudanca.as_str()), "controle: Copiar leva o MODIFY");
+                assert_eq!(abas_depois, abas + 1, "controle: Abrir cria a aba");
+            }
+        }
+    }
+
+    /// Rascunho diferente da tabela que não gera SQL (o tipo digitado com outra grafia, `int(11)` sobre
+    /// `int`): está sujo, e nem o cabeçalho nem a caixa dizem "sem mudanças".
+    #[gpui_kit::test]
+    fn rascunho_sujo_sem_sql_nao_diz_sem_mudancas(cx: &mut TestAppContext) {
+        let (handle, tela) = tela_de_teste(cx, pedido(&[("total", "int")]));
+        na_tela(cx, handle, &tela, |t, window, cx| {
+            t.teste_selecionar_coluna(0, window, cx);
+            t.teste_digitar_coluna_tipo("int(11)", window, cx);
+        });
+        assert!(cx.read(|cx| tela.read(cx).sujo()), "a grafia diferente deixa o rascunho sujo");
+        assert!(sql(cx, &tela).is_empty(), "a grafia não gera SQL");
+        assert_eq!(cx.read(|cx| tela.read(cx).teste_estado_texto()), "mudanças sem SQL");
+        let painel = cx.read(|cx| tela.read(cx).teste_texto_sql_painel());
+        assert!(painel.starts_with("-- ") && !painel.contains("sem mudanças"), "{painel}");
+        let mut vcx = VisualTestContext::from_window(handle, cx);
+        assert_eq!(
+            motivo_de(&mut vcx, &tela).as_deref(),
+            Some("Nada para aplicar: as mudanças não geram SQL."),
+            "o motivo do rodapé"
+        );
     }
 }
