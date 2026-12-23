@@ -324,8 +324,10 @@ impl Session {
     /// `Err(DbError::Edit)` traz o motivo; `Err(DbError::Cancelled)` preserva o cancelamento. Sem
     /// `PROCESS`, o servidor recusa `innodb_trx` (1227) até para a própria sessão: aí segue, e a
     /// espera por lock aparece na gravação como erro 1205 (`explain_lock`). A aba só a usa depois de
-    /// uma consulta sem corte: o `BEGIN` só entra no `innodb_trx` com a primeira leitura, e com corte
-    /// o socket fechado já desfaz a transação da aba.
+    /// uma consulta sem corte, ou com corte que drenou o resultado (sessão com estado ou transação, que
+    /// continua conectada). O `BEGIN` só entra no `innodb_trx` com a primeira leitura. Depois de um corte,
+    /// quem chama confere `is_connected` antes: sem conexão, `conn()` reconectaria, e a transação não existe
+    /// na conexão nova.
     pub fn check_no_open_transaction(&mut self) -> DbResult<()> {
         let conn = self.conn().map_err(|e| match e {
             DbError::Cancelled => DbError::Cancelled,

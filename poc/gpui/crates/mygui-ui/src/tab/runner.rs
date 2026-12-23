@@ -648,14 +648,25 @@ impl Runner {
         };
         // Sem conferência prévia não há inclusão nem edição (a aba só lê, ou é manual: não chega aqui).
         let Some(pre) = pre else { return Ok(out) };
-        // Resultado truncado já descartou o socket em `Session::query`: a inclusão usa a conferência de
-        // antes da consulta, e a edição não reconecta só para ver metadados de uma grade que não pode
-        // ser editada, preservando a mensagem esperada.
+        // Resultado truncado: sem estado nem transação, `Session::query` já descartou o socket, e a inclusão
+        // usa a conferência de antes da consulta. Com estado ou transação o resultado foi drenado e a sessão
+        // continua: a transação é conferida como no caminho sem corte, sem reconectar. A edição não reconecta
+        // só para ver metadados de uma grade que não pode ser editada, preservando a mensagem esperada.
         if set.truncated {
-            if pre.is_ok() {
+            let transacao = match (pre.is_ok(), guard.as_mut().filter(|s| s.is_connected())) {
+                (true, Some(session)) => motivo(session.check_no_open_transaction())?.err(),
+                _ => None,
+            };
+            if self.is_cancelled(run_id) {
+                return Err(DbError::Cancelled);
+            }
+            if pre.is_ok() && transacao.is_none() {
                 out.insert = Some((db, table));
             }
-            out.reason = Some(if !star {
+            // o motivo da transação vem primeiro; o caminho sem corte mostra o de `SELECT *` antes dele
+            out.reason = Some(if let Some(reason) = transacao {
+                reason
+            } else if !star {
                 only_star.into()
             } else if set.rows.is_empty() {
                 "A consulta não retornou linhas para editar.".into()
@@ -698,9 +709,10 @@ impl Runner {
     }
 
     /// Confere antes da consulta, na mesma sessão, se a tabela da inclusão é permanente (como a v1,
-    /// que confere antes do cursor): um resultado cortado descarta a conexão, e depois não há como
-    /// conferir. A transação aberta é conferida depois, em `editable`, sem corte. Só roda na aba que
-    /// pode gravar e para `SELECT` de uma tabela; `None` quando não há o que conferir.
+    /// que confere antes do cursor): um resultado cortado sem estado nem transação descarta a conexão, e
+    /// depois não há como conferir. Com estado ou transação o resultado é drenado, e a transação aberta é
+    /// conferida depois, em `editable`, na mesma sessão. Só roda na aba que pode gravar e para `SELECT` de
+    /// uma tabela; `None` quando não há o que conferir.
     fn insert_precheck(
         &self,
         guard: &mut Option<Session>,
@@ -715,6 +727,36 @@ impl Runner {
         // Cancelado durante a conferência: a consulta nem chega a ser enviada.
         if self.is_cancelled(run_id) {
             return Err(DbError::Cancelled);
+        }
+        // Com estado ou transação, a falha da conferência pode ser queda da conexão. Se o ping não responde,
+        // a consulta não é enviada: a sessão é descartada e o aviso diz que nada foi enviado, como em
+        // `execute_once`. Se o ping responde, o motivo da conferência segue para a grade.
+        let em_transacao = self.transaction().is_some() || guard.as_ref().is_some_and(Session::in_transaction);
+        let com_estado = self.com_estado();
+        let morta = matches!(check, Err(DbError::Edit(_)))
+            && (em_transacao || com_estado)
+            && !guard.as_mut().is_some_and(|s| s.ping_within(self.tempo_verificacao));
+        if morta {
+            *guard = None;
+            self.set_transaction(None);
+            self.set_connection_id(0);
+            let mut aviso = if em_transacao {
+                "A conexão da transação parou de responder e foi descartada. A transação foi perdida e nada foi \
+                 enviado: o servidor desfaz o que não foi confirmado com COMMIT."
+                    .to_string()
+            } else {
+                "A conexão da aba foi descartada e nada foi enviado.".to_string()
+            };
+            if com_estado {
+                aviso = format!("{aviso} {ESTADO_PERDIDO}");
+            }
+            // sem quem receba o aviso (execução de fundo ou cancelada), a marca fica para a próxima execução do usuário
+            if run_id.is_none() || self.is_cancelled(run_id) {
+                self.marca_estado();
+            } else {
+                self.consome_perda(run_id);
+            }
+            return Err(DbError::Edit(aviso));
         }
         motivo(check).map(Some)
     }
@@ -1056,6 +1098,11 @@ mod tests {
     /// `OK` com `SERVER_STATUS_IN_TRANS` (0x0001) e autocommit (0x0002): o que o servidor manda no `BEGIN`.
     fn ok_em_transacao() -> Vec<u8> {
         vec![0x00, 0x00, 0x00, 0x03, 0x00, 0x00, 0x00]
+    }
+
+    /// EOF com o bit de transação aberta: o servidor real o mantém enquanto a transação existe.
+    fn eof_em_transacao() -> Vec<u8> {
+        vec![0xfe, 0x00, 0x00, 0x03, 0x00]
     }
 
     /// Lê o `COM_PING` da verificação de sessão parada (0x0e).
@@ -1525,6 +1572,8 @@ mod tests {
             let (_, cmd) = read_packet(&mut s).unwrap();
             assert_eq!(String::from_utf8_lossy(&cmd[1..]), "USE outro");
             write_packet(&mut s, 1, &ok_packet()).unwrap();
+            // conferência antes da consulta: a tabela é permanente
+            answer_show_create(&mut s, "CREATE TABLE `t` (`id` int PRIMARY KEY)");
             // três linhas com limite 1: a leitura tem de ser drenada, e a conexão continua a mesma
             let (_, cmd) = read_packet(&mut s).unwrap();
             assert_eq!(String::from_utf8_lossy(&cmd[1..]), "SELECT id FROM t");
@@ -1702,6 +1751,8 @@ mod tests {
             let (_, cmd) = read_packet(&mut s).unwrap();
             assert_eq!(String::from_utf8_lossy(&cmd[1..]), "BEGIN");
             write_packet(&mut s, 1, &ok_em_transacao()).unwrap();
+            // conferência antes da consulta, dentro da transação: o EOF mantém o bit de transação
+            answer_show_create_eof(&mut s, "CREATE TABLE `t` (`id` int PRIMARY KEY)", &eof_em_transacao());
             // três linhas com limite 1: a leitura é drenada e o último EOF diz que a transação continua
             let (_, cmd) = read_packet(&mut s).unwrap();
             assert_eq!(String::from_utf8_lossy(&cmd[1..]), "SELECT id FROM t");
@@ -1734,6 +1785,273 @@ mod tests {
         let run = runner.begin_run();
         runner.execute(Some(run), Request::Query { sql: "SELECT 1".into(), limit: 10 }).unwrap();
         assert_eq!(runner.connection_id(), 161);
+        drop(runner);
+        server.join().unwrap();
+    }
+
+    /// A consulta `sql` com 3 linhas de `demo.itens` e o `eof` final. Com limite 1 o cliente corta o
+    /// resultado, mas drena o restante: a sessão continua.
+    fn answer_itens_drenado(s: &mut TcpStream, sql: &str, eof: &[u8]) {
+        let (_, cmd) = read_packet(s).unwrap();
+        assert_eq!(cmd[0], 0x03);
+        assert_eq!(String::from_utf8_lossy(&cmd[1..]), sql);
+        write_packet(s, 1, &[1]).unwrap();
+        write_packet(s, 2, &col_def_packet_origin("demo", "itens", "id")).unwrap();
+        write_packet(s, 3, &eof_packet()).unwrap();
+        for (seq, valor) in [(4u8, "1"), (5, "2"), (6, "3")] {
+            let mut row = Vec::new();
+            lenenc_str(&mut row, valor.as_bytes());
+            write_packet(s, seq, &row).unwrap();
+        }
+        write_packet(s, 7, eof).unwrap();
+    }
+
+    #[test]
+    fn leitura_truncada_em_transacao_mantem_sessao_e_recusa_insercao() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            server_handshake(&mut s, 151).unwrap();
+            let (_, cmd) = read_packet(&mut s).unwrap();
+            assert_eq!(String::from_utf8_lossy(&cmd[1..]), "BEGIN");
+            write_packet(&mut s, 1, &ok_em_transacao()).unwrap();
+            for sql in ["SELECT * FROM itens", "SELECT id FROM itens"] {
+                answer_show_create_eof(&mut s, "CREATE TABLE `itens` (`id` int PRIMARY KEY)", &eof_em_transacao());
+                answer_itens_drenado(&mut s, sql, &eof_em_transacao());
+                // a conferência da transação acha a transação desta sessão
+                answer_transacao_aberta(&mut s);
+            }
+            // a instrução seguinte cai na mesma conexão, dentro da transação
+            let (_, cmd) = read_packet(&mut s).unwrap();
+            assert_eq!(String::from_utf8_lossy(&cmd[1..]), "SELECT 1");
+            answer_select_one(&mut s);
+            let _ = read_packet(&mut s);
+        });
+        let runner = Runner::new(mock_info(port));
+        let run = runner.begin_run();
+        runner.execute(Some(run), Request::Query { sql: "BEGIN".into(), limit: 10 }).unwrap();
+        for sql in ["SELECT * FROM itens", "SELECT id FROM itens"] {
+            let run = runner.begin_run();
+            let Ok(Answer::Sets(sets, ed)) = runner.execute(Some(run), Request::Query { sql: sql.into(), limit: 1 })
+            else {
+                panic!("a leitura truncada deveria voltar com resultado");
+            };
+            assert!(sets[0].truncated);
+            assert_eq!(sets[0].rows.len(), 1);
+            assert!(ed.insert.is_none() && ed.table.is_none());
+            // o motivo da transação aparece também em `SELECT id`, em vez do "só SELECT *"
+            assert_eq!(
+                ed.reason.as_deref(),
+                Some("Finalize a transação do editor antes de editar pela tabela."),
+                "{sql}"
+            );
+        }
+        assert_eq!(runner.connection_id(), 151, "a leitura truncada derrubou a transação");
+        assert!(runner.session.lock().unwrap().as_ref().is_some_and(Session::in_transaction));
+        let run = runner.begin_run();
+        runner.execute(Some(run), Request::Query { sql: "SELECT 1".into(), limit: 10 }).unwrap();
+        assert_eq!(runner.connection_id(), 151);
+        drop(runner);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn leitura_truncada_com_estado_libera_insercao_sem_transacao() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            server_handshake(&mut s, 152).unwrap();
+            let (_, cmd) = read_packet(&mut s).unwrap();
+            assert_eq!(String::from_utf8_lossy(&cmd[1..]), "USE outro");
+            write_packet(&mut s, 1, &ok_packet()).unwrap();
+            answer_show_create(&mut s, "CREATE TABLE `itens` (`id` int PRIMARY KEY)");
+            answer_itens_drenado(&mut s, "SELECT * FROM itens", &eof_packet());
+            // sem transação aberta: a conferência confirma e a sessão segue
+            answer_sem_transacao(&mut s);
+            let (_, cmd) = read_packet(&mut s).unwrap();
+            assert_eq!(String::from_utf8_lossy(&cmd[1..]), "SELECT 1");
+            answer_select_one(&mut s);
+            let _ = read_packet(&mut s);
+        });
+        let runner = Runner::new(mock_info(port));
+        let run = runner.begin_run();
+        runner.execute(Some(run), Request::Query { sql: "USE outro".into(), limit: 10 }).unwrap();
+        let run = runner.begin_run();
+        let Ok(Answer::Sets(sets, ed)) =
+            runner.execute(Some(run), Request::Query { sql: "SELECT * FROM itens".into(), limit: 1 })
+        else {
+            panic!("a leitura truncada deveria voltar com resultado");
+        };
+        assert!(sets[0].truncated);
+        assert_eq!(ed.insert, Some(("demo".to_string(), "itens".to_string())));
+        assert!(ed.table.is_none());
+        assert_eq!(ed.reason.as_deref(), Some("Use LIMIT para carregar o resultado completo antes de editar."));
+        assert_eq!(runner.connection_id(), 152, "a leitura truncada derrubou a sessão com estado");
+        let run = runner.begin_run();
+        runner.execute(Some(run), Request::Query { sql: "SELECT 1".into(), limit: 10 }).unwrap();
+        assert_eq!(runner.connection_id(), 152);
+        drop(runner);
+        server.join().unwrap();
+    }
+
+    /// Queda da conexão na conferência antes da consulta, com `preparo` (`USE outro` ou `BEGIN`) na sessão.
+    /// A consulta não é enviada: a execução recusa com "nada foi enviado", sem reconectar em silêncio, e a
+    /// seguinte conecta normalmente. Devolve o aviso.
+    fn queda_na_conferencia(id: u32, preparo: &str) -> DbError {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (tx, rx) = mpsc::channel();
+        let preparo_resposta = if preparo == "BEGIN" { ok_em_transacao() } else { ok_packet() };
+        let preparo_sql = preparo.to_string();
+        let server = thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            server_handshake(&mut s, id).unwrap();
+            let (_, cmd) = read_packet(&mut s).unwrap();
+            assert_eq!(String::from_utf8_lossy(&cmd[1..]), preparo_sql);
+            write_packet(&mut s, 1, &preparo_resposta).unwrap();
+            // a conferência antes da consulta chega e a conexão cai no meio dela: a consulta nunca chega
+            let (_, cmd) = read_packet(&mut s).unwrap();
+            assert!(String::from_utf8_lossy(&cmd[1..]).starts_with("SHOW CREATE TABLE"));
+            drop(s);
+            listener.set_nonblocking(true).unwrap();
+            thread::sleep(Duration::from_millis(200));
+            assert!(listener.accept().is_err(), "a sessão com estado foi reconectada em silêncio");
+            listener.set_nonblocking(false).unwrap();
+            tx.send(()).unwrap();
+            let (mut s2, _) = listener.accept().unwrap();
+            server_handshake(&mut s2, id + 1).unwrap();
+            let (_, cmd) = read_packet(&mut s2).unwrap();
+            assert_eq!(String::from_utf8_lossy(&cmd[1..]), "SELECT 1");
+            answer_select_one(&mut s2);
+            let _ = read_packet(&mut s2);
+        });
+        let runner = Runner::new(mock_info(port));
+        let run = runner.begin_run();
+        runner.execute(Some(run), Request::Query { sql: preparo.into(), limit: 10 }).unwrap();
+        let run = runner.begin_run();
+        let err = runner
+            .execute(Some(run), Request::Query { sql: "SELECT * FROM itens".into(), limit: 10 })
+            .err()
+            .expect("a queda na conferência com estado deveria ser avisada");
+        assert!(matches!(err, DbError::Edit(_)), "{err:?}");
+        assert!(err.to_string().contains("nada foi enviado"), "{err}");
+        assert_eq!(runner.connection_id(), 0);
+        rx.recv().unwrap();
+        let run = runner.begin_run();
+        let answer = runner.execute(Some(run), Request::Query { sql: "SELECT 1".into(), limit: 10 });
+        assert!(matches!(answer, Ok(Answer::Sets(..))), "{:?}", answer.as_ref().err());
+        assert_eq!(runner.connection_id(), id + 1);
+        drop(runner);
+        server.join().unwrap();
+        err
+    }
+
+    #[test]
+    fn queda_na_conferencia_com_estado_avisa_sem_reconectar() {
+        let err = queda_na_conferencia(221, "USE outro");
+        assert!(err.to_string().contains("refaça o USE e os SET"), "{err}");
+    }
+
+    #[test]
+    fn queda_na_conferencia_em_transacao_avisa_sem_reconectar() {
+        let err = queda_na_conferencia(231, "BEGIN");
+        assert!(err.to_string().contains("transação foi perdida"), "{err}");
+    }
+
+    #[test]
+    fn cancelamento_durante_ping_da_conferencia_mantem_o_aviso() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (tx_ping, rx_ping) = mpsc::channel();
+        let (tx_fim, rx_fim) = mpsc::channel();
+        let server = thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            server_handshake(&mut s, 241).unwrap();
+            let (_, cmd) = read_packet(&mut s).unwrap();
+            assert_eq!(String::from_utf8_lossy(&cmd[1..]), "USE outro");
+            write_packet(&mut s, 1, &ok_packet()).unwrap();
+            // a conferência diz que é uma view: a aba confere a conexão com um ping, que não é respondido
+            answer_show_create(&mut s, "CREATE VIEW `itens` AS SELECT 1");
+            le_ping(&mut s);
+            tx_ping.send(()).unwrap();
+            // o cliente descarta a sessão quando o ping vence
+            so_saida_ou_fechamento(&mut s);
+            drop(s);
+            listener.set_nonblocking(true).unwrap();
+            thread::sleep(Duration::from_millis(200));
+            assert!(listener.accept().is_err(), "a recusa reconectou");
+            listener.set_nonblocking(false).unwrap();
+            tx_fim.send(()).unwrap();
+            let (mut s2, _) = listener.accept().unwrap();
+            server_handshake(&mut s2, 242).unwrap();
+            let (_, cmd) = read_packet(&mut s2).unwrap();
+            assert_eq!(String::from_utf8_lossy(&cmd[1..]), "SELECT 1");
+            answer_select_one(&mut s2);
+            let _ = read_packet(&mut s2);
+        });
+        let runner = Runner::new(mock_info(port)).com_limites(Duration::from_secs(10), Duration::from_secs(1));
+        let run = runner.begin_run();
+        runner.execute(Some(run), Request::Query { sql: "USE outro".into(), limit: 10 }).unwrap();
+        let run_id = runner.begin_run();
+        let r_exec = runner.clone();
+        let handle = thread::spawn(move || {
+            r_exec.execute(Some(run_id), Request::Query { sql: "SELECT * FROM itens".into(), limit: 10 })
+        });
+        rx_ping.recv_timeout(Duration::from_secs(3)).unwrap();
+        // o usuário cancela enquanto o ping espera a resposta
+        assert_eq!(runner.request_cancel(), CancelAction::Kill(241));
+        let err = handle.join().unwrap().err().expect("o cancelamento deveria interromper a execução");
+        assert!(matches!(err, DbError::Cancelled), "{err:?}");
+        // o aviso de perda não se perdeu no cancelamento: a execução seguinte recusa com o aviso
+        let run = runner.begin_run();
+        let recusa = runner
+            .execute(Some(run), Request::Query { sql: "SELECT 1".into(), limit: 10 })
+            .err()
+            .expect("a sessão com estado descartada deveria avisar");
+        assert!(matches!(recusa, DbError::Edit(_)), "{recusa:?}");
+        assert!(recusa.to_string().contains("refaça o USE e os SET"), "{recusa}");
+        rx_fim.recv().unwrap();
+        // a seguinte conecta normalmente
+        let run = runner.begin_run();
+        let answer = runner.execute(Some(run), Request::Query { sql: "SELECT 1".into(), limit: 10 });
+        assert!(matches!(answer, Ok(Answer::Sets(..))), "{:?}", answer.as_ref().err());
+        assert_eq!(runner.connection_id(), 242);
+        drop(runner);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn conferencia_falha_com_ping_respondido_segue_a_consulta_com_estado() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            server_handshake(&mut s, 251).unwrap();
+            let (_, cmd) = read_packet(&mut s).unwrap();
+            assert_eq!(String::from_utf8_lossy(&cmd[1..]), "USE outro");
+            write_packet(&mut s, 1, &ok_packet()).unwrap();
+            // a conferência diz que é uma view, mas a conexão responde ao ping: a consulta segue na mesma sessão
+            answer_show_create(&mut s, "CREATE VIEW `itens` AS SELECT 1");
+            le_ping(&mut s);
+            write_packet(&mut s, 1, &ok_packet()).unwrap();
+            answer_itens_drenado(&mut s, "SELECT * FROM itens", &eof_packet());
+            let _ = read_packet(&mut s);
+        });
+        let runner = Runner::new(mock_info(port)).com_limites(Duration::from_secs(10), Duration::from_secs(1));
+        let run = runner.begin_run();
+        runner.execute(Some(run), Request::Query { sql: "USE outro".into(), limit: 10 }).unwrap();
+        let run = runner.begin_run();
+        let Ok(Answer::Sets(sets, ed)) =
+            runner.execute(Some(run), Request::Query { sql: "SELECT * FROM itens".into(), limit: 1 })
+        else {
+            panic!("a consulta deveria seguir mesmo com a conferência recusada");
+        };
+        assert!(sets[0].truncated);
+        assert!(ed.insert.is_none() && ed.table.is_none());
+        assert_eq!(ed.reason.as_deref(), Some("Use LIMIT para carregar o resultado completo antes de editar."));
+        assert_eq!(runner.connection_id(), 251, "a conferência recusada derrubou a sessão com estado");
         drop(runner);
         server.join().unwrap();
     }
@@ -2317,20 +2635,40 @@ mod tests {
         write_packet(s, 4, &eof_packet()).unwrap();
     }
 
+    /// Conferência de transação aberta (`innodb_trx`) com a transação desta sessão: uma linha, e o EOF
+    /// diz que a transação continua.
+    fn answer_transacao_aberta(s: &mut TcpStream) {
+        let (_, cmd) = read_packet(s).unwrap();
+        assert_eq!(cmd[0], 0x03);
+        assert!(String::from_utf8_lossy(&cmd[1..]).contains("innodb_trx"));
+        write_packet(s, 1, &[1]).unwrap();
+        write_packet(s, 2, &col_def_packet("1")).unwrap();
+        write_packet(s, 3, &eof_packet()).unwrap();
+        let mut row = Vec::new();
+        lenenc_str(&mut row, b"1");
+        write_packet(s, 4, &row).unwrap();
+        write_packet(s, 5, &eof_em_transacao()).unwrap();
+    }
+
     /// `SHOW CREATE TABLE` da conferência de `itens`, com a definição `create` (tabela ou view).
     fn answer_show_create(s: &mut TcpStream, create: &str) {
+        answer_show_create_eof(s, create, &eof_packet());
+    }
+
+    /// Como [`answer_show_create`], com o EOF `eof` (com transação aberta, traz o bit de transação).
+    fn answer_show_create_eof(s: &mut TcpStream, create: &str, eof: &[u8]) {
         let (_, cmd) = read_packet(s).unwrap();
         assert_eq!(cmd[0], 0x03);
         assert!(String::from_utf8_lossy(&cmd[1..]).starts_with("SHOW CREATE TABLE"));
         write_packet(s, 1, &[2]).unwrap();
         write_packet(s, 2, &col_def_packet("Table")).unwrap();
         write_packet(s, 3, &col_def_packet("Create Table")).unwrap();
-        write_packet(s, 4, &eof_packet()).unwrap();
+        write_packet(s, 4, eof).unwrap();
         let mut row = Vec::new();
         lenenc_str(&mut row, b"itens");
         lenenc_str(&mut row, create.as_bytes());
         write_packet(s, 5, &row).unwrap();
-        write_packet(s, 6, &eof_packet()).unwrap();
+        write_packet(s, 6, eof).unwrap();
     }
 
     /// `SELECT * FROM itens` com `linhas` linhas de `demo.itens`, sem o EOF final: o cliente corta
