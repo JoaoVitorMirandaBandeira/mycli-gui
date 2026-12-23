@@ -194,6 +194,9 @@ struct ExpressoesColuna {
     /// Literal do `DEFAULT` como está no texto (`0x…`, `'…'` ou `_binary` antes de `'…'`); `None`
     /// quando o padrão não é literal. Vira valor em `padrao_binario_show_create`.
     literal: Option<String>,
+    /// Definição da coluna com byte que não é UTF-8 fora do literal de `DEFAULT`: não se lê. Gerada,
+    /// `DEFAULT (...)` ou tipo; no editor a coluna fica bloqueada, na comparação a tabela sai.
+    ilegivel: bool,
 }
 
 /// Expressões extraídas do `SHOW CREATE TABLE`, por coluna em minúsculas.
@@ -475,10 +478,22 @@ impl Session {
                 None => None,
             };
             if somente.is_some() {
-                sobras.insert(tabela.clone(), texto.as_deref().and_then(sobras_do_show_create));
+                sobras.insert(tabela.clone(), texto.as_deref().and_then(sobras_lidas));
             }
             expressoes.insert(tabela, texto.as_deref().and_then(extrair_expressoes_show_create));
         }
+        // colunas cuja definição no `SHOW CREATE` tem byte que não é UTF-8 (com o nome real do banco)
+        let ilegiveis: Vec<(String, String)> = colunas
+            .iter()
+            .filter(|c| {
+                expressoes
+                    .get(&c.tabela)
+                    .and_then(Option::as_ref)
+                    .and_then(|m| m.get(&c.nome.to_ascii_lowercase()))
+                    .is_some_and(|e| e.ilegivel)
+            })
+            .map(|c| (c.tabela.clone(), c.nome.clone()))
+            .collect();
 
         // Padrão binário literal, do `DEFAULT` do `SHOW CREATE`. Sem ele, ou com forma que não se
         // interpreta, a coluna não se garante: nunca o valor cortado do `information_schema`.
@@ -714,6 +729,7 @@ impl Session {
         };
         let mut leitura = montar_banco(db, mariadb, dados);
         padroes_nao_lidos(&nao_lidos, somente.is_some(), &mut leitura, &mut sobras);
+        expressoes_nao_lidas(&ilegiveis, somente.is_some(), &mut leitura, &mut sobras);
         Ok(Modelo { leitura, gatilhos, sobras })
     }
 }
@@ -762,7 +778,11 @@ fn bytes_do_literal_show_create(literal: &str, barra_escapa: bool) -> Option<Vec
                 }
                 out.push(b'\'');
             }
-            outro => out.extend_from_slice(outro.encode_utf8(&mut [0u8; 4]).as_bytes()),
+            // caractere reservado (`texto_sem_perda`): é o byte que não era UTF-8 no servidor
+            outro => match byte_do_caractere(outro) {
+                Some(b) => out.push(b),
+                None => out.extend_from_slice(outro.encode_utf8(&mut [0u8; 4]).as_bytes()),
+            },
         }
     }
     Some(out)
@@ -796,6 +816,33 @@ fn padroes_nao_lidos(
     }
 }
 
+/// Colunas cuja definição no `SHOW CREATE` tem byte que não é UTF-8 (`ilegivel`): não se leem. No
+/// editor a coluna ganha uma sobra, então recriá-la é bloqueado; na comparação a tabela sai, com aviso.
+fn expressoes_nao_lidas(
+    ilegiveis: &[(String, String)],
+    editor: bool,
+    leitura: &mut Leitura,
+    sobras: &mut HashMap<String, Option<Vec<Sobra>>>,
+) {
+    for (tabela, coluna) in ilegiveis {
+        if editor {
+            if let Some(Some(lista)) = sobras.get_mut(tabela) {
+                lista.push(Sobra {
+                    item: Item::Coluna(coluna.clone()),
+                    texto: "a expressão ou o padrão tem byte que não é UTF-8, e não pôde ser lido do servidor".into(),
+                });
+            }
+        } else {
+            leitura.avisos.push(AvisoLeitura::new(
+                format!(
+                    "Não foi possível ler a expressão ou o padrão da coluna `{tabela}`.`{coluna}` do SHOW CREATE TABLE (byte que não é UTF-8): a tabela ficou de fora da comparação."
+                ),
+                Efeito::Fora(Alvo::Tabela(tabela.clone())),
+            ));
+        }
+    }
+}
+
 fn erro_banco_indisponivel(db: &str) -> DbError {
     DbError::Edit(format!("Banco `{db}` não existe ou o usuário não tem permissão para lê-lo."))
 }
@@ -804,11 +851,87 @@ fn erro_banco_de_sistema(db: &str) -> DbError {
     DbError::Edit(format!("O banco `{db}` é do sistema e não é lido para comparar schemas."))
 }
 
+/// Início da faixa de uso privado reservada aqui (U+10FF00 a U+10FFFF). Cada byte que não é UTF-8 vira
+/// `BASE_BYTE_INVALIDO + byte` no texto do `SHOW CREATE`, para o literal de padrão binário voltar ao byte
+/// original sem perda.
+const BASE_BYTE_INVALIDO: u32 = 0x10FF00;
+
+/// Caractere reservado de um byte que não é UTF-8.
+fn caractere_do_byte(b: u8) -> Option<char> {
+    char::from_u32(BASE_BYTE_INVALIDO + u32::from(b))
+}
+
+/// Byte de um caractere reservado; `None` para os outros caracteres.
+fn byte_do_caractere(c: char) -> Option<u8> {
+    u8::try_from(u32::from(c).checked_sub(BASE_BYTE_INVALIDO)?).ok()
+}
+
+/// Há caractere reservado no texto (veio de um byte que não é UTF-8, ou o próprio texto já o usa).
+fn tem_reservado(texto: &str) -> bool {
+    texto.chars().any(|c| byte_do_caractere(c).is_some())
+}
+
+/// Texto do `SHOW CREATE TABLE` sem perda: UTF-8 válido fica como está, e cada byte que não é UTF-8
+/// vira um caractere reservado. `None` quando o próprio texto já usa caractere reservado: ilegível.
+fn texto_sem_perda(bytes: &[u8]) -> Option<String> {
+    let mut out = String::with_capacity(bytes.len());
+    for pedaco in bytes.utf8_chunks() {
+        let valido = pedaco.valid();
+        if tem_reservado(valido) {
+            return None;
+        }
+        out.push_str(valido);
+        for &b in pedaco.invalid() {
+            out.push(caractere_do_byte(b)?);
+        }
+    }
+    Some(out)
+}
+
+/// Expressão do `SHOW CREATE` (gerada, `DEFAULT (...)`) com caractere reservado não se lê: `None`, e o
+/// `information_schema` cobre, como nos outros casos sem leitura.
+fn expressao_legivel(texto: String) -> Option<String> {
+    (!tem_reservado(&texto)).then_some(texto)
+}
+
+/// Sobras do `SHOW CREATE TABLE` para o editor. Nome de item com caractere reservado não se lê: `None`,
+/// e a tabela fica não garantida. No texto mostrado, cada caractere reservado sai como `\xFF`.
+fn sobras_lidas(create: &str) -> Option<Vec<Sobra>> {
+    let mut lista = sobras_do_show_create(create)?;
+    for sobra in &lista {
+        let nome = match &sobra.item {
+            Item::Coluna(n) | Item::Indice(n) | Item::Chave(n) => n,
+        };
+        if tem_reservado(nome) {
+            return None;
+        }
+    }
+    for sobra in &mut lista {
+        sobra.texto = exibir_bytes(&sobra.texto);
+    }
+    Some(lista)
+}
+
+/// Texto para mostrar: cada caractere reservado vira `\xFF`, com o byte original.
+fn exibir_bytes(texto: &str) -> String {
+    let mut out = String::with_capacity(texto.len());
+    for c in texto.chars() {
+        match byte_do_caractere(c) {
+            Some(b) => out.push_str(&format!("\\x{b:02X}")),
+            None => out.push(c),
+        }
+    }
+    out
+}
+
 fn ler_show_create_tabela(conn: &mut Conn, sql: &str) -> DbResult<Option<String>> {
     match conn.query_first::<mysql::Row, _>(sql) {
-        Ok(Some(row)) => {
-            Ok(row.get_opt::<Option<String>, _>(1).and_then(Result::ok).flatten().filter(|t| !t.trim().is_empty()))
-        }
+        Ok(Some(row)) => Ok(row
+            .get_opt::<Option<Vec<u8>>, _>(1)
+            .and_then(Result::ok)
+            .flatten()
+            .and_then(|bytes| texto_sem_perda(&bytes))
+            .filter(|t| !t.trim().is_empty())),
         Ok(None) => Ok(None),
         Err(e) => {
             let err = DbError::from(e);
@@ -889,6 +1012,10 @@ fn ler_segmento_coluna_show_create(
         return Some(());
     }
     let nome = valor_identificador(&tokens[primeiro])?;
+    // nome com caractere reservado não se lê: sem ele não há como identificar a coluna
+    if tem_reservado(&nome) {
+        return None;
+    }
     let mut coluna = ExpressoesColuna::default();
     let mut j = primeiro + 1;
     let mut profundidade = 0usize;
@@ -916,13 +1043,13 @@ fn ler_segmento_coluna_show_create(
             if let Some(prox) = proximo_token(tokens, j + 1, fim) {
                 if eh_op(&tokens[prox], "(") {
                     let (conteudo, fecha) = conteudo_parenteses(src, tokens, prox, fim)?;
-                    coluna.padrao = Some(conteudo.trim().to_string());
+                    coluna.padrao = expressao_legivel(conteudo.trim().to_string());
                     j = fecha + 1;
                     continue;
                 }
                 if eh_palavra_token(&tokens[prox], "CURRENT_TIMESTAMP") {
                     let (texto, ultimo) = expressao_current_timestamp(src, tokens, prox, fim)?;
-                    coluna.padrao = Some(texto);
+                    coluna.padrao = expressao_legivel(texto);
                     j = ultimo + 1;
                     continue;
                 }
@@ -948,12 +1075,17 @@ fn ler_segmento_coluna_show_create(
                 return None;
             }
             let (conteudo, fecha) = conteudo_parenteses(src, tokens, abre, fim)?;
-            coluna.gerada = Some(conteudo.trim().to_string());
+            coluna.gerada = expressao_legivel(conteudo.trim().to_string());
             j = fecha + 1;
             continue;
         }
         j += 1;
     }
+    // caractere reservado fora do literal de `DEFAULT` (gerada, `DEFAULT (...)`, tipo): não se lê
+    let reservados = |t: &str| t.chars().filter(|&c| byte_do_caractere(c).is_some()).count();
+    let no_segmento: usize = tokens[inicio..fim].iter().map(|t| reservados(t.text)).sum();
+    let no_literal = coluna.literal.as_deref().map_or(0, reservados);
+    coluna.ilegivel = no_segmento > no_literal;
     out.insert(nome.to_ascii_lowercase(), coluna);
     Some(())
 }
@@ -2745,5 +2877,117 @@ mod tests {
             mygui_core::schema_compare::comparar(com_desvio.banco, &com_desvio.avisos, destino.banco, &destino.avisos);
         assert!(!c.script.contains("`t`"), "{}", c.script);
         assert!(!c.script.contains("0x"), "{}", c.script);
+    }
+
+    #[test]
+    fn texto_sem_perda_ida_e_volta_dos_256_bytes() {
+        // cada byte sozinho e os 256 juntos, no literal como o servidor escreve (aspa e barra dobradas)
+        let todos: Vec<u8> = (0..=255).collect();
+        for bytes in std::iter::once(todos).chain((0..=255u8).map(|b| vec![b])) {
+            let texto = texto_sem_perda(&bytes).expect("original sem caractere reservado");
+            let literal = format!("'{}'", texto.replace('\\', "\\\\").replace('\'', "''"));
+            assert_eq!(bytes_do_literal_show_create(&literal, true), Some(bytes.clone()), "{bytes:02X?}");
+        }
+    }
+
+    #[test]
+    fn literal_com_byte_invalido_no_meio_e_escapes_do_pipeline() {
+        // `\n` e `\0` são escapes do MySQL; 0xFF e a UTF-8 truncada (E2 82) vêm crus, antes da aspa final
+        let texto = texto_sem_perda(b"'a\\n\xFFb\\0\xE2\x82'").expect("legível");
+        assert_eq!(bytes_do_literal_show_create(&texto, true), Some(vec![b'a', b'\n', 0xFF, b'b', 0, 0xE2, 0x82]));
+    }
+
+    #[test]
+    fn texto_original_com_caractere_reservado_nao_se_le() {
+        // o próprio texto usa o uso privado U+10FF41: ilegível, mesmo que todo seja UTF-8 válido
+        assert_eq!(texto_sem_perda("a\u{10FF41}".as_bytes()), None);
+        // e também misturado com byte que não é UTF-8
+        let mut misturado = b"a\xFF".to_vec();
+        misturado.extend_from_slice("\u{10FF41}".as_bytes());
+        assert_eq!(texto_sem_perda(&misturado), None);
+        // sem caractere reservado, UTF-8 válido sai igual
+        assert_eq!(texto_sem_perda("pão 'x'".as_bytes()).as_deref(), Some("pão 'x'"));
+    }
+
+    #[test]
+    fn padrao_binario_com_byte_invalido_ao_lado_de_0x0a41_le_as_duas() {
+        // o caso do MariaDB (#35): `'\xFF\0\xFE'` cru no SHOW CREATE não pode derrubar a coluna `0x0A41`
+        let create = texto_sem_perda(
+            b"CREATE TABLE `t` (\n`a` varbinary(4) NULL DEFAULT 0x0A41,\n`b` varbinary(4) NULL DEFAULT '\xFF\0\xFE'\n) ENGINE=InnoDB",
+        )
+        .expect("legível");
+        let exp = extrair_expressoes_show_create(&create).expect("parse");
+        let padrao = |c: &str| padrao_binario_show_create(exp[c].literal.as_deref().expect("literal"), true);
+        assert_eq!(padrao("a"), Some(Padrao::Expressao("0x0A41".into())));
+        assert_eq!(padrao("b"), Some(Padrao::Expressao("0xFF00FE".into())));
+    }
+
+    #[test]
+    fn expressao_com_byte_invalido_nao_se_le_e_a_coluna_vizinha_segue() {
+        let create = texto_sem_perda(
+            b"CREATE TABLE `t` (\n`a` varbinary(4) NULL DEFAULT 0x0A41,\n`g` int GENERATED ALWAYS AS (concat('\xFF')) VIRTUAL,\n`d` varbinary(4) NULL DEFAULT (concat('\xFE')),\n`ts` datetime NULL DEFAULT CURRENT_TIMESTAMP\n) ENGINE=InnoDB",
+        )
+        .expect("legível");
+        let exp = extrair_expressoes_show_create(&create).expect("parse");
+        // expressão gerada e `DEFAULT (...)` com caractere reservado: não lidas
+        assert_eq!(exp["g"].gerada, None);
+        assert_eq!(exp["d"].padrao, None);
+        // a vizinha segue lida: o literal binário e o CURRENT_TIMESTAMP
+        assert_eq!(exp["a"].literal.as_deref(), Some("0x0A41"));
+        assert_eq!(exp["ts"].padrao.as_deref(), Some("CURRENT_TIMESTAMP"));
+    }
+
+    #[test]
+    fn nome_de_coluna_com_byte_invalido_tira_as_expressoes_da_tabela() {
+        // sem o nome não se sabe de que coluna é cada expressão: a tabela inteira fica sem expressões lidas
+        let create = texto_sem_perda(
+            b"CREATE TABLE `t` (\n`a` int NULL,\n`\xFF` varbinary(4) NULL DEFAULT 0x0A41\n) ENGINE=InnoDB",
+        )
+        .expect("legível");
+        assert!(extrair_expressoes_show_create(&create).is_none());
+    }
+
+    #[test]
+    fn definicao_com_byte_invalido_fora_do_literal_bloqueia_so_a_coluna_no_editor() {
+        // `g` (gerada) e `d` (`DEFAULT (...)`) têm byte que não é UTF-8; `a` e `b` só no literal de `DEFAULT`
+        let create = texto_sem_perda(
+            b"CREATE TABLE `t` (\n`a` varbinary(4) NULL DEFAULT 0x0A41,\n`b` varbinary(4) NULL DEFAULT '\xFF',\n`g` int GENERATED ALWAYS AS (concat('\xFF')) VIRTUAL,\n`d` varbinary(4) NULL DEFAULT (concat('\xFE'))\n) ENGINE=InnoDB",
+        )
+        .expect("legível");
+        let exp = extrair_expressoes_show_create(&create).expect("parse");
+        assert!(exp["g"].ilegivel && exp["d"].ilegivel);
+        assert!(!exp["a"].ilegivel && !exp["b"].ilegivel);
+        let nao_lidos = vec![("t".to_string(), "g".to_string()), ("t".to_string(), "d".to_string())];
+        // editor: as duas colunas ganham sobra, e `perdas` bloqueia só elas
+        let mut leitura = Leitura::default();
+        let mut sobras: HashMap<String, Option<Vec<Sobra>>> = HashMap::new();
+        sobras.insert("t".into(), Some(Vec::new()));
+        expressoes_nao_lidas(&nao_lidos, true, &mut leitura, &mut sobras);
+        assert!(leitura.avisos.is_empty(), "{:?}", leitura.avisos);
+        let bloqueia = |c: &str| mygui_core::table_edit::perdas(&[Item::Coluna(c.into())], sobras["t"].as_deref());
+        assert_eq!(bloqueia("g").len(), 1, "{:?}", bloqueia("g"));
+        assert_eq!(bloqueia("d").len(), 1, "{:?}", bloqueia("d"));
+        assert!(bloqueia("a").is_empty(), "{:?}", bloqueia("a"));
+        assert!(bloqueia("b").is_empty(), "{:?}", bloqueia("b"));
+        // comparação: a tabela sai, com um aviso por coluna
+        let mut leitura = Leitura::default();
+        expressoes_nao_lidas(&nao_lidos, false, &mut leitura, &mut HashMap::new());
+        assert_eq!(leitura.avisos.len(), 2, "{:?}", leitura.avisos);
+        assert!(leitura.avisos.iter().all(|a| a.efeito == Efeito::Fora(Alvo::Tabela("t".into()))));
+    }
+
+    #[test]
+    fn sobra_com_byte_invalido_mostra_escape_e_nome_com_byte_nao_se_le() {
+        // comentário de índice com 0xFF cru: a sobra segue (bloqueia), e o texto mostra `\xFF`
+        let create =
+            texto_sem_perda(b"CREATE TABLE `t` (\n`a` int NULL,\nKEY `ix` (`a`) COMMENT 'x\xFF'\n) ENGINE=InnoDB")
+                .expect("legível");
+        let lista = sobras_lidas(&create).expect("legível");
+        assert_eq!(lista, vec![Sobra { item: Item::Indice("ix".into()), texto: "COMMENT 'x\\xFF'".into() }]);
+        // nome do índice com byte inválido: não se lê, então a tabela fica sem sobras garantidas
+        let nome =
+            texto_sem_perda(b"CREATE TABLE `t` (\n`a` int NULL,\nKEY `ix\xFF` (`a`) COMMENT 'x'\n) ENGINE=InnoDB")
+                .expect("legível");
+        assert_eq!(sobras_lidas(&nome), None);
     }
 }

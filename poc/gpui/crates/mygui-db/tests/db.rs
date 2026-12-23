@@ -1756,6 +1756,42 @@ fn linhas(s: &mut db::Session, sql: &str) -> Vec<Vec<Option<Box<str>>>> {
     sets.first().map(|r| r.rows.iter().map(|row| row.to_vec()).collect()).unwrap_or_default()
 }
 
+/// Diagnóstico de padrão binário: o `SHOW CREATE TABLE` como o servidor mandou (bytes, em
+/// `escape_ascii`) e o `COLUMN_DEFAULT` em `HEX()`. Vai para a saída do teste, que só a mostra em falha.
+/// Conexão direta pela DSN, sem o `Session` (que já converte o texto). A DSN não é impressa.
+fn diagnostico_binario(banco: &str, tabela: &str) -> String {
+    use mysql::prelude::Queryable;
+    let Ok(url) = std::env::var("MYGUI_TEST_DSN") else { return String::new() };
+    let opts = match mysql::Opts::from_url(&url) {
+        Ok(opts) => opts,
+        Err(_) => return "DSN do diagnóstico não interpretada".to_string(),
+    };
+    // o erro do driver não leva a URL; só o motivo da recusa
+    let mut conn = match mysql::Conn::new(opts) {
+        Ok(conn) => conn,
+        Err(e) => return format!("conexão do diagnóstico falhou: {e}"),
+    };
+    let create = match conn.query_first::<mysql::Row, _>(format!("SHOW CREATE TABLE `{banco}`.`{tabela}`")) {
+        Ok(Some(row)) => match row.get_opt::<Vec<u8>, _>(1) {
+            Some(Ok(bytes)) => bytes.escape_ascii().to_string(),
+            _ => "coluna 2 ausente ou NULL".to_string(),
+        },
+        Ok(None) => "sem linha".to_string(),
+        Err(e) => format!("erro: {e}"),
+    };
+    let defaults = conn
+        .query_map(
+            format!(
+                "SELECT COLUMN_NAME, HEX(COLUMN_DEFAULT) FROM information_schema.COLUMNS \
+                 WHERE TABLE_SCHEMA = '{banco}' AND TABLE_NAME = '{tabela}' ORDER BY ORDINAL_POSITION"
+            ),
+            |(nome, hex): (String, Option<String>)| format!("{nome}={}", hex.as_deref().unwrap_or("NULL")),
+        )
+        .map(|v| v.join(", "))
+        .unwrap_or_else(|e| format!("erro: {e}"));
+    format!("SHOW CREATE TABLE em escape_ascii: {create}\nCOLUMN_DEFAULT em HEX: {defaults}")
+}
+
 struct Cenario<'a> {
     caso: &'a str,
     tabela: &'a str,
@@ -1788,6 +1824,7 @@ fn executar_ida_volta(
     for sql in inserts {
         alvo.query(sql, 0).unwrap_or_else(|e| panic!("{caso}: insert `{sql}` falhou: {e}"));
     }
+    println!("{caso}\n{}", diagnostico_binario(banco, tabela));
     let leitura = s.ler_banco(banco).unwrap_or_else(|e| panic!("{caso}: ler banco: {e}"));
     let original = leitura
         .banco
@@ -2351,6 +2388,7 @@ fn ler_tabela_le_padrao_binario_como_o_servidor_mostra() {
         0,
     )
     .unwrap();
+    println!("{}", diagnostico_binario(banco, "t"));
     let lida = s.ler_tabela(banco, "t").unwrap().expect("tabela existe");
     let padrao = |nome: &str| lida.tabela.colunas.iter().find(|c| c.nome == nome).expect("coluna").padrao.clone();
     // O editor recebe o padrão como o HEX dos bytes: literal `0x…` (expressão), ou texto vazio para `''`.
@@ -2368,6 +2406,37 @@ fn ler_tabela_le_padrao_binario_como_o_servidor_mostra() {
     assert_eq!(padrao("i"), None);
     let sobras = lida.sobras.clone().expect("SHOW CREATE lido");
     assert!(!sobras.iter().any(|x| x.item == mygui_core::table_edit::Item::Coluna("i".into())), "{sobras:?}");
+}
+
+#[test]
+fn ler_tabela_le_padrao_binario_sem_byte_invalido() {
+    // Sem byte que não é UTF-8 no SHOW CREATE. Se este passa e o de cima falha, a causa é o byte inválido.
+    let Some(mut s) = session() else { return };
+    let banco = "_mygui_editor_35_binario_limpo";
+    let _limpeza = LimpezaDeBancos::nova(&s, &[banco]);
+    s.query(&format!("DROP DATABASE IF EXISTS {banco}"), 0).unwrap();
+    s.query(&format!("CREATE DATABASE {banco}"), 0).unwrap();
+    s.query(
+        &format!(
+            "CREATE TABLE {banco}.t (id INT NOT NULL PRIMARY KEY, a VARBINARY(4) NULL DEFAULT 0x0A41, \
+             c BINARY(2) NOT NULL DEFAULT 'ab', d BINARY(2) NOT NULL DEFAULT '', \
+             e VARBINARY(4) NOT NULL DEFAULT '', f VARBINARY(4) NULL DEFAULT 0x0A00, i VARBINARY(4) NULL) \
+             ENGINE=InnoDB"
+        ),
+        0,
+    )
+    .unwrap();
+    println!("{}", diagnostico_binario(banco, "t"));
+    let lida = s.ler_tabela(banco, "t").unwrap().expect("tabela existe");
+    let padrao = |nome: &str| lida.tabela.colunas.iter().find(|c| c.nome == nome).expect("coluna").padrao.clone();
+    assert_eq!(padrao("a"), Some(Padrao::Expressao("0x0A41".into())));
+    assert_eq!(padrao("c"), Some(Padrao::Expressao("0x6162".into())));
+    assert_eq!(padrao("d"), Some(Padrao::Expressao("0x0000".into())));
+    assert_eq!(padrao("e"), Some(Padrao::Texto(String::new())));
+    assert_eq!(padrao("f"), Some(Padrao::Expressao("0x0A00".into())));
+    assert_eq!(padrao("i"), None);
+    let sobras = lida.sobras.clone().expect("SHOW CREATE lido");
+    assert!(sobras.is_empty(), "{sobras:?}");
 }
 
 #[test]
@@ -2461,6 +2530,7 @@ fn schema_read_padrao_binario_ida_e_volta() {
         0,
     )
     .unwrap();
+    println!("{}", diagnostico_binario(src, "t"));
     let origem = s.ler_banco(src).unwrap();
     // nenhum padrão binário fica sem leitura: sem aviso, e a coluna sem padrão (`i`) segue sem padrão
     assert!(origem.avisos.is_empty(), "{:?}", origem.avisos);
