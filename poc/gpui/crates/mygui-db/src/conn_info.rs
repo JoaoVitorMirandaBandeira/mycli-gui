@@ -2,6 +2,7 @@ use std::fmt;
 use std::path::PathBuf;
 use std::time::Duration;
 
+use mysql::consts::CapabilityFlags;
 use mysql::{ClientIdentity, Conn, OptsBuilder, SslOpts};
 
 use crate::{DbError, DbResult};
@@ -474,7 +475,33 @@ impl ConnInfo {
             Err(e) => Err(e.into()),
         }
     }
+
+    /// Conexão da troca de senha expirada (#288). Anuncia `CLIENT_CAN_HANDLE_EXPIRED_PASSWORDS`, que
+    /// só esta conexão anuncia, e não faz as consultas de preparo do driver (`max_allowed_packet` e
+    /// `@@socket`): numa sessão restrita o servidor recusa qualquer consulta que não seja a troca.
+    /// Mesmos TLS, túnel e timeouts da conexão normal, sem banco.
+    pub(crate) fn connect_troca(&self) -> DbResult<Conn> {
+        let target = self.tcp_target()?;
+        let opts = |ssl_opts: Option<SslOpts>| {
+            self.base_opts(target.clone(), ssl_opts, None, CONNECT_TIMEOUT, READ_TIMEOUT, WRITE_TIMEOUT)
+                .prefer_socket(false)
+                .max_allowed_packet(Some(TROCA_MAX_ALLOWED_PACKET))
+                .additional_capabilities(CapabilityFlags::CLIENT_CAN_HANDLE_EXPIRED_PASSWORDS)
+        };
+        match Conn::new(opts(self.ssl_opts())) {
+            Ok(conn) => Ok(conn),
+            Err(mysql::Error::DriverError(mysql::DriverError::TlsNotSupported))
+                if self.ssl_mode == SslMode::Preferred =>
+            {
+                Ok(Conn::new(opts(None))?)
+            }
+            Err(e) => Err(e.into()),
+        }
+    }
 }
+
+/// Tamanho que o driver assume sem consultar `@@max_allowed_packet`: a troca manda uma instrução pequena.
+const TROCA_MAX_ALLOWED_PACKET: usize = 16 * 1024 * 1024;
 
 fn parse_bool(s: &str) -> Option<bool> {
     match s.trim().to_ascii_lowercase().as_str() {

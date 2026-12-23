@@ -25,6 +25,7 @@ impl Tab {
         let (cursor, ready) = match cursor {
             Ok(opening) => opening,
             Err(error) => {
+                self.avisa_senha_expirada(&error, cx);
                 self.output = Output::Error(error.to_string().into());
                 cx.notify();
                 return;
@@ -65,6 +66,7 @@ impl Tab {
                         tab.set_results(built, cx);
                     }
                     Err(error) => {
+                        tab.avisa_senha_expirada(&error, cx);
                         let message = error.to_string();
                         let outcome = history_error(Outcome::Error(message.clone()), holds_values);
                         cx.emit(TabEvent::Finished { sql: source, outcome });
