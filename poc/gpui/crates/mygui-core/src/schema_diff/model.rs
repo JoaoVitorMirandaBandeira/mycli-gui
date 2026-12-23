@@ -19,6 +19,9 @@ pub struct Tabela {
     pub comentario: String,
     pub colunas: Vec<Coluna>,
     pub indices: Vec<Indice>,
+    /// Nomes de índices que o servidor marca como invisíveis/Ignored (ou de expressão): não
+    /// entram na comparação nem no script, e o mesmo nome fica de fora nos dois bancos.
+    pub indices_nao_comparados: Vec<String>,
     pub chaves_estrangeiras: Vec<ChaveEstrangeira>,
 }
 
@@ -184,6 +187,7 @@ pub(super) mod testes {
             comentario: String::new(),
             colunas,
             indices: vec![],
+            indices_nao_comparados: vec![],
             chaves_estrangeiras: vec![],
         }
     }

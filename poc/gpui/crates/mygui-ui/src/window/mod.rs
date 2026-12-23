@@ -16,6 +16,7 @@ mod objects;
 mod password;
 mod schemas;
 mod settings;
+mod settings_mcp;
 pub(crate) use settings::AiRuntime;
 mod shutdown;
 mod sidebar;

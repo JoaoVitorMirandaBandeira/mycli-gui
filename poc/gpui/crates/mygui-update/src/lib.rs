@@ -114,6 +114,43 @@ pub fn is_store_package(exe: &Path) -> bool {
     exe.starts_with("/snap/") || exe.starts_with("/app/")
 }
 
+/// O app de loja que roda dentro de uma sandbox (Snap ou Flatpak), pelo nome que o usuário vê. Nessa
+/// sandbox, o app não alcança o `claude` (que fica fora dela): a conexão com o Claude Code só pode ser copiada.
+pub fn sandboxed_package(exe: &Path) -> Option<&'static str> {
+    if exe.starts_with("/snap/") {
+        Some("Snap Store")
+    } else if exe.starts_with("/app/") {
+        Some("Flatpak")
+    } else {
+        None
+    }
+}
+
+/// App ID do Flatpak (`flatpak/io.github.JoaoVitorMirandaBandeira.mycli_gui.yml`).
+pub const FLATPAK_ID: &str = "io.github.JoaoVitorMirandaBandeira.mycli_gui";
+
+/// Os argumentos com que outro programa (o Claude Code, por exemplo) inicia o my-gui, e que continuam
+/// valendo depois de uma atualização. O executável vem de `current_exe`; no Linux, o arquivo trocado
+/// por `.deb` aparece com ` (deleted)` no fim, e esse sufixo sai. Dentro de um AppImage, o caminho
+/// que vale é o do arquivo (`$APPIMAGE`), porque `current_exe` aponta para a montagem temporária.
+/// `$APPIMAGE` só conta se o executável estiver dentro de `$APPDIR`, para não pegar a variável herdada
+/// de outro app. Snap e Flatpak têm comando próprio, que chama o app pela loja.
+pub fn mcp_program(exe: &Path, appimage: Option<&Path>, appdir: Option<&Path>) -> Vec<String> {
+    if exe.starts_with("/snap/") {
+        return vec!["/snap/bin/my-gui".into()];
+    }
+    if exe.starts_with("/app/") {
+        return vec!["flatpak".into(), "run".into(), FLATPAK_ID.into()];
+    }
+    if let (Some(image), Some(dir)) = (appimage, appdir)
+        && exe.starts_with(dir)
+    {
+        return vec![image.to_string_lossy().into_owned()];
+    }
+    let shown = exe.to_string_lossy();
+    vec![shown.strip_suffix(" (deleted)").unwrap_or(&shown).to_string()]
+}
+
 /// Fonte do repositório apt do projeto (#229), criada pelas instruções do README.
 pub const APT_SOURCE: &str = "/etc/apt/sources.list.d/my-gui.sources";
 /// O que quem instalou pelo repositório apt roda para atualizar.
@@ -202,8 +239,8 @@ mod tests {
     use std::path::Path;
 
     use super::{
-        Error, Package, Relaunch, Version, install, is_apt_managed, is_dev_build, is_store_package, is_system_package,
-        testutil::scratch,
+        Error, FLATPAK_ID, Package, Relaunch, Version, install, is_apt_managed, is_dev_build, is_store_package,
+        is_system_package, mcp_program, sandboxed_package, testutil::scratch,
     };
     use crate::release::Asset;
 
@@ -293,6 +330,41 @@ mod tests {
         assert!(matches!(err, Error::Install(_)), "esperado Error::Install, veio: {err:?}");
         assert!(err.to_string().contains("pacote do sistema"), "{err}");
         assert!(err.to_string().contains("sudo apt upgrade"), "{err}");
+    }
+
+    #[test]
+    fn sandbox_de_loja_so_pede_copia() {
+        assert_eq!(sandboxed_package(Path::new("/snap/my-gui/12/bin/my-gui")), Some("Snap Store"));
+        assert_eq!(sandboxed_package(Path::new("/app/bin/my-gui")), Some("Flatpak"));
+        assert_eq!(sandboxed_package(Path::new("/usr/bin/my-gui")), None);
+        assert_eq!(sandboxed_package(Path::new("/home/user/app/bin/my-gui")), None);
+    }
+
+    #[test]
+    fn programa_do_mcp_sobrevive_a_atualizacao() {
+        let none: Option<&Path> = None;
+        // Snap: o comando da loja, nunca a pasta com a revisão (que some na atualização)
+        assert_eq!(mcp_program(Path::new("/snap/my-gui/12/bin/my-gui"), none, none), ["/snap/bin/my-gui"]);
+        assert_eq!(mcp_program(Path::new("/app/bin/my-gui"), none, none), ["flatpak", "run", FLATPAK_ID]);
+        // .deb trocado com o app aberto: o `(deleted)` sai e o caminho da instalação fica
+        assert_eq!(mcp_program(Path::new("/usr/bin/my-gui (deleted)"), none, none), ["/usr/bin/my-gui"]);
+        // caminho com espaço vai inteiro, sem quebrar em partes
+        assert_eq!(mcp_program(Path::new("/opt/My Apps/my-gui"), none, none), ["/opt/My Apps/my-gui"]);
+    }
+
+    #[test]
+    fn appimage_usa_o_arquivo_e_so_dentro_do_appdir() {
+        let image = Path::new("/home/u/Apps/my-gui.AppImage");
+        let dir = Path::new("/tmp/.mount_myguiX");
+        // dentro da montagem: vale o arquivo do AppImage
+        assert_eq!(
+            mcp_program(Path::new("/tmp/.mount_myguiX/usr/bin/my-gui"), Some(image), Some(dir)),
+            ["/home/u/Apps/my-gui.AppImage"]
+        );
+        // fora da montagem, a variável herdada de outro app não vale
+        assert_eq!(mcp_program(Path::new("/usr/bin/my-gui"), Some(image), Some(dir)), ["/usr/bin/my-gui"]);
+        // sem AppImage, o executável comum
+        assert_eq!(mcp_program(Path::new("/home/u/bin/my-gui"), None, Some(dir)), ["/home/u/bin/my-gui"]);
     }
 
     #[test]
