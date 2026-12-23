@@ -40,7 +40,7 @@ use mygui_core::target::use_database;
 use mygui_db::DbResult;
 
 use crate::connection::Connection;
-use crate::editor::{SqlCompletion, analyze, completion_keys};
+use crate::editor::{SqlCompletion, analyze_on_change, completion_keys};
 use crate::grid::{ResultGrid, Source, Step};
 use crate::theme::Palette;
 pub(crate) use edit::downloads_dir;
@@ -350,12 +350,13 @@ impl Tab {
     }
 
     /// O tree-sitter também propõe recolhimentos; os da especificação valem por cima. O mesmo
-    /// parse diz se o script tem erro de delimitador (o editor avisa).
+    /// parse diz se o script tem erro de delimitador (o editor avisa). Acima de 300 mil caracteres
+    /// não há análise a cada tecla (`analyze_on_change`): sem setas e sem aviso.
     fn apply_folds(&mut self, cx: &mut Context<Self>) {
         let mut error = None;
         let mut spec = Vec::new();
         self.editor.update(cx, |state, cx| {
-            let analysis = analyze(&state.value());
+            let analysis = analyze_on_change(state.text().len_utf16(), || state.value().to_string());
             error = analysis.error;
             spec = analysis.folds.clone();
             state.apply_highlighter_fold_candidates(analysis.folds, cx);
@@ -439,22 +440,28 @@ impl Tab {
         Ok(statement.map(|s| text[s.from..s.body_end].trim().to_string()).filter(|s| !s.is_empty()))
     }
 
-    /// Ctrl+Shift+F: formata a seleção ou, sem seleção, o documento. A troca entra no histórico
-    /// do editor (Ctrl+Z desfaz).
+    /// Ctrl+Shift+F, como a v1: formata a seleção ou, sem seleção, só a instrução sob o cursor. A
+    /// troca entra no histórico do editor (Ctrl+Z desfaz de uma vez).
     pub fn format_sql(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let (text, selection) = {
             let state = self.editor.read(cx);
             (state.value().to_string(), state.selected_range())
         };
-        let Some((range, formatted)) = format_edit(&text, selection) else { return };
-        self.editor.update(cx, |state, cx| {
-            if range.len() == text.len() {
-                state.replace_all(formatted, window, cx);
-            } else {
-                state.set_selected_range(range, cx);
-                state.replace(formatted, window, cx);
+        let had_selection = !selection.is_empty();
+        match format_edit(&text, selection) {
+            Ok(Some((range, formatted))) => {
+                // sem seleção, o cursor vai ao começo da instrução; com seleção, o trecho novo fica selecionado
+                let cursor =
+                    if had_selection { range.start..range.start + formatted.len() } else { range.start..range.start };
+                self.editor.update(cx, |state, cx| {
+                    state.set_selected_range(range, cx);
+                    state.replace(formatted, window, cx);
+                    state.set_selected_range(cursor, cx);
+                });
             }
-        });
+            Ok(None) => self.toast("Já está formatado", window, cx),
+            Err(aviso) => self.toast(aviso, window, cx),
+        }
     }
 
     /// Ctrl+/: comenta ou descomenta as linhas da seleção (ou a do cursor), numa edição só no
@@ -956,7 +963,6 @@ fn history_error(outcome: mygui_core::history::Outcome, holds_values: bool) -> m
     }
 }
 
-/// O trecho a formatar (a seleção ou o documento) e o texto novo; `None` se nada muda.
 /// O que vai para o histórico ao terminar: duração e linhas (as do último conjunto com colunas ou,
 /// sem nenhum, as afetadas) ou a mensagem de erro. Cancelada não conta.
 fn history_outcome(answer: &DbResult<Answer>, ms: f64) -> Option<mygui_core::history::Outcome> {
@@ -977,10 +983,49 @@ fn history_outcome(answer: &DbResult<Answer>, ms: f64) -> Option<mygui_core::his
     })
 }
 
-fn format_edit(text: &str, selection: std::ops::Range<usize>) -> Option<(std::ops::Range<usize>, String)> {
-    let range = if selection.is_empty() { 0..text.len() } else { selection };
-    let formatted = format_sql(&text[range.clone()]);
-    (formatted != text[range.clone()]).then_some((range, formatted))
+/// Começo de rotina, `BEGIN` ou `DELIMITER`: o formatador não mexe nesses trechos (`formatSql` da v1,
+/// com o mesmo `\b` em ASCII).
+fn rotina_re() -> &'static regex::Regex {
+    static RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    RE.get_or_init(|| {
+        regex::Regex::new(
+            r"(?i)^\s*(?:delimiter(?-u:\b)|begin(?-u:\b)|create\s+(?:or\s+replace\s+)?(?:definer\s*=\s*\S+\s+)?(?:aggregate\s+)?(?:procedure|function|trigger|event)(?-u:\b))",
+        )
+        .expect("regex das rotinas")
+    })
+}
+
+/// O trecho a formatar e o texto novo, como o Ctrl+Shift+F da v1. Com seleção, ela; sem seleção, a
+/// instrução sob o cursor (a mesma de Executar). `Ok(None)` se já está formatado; `Err` com o aviso
+/// que a v1 mostra quando não dá para formatar.
+fn format_edit(
+    text: &str,
+    selection: std::ops::Range<usize>,
+) -> Result<Option<(std::ops::Range<usize>, String)>, String> {
+    let range = if selection.is_empty() {
+        match Document::new(text).statement_at(selection.start).map_err(|e| e.0)? {
+            None => return Err("Nenhuma consulta para formatar".into()),
+            Some(s) if s.delimiter != ";" => {
+                return Err("Formatação não disponível em blocos com DELIMITER".into());
+            }
+            Some(s) => s.from..s.body_end,
+        }
+    } else {
+        selection
+    };
+    let src = &text[range.clone()];
+    if rotina_re().is_match(src) {
+        return Err("Formatação não disponível para procedures, funções, triggers e eventos".into());
+    }
+    let lead = &src[..src.len() - src.trim_start().len()];
+    let tail = &src[src.trim_end().len()..];
+    let out = format_sql(src);
+    let out = out.trim();
+    if out.is_empty() {
+        return Ok(None);
+    }
+    let formatted = format!("{lead}{out}{tail}");
+    Ok((formatted != src).then_some((range, formatted)))
 }
 
 /// Título da aba como na v1.
@@ -1832,18 +1877,152 @@ mod tests {
     }
 
     #[test]
-    fn formata_selecao_ou_documento() {
+    fn formata_so_a_instrucao_sob_o_cursor_ou_a_selecao() {
         let text = "select a,b from t;\nselect 1";
-        // sem seleção: o documento inteiro
-        let (range, out) = format_edit(text, 3..3).expect("muda");
-        assert_eq!(range, 0..text.len());
-        assert_eq!(out, format_sql(text));
-        // com seleção: só ela (a segunda instrução fica como está)
-        let (range, out) = format_edit(text, 0..18).expect("muda");
+        // sem seleção: a instrução do cursor, sem o `;`; a outra fica como está
+        let (range, out) = format_edit(text, 3..3).expect("sem aviso").expect("muda");
+        assert_eq!(range, 0..17);
+        assert_eq!(out, format_sql("select a,b from t"));
+        // cursor no fim do documento: a segunda instrução
+        let fim = text.len();
+        let (range, _) = format_edit(text, fim..fim).expect("sem aviso").expect("muda");
+        assert_eq!(&text[range], "select 1");
+        // linha vazia entre duas instruções usa a anterior, como Executar
+        let vazia = "select 1;\n\nselect 2";
+        let (range, _) = format_edit(vazia, 10..10).expect("sem aviso").expect("muda");
+        assert_eq!(&vazia[range], "select 1");
+        // com seleção: só ela
+        let (range, out) = format_edit(text, 0..18).expect("sem aviso").expect("muda");
         assert_eq!(range, 0..18);
         assert_eq!(out, format_sql(&text[..18]));
-        // já formatado: nada a fazer
-        assert!(format_edit(&format_sql(text), 0..0).is_none());
+    }
+
+    #[test]
+    fn formatar_recusa_como_a_v1() {
+        // bloco com DELIMITER não formata
+        let bloco = "DELIMITER $$\nselect 1$$\nDELIMITER ;";
+        assert_eq!(format_edit(bloco, 20..20), Err("Formatação não disponível em blocos com DELIMITER".into()));
+        // rotina, BEGIN e DELIMITER não formatam nem com seleção
+        let rotina = "create or replace procedure p() begin select 1; end";
+        let aviso = "Formatação não disponível para procedures, funções, triggers e eventos";
+        assert_eq!(format_edit(rotina, 0..rotina.len()), Err(aviso.into()));
+        assert_eq!(format_edit("begin select 1; end", 0..19), Err(aviso.into()));
+        assert_eq!(format_edit("DELIMITER //", 0..12), Err(aviso.into()));
+        // `begins` é só uma palavra: formata
+        assert_eq!(format_edit("begins 1", 0..8), Ok(None));
+        // erro de parse aparece como aviso
+        let erro = "SELECT 1\nDELIMITER $$\nSELECT 2$$";
+        assert!(matches!(format_edit(erro, 0..0), Err(e) if e.contains("DELIMITER inválido")));
+        // sem consulta sob o cursor
+        assert_eq!(format_edit("  \n ", 0..0), Err("Nenhuma consulta para formatar".into()));
+        // já formatado: nada a trocar
+        let pronto = format!("{};", format_sql("select a,b from t"));
+        assert_eq!(format_edit(&pronto, 0..0), Ok(None));
+    }
+
+    /// Uma aba com `sql`, sobre uma conexão que nunca conecta (porta 1): nada sai para o servidor.
+    fn aba_de_teste(cx: &mut TestAppContext, sql: &str) -> (AnyWindowHandle, Entity<Tab>) {
+        let options = WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(Bounds::new(point(px(0.), px(0.)), size(px(900.), px(650.))))),
+            ..Default::default()
+        };
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::init(cx);
+            gpui_kit::open_window(options, cx, |window, cx| {
+                let info = mygui_db::ConnInfo::from_url("mysql://test@127.0.0.1:1/demo").unwrap();
+                let connection = cx.new(|cx| Connection::new(info, None, cx));
+                cx.new(|cx| Tab::new(sql, &connection, window, cx))
+            })
+            .unwrap()
+        })
+    }
+
+    #[gpui_kit::test]
+    fn ctrl_shift_f_formata_so_a_instrucao_e_ctrl_z_desfaz_de_uma_vez(cx: &mut TestAppContext) {
+        let original = "select a,b from t;\nselect 1";
+        let (handle, tab) = aba_de_teste(cx, original);
+        // cursor na primeira instrução, Ctrl+Shift+F pelo caminho da aba
+        cx.update_window(handle, |_, window, cx| {
+            tab.update(cx, |t, cx| {
+                t.editor.update(cx, |state, cx| state.set_selected_range(3..3, cx));
+                t.format_sql(window, cx);
+            });
+            window.render_frame(cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        let (text, selected, cursor) = cx.read(|cx| {
+            let state = tab.read(cx).editor.read(cx);
+            (state.text().to_string(), state.selected_range(), state.cursor())
+        });
+        assert_eq!(text, format!("{};\nselect 1", format_sql("select a,b from t")));
+        assert!(selected.is_empty());
+        assert_eq!(cursor, 0, "o cursor vai ao começo da instrução");
+
+        // Ctrl+Z uma vez volta ao texto original
+        cx.update_window(handle, |_, window, cx| {
+            let editor = tab.read(cx).editor.clone();
+            editor.update(cx, |state, cx| state.focus(window, cx));
+        })
+        .unwrap();
+        cx.simulate_keystrokes(handle, "ctrl-z");
+        cx.run_until_parked();
+        let text = cx.read(|cx| tab.read(cx).editor.read(cx).text().to_string());
+        assert_eq!(text, original);
+    }
+
+    #[gpui_kit::test]
+    fn acima_do_limite_o_aviso_some_e_o_executar_continua_certo(cx: &mut TestAppContext) {
+        let limite = mygui_core::sql::MAX_AUTO_SQL;
+        let rotina = "CREATE PROCEDURE p() BEGIN\n  SELECT 1;\nEND;";
+        let (handle, tab) = aba_de_teste(cx, "SELECT 1");
+        // troca o texto como uma edição (`replace`, como digitar ou colar): ela dispara `Change` e a análise
+        let definir = |texto: String, cursor: usize, cx: &mut TestAppContext| {
+            cx.update_window(handle, |_, window, cx| {
+                tab.update(cx, |t, cx| {
+                    t.editor.update(cx, |state, cx| {
+                        state.set_selected_range(0..state.value().len(), cx);
+                        state.replace(texto, window, cx);
+                        state.set_selected_range(cursor..cursor, cx);
+                    });
+                });
+            })
+            .unwrap();
+            cx.run_until_parked();
+        };
+        // (aviso de erro, setas da especificação, Executar com o cursor)
+        let estado = |cx: &mut TestAppContext| {
+            cx.read(|cx| {
+                let t = tab.read(cx);
+                (t.syntax_error.clone(), t.spec_folds.len(), t.current_sql(cx))
+            })
+        };
+
+        // abaixo do limite: a rotina sem DELIMITER avisa e Executar recusa com a mesma mensagem
+        definir(rotina.to_string(), 0, cx);
+        let (aviso, _, sql) = estado(cx);
+        assert!(aviso.is_some(), "abaixo do limite, o aviso aparece");
+        assert!(sql.is_err(), "{sql:?}");
+
+        // acima do limite: nem análise nem aviso; Executar ainda acha a consulta sob o cursor
+        let longo = format!("SELECT 1;\n{}\nSELECT 2", " ".repeat(limite));
+        let fim = longo.len();
+        definir(longo, fim, cx);
+        let (aviso, setas, sql) = estado(cx);
+        assert!(aviso.is_none() && setas == 0, "acima do limite não há análise");
+        assert_eq!(sql, Ok(Some("SELECT 2".to_string())));
+
+        // acima do limite, a rotina continua dando o erro ao executar
+        definir(format!("{rotina}{}", " ".repeat(limite)), 0, cx);
+        let (aviso, _, sql) = estado(cx);
+        assert!(aviso.is_none(), "acima do limite não há aviso");
+        assert!(sql.is_err_and(|e| e.contains("DELIMITER")));
+
+        // voltando abaixo do limite, o aviso volta
+        definir(rotina.to_string(), 0, cx);
+        let (aviso, _, _) = estado(cx);
+        assert!(aviso.is_some(), "abaixo do limite, o aviso volta");
     }
 
     #[test]
