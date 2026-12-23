@@ -16,7 +16,7 @@ use gpui_kit::component::text::TextView;
 use gpui_kit::{
     AnyElement, App, AppContext as _, ClipboardItem, Context, Div, Entity, Focusable as _, FontWeight, ImageSource,
     InteractiveElement as _, IntoElement, ParentElement, SharedString, StatefulInteractiveElement as _, Styled,
-    Subscription, Task, Window, div, px,
+    Subscription, Task, TestSupportExt as _, Window, div, px,
 };
 use mygui_ai::{
     AiError, Cancel, Config, MAX_SCHEMA_BYTES, Prompt, TableSchema, cited_tables, context_preview, document_table,
@@ -24,10 +24,10 @@ use mygui_ai::{
 };
 use mygui_core::sql::{ColumnSpec, Document, column_specs, comment_alter};
 use mygui_db::objects::ObjectKind;
-use mygui_db::{ConnInfo, Schema, Session};
+use mygui_db::{ConnInfo, DbError, Schema, Session};
 
 use super::Tab;
-use super::ai::enabled;
+use super::ai::{enabled, muda_runtime};
 use super::{ExplainStatement, FecharPedido, FormatSql, RunScript, RunStatement};
 use crate::connection::Status;
 use crate::theme::Palette;
@@ -188,18 +188,63 @@ struct Ask {
     schema: Arc<Schema>,
 }
 
+/// Para a montagem se o painel foi fechado (o `Drop` cancela): nenhuma consulta a mais.
+fn parar_se_cancelado(cancel: &Cancel) -> Result<(), String> {
+    if cancel.is_cancelled() { Err("Montagem cancelada".into()) } else { Ok(()) }
+}
+
+/// O sentido de uma FK em relação à tabela lida: a que ela aponta, ou a que aponta para ela.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Sentido {
+    Saem,
+    Entram,
+}
+
+/// Os pares (tabela que aponta, tabela apontada) das FKs das tabelas citadas, nos dois sentidos.
+/// `ler` devolve, para uma tabela e um sentido, os nomes do outro lado. Por tabela: primeiro as que
+/// ela aponta, depois as que apontam para ela. Confere `cancel` antes de cada leitura.
+fn ligacoes_das_citadas<F>(names: &[String], cancel: &Cancel, mut ler: F) -> Result<Vec<(String, String)>, String>
+where
+    F: FnMut(&str, Sentido) -> Vec<String>,
+{
+    let mut ligacoes = Vec::new();
+    for name in names {
+        parar_se_cancelado(cancel)?;
+        for para in ler(name, Sentido::Saem) {
+            ligacoes.push((name.clone(), para));
+        }
+        parar_se_cancelado(cancel)?;
+        for de in ler(name, Sentido::Entram) {
+            ligacoes.push((de, name.clone()));
+        }
+    }
+    Ok(ligacoes)
+}
+
 /// Monta o `Prompt` e, em Documentar, lê a tabela e a definição dela. Lê só o catálogo, o
 /// `information_schema` e o `SHOW CREATE`; nunca linhas. Em Gerar e Explicar, sem conexão segue
-/// só com o que o catálogo já sabe.
-fn prepare(ask: &Ask) -> Result<(Prompt, Option<DocInfo>), String> {
+/// só com o que o catálogo já sabe. Fechar o painel (`cancel`) para a montagem antes de cada consulta.
+fn prepare(ask: &Ask, cancel: &Cancel) -> Result<(Prompt, Option<DocInfo>), String> {
+    prepare_com(ask, cancel, Session::connect)
+}
+
+/// `prepare` com a conexão injetada: o teste prova que, já cancelado, nada chega a conectar.
+fn prepare_com(
+    ask: &Ask,
+    cancel: &Cancel,
+    conectar: impl Fn(&ConnInfo) -> Result<Session, DbError>,
+) -> Result<(Prompt, Option<DocInfo>), String> {
+    parar_se_cancelado(cancel)?;
     let db = ask.schema.db.clone();
     if ask.kind == Kind::Documentar {
-        let mut session = Session::connect(&ask.info).map_err(|e| format!("Não deu para ler a tabela: {e}"))?;
+        let mut session = conectar(&ask.info).map_err(|e| format!("Não deu para ler a tabela: {e}"))?;
         let table_name = ask.table.clone();
+        parar_se_cancelado(cancel)?;
         let rows = session.columns(&db, std::slice::from_ref(&table_name)).map_err(|e| e.to_string())?;
         let columns =
             rows.into_iter().filter(|(name, _)| name == &table_name).map(|(_, c)| (c.name, c.ty)).collect::<Vec<_>>();
         let table = TableSchema { name: table_name.clone(), columns };
+        parar_se_cancelado(cancel)?;
         let ddl = session.object_definition(&db, ObjectKind::Table, &table_name).map_err(|e| e.to_string())?;
         let prompt = document_table(&table_name, &schema_text(std::slice::from_ref(&table), MAX_SCHEMA_BYTES));
         let specs = column_specs(&ddl).unwrap_or_default();
@@ -207,7 +252,7 @@ fn prepare(ask: &Ask) -> Result<(Prompt, Option<DocInfo>), String> {
         return Ok((prompt, Some(DocInfo { db, table, specs, info: (*ask.info).clone() })));
     }
 
-    let mut session = Session::connect(&ask.info).ok();
+    let mut session = conectar(&ask.info).ok();
     // tabelas citadas no pedido ou no trecho, na ordem em que aparecem (até o teto)
     let mut names =
         cited_tables(&format!("{} {}", ask.request, ask.sql), ask.schema.tables.iter().map(|t| t.name.as_str()));
@@ -219,6 +264,7 @@ fn prepare(ask: &Ask) -> Result<(Prompt, Option<DocInfo>), String> {
     };
     // colunas que o catálogo ainda não leu
     let missing = ask.schema.missing_columns(names.iter().map(String::as_str));
+    parar_se_cancelado(cancel)?;
     let fetched = match session.as_mut() {
         Some(s) if !missing.is_empty() => s.columns(&db, &missing).unwrap_or_default(),
         _ => Vec::new(),
@@ -234,23 +280,32 @@ fn prepare(ask: &Ask) -> Result<(Prompt, Option<DocInfo>), String> {
         }
     }
     // vizinhas por FK declarada, nos dois sentidos: as que as citadas apontam e as que apontam para elas
-    let mut ligacoes: Vec<(String, String)> = Vec::new();
-    if let Some(s) = session.as_mut() {
-        for name in &names {
-            for fk in s.foreign_keys(&db, name).unwrap_or_default().into_iter().filter(|fk| fk.ref_db == db) {
-                ligacoes.push((name.clone(), fk.ref_table));
-            }
-            for inc in s.incoming_foreign_keys(&db, name).unwrap_or_default().into_iter().filter(|i| i.db == db) {
-                ligacoes.push((inc.table, name.clone()));
-            }
-        }
-    }
+    let ligacoes = match session.as_mut() {
+        Some(s) => ligacoes_das_citadas(&names, cancel, |name, sentido| match sentido {
+            Sentido::Saem => s
+                .foreign_keys(&db, name)
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|fk| fk.ref_db == db)
+                .map(|fk| fk.ref_table)
+                .collect(),
+            Sentido::Entram => s
+                .incoming_foreign_keys(&db, name)
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|i| i.db == db)
+                .map(|i| i.table)
+                .collect(),
+        })?,
+        None => Vec::new(),
+    };
     let mut targets = vizinhas(&names, &ligacoes);
     targets.truncate(MAX_NEIGHBORS);
     let mut neighbors = Vec::new();
     if !targets.is_empty()
         && let Some(s) = session.as_mut()
     {
+        parar_se_cancelado(cancel)?;
         let rows = s.columns(&db, &targets).unwrap_or_default();
         for name in &targets {
             let columns = rows.iter().filter(|(n, _)| n == name).map(|(_, c)| (c.name.clone(), c.ty.clone())).collect();
@@ -382,18 +437,16 @@ impl Tab {
                     Ok(key) => {
                         runtime.record_vault_key(provider, key.clone());
                         _ = this.update(cx, |_, cx| {
-                            let mut rt = cx.try_global::<AiRuntime>().cloned().unwrap_or_default();
-                            rt.record_vault_key(provider, key);
-                            cx.set_global(rt);
+                            muda_runtime(cx, |rt| rt.record_vault_key(provider, key));
                         });
                     }
                     Err(e) => {
                         // igual à correção de erro: sem a chave do cofre, vale a do ambiente, se houver
                         runtime.vault_checked.insert(provider);
                         _ = this.update(cx, |_, cx| {
-                            let mut rt = cx.try_global::<AiRuntime>().cloned().unwrap_or_default();
-                            rt.vault_checked.insert(provider);
-                            cx.set_global(rt);
+                            muda_runtime(cx, |rt| {
+                                rt.vault_checked.insert(provider);
+                            });
                         });
                         if !matches!(runtime.resolve_config(), Ok(Some(_))) {
                             let msg = format!("Não deu para ler a chave da IA no cofre do sistema ({e}).");
@@ -415,7 +468,8 @@ impl Tab {
                 }
             };
             let ask = Ask { kind, sql, request, table, server, info, schema };
-            let work = cx.background_executor().spawn(async move { prepare(&ask) });
+            let montagem = task_cancel.clone();
+            let work = cx.background_executor().spawn(async move { prepare(&ask, &montagem) });
             let result = work.await;
             _ = this.update(cx, |t, cx| t.assist_pronto(&task_cancel, cfg, start, result, cx));
         });
@@ -584,17 +638,24 @@ impl Tab {
     /// O painel do pedido, abaixo do editor (com "Ver contexto", "Enviar", a resposta e os botões).
     pub(super) fn assist_panel(&self, p: &Palette, cx: &mut Context<Self>) -> Option<AnyElement> {
         let a = self.assist.as_ref()?;
-        let small = |id: &'static str| button(id, p).py(px(3.)).px(px(10.));
+        let small = |id: &'static str| button(id, p).py(px(3.)).px(px(10.)).test_support();
         let title = match a.kind {
             Kind::Gerar => "✨ Gerar SQL".to_string(),
             Kind::Explicar => "✨ Explicar consulta".to_string(),
             Kind::Documentar => format!("✨ Documentar tabela {}", a.table),
         };
         let mut actions = div().flex().flex_wrap().gap_2();
+        // sem botão nenhum na linha de ações (resultado de "Gerar" com SQL), ela não entra no painel
+        let sem_acoes = matches!(a.stage, Stage::Concluido) && descarta_com_sql(a);
         let mut body: Div = div().flex().flex_col().gap_2();
         match &a.stage {
             Stage::Montando => {
                 body = body.child(div().text_color(p.mut_).child("Montando o contexto (só o schema)…"));
+                actions = actions.child(
+                    small("ai-cancel")
+                        .on_click(cx.listener(|t, _, window, cx| t.fechar_e_focar(window, cx)))
+                        .child("Cancelar"),
+                );
             }
             Stage::Pronto => {
                 actions = actions
@@ -626,11 +687,14 @@ impl Tab {
                 });
             }
             Stage::Concluido => {
-                actions = actions.child(
-                    small("ai-close")
-                        .on_click(cx.listener(|t, _, window, cx| t.fechar_e_focar(window, cx)))
-                        .child("Fechar"),
-                );
+                // com SQL sugerido, o fechar é "Descartar", na linha dos outros botões do resultado
+                if !descarta_com_sql(a) {
+                    actions = actions.child(
+                        small("ai-close")
+                            .on_click(cx.listener(|t, _, window, cx| t.fechar_e_focar(window, cx)))
+                            .child("Fechar"),
+                    );
+                }
                 body = self.assist_result(a, body, p, cx);
             }
             Stage::Falhou(msg) => {
@@ -680,7 +744,7 @@ impl Tab {
                         .child(div().text_size(px(12.)).text_color(p.mut_).child(a.destination.clone())),
                 )
                 .child(body)
-                .child(actions)
+                .children((!sem_acoes).then_some(actions))
                 .into_any_element(),
         )
     }
@@ -737,6 +801,7 @@ impl Tab {
                                 button("ai-discard", p)
                                     .py(px(3.))
                                     .px(px(10.))
+                                    .test_support()
                                     .on_click(cx.listener(|t, _, window, cx| t.fechar_e_focar(window, cx)))
                                     .child("Descartar"),
                             );
@@ -762,6 +827,15 @@ impl Tab {
                 let Some(doc) = a.doc.as_ref() else { return body };
                 match table_comments(&text, &doc.table) {
                     Err(e) => body.child(div().text_color(p.err).child(e.to_string())),
+                    // `{}` ou só colunas que não são desta tabela: a definição das colunas não tem culpa
+                    Ok(comments) if comments.is_empty() => body.child(
+                        div()
+                            .id("doc-sem-comentario")
+                            .test_support()
+                            .text_color(p.warn)
+                            .text_size(px(12.5))
+                            .child("A resposta não trouxe comentário para nenhuma coluna desta tabela."),
+                    ),
                     Ok(comments) => {
                         let mut out = body;
                         for (i, (col, comment)) in comments.iter().enumerate() {
@@ -808,9 +882,16 @@ impl Tab {
                                         .child("Abrir ALTER em nova aba (não executa)"),
                                 )
                             }
-                            None => out.child(div().text_color(p.warn).text_size(px(12.5)).child(
-                                "Sem ALTER: a definição de alguma coluna não pode ser reconstruída com segurança. Copie os comentários.",
-                            )),
+                            None => out.child(
+                                div()
+                                    .id("doc-sem-alter")
+                                    .test_support()
+                                    .text_color(p.warn)
+                                    .text_size(px(12.5))
+                                    .child(
+                                        "Sem ALTER: a definição de alguma coluna não pode ser reconstruída com segurança. Copie os comentários.",
+                                    ),
+                            ),
                         }
                     }
                 }
@@ -818,7 +899,7 @@ impl Tab {
         }
     }
 
-    /// O campo de pedido de "Gerar SQL", sobre o topo do editor. Enter envia; Esc fecha.
+    /// O campo de pedido de "Gerar SQL", no topo do editor (em linha própria). Enter envia; Esc fecha.
     pub(super) fn assist_bar(&self, p: &Palette, cx: &mut Context<Self>) -> Option<AnyElement> {
         let input = self.assist_input.as_ref()?;
         Some(
@@ -833,10 +914,11 @@ impl Tab {
                 .on_action(|_: &RunScript, _, cx| cx.stop_propagation())
                 .on_action(|_: &ExplainStatement, _, cx| cx.stop_propagation())
                 .on_action(|_: &FormatSql, _, cx| cx.stop_propagation())
-                .absolute()
-                .top_0()
-                .left_0()
-                .right_0()
+                // no fluxo do painel, acima do editor: ocupa a própria altura e não cobre o SQL
+                .id("ai-barra")
+                .test_support()
+                .w_full()
+                .flex_none()
                 .px(px(10.))
                 .py(px(6.))
                 .flex()
@@ -873,14 +955,25 @@ impl Assist {
     }
 }
 
+/// "Gerar" com SQL sugerido: o botão de fechar é "Descartar" (na linha de "Aplicar" e "Copiar").
+/// Sem SQL, e nos outros pedidos, o botão é "Fechar".
+fn descarta_com_sql(a: &Assist) -> bool {
+    a.kind == Kind::Gerar && extract_sql(&a.full_text()).is_some()
+}
+
 #[cfg(test)]
 mod tests {
+    use std::cell::Cell;
+
     use gpui_kit::component::input::Editor;
+    use gpui_kit::test::TestWindowExt as _;
     use gpui_kit::{AnyWindowHandle, Bounds, Render, TestAppContext, WindowBounds, WindowOptions, point, px, size};
     use mygui_ai::{AiSettings, ProviderChoice};
+    use mygui_core::sql::ParamValue;
     use mygui_db::TableInfo;
 
     use crate::connection::Connection;
+    use crate::tab::params::Remembered;
 
     use super::*;
 
@@ -998,7 +1091,7 @@ mod tests {
             info: Arc::new(ConnInfo::from_url("mysql://test@127.0.0.1:1/app").unwrap()),
             schema: Arc::new(schema),
         };
-        let (prompt, doc) = prepare(&ask).unwrap();
+        let (prompt, doc) = prepare(&ask, &Cancel::new()).unwrap();
         assert!(doc.is_none());
         assert!(prompt.user.contains("WHERE id = :id"));
     }
@@ -1164,5 +1257,198 @@ mod tests {
         cx.simulate_keystrokes(handle, "x");
         cx.run_until_parked();
         assert!(texto(cx, &tab).contains('x'), "o foco voltou ao editor: o que se digita entra nele");
+    }
+
+    /// Um pedido sobre `sql`, com a tabela `clientes` (no catálogo) e uma conexão que recusa na hora.
+    fn pedido_de(kind: Kind, sql: &str) -> Ask {
+        let schema = Schema {
+            db: "app".into(),
+            tables: vec![TableInfo { name: "clientes".into(), view: false, loaded: true, columns: vec![] }],
+        };
+        Ask {
+            kind,
+            sql: sql.into(),
+            request: String::new(),
+            table: "clientes".into(),
+            server: String::new(),
+            info: Arc::new(ConnInfo::from_url("mysql://test@127.0.0.1:1/app").unwrap()),
+            schema: Arc::new(schema),
+        }
+    }
+
+    #[test]
+    fn cancelado_antes_de_comecar_nao_conecta() {
+        let chamadas = Cell::new(0);
+        let conecta = |info: &ConnInfo| {
+            chamadas.set(chamadas.get() + 1);
+            Session::connect(info)
+        };
+        let cancel = Cancel::new();
+        cancel.cancel();
+        assert!(prepare_com(&pedido_de(Kind::Explicar, "SELECT 1"), &cancel, conecta).is_err());
+        assert!(prepare_com(&pedido_de(Kind::Documentar, ""), &cancel, conecta).is_err());
+        assert_eq!(chamadas.get(), 0, "cancelado: nenhuma conexão");
+        // sem cancelar, a mesma montagem chega à conexão (prova que a injeção é a usada)
+        assert!(prepare_com(&pedido_de(Kind::Explicar, "SELECT 1"), &Cancel::new(), conecta).is_ok());
+        assert_eq!(chamadas.get(), 1);
+    }
+
+    #[test]
+    fn laco_de_fks_para_na_primeira_leitura_cancelada() {
+        let nomes = ["clientes".to_string(), "compras".to_string()];
+        let cancel = Cancel::new();
+        let leituras = Cell::new(0);
+        let resultado = ligacoes_das_citadas(&nomes, &cancel, |_, _| {
+            leituras.set(leituras.get() + 1);
+            cancel.cancel();
+            Vec::new()
+        });
+        assert!(resultado.is_err(), "cancelado no meio: a montagem para");
+        assert_eq!(leituras.get(), 1, "nenhuma leitura depois do cancelamento");
+    }
+
+    #[test]
+    fn laco_de_fks_le_os_dois_sentidos_de_cada_tabela_na_ordem() {
+        let nomes = ["clientes".to_string(), "compras".to_string()];
+        let leituras = Cell::new(0);
+        let ligacoes = ligacoes_das_citadas(&nomes, &Cancel::new(), |nome, sentido| {
+            leituras.set(leituras.get() + 1);
+            match (nome, sentido) {
+                ("clientes", Sentido::Saem) => vec!["cidades".to_string()],
+                ("clientes", Sentido::Entram) => vec!["compras".to_string()],
+                ("compras", Sentido::Saem) => vec!["clientes".to_string()],
+                _ => Vec::new(),
+            }
+        })
+        .unwrap();
+        assert_eq!(leituras.get(), 4, "duas tabelas, dois sentidos cada");
+        assert_eq!(
+            ligacoes,
+            [("clientes", "cidades"), ("compras", "clientes"), ("compras", "clientes")]
+                .map(|(de, para)| (de.to_string(), para.to_string()))
+                .to_vec()
+        );
+    }
+
+    /// Um pedido de Documentar concluído com a resposta `texto` (a tabela `clientes`, coluna `id`).
+    fn documentacao(texto: &str) -> Assist {
+        let mut a = pedido(Stage::Concluido, "", 0..0, Arc::new(Cancel::new()), texto);
+        a.kind = Kind::Documentar;
+        a.table = "clientes".into();
+        a.doc = Some(DocInfo {
+            db: None,
+            table: TableSchema { name: "clientes".into(), columns: vec![("id".into(), "int".into())] },
+            specs: vec![],
+            info: ConnInfo::from_url("mysql://test@127.0.0.1:1/demo").unwrap(),
+        });
+        a
+    }
+
+    #[gpui_kit::test]
+    fn documentar_sem_comentario_diz_isso_sem_culpar_a_definicao(cx: &mut TestAppContext) {
+        let (handle, tab) = aba(cx, "SELECT 1");
+        for resposta in ["{}", r#"{"outra":"x"}"#] {
+            cx.update_window(handle, |_, window, cx| {
+                tab.update(cx, |t, _| t.assist = Some(documentacao(resposta)));
+                window.render_frame(cx);
+                assert!(window.try_find("doc-sem-comentario").is_some(), "{resposta}: o aviso aparece");
+                assert!(window.try_find("doc-sem-alter").is_none(), "{resposta}: não culpa a definição");
+                assert!(window.try_find("doc-alter").is_none(), "{resposta}: sem ALTER");
+            })
+            .unwrap();
+        }
+        // comentário que não vira ALTER (a coluna não tem definição): a mensagem de antes, sem o aviso novo
+        cx.update_window(handle, |_, window, cx| {
+            tab.update(cx, |t, _| t.assist = Some(documentacao(r#"{"id":"Identificador"}"#)));
+            window.render_frame(cx);
+            assert!(window.try_find("doc-sem-comentario").is_none());
+            assert!(window.try_find("doc-sem-alter").is_some());
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn gerar_com_sql_fecha_so_por_descartar(cx: &mut TestAppContext) {
+        let (handle, tab) = aba(cx, "SELECT 1");
+        for (resposta, com_sql) in [("```sql\nSELECT 2\n```", true), ("sem bloco de SQL", false)] {
+            cx.update_window(handle, |_, window, cx| {
+                let a = pedido(Stage::Concluido, "SELECT 1", 0..0, Arc::new(Cancel::new()), resposta);
+                tab.update(cx, |t, _| t.assist = Some(a));
+                window.render_frame(cx);
+                assert_eq!(window.try_find("ai-discard").is_some(), com_sql, "{resposta:?}: Descartar");
+                assert_eq!(window.try_find("ai-close").is_some(), !com_sql, "{resposta:?}: Fechar");
+            })
+            .unwrap();
+        }
+    }
+
+    #[gpui_kit::test]
+    fn montando_tem_cancelar(cx: &mut TestAppContext) {
+        let (handle, tab) = aba(cx, "SELECT 1");
+        cx.update_window(handle, |_, window, cx| {
+            let a = pedido(Stage::Montando, "SELECT 1", 0..0, Arc::new(Cancel::new()), "");
+            tab.update(cx, |t, _| t.assist = Some(a));
+            window.render_frame(cx);
+            assert!(window.try_find("ai-cancel").is_some());
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn barra_do_pedido_tem_linha_propria_e_o_editor_fica_com_o_resto(cx: &mut TestAppContext) {
+        liga_ia(cx);
+        let (handle, tab) = aba(cx, "SELECT 1");
+        let editor = cx.read(|cx| tab.read(cx).editor.entity_id());
+        let sem_barra = cx
+            .update_window(handle, |_, window, cx| {
+                window.render_frame(cx);
+                window.find(("input", editor)).bounds()
+            })
+            .unwrap();
+        cx.update_window(handle, |_, window, cx| {
+            tab.update(cx, |t, cx| t.open_gerar(window, cx));
+            window.render_frame(cx);
+        })
+        .unwrap();
+        let (barra, com_barra) = cx
+            .update_window(handle, |_, window, cx| {
+                window.render_frame(cx);
+                (window.find("ai-barra").bounds(), window.find(("input", editor)).bounds())
+            })
+            .unwrap();
+        assert!(com_barra.origin.y >= barra.origin.y + barra.size.height, "o editor começa abaixo da barra");
+        let soma = f32::from(com_barra.size.height + barra.size.height);
+        assert!((soma - f32::from(sem_barra.size.height)).abs() < 1.0, "barra + editor = editor sem barra");
+    }
+
+    #[gpui_kit::test]
+    fn valor_digitado_no_formulario_nao_vai_ao_prompt_da_ia(cx: &mut TestAppContext) {
+        liga_ia(cx);
+        let sql = "SELECT nome FROM clientes WHERE id = :id";
+        let (handle, tab) = aba(cx, sql);
+        // o valor é digitado no formulário de parâmetros e confirmado com Enter
+        cx.update_window(handle, |_, window, cx| {
+            tab.update(cx, |t, cx| t.execute(sql.into(), false, window, cx));
+            window.render_frame(cx);
+        })
+        .unwrap();
+        cx.simulate_input(handle, "987654");
+        cx.simulate_keystrokes(handle, "enter");
+        cx.run_until_parked();
+        let lembrado = cx.update(|cx| cx.try_global::<Remembered>().and_then(|m| m.0.get("id").cloned()));
+        assert_eq!(lembrado, Some(ParamValue::Text("987654".into())), "o formulário recebeu o valor");
+        // Explicar pelo caminho real: o editor ainda tem o marcador `:id`, e só o marcador vai à IA
+        cx.update_window(handle, |_, window, cx| {
+            tab.update(cx, |t, cx| t.explicar_ai(window, cx));
+        })
+        .unwrap();
+        cx.run_until_parked();
+        let (system, user) = cx.read(|cx| {
+            let a = tab.read(cx).assist.as_ref().expect("o pedido de Explicar abriu");
+            let p = a.prompt.as_ref().expect("o contexto ficou pronto, sem enviar");
+            (p.system.clone(), p.user.clone())
+        });
+        assert!(user.contains("WHERE id = :id"), "o prompt leva o marcador");
+        assert!(!user.contains("987654") && !system.contains("987654"), "o valor não vai à IA");
     }
 }

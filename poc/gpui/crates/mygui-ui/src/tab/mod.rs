@@ -1069,6 +1069,8 @@ impl Render for Tab {
                             resizable_panel().size(px(150.)).size_range(px(56.)..px(4000.)).child(
                                 completion_keys(div(), &self.editor)
                                     .size_full()
+                                    .flex()
+                                    .flex_col()
                                     .bg(p.bg)
                                     .border_2()
                                     .border_color(ring)
@@ -1076,24 +1078,32 @@ impl Render for Tab {
                                     .text_size(px(13.))
                                     .line_height(px(19.5))
                                     .relative()
-                                    .child(Editor::new(&self.editor).h(relative(1.)).bordered(false))
+                                    // a barra do pedido (Ctrl+I) tem a própria linha; o editor fica com o resto
                                     .children(self.assist_bar(&p, cx))
-                                    .children(self.syntax_error.clone().map(|e| {
+                                    .child(
                                         div()
-                                            .absolute()
-                                            .bottom_0()
-                                            .left_0()
-                                            .right_0()
-                                            .px(px(10.))
-                                            .py(px(3.))
-                                            .bg(p.bg2)
-                                            .border_t_1()
-                                            .border_color(p.err)
-                                            .text_color(p.err)
-                                            .text_size(px(12.5))
-                                            .font_family(Palette::ui(cx))
-                                            .child(format!("⚠ {e}"))
-                                    })),
+                                            .relative()
+                                            .flex_1()
+                                            .min_h_0()
+                                            .w_full()
+                                            .child(Editor::new(&self.editor).h(relative(1.)).bordered(false))
+                                            .children(self.syntax_error.clone().map(|e| {
+                                                div()
+                                                    .absolute()
+                                                    .bottom_0()
+                                                    .left_0()
+                                                    .right_0()
+                                                    .px(px(10.))
+                                                    .py(px(3.))
+                                                    .bg(p.bg2)
+                                                    .border_t_1()
+                                                    .border_color(p.err)
+                                                    .text_color(p.err)
+                                                    .text_size(px(12.5))
+                                                    .font_family(Palette::ui(cx))
+                                                    .child(format!("⚠ {e}"))
+                                            })),
+                                    ),
                             ),
                         )
                         .child(
