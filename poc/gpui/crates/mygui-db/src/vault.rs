@@ -12,6 +12,16 @@ pub fn key(alias: &str) -> String {
     format!("my-gui://{alias}")
 }
 
+/// Chave da frase de uma chave SSH no cofre (#29). Outro prefixo: um alias `ssh/…` não colide com ela.
+pub fn frase_key(destino: &str) -> String {
+    format!("my-gui-ssh://{destino}")
+}
+
+/// A frase lida do cofre, se é deste destino SSH (o dono guardado é o próprio destino) e é texto.
+pub fn frase_accept(destino: &str, stored_account: &str, stored: Vec<u8>) -> Option<String> {
+    (stored_account == destino).then(|| String::from_utf8(stored).ok()).flatten().filter(|p| !p.is_empty())
+}
+
 /// Dono da senha guardada: `usuário@host:porta`. Uma senha guardada para outro usuário ou servidor
 /// não vale (a conexão foi editada por fora, no `~/.myclirc`).
 pub fn account(info: &ConnInfo) -> String {
@@ -241,6 +251,16 @@ mod tests {
     fn chave_e_dono() {
         assert_eq!(key("prod"), "my-gui://prod");
         assert_eq!(account(&info("mysql://app:x@db:3307/vendas")), "app@db:3307");
+    }
+
+    #[test]
+    fn frase_da_chave_ssh_tem_chave_propria_e_dono_proprio() {
+        assert_eq!(frase_key("bastion-prod"), "my-gui-ssh://bastion-prod");
+        assert_ne!(frase_key("ssh/x"), key("ssh/x"));
+        assert_eq!(frase_accept("bastion", "bastion", b"frase-sintetica".to_vec()).as_deref(), Some("frase-sintetica"));
+        assert_eq!(frase_accept("bastion", "outro", b"frase-sintetica".to_vec()), None);
+        assert_eq!(frase_accept("bastion", "bastion", vec![]), None);
+        assert_eq!(frase_accept("bastion", "bastion", vec![0xff]), None);
     }
 
     #[test]

@@ -58,6 +58,46 @@ fn write_vault_entry(
     async move { rx.recv().await.unwrap_or_else(|_| Err("gravação no cofre interrompida".into())) }
 }
 
+/// A frase da chave SSH de `destino` no cofre (#29): `Ok(None)` sem frase guardada (ou de outro dono).
+pub(super) fn read_passphrase(destino: &str, cx: &App) -> Task<Result<Option<String>, String>> {
+    let read = cx.read_credentials(&vault::frase_key(destino));
+    let destino = destino.to_string();
+    cx.background_executor().spawn(async move {
+        match read.await {
+            Ok(Some((who, secret))) => Ok(vault::frase_accept(&destino, &who, secret)),
+            Ok(None) => Ok(None),
+            Err(e) => Err(e.to_string()),
+        }
+    })
+}
+
+/// Guarda a frase da chave SSH de `destino` no cofre, trocando a que houver. Quem chama mantém a
+/// frase só na sessão e avisa quando não há cofre.
+pub(super) fn write_passphrase(
+    destino: &str,
+    frase: &str,
+    cx: &App,
+) -> impl Future<Output = Result<(), String>> + use<> {
+    write_vault_entry(vault::frase_key(destino), destino.to_string(), frase.as_bytes().to_vec(), cx)
+}
+
+/// Tira a frase da chave SSH de `destino` do cofre. Sem frase guardada, não faz nada. Quem chama só
+/// deve dizer que a frase saiu quando o `Ok` chega: uma falha do cofre é mostrada ao usuário.
+pub(super) fn forget_passphrase(destino: &str, cx: &App) -> impl Future<Output = Result<(), String>> + use<> {
+    let chave = vault::frase_key(destino);
+    let (tx, rx) = async_channel::bounded(1);
+    cx.spawn(async move |cx| {
+        let r = match cx.update(|cx| cx.read_credentials(&chave)).await {
+            Ok(None) => Ok(()),
+            Ok(Some(_)) => cx.update(|cx| cx.delete_credentials(&chave)).await.map_err(|e| e.to_string()),
+            Err(e) => Err(e.to_string()),
+        };
+        _ = tx.send(r).await;
+    })
+    .detach();
+    async move { rx.recv().await.unwrap_or_else(|_| Err("remoção no cofre interrompida".into())) }
+}
+
 const AI_VAULT_ACCOUNT: &str = "api-key";
 
 /// Chave do segredo de cada provedor de IA no cofre do sistema (#209).
