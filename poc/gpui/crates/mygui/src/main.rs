@@ -49,9 +49,8 @@ fn apply_request(
         Request::Focus => window.activate_window(),
         Request::Open(alias) => {
             window.activate_window();
-            if main.read(cx).saved().iter().any(|s| s.alias == alias) {
-                main.update(cx, |main, cx| main.open_alias_tab(&alias, window, cx));
-            } else {
+            // a janela relê o ~/.myclirc antes de recusar: uma conexão salva depois de abrir também vale (#46)
+            if !main.update(cx, |main, cx| main.open_alias_tab(&alias, window, cx)) {
                 logfile::warn(&format!("pedido para abrir a conexão '{alias}', que não está salva"));
             }
         }
@@ -107,6 +106,33 @@ fn single_instance(args: &cli::Args) -> Single {
 fn usage_error(message: impl std::fmt::Display) -> ! {
     eprintln!("my-gui: {message}\nUse --help para ver as opções.");
     std::process::exit(cli::EXIT_USAGE);
+}
+
+/// `--rollback`: volta ao executável guardado como `.bak` pela última atualização (#46). A troca é feita
+/// pelo `mygui-update`; o app em execução continua na versão atual até ser fechado e aberto de novo.
+fn run_rollback() {
+    let exe = match std::env::current_exe() {
+        Ok(exe) => exe,
+        Err(e) => {
+            eprintln!("my-gui: não foi possível achar o executável: {e}");
+            std::process::exit(cli::EXIT_FAILURE);
+        }
+    };
+    match mygui_update::rollback(&exe) {
+        Ok(anterior) => {
+            let bak = format!("{}.bak", exe.display());
+            println!(
+                "my-gui: voltou de {} para {anterior}. Feche e abra o my-gui para usar a versão anterior.\n\
+                 A versão atual ficou em {bak}. Para desfazer, renomeie esse arquivo para {} ou atualize pela janela.",
+                env!("CARGO_PKG_VERSION"),
+                exe.display()
+            );
+        }
+        Err(e) => {
+            eprintln!("my-gui: {e}");
+            std::process::exit(cli::EXIT_FAILURE);
+        }
+    }
 }
 
 /// `--mcp`: atende o cliente MCP pela entrada/saída padrão até ela fechar, sem abrir janela (#41). O
@@ -183,6 +209,11 @@ fn main() {
         }
         Err(e) => usage_error(e),
     };
+    // `--rollback` só troca o executável: sem log, sem janela, sem instância única e sem rede (#46)
+    if args.rollback {
+        run_rollback();
+        return;
+    }
     logfile::init();
     // Lê e limpa MYGUI_DSN imediatamente, enquanto o processo ainda tem uma única thread,
     // para que processos filhos (portais XDG / diálogos nativos de arquivo) não herdem a senha.

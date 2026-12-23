@@ -137,6 +137,10 @@ fn body(o: &Value) -> Option<Node> {
     if let Value::Array(list) = o {
         return seq(list);
     }
+    // antes de tudo: um `ORDER BY` do SELECT não pode engolir o destino do INSERT (#46)
+    if let Some(t) = get(o, "table").filter(|t| truthy(get(t, "insert"))) {
+        return Some(insert(t, o));
+    }
     for (k, title) in OPS {
         let Some(x) = get(o, k).filter(|x| truthy(Some(x)) && is_object(Some(x))) else { continue };
         if let Value::Array(list) = x {
@@ -182,6 +186,26 @@ fn body(o: &Value) -> Option<Node> {
         }
     }
     None
+}
+
+/// INSERT … SELECT (#46): o destino vem em `table` com `"insert": true` e é o nó, marcado como destino e
+/// sem `access` (o `ALL` dele não é varredura). A origem é o filho: `insert_from` quando o plano a traz à
+/// parte (com as subconsultas dela), senão o resto do bloco. Nada de destino some do diagrama.
+fn insert(t: &Value, o: &Value) -> Node {
+    let mut destino = table(t);
+    destino.access = None;
+    destino.flags.insert(0, "destino do INSERT".into());
+    if let Some(from) = get(o, "insert_from").filter(|x| is_object(Some(x))) {
+        destino.children.extend(body(from));
+        subs(from, &mut destino);
+    } else {
+        let mut resto = o.clone();
+        if let Some(m) = resto.as_object_mut() {
+            m.remove("table");
+        }
+        destino.children.extend(body(&resto));
+    }
+    destino
 }
 
 fn item(x: &Value) -> Option<Node> {
@@ -354,5 +378,147 @@ mod tests {
         let p = crate::plan::parse(&json).unwrap();
         assert!(p.nodes().iter().all(|(n, _)| n.title.as_deref() != Some("TABELA TEMPORÁRIA")));
         assert!(p.nodes().iter().any(|(n, _)| n.title.as_deref() == Some("t")));
+    }
+
+    /// Confere um `INSERT … SELECT` já lido: o destino no diagrama (sem `access`, sem diagnóstico seu) e as
+    /// tabelas da origem embaixo dele.
+    fn confere_destino_e_origem(p: &crate::plan::Plan) {
+        let nodes = p.nodes();
+        let achado = |titulo: &str| nodes.iter().find(|(n, _)| n.title.as_deref() == Some(titulo)).copied();
+        let (destino, profundidade) = achado("resumo").expect("o destino aparece no diagrama");
+        assert_eq!(profundidade, 1, "o destino fica logo abaixo do bloco");
+        assert!(destino.flags.iter().any(|f| f == "destino do INSERT"), "{:?}", destino.flags);
+        assert_eq!(destino.access, None, "o ALL do destino não é varredura");
+        assert!(achado("pedidos").is_some_and(|(_, d)| d > 1), "a origem sai embaixo do destino");
+        assert!(achado("clientes").is_some_and(|(_, d)| d > 1), "a origem inteira sai");
+        // o destino não tem custo de leitura: o total é o da origem (3 + 0,75)
+        assert!((p.total - 3.75).abs() < 1e-9, "total {}", p.total);
+        // nenhum diagnóstico aponta para o nó do destino (é o nó 1 em pré-ordem)
+        let aliases = crate::plan::Aliases::new();
+        assert!(!crate::plan::insights(p, &aliases).iter().any(|i| i.node == 1), "diagnóstico no destino");
+    }
+
+    /// Blocos de tabela do MySQL 8 (`EXPLAIN FORMAT=JSON`, fixture sintética): `pedidos` lê 3 e `clientes`
+    /// lê 0,75, como em `mysql84-join.json`, com o custo do bloco em `cost_info` do `query_block`.
+    fn tabelas_do_mysql() -> [serde_json::Value; 2] {
+        [
+            serde_json::json!({"table": {"table_name": "pedidos", "access_type": "ALL", "possible_keys": ["fk_ped_cli"],
+                "rows_examined_per_scan": 10, "rows_produced_per_join": 10, "filtered": "100.00",
+                "cost_info": {"read_cost": "2.00", "eval_cost": "1.00", "prefix_cost": "3.00", "data_read_per_join": "1K"}}}),
+            serde_json::json!({"table": {"table_name": "clientes", "access_type": "eq_ref", "key": "PRIMARY",
+                "rows_examined_per_scan": 1, "rows_produced_per_join": 10, "filtered": "100.00",
+                "cost_info": {"read_cost": "0.50", "eval_cost": "0.25", "prefix_cost": "3.75", "data_read_per_join": "1K"}}}),
+        ]
+    }
+
+    /// `INSERT … SELECT` no formato do MySQL 8 (fixture sintética, escrita à mão): o destino em `table` com
+    /// `"insert": true` e a origem do SELECT em `insert_from`. Não conferida contra um servidor MySQL 8.
+    #[test]
+    fn insert_select_mysql_mantem_destino_e_origem() {
+        let json = serde_json::json!({
+            "query_block": {
+                "select_id": 1,
+                "cost_info": {"query_cost": "3.75"},
+                "table": {"table_name": "resumo", "access_type": "ALL", "insert": true},
+                "insert_from": {
+                    "select_id": 1,
+                    "nested_loop": tabelas_do_mysql()
+                }
+            }
+        });
+        let p = crate::plan::parse(&json).unwrap();
+        confere_destino_e_origem(&p);
+    }
+
+    /// Defesa, não forma observada: se o SELECT vier como irmão do destino (`nested_loop` no bloco), a origem
+    /// também não some.
+    #[test]
+    fn insert_select_com_origem_irma_do_destino_mantem_a_origem() {
+        let json = serde_json::json!({
+            "query_block": {
+                "select_id": 1,
+                "cost_info": {"query_cost": "3.75"},
+                "table": {"table_name": "resumo", "access_type": "ALL", "insert": true},
+                "nested_loop": tabelas_do_mysql()
+            }
+        });
+        let p = crate::plan::parse(&json).unwrap();
+        confere_destino_e_origem(&p);
+    }
+
+    /// O `ORDER BY` do SELECT, dentro de `insert_from`, não engole o destino nem as tabelas da origem.
+    #[test]
+    fn insert_select_com_order_by_mantem_o_destino() {
+        let json = serde_json::json!({
+            "query_block": {
+                "select_id": 1,
+                "cost_info": {"query_cost": "3.75"},
+                "table": {"table_name": "resumo", "access_type": "ALL", "insert": true},
+                "insert_from": {
+                    "select_id": 1,
+                    "ordering_operation": {"using_filesort": true, "nested_loop": tabelas_do_mysql()}
+                }
+            }
+        });
+        let p = crate::plan::parse(&json).unwrap();
+        confere_destino_e_origem(&p);
+        assert!(p.nodes().iter().any(|(n, _)| n.title.as_deref() == Some("ORDER BY")));
+    }
+
+    /// A sugestão de índice para `ORDER BY … LIMIT` conta a tabela que o SELECT lê, e não o destino do INSERT
+    /// (sem isso, o destino faria a consulta parecer de duas tabelas e a sugestão sumiria).
+    #[test]
+    fn insert_select_sugere_indice_da_origem_nao_do_destino() {
+        let json = serde_json::json!({
+            "query_block": {
+                "select_id": 1,
+                "table": {"table_name": "resumo", "access_type": "ALL", "insert": true},
+                "insert_from": {
+                    "select_id": 1,
+                    "ordering_operation": {"using_filesort": true, "nested_loop": [tabelas_do_mysql()[0].clone()]}
+                }
+            }
+        });
+        let p = crate::plan::parse(&json).unwrap();
+        let sql = "INSERT INTO resumo SELECT id FROM pedidos ORDER BY criado_em LIMIT 10";
+        let titulos: Vec<String> =
+            crate::plan::rewrite::advice(sql, &p, &crate::plan::Aliases::new()).into_iter().map(|i| i.title).collect();
+        assert!(titulos.iter().any(|t| t == "Índice para ORDER BY … LIMIT em pedidos"), "{titulos:?}");
+        assert!(titulos.iter().all(|t| !t.contains("resumo")), "{titulos:?}");
+    }
+
+    /// `INSERT … VALUES` também traz o destino, sem origem: o destino aparece sozinho.
+    #[test]
+    fn insert_values_mostra_so_o_destino() {
+        let json = serde_json::json!({
+            "query_block": {"select_id": 1, "table": {"table_name": "resumo", "insert": true}}
+        });
+        let p = crate::plan::parse(&json).unwrap();
+        let nodes = p.nodes();
+        assert_eq!(nodes.len(), 2, "bloco e destino");
+        assert_eq!(nodes[1].0.title.as_deref(), Some("resumo"));
+        assert!(nodes[1].0.children.is_empty());
+    }
+
+    /// Plano do MariaDB sem destino (fixture sintética, escrita à mão). Suposição, não conferida em servidor:
+    /// o MariaDB traz só o plano do SELECT. O teste garante que a origem sai inteira e que nenhum destino é
+    /// inventado; não garante o que o MariaDB manda de fato.
+    #[test]
+    fn insert_select_mariadb_mostra_so_a_origem() {
+        let json = serde_json::json!({
+            "query_block": {
+                "select_id": 1,
+                "cost": 9.5,
+                "nested_loop": [
+                    {"table": {"table_name": "pedidos", "access_type": "ALL", "loops": 1, "rows": 100, "cost": 4.5, "filtered": 100}},
+                    {"table": {"table_name": "clientes", "access_type": "eq_ref", "key": "PRIMARY", "loops": 100, "rows": 1, "cost": 2.5, "filtered": 100}}
+                ]
+            }
+        });
+        let p = crate::plan::parse(&json).unwrap();
+        let nodes = p.nodes();
+        assert!(nodes.iter().any(|(n, _)| n.title.as_deref() == Some("pedidos")));
+        assert!(nodes.iter().any(|(n, _)| n.title.as_deref() == Some("clientes")));
+        assert!(nodes.iter().all(|(n, _)| !n.flags.iter().any(|f| f == "destino do INSERT")));
     }
 }

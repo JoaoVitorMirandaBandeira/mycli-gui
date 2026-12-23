@@ -107,4 +107,22 @@ mod tests {
         let longo = "é".repeat(MAX_AUTO_SQL + 1);
         assert!(Document::new(&longo).folds().is_none());
     }
+
+    #[test]
+    fn acima_do_limite_consulta_sob_o_cursor_e_erro_continuam_certos() {
+        // o que o Executar e o aviso de erro usam continua valendo sem recolhimento
+        let espaco = " ".repeat(MAX_AUTO_SQL);
+        let ok = format!("SELECT 1;\n{espaco}\nSELECT 2");
+        let doc = Document::new(&ok);
+        assert!(doc.folds().is_none() && doc.error().is_none());
+        let pos = ok.len() - 1;
+        let s = doc.statement_at(pos).expect("sem erro").expect("há consulta");
+        assert_eq!(&ok[s.from..s.body_end], "SELECT 2");
+
+        let ruim = format!("{espaco}\nCREATE PROCEDURE p() BEGIN SELECT 1; END;");
+        let doc = Document::new(&ruim);
+        assert!(doc.folds().is_none());
+        assert!(doc.error().is_some());
+        assert!(doc.statement_at(0).is_err());
+    }
 }
