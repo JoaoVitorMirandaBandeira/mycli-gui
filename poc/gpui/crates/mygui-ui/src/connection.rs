@@ -7,7 +7,8 @@ use std::sync::Arc;
 
 use gpui_kit::{AppContext as _, Context, SharedString, Task};
 use mygui_core::session::UNLIMITED;
-use mygui_db::{ConnInfo, DbError, ForeignKey, Schema, Session, TlsState};
+use mygui_db::objects::DbObjects;
+use mygui_db::{ConnInfo, DbError, DbResult, ForeignKey, Schema, Session, TlsState};
 
 pub enum Status {
     Connecting,
@@ -45,6 +46,18 @@ pub fn limit_label(limit: usize) -> String {
     }
 }
 
+/// Objetos (procedures, functions, triggers e events) de um banco, lidos para a lateral (#35). Um
+/// tipo sem permissão fica dentro de `result` como motivo; `Err` é a leitura inteira que falhou.
+pub struct ObjectsRead {
+    pub db: String,
+    pub result: Result<DbObjects, SharedString>,
+}
+
+/// Os objetos de `db` numa conexão própria, como as colunas: a da janela segue livre.
+fn read_objects(info: &ConnInfo, db: &str) -> DbResult<DbObjects> {
+    Session::connect(info)?.db_objects(db)
+}
+
 pub struct Connection {
     pub environment: mygui_db::state_file::Environment,
     pub info: Arc<ConnInfo>,
@@ -65,6 +78,11 @@ pub struct Connection {
     /// Muda a cada `reload`: a leitura de colunas de um schema velho é descartada.
     generation: u64,
     _columns: Vec<Task<()>>,
+    /// Objetos do banco do schema, lidos uma vez até o ⟳ (ou a desconexão) os esquecer.
+    objects: Option<Arc<ObjectsRead>>,
+    /// A leitura dos objetos está em andamento (não se pede duas vezes).
+    loading_objects: bool,
+    _objects: Task<()>,
 }
 
 impl Connection {
@@ -83,6 +101,9 @@ impl Connection {
             fks: HashMap::new(),
             generation: 0,
             _columns: vec![],
+            objects: None,
+            loading_objects: false,
+            _objects: Task::ready(()),
         };
         this.reload(cx);
         this
@@ -112,6 +133,9 @@ impl Connection {
         self.loading_columns.clear();
         self.fks.clear();
         self._columns.clear();
+        self.objects = None;
+        self.loading_objects = false;
+        self._objects = Task::ready(());
         self._load = Task::ready(());
         self.schema = Arc::default();
         self.databases = Arc::default();
@@ -131,6 +155,10 @@ impl Connection {
         self.loading_columns.clear();
         self.fks.clear();
         self._columns.clear();
+        // o ⟳ relê também os objetos: a próxima exibição da lateral os pede de novo
+        self.objects = None;
+        self.loading_objects = false;
+        self._objects = Task::ready(());
         if self.info.password.is_none() {
             // sem senha não há o que tentar: o servidor responderia 1045 só para sabermos que falta
             self.status = Status::NeedsPassword;
@@ -236,6 +264,41 @@ impl Connection {
         });
         self._columns.retain(|_| !self.loading_columns.is_empty());
         self._columns.push(task);
+    }
+
+    /// Os objetos do banco do schema, se já foram lidos desde o último ⟳ e são deste banco.
+    pub fn objects(&self) -> Option<Arc<ObjectsRead>> {
+        self.objects.clone().filter(|o| o.db == self.schema.db)
+    }
+
+    /// Lê, em segundo plano, os objetos do banco do schema. A lateral chama ao mostrar a conexão
+    /// ativa: a leitura é preguiçosa e não atrasa a lista de tabelas (que já está lida). Uma vez
+    /// por banco até o ⟳; uma falha fica registrada, para não pedir de novo a cada quadro.
+    pub fn ensure_objects(&mut self, cx: &mut Context<Self>) {
+        let db = self.schema.db.clone();
+        if db.is_empty() || self.loading_objects || self.objects.is_some() {
+            return;
+        }
+        if !matches!(self.status, Status::Connected { .. }) {
+            return;
+        }
+        self.loading_objects = true;
+        let (info, generation) = (self.info.clone(), self.generation);
+        let read_db = db.clone();
+        let work = cx.background_spawn(async move { read_objects(&info, &read_db) });
+        self._objects = cx.spawn(async move |this, cx| {
+            let r = work.await;
+            _ = this.update(cx, |this, cx| {
+                // um ⟳ ou uma desconexão no meio já zerou o estado: a leitura velha não vale
+                if this.generation != generation {
+                    return;
+                }
+                this.loading_objects = false;
+                let result = r.map_err(|e| SharedString::from(e.to_string()));
+                this.objects = Some(Arc::new(ObjectsRead { db, result }));
+                cx.notify();
+            });
+        });
     }
 }
 

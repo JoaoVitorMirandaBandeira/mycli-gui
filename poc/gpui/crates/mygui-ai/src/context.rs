@@ -37,14 +37,17 @@ pub fn cited_tables<'a>(sql: &str, known: impl IntoIterator<Item = &'a str>) -> 
         .collect()
 }
 
-/// `tabela(coluna tipo, …)`, uma por linha, até `max_bytes`; as que não cabem viram uma nota.
+/// `tabela(coluna tipo, …)`, uma por linha, até `max_bytes`; inclui nota de omissão se couber.
 pub fn schema_text(tables: &[TableSchema], max_bytes: usize) -> String {
     let mut out = String::new();
     for (i, t) in tables.iter().enumerate() {
         let cols: Vec<String> = t.columns.iter().map(|(n, ty)| format!("{n} {ty}")).collect();
         let line = format!("{}({})\n", t.name, cols.join(", "));
         if out.len() + line.len() > max_bytes {
-            out.push_str(&format!("… mais {} tabela(s) omitida(s) por tamanho\n", tables.len() - i));
+            let note = format!("… mais {} tabela(s) omitida(s) por tamanho\n", tables.len() - i);
+            if out.len() + note.len() <= max_bytes {
+                out.push_str(&note);
+            }
             break;
         }
         out.push_str(&line);
@@ -52,9 +55,84 @@ pub fn schema_text(tables: &[TableSchema], max_bytes: usize) -> String {
     out
 }
 
+/// Texto exato do schema para os novos prompts e para a futura prévia de contexto.
+/// Prioriza citações no pedido, depois no SQL e por fim as vizinhas por FK que o chamador
+/// já resolveu. Não consulta catálogo nem recebe linhas ou dados de conexão.
+pub fn selected_context(pedido: &str, sql: &str, known: &[TableSchema], neighbors: &[TableSchema]) -> String {
+    let lower = pedido.to_lowercase();
+    let mut mentioned: Vec<_> = known
+        .iter()
+        .filter_map(|table| {
+            if table.name.is_empty() {
+                return None;
+            }
+            let name = table.name.to_lowercase();
+            lower
+                .match_indices(&name)
+                .find(|(at, _)| {
+                    let identifier = |c: char| c.is_alphanumeric() || c == '_' || c == '$';
+                    !lower[..*at].chars().next_back().is_some_and(identifier)
+                        && !lower[*at + name.len()..].chars().next().is_some_and(identifier)
+                })
+                .map(|(at, _)| (at, table))
+        })
+        .collect();
+    mentioned.sort_by_key(|(at, _)| *at);
+    let cited = cited_tables(sql, known.iter().map(|t| t.name.as_str()));
+    let mut seen = HashSet::new();
+    let tables: Vec<_> = mentioned
+        .into_iter()
+        .map(|(_, t)| t)
+        .chain(cited.iter().filter_map(|name| known.iter().find(|t| &t.name == name)))
+        .chain(neighbors)
+        .filter(|t| seen.insert(t.name.clone()))
+        .cloned()
+        .collect();
+    schema_text(&tables, MAX_SCHEMA_BYTES)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn table(name: &str) -> TableSchema {
+        TableSchema { name: name.into(), columns: vec![("id".into(), "int".into())] }
+    }
+
+    #[test]
+    fn contexto_combina_pedido_sql_e_vizinhas_sem_duplicar() {
+        let known = [table("clientes"), table("pedidos"), table("itens"), table("oculta"), table("nome composto")];
+        let context = selected_context(
+            "Quero 'PEDIDOS', clientes e `nome composto`",
+            "SELECT * FROM itens",
+            &known,
+            &[table("clientes"), table("produtos")],
+        );
+        assert_eq!(
+            context,
+            "pedidos(id int)\nclientes(id int)\nnome composto(id int)\nitens(id int)\nprodutos(id int)\n"
+        );
+        assert!(selected_context("subclientes clientes_extra", "SELECT 'oculta' -- pedidos", &known, &[]).is_empty());
+        assert!(selected_context("", "", &[], &[]).is_empty());
+        let prompt = crate::text_to_sql("liste", "", &context, "", "");
+        assert!(prompt.user.contains(&format!("Schema:\n<DADOS>\n{context}\n</DADOS>")));
+    }
+
+    #[test]
+    fn teto_inclui_nota_e_respeita_utf8() {
+        let tables = [table("á"), table(&"é".repeat(MAX_SCHEMA_BYTES))];
+        for max in [0, 1, 10, 20, 60, MAX_SCHEMA_BYTES] {
+            let text = schema_text(&tables, max);
+            assert!(text.len() <= max);
+        }
+        let context = selected_context("á", "", &tables, &tables[1..]);
+        assert!(context.len() <= MAX_SCHEMA_BYTES);
+        assert!(context.starts_with("á(id int)\n"));
+        assert!(context.contains("omitida(s)"));
+        let huge = table(&"é".repeat(MAX_SCHEMA_BYTES));
+        assert!(selected_context(&huge.name, "", std::slice::from_ref(&huge), &[]).len() <= MAX_SCHEMA_BYTES);
+        assert_eq!(schema_text(&[table("a")], 10), "a(id int)\n");
+    }
 
     #[test]
     fn acha_as_tabelas_citadas_na_ordem_do_sql() {
@@ -74,9 +152,6 @@ mod tests {
         let tables = [t("a"), t("b"), t("c")];
         assert_eq!(schema_text(&tables[..1], 1000), "a(id int, nome varchar(80))\n");
         let cut = schema_text(&tables, 60);
-        assert_eq!(
-            cut,
-            "a(id int, nome varchar(80))\nb(id int, nome varchar(80))\n… mais 1 tabela(s) omitida(s) por tamanho\n"
-        );
+        assert_eq!(cut, "a(id int, nome varchar(80))\nb(id int, nome varchar(80))\n");
     }
 }
