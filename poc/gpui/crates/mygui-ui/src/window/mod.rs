@@ -13,7 +13,7 @@ mod goto;
 mod header;
 pub use header::MACOS_TRAFFIC_LIGHTS;
 mod help;
-mod history;
+pub(crate) mod history;
 mod objects;
 mod password;
 mod settings;
@@ -519,6 +519,8 @@ impl MainWindow {
                 }
             }
             TabEvent::Changed => this.schedule_save(cx),
+            // "Comparar resultado com outra aba…" (#37): a comparação junta as outras abas com grade
+            TabEvent::Compare => this.compare_tabs(emitter, window, cx),
             TabEvent::Ran { sql } => {
                 let c = emitter.read(cx).connection().read(cx);
                 let (alias, db) = (c.alias.clone().unwrap_or_default(), c.info.db.clone().unwrap_or_default());
@@ -1425,6 +1427,219 @@ mod tests {
             });
         })
         .unwrap();
+    }
+
+    /// Resultado com `id` e `nome` por linha, para a comparação entre abas.
+    fn pedidos(linhas: &[(&str, &str)]) -> mygui_db::ResultSet {
+        mygui_db::ResultSet {
+            columns: vec!["id".into(), "nome".into()],
+            rows: linhas
+                .iter()
+                .map(|(id, nome)| {
+                    let linha: mygui_db::Row = Box::new([Some((*id).into()), Some((*nome).into())]);
+                    linha
+                })
+                .collect(),
+            ..Default::default()
+        }
+    }
+
+    /// Janela com duas abas de resultado: a segunda (ativa) é a origem; a primeira é a outra opção.
+    fn janela_com_duas_abas(cx: &mut TestAppContext) -> (gpui_kit::AnyWindowHandle, Entity<MainWindow>, Entity<Tab>) {
+        use gpui_kit::test::TestWindowExt as _;
+
+        let options = WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(Bounds::new(point(px(0.), px(0.)), size(px(1000.), px(700.))))),
+            ..Default::default()
+        };
+        let (handle, view) = cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::init(cx);
+            gpui_kit::open_window(options, cx, |window, cx| {
+                let info = ConnInfo::from_url("mysql://test@127.0.0.1:1/db_a").unwrap();
+                let saved = vec![SavedConnection { alias: "a".into(), info: info.clone() }];
+                let home = Home { alias: Some("a".into()), info };
+                cx.new(|cx| MainWindow::for_test(home, saved, true, "SELECT 1", window, cx))
+            })
+            .unwrap()
+        });
+        let origem = cx
+            .update_window(handle, |_, window, cx| {
+                view.update(cx, |win, cx| {
+                    let outra = win.tabs.itens()[0].clone();
+                    let origem = win.new_tab("SELECT 2", window, cx);
+                    outra.update(cx, |t, cx| t.show_result_for_test(pedidos(&[("1", "a"), ("2", "b")]), window, cx));
+                    origem.update(cx, |t, cx| {
+                        t.show_result_for_test(pedidos(&[("1", "a"), ("2", "B"), ("3", "c")]), window, cx)
+                    });
+                    origem
+                })
+            })
+            .unwrap();
+        cx.update_window(handle, |_, window, cx| window.render_frame(cx)).unwrap();
+        (handle, view, origem)
+    }
+
+    /// Abre a comparação pela entrada da paleta e confirma que a aba ficou presa a ela. Nada executa.
+    /// Com `avancar`, o relógio anda antes: a animação do diálogo assenta, mas um alerta de conexão
+    /// pode aparecer junto (e aí o diálogo fica sem clique único, ver `fechar_pelo_x…`).
+    fn comparar_pela_paleta(
+        cx: &mut TestAppContext,
+        handle: gpui_kit::AnyWindowHandle,
+        view: &Entity<MainWindow>,
+        origem: &Entity<Tab>,
+        avancar: bool,
+    ) {
+        use gpui_kit::test::TestWindowExt as _;
+
+        if avancar {
+            cx.executor().advance_clock(Duration::from_secs(1));
+        }
+        cx.run_until_parked();
+        cx.update_window(handle, |_, window, cx| {
+            view.update(cx, |win, cx| {
+                let (_, _, comparar) = *commands::COMMANDS
+                    .iter()
+                    .find(|(nome, _, _)| *nome == "Comparar resultado com outra aba…")
+                    .expect("comando na paleta");
+                comparar(win, window, cx);
+            });
+            window.render_frame(cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert!(cx.read(|cx| origem.read(cx).comparing()), "a paleta abre a comparação");
+    }
+
+    #[gpui_kit::test]
+    fn fechar_pelo_botao_solta_a_aba_e_devolve_o_foco(cx: &mut TestAppContext) {
+        use gpui_kit::Focusable as _;
+        use gpui_kit::test::TestWindowExt as _;
+
+        let (handle, view, origem) = janela_com_duas_abas(cx);
+        comparar_pela_paleta(cx, handle, &view, &origem, false);
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("diff-fechar", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(handle, |_, window, cx| window.render_frame(cx)).unwrap();
+        assert!(!cx.read(|cx| origem.read(cx).comparing()), "o botão Fechar solta a aba");
+        let editor = cx.read(|cx| origem.read(cx).editor.clone());
+        let focado = cx.update_window(handle, |_, window, cx| editor.focus_handle(cx).is_focused(window)).unwrap();
+        assert!(focado, "o botão Fechar devolve o foco ao editor da origem");
+    }
+
+    #[gpui_kit::test]
+    fn comparar_sem_resultado_pela_paleta_nao_prende_a_aba(cx: &mut TestAppContext) {
+        use gpui_kit::test::TestWindowExt as _;
+
+        let (handle, view, _) = janela_com_duas_abas(cx);
+        // a aba nova não tem resultado em grade e vira a ativa
+        let vazia = cx
+            .update_window(handle, |_, window, cx| view.update(cx, |win, cx| win.new_tab("SELECT 3", window, cx)))
+            .unwrap();
+        cx.run_until_parked();
+        cx.update_window(handle, |_, window, cx| {
+            view.update(cx, |win, cx| {
+                let (_, _, comparar) = *commands::COMMANDS
+                    .iter()
+                    .find(|(nome, _, _)| *nome == "Comparar resultado com outra aba…")
+                    .expect("comando na paleta");
+                comparar(win, window, cx);
+            });
+            window.render_frame(cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        // o diálogo abre com a explicação (o botão Fechar está na tela), mas sem prender a aba
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("diff-fechar").is_some(), "a paleta explica por que não há o que comparar");
+        })
+        .unwrap();
+        assert!(cx.read(|cx| view.read(cx).active_tab().entity_id() == vazia.entity_id()), "a aba vazia é a ativa");
+        assert!(!cx.read(|cx| vazia.read(cx).comparing()), "sem resultado, a paleta não prende a aba");
+    }
+
+    #[gpui_kit::test]
+    fn comparar_abas_pela_paleta_nao_executa_e_fechar_devolve_o_foco(cx: &mut TestAppContext) {
+        use gpui_kit::Focusable as _;
+        use gpui_kit::test::TestWindowExt as _;
+
+        let (handle, view, origem) = janela_com_duas_abas(cx);
+        comparar_pela_paleta(cx, handle, &view, &origem, true);
+
+        // o diálogo anima ao abrir: avança o relógio e assenta antes de clicar
+        cx.executor().advance_clock(Duration::from_secs(1));
+        cx.run_until_parked();
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.click(("diff-aba", 0usize), cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        let altura = cx
+            .update_window(handle, |_, window, cx| {
+                window.render_frame(cx);
+                window.find(("diff-chave", 0usize)).bounds().size.height
+            })
+            .unwrap();
+        assert!(altura > px(0.), "clicar na aba mostra as chaves no diálogo");
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.click(("diff-chave", 0usize), cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        let linha = cx
+            .update_window(handle, |_, window, cx| {
+                window.render_frame(cx);
+                window.find(("diff-linha", 0usize)).bounds().size.height
+            })
+            .unwrap();
+        assert!(linha > px(0.), "clicar na chave mostra a lista com linhas");
+
+        // com a comparação aberta, o editor da origem recebe os atalhos e nada executa
+        let editor = cx.read(|cx| origem.read(cx).editor.clone());
+        let hist_antes = cx.read(|cx| view.read(cx).hist.len());
+        cx.update_window(handle, |_, window, cx| window.focus(&editor.focus_handle(cx), cx)).unwrap();
+        for tecla in ["f5", "ctrl-enter", "ctrl-e", "ctrl-shift-enter"] {
+            cx.simulate_keystrokes(handle, tecla);
+            cx.run_until_parked();
+        }
+        cx.update_window(handle, |_, window, cx| {
+            view.update(cx, |win, cx| {
+                let (_, _, executar) = *commands::COMMANDS
+                    .iter()
+                    .find(|(nome, _, _)| *nome == "Executar consulta")
+                    .expect("comando na paleta");
+                executar(win, window, cx);
+            });
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert!(cx.read(|cx| origem.read(cx).resultado_em_grade_para_teste()), "a grade fica e nada executa");
+        assert_eq!(cx.read(|cx| view.read(cx).hist.len()), hist_antes, "nenhuma consulta entrou no histórico");
+    }
+
+    #[gpui_kit::test]
+    fn esc_pela_paleta_solta_a_aba_sem_mexer_no_foco(cx: &mut TestAppContext) {
+        use gpui_kit::Focusable as _;
+        use gpui_kit::test::TestWindowExt as _;
+
+        let (handle, view, origem) = janela_com_duas_abas(cx);
+        // sem avançar o relógio: um alerta de conexão apareceria junto e tiraria o Esc do diálogo
+        comparar_pela_paleta(cx, handle, &view, &origem, false);
+        // o diálogo abre com o foco nele: o Esc chega à comparação sem nenhum foco forçado aqui
+        cx.simulate_keystrokes(handle, "escape");
+        cx.run_until_parked();
+        cx.update_window(handle, |_, window, cx| window.render_frame(cx)).unwrap();
+        assert!(!cx.read(|cx| origem.read(cx).comparing()), "o Esc solta a aba");
+        let editor = cx.read(|cx| origem.read(cx).editor.clone());
+        let focado = cx.update_window(handle, |_, window, cx| editor.focus_handle(cx).is_focused(window)).unwrap();
+        assert!(focado, "o Esc devolve o foco ao editor da origem");
     }
 
     #[gpui_kit::test]
