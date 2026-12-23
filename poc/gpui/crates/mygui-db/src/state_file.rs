@@ -23,6 +23,21 @@ pub fn load(path: &Path) -> Value {
     Value::Object(Default::default())
 }
 
+/// Como [`load`], mas sem o `{}` silencioso: se `state.json` ou o `.bak` existe e nenhum dos dois lê
+/// como objeto, erro. Sem nenhum dos dois, `{}`. Quem decide por uma marca de segurança (o MCP, #41)
+/// usa esta; o resto do app segue com [`load`].
+pub fn load_checked(path: &Path) -> Result<Value, StateError> {
+    let mut present = false;
+    for p in [path.to_path_buf(), bak(path)] {
+        if let Some(doc) = read_object(&p) {
+            return Ok(doc);
+        }
+        // `exists()` dá `false` também em erro de permissão: aqui só a ausência conta como ausência
+        present |= !matches!(fs::symlink_metadata(&p), Err(e) if e.kind() == io::ErrorKind::NotFound);
+    }
+    if present { Err(StateError::Unreadable(path.to_path_buf())) } else { Ok(Value::Object(Default::default())) }
+}
+
 /// Sessão salva; sem arquivo (ou sem `ui`) dá sessão vazia.
 pub fn load_session(path: &Path) -> Session {
     Session::from_doc(&load(path))
@@ -234,6 +249,9 @@ pub enum StateError {
     Session(#[from] SessionError),
     #[error(transparent)]
     Io(#[from] io::Error),
+    /// O arquivo existe, mas nem ele nem o `.bak` leem como objeto JSON (#41).
+    #[error("{} existe, mas não pôde ser lido como objeto JSON (nem o .bak)", .0.display())]
+    Unreadable(PathBuf),
 }
 
 /// Grava o documento de forma atômica. A versão anterior vira `.bak`, mas só se ela for legível:
@@ -460,5 +478,35 @@ mod tests {
 
         let weird = serde_json::json!({"grid_widths": {"app.clientes": {"a": "x", "b": 10.0, "c": 120.0}}});
         assert_eq!(table_column_widths(&weird, "app.clientes"), HashMap::from([("c".into(), 120.0)]));
+    }
+
+    #[test]
+    fn carregamento_estrito_recusa_arquivo_ilegivel() {
+        let p = dir("estrito").join("state.json");
+        // sem arquivo nenhum: `{}`, como `load`
+        assert_eq!(load_checked(&p).unwrap(), serde_json::json!({}));
+        // o principal ilegível e sem `.bak`: erro (`load` daria `{}`, e a marca de Produção sumiria)
+        fs::write(&p, "{ truncado").unwrap();
+        assert!(matches!(load_checked(&p), Err(StateError::Unreadable(_))));
+        assert_eq!(load(&p), serde_json::json!({}));
+        // JSON que não é objeto também não conta
+        fs::write(&p, "[1, 2]").unwrap();
+        assert!(load_checked(&p).is_err());
+        // principal ilegível com `.bak` bom: vale o `.bak`, como em `load`
+        save(&p, &serde_json::json!({"connections": {"prod": {"environment": "production"}}})).unwrap();
+        save(&p, &serde_json::json!({"connections": {}})).unwrap(); // agora o `.bak` é o de cima
+        fs::write(&p, "{ truncado").unwrap();
+        let doc = load_checked(&p).unwrap();
+        assert_eq!(environments(&doc).get("prod"), Some(&Environment::Production));
+        // sem o `.bak`, o principal ilegível volta a ser erro
+        fs::remove_file(bak(&p)).unwrap();
+        assert!(load_checked(&p).is_err());
+        // principal ausente (instante do `rename` no `save`) e `.bak` corrompido: erro
+        fs::remove_file(&p).unwrap();
+        fs::write(bak(&p), "{ truncado").unwrap();
+        assert!(load_checked(&p).is_err());
+        // os dois ausentes: `{}`
+        fs::remove_file(bak(&p)).unwrap();
+        assert_eq!(load_checked(&p).unwrap(), serde_json::json!({}));
     }
 }

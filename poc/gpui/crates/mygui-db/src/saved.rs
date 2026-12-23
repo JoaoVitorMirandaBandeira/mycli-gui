@@ -130,11 +130,21 @@ pub fn edit_text(text: &str, alias: &str, line: Option<&str>) -> String {
     result
 }
 
+/// O que vai para uma linha do arquivo não pode ter controle (quebra de linha criaria seções ou
+/// comandos no `~/.myclirc`).
+fn valid_line(alias: &str, info: &ConnInfo) -> io::Result<()> {
+    if format!("{alias} = {}", info.to_url()).chars().any(char::is_control) {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "Dados da conexão contêm caractere de controle"));
+    }
+    Ok(())
+}
+
 /// Grava `alias` no arquivo (renomeando `old` quando o nome mudou) de forma atômica.
 pub fn save(path: &Path, old: Option<&str>, alias: &str, info: &ConnInfo) -> io::Result<()> {
     if !valid_alias(alias) {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "Nome inválido: use só letras, números, _ . -"));
     }
+    valid_line(alias, info)?;
     let mut text = read_for_edit(path)?;
     if let Some(old) = old.filter(|o| *o != alias) {
         text = edit_text(&text, old, None);
@@ -150,6 +160,9 @@ pub fn save_many(path: &Path, entries: &[(&str, &ConnInfo)]) -> io::Result<()> {
     }
     if let Some((alias, _)) = entries.iter().find(|(a, _)| !valid_alias(a)) {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("Nome inválido: {alias}")));
+    }
+    for (alias, info) in entries {
+        valid_line(alias, info)?;
     }
     let mut text = read_for_edit(path)?;
     for (alias, info) in entries {
@@ -418,6 +431,30 @@ mod tests {
         fs::write(&path, [0xff, 0xfe, b'a']).unwrap();
         assert!(save(&path, None, "ok", &info).is_err());
         assert_eq!(fs::read(&path).unwrap(), [0xff, 0xfe, b'a'], "não pode sobrescrever o que não leu");
+        _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn save_e_save_many_recusam_controle_sem_tocar_no_arquivo() {
+        let d = dir("controle");
+        let path = d.join(".myclirc");
+        let original = "[main]\nx = 1\n[alias_dsn]\n";
+        fs::write(&path, original).unwrap();
+        let base = ConnInfo::from_url("mysql://u@h/").unwrap();
+        for host in ["h\n[alias_dsn]\nmal = 1", "h\rx", "h\tx"] {
+            let info = ConnInfo { host: host.into(), ..base.clone() };
+            let err = save(&path, None, "nova", &info).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+            assert_eq!(fs::read_to_string(&path).unwrap(), original);
+            let err = save_many(&path, &[("ok", &base), ("ruim", &info)]).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+            assert_eq!(fs::read_to_string(&path).unwrap(), original);
+        }
+        let missing = d.join("nao-existe");
+        let bad = ConnInfo { host: "h\nx".into(), ..base };
+        assert_eq!(save(&missing, None, "a", &bad).unwrap_err().kind(), io::ErrorKind::InvalidInput);
+        assert!(!missing.exists());
+        assert!(!d.join(".myclirc.tmp").exists());
         _ = fs::remove_dir_all(&d);
     }
 
