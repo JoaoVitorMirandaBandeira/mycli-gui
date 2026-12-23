@@ -5,13 +5,19 @@ pub use completion::SqlCompletion;
 
 use std::collections::HashMap;
 use std::ops::Range;
+use std::rc::Rc;
 
 use gpui_kit::base::ElementExt as _;
 use gpui_kit::component::input::{EditorState, Enter, FoldRange, IndentInline, OutdentInline, Rope};
-use gpui_kit::{App, Div, Entity, EntityId, Focusable as _, Global, InteractiveElement as _, Subscription, Window};
+use gpui_kit::{
+    AnyElement, App, Div, Entity, EntityId, Focusable as _, Global, InteractiveElement as _, IntoElement, MouseButton,
+    ParentElement as _, RenderOnce, Styled as _, Subscription, WeakEntity, Window, div,
+};
 use mygui_core::sql::{Document, MAX_AUTO_SQL, accepted_at};
 use mygui_db::state_file;
 use serde_json::Value;
+
+use crate::theme::Palette;
 
 pub(crate) const ACCEPT_WITH_TAB: &str = "sqlAutocompleteTab";
 pub(crate) const HIGH_CONTRAST: &str = "sqlHighContrast";
@@ -425,9 +431,16 @@ pub fn analyze(text: &str) -> Analysis {
     let line = |pos: usize| doc.line_starts.partition_point(|&s| s <= pos) - 1;
     let mut folds: Vec<FoldRange> = folds
         .iter()
-        .map(|(&from, &(_, to))| (line(from), line(to.saturating_sub(1).max(from))))
-        .filter(|(a, b)| b > a)
-        .map(|(a, b)| FoldRange::new(a, b))
+        .filter_map(|(&from, &(_, to))| {
+            let (a, b) = (line(from), line(to.saturating_sub(1).max(from)));
+            // o editor esconde as linhas entre as duas pontas do trecho. A linha do `;` só some se o
+            // resto dela, depois da instrução, for vazio: senão ela fica e esconde só o meio
+            let fim_da_linha = doc.line_starts.get(b + 1).map_or(text.len(), |&s| s - 1);
+            let resto_vazio = text.get(to..fim_da_linha).is_some_and(|r| r.trim().is_empty());
+            let fim = if resto_vazio { b + 1 } else { b };
+            // sem nenhuma linha entre as pontas a seta não esconderia nada
+            (fim > a + 1).then(|| FoldRange::new(a, fim))
+        })
         .collect();
     folds.sort_by_key(|r| r.start_line);
     Analysis { folds, error }
@@ -445,9 +458,44 @@ pub fn analyze_on_change(len: usize, texto: impl FnOnce() -> String) -> Analysis
 }
 
 /// Setas de recolher pelas regras da v1 (`tests/spec/fold.json`): uma por instrução de várias
-/// linhas. O GPUI recolhe por linha inteira; o CodeMirror da v1, até o `;`.
+/// linhas. O GPUI esconde só as linhas entre as duas pontas do trecho, então a ponta de baixo é a
+/// linha seguinte à do `;` (a do `;` some); o CodeMirror da v1 recolhe até o `;`.
 pub fn fold_ranges(text: &str) -> Vec<FoldRange> {
     analyze(text).folds
+}
+
+/// O "…" que o editor põe no fim da linha recolhida: a cor muted da paleta, lida ao desenhar (o tema
+/// pode mudar). Guarda só o `WeakEntity` do editor, sem ciclo com ele.
+#[derive(IntoElement)]
+struct Reticencias {
+    linha: usize,
+    editor: WeakEntity<EditorState>,
+}
+
+impl RenderOnce for Reticencias {
+    fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
+        let Reticencias { linha, editor } = self;
+        div()
+            .debug_selector(move || format!("fold-linha-{linha}"))
+            .text_color(Palette::of(cx).mut_)
+            .cursor_pointer()
+            .child("…")
+            // o clique expande o trecho e não chega ao editor (o cursor fica onde estava)
+            .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                cx.stop_propagation();
+                editor
+                    .update(cx, |state, cx| {
+                        state.set_folded(linha, false, cx);
+                    })
+                    .ok();
+            })
+    }
+}
+
+/// O renderer que a aba registra no editor (`set_fold_placeholder_renderer`): um `Reticencias` por
+/// linha recolhida.
+pub fn reticencias_do_recolhimento(editor: WeakEntity<EditorState>) -> Rc<dyn Fn(usize) -> AnyElement> {
+    Rc::new(move |linha| Reticencias { linha, editor: editor.clone() }.into_any_element())
 }
 
 fn from_re() -> &'static regex::Regex {
@@ -590,7 +638,7 @@ mod tests {
     fn preparar_sugestoes(cx: &mut TestAppContext, window: gpui_kit::AnyWindowHandle, editor: &Entity<EditorState>) {
         cx.update_window(window, |_, _, cx| {
             crate::tab::bind_keys(cx);
-            editor.update(cx, |state, _| state.lsp_mut().completion_provider = Some(std::rc::Rc::new(Sugestoes)));
+            editor.update(cx, |state, _| state.lsp_mut().completion_provider = Some(Rc::new(Sugestoes)));
         })
         .unwrap();
     }
@@ -640,6 +688,125 @@ mod tests {
     fn selecionado(cx: &mut TestAppContext, editor: &Entity<EditorState>) -> String {
         let (texto, selecao, _) = text_and_selection(cx, editor);
         texto[selecao].to_string()
+    }
+
+    /// Número da linha (a partir de 0) em que está o cursor.
+    fn linha_do_cursor(cx: &mut TestAppContext, editor: &Entity<EditorState>) -> usize {
+        let (texto, _, cursor) = text_and_selection(cx, editor);
+        texto[..cursor].matches('\n').count()
+    }
+
+    /// Põe `texto` no editor e aplica as setas da análise, recolhendo todas (o clique em cada seta).
+    /// O realce do tree-sitter termina antes, para não sobrescrever as setas aplicadas.
+    fn recolhido(
+        cx: &mut TestAppContext,
+        window: gpui_kit::AnyWindowHandle,
+        editor: &Entity<EditorState>,
+        texto: &str,
+    ) {
+        cx.update_window(window, |_, window, cx| {
+            editor.update(cx, |state, cx| {
+                state.set_value(texto.to_string(), window, cx);
+                state.set_selected_range(0..0, cx);
+            });
+        })
+        .unwrap();
+        quadro(cx, window);
+        let folds = analyze(texto).folds;
+        cx.update_window(window, |_, window, cx| {
+            editor.update(cx, |state, cx| {
+                state.apply_highlighter_fold_candidates(folds.clone(), cx);
+                for fold in &folds {
+                    state.set_folded(fold.start_line, true, cx);
+                }
+            });
+            window.render_frame(cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+    }
+
+    /// As pontas (primeira, última) de cada seta, na ordem do texto.
+    fn pontas(texto: &str) -> Vec<(usize, usize)> {
+        analyze(texto).folds.iter().map(|f| (f.start_line, f.end_line)).collect()
+    }
+
+    #[gpui_kit::test]
+    fn recolhido_pula_as_linhas_escondidas_ate_a_do_ponto_e_virgula(cx: &mut TestAppContext) {
+        let (window, editor) = open_editor(cx);
+        let texto = "select\n  a,\n  b\nfrom t;\nselect 2;\n";
+        recolhido(cx, window, &editor, texto);
+        cx.simulate_keystrokes(window, "down");
+        quadro(cx, window);
+        // a linha 0 é a primeira e a 4 é a seguinte à do `;`: as linhas 1 a 3 (inclusive o `from t;`) somem
+        assert_eq!(linha_do_cursor(cx, &editor), 4);
+        assert_eq!(text_and_selection(cx, &editor).0, texto, "o texto escondido continua no editor");
+    }
+
+    #[gpui_kit::test]
+    fn recolhido_no_fim_do_arquivo_esconde_ate_o_fim_e_digitar_no_fim_da_linha_visivel(cx: &mut TestAppContext) {
+        let (window, editor) = open_editor(cx);
+        recolhido(cx, window, &editor, "select\n  a\nfrom t;");
+        cx.simulate_keystrokes(window, "down");
+        quadro(cx, window);
+        assert_eq!(linha_do_cursor(cx, &editor), 0, "não há linha visível abaixo da primeira");
+        cx.simulate_keystrokes(window, "end");
+        quadro(cx, window);
+        cx.simulate_input(window, "X");
+        quadro(cx, window);
+        assert_eq!(text_and_selection(cx, &editor).0, "selectX\n  a\nfrom t;");
+    }
+
+    #[gpui_kit::test]
+    fn reticencias_aparecem_na_linha_recolhida_e_o_clique_expande(cx: &mut TestAppContext) {
+        let (window, editor) = open_editor(cx);
+        let texto = "select\n  a,\n  b\nfrom t;\nselect 2;\n";
+        // a aba registra o renderer em `Tab::new`; aqui o editor de teste faz o mesmo
+        cx.update_window(window, |_, _, cx| {
+            editor.update(cx, |state, cx| {
+                state.set_fold_placeholder_renderer(Some(reticencias_do_recolhimento(editor.downgrade())), cx)
+            });
+        })
+        .unwrap();
+        recolhido(cx, window, &editor, texto);
+        let mut vcx = gpui_kit::VisualTestContext::from_window(window, cx);
+        vcx.run_until_parked();
+        vcx.update(|window, cx| window.render_frame(cx));
+        let reticencias = vcx.debug_bounds("fold-linha-0").expect("o … da linha recolhida");
+        vcx.simulate_click(reticencias.center(), gpui_kit::Modifiers::default());
+        vcx.run_until_parked();
+        // o clique não move o cursor (continua no offset 0) e o trecho abre: a linha 1 vem em seguida
+        assert_eq!(text_and_selection(&mut vcx.cx, &editor).2, 0, "o clique não mexe no cursor");
+        vcx.simulate_keystrokes("down");
+        vcx.run_until_parked();
+        assert_eq!(linha_do_cursor(&mut vcx.cx, &editor), 1);
+        assert_eq!(text_and_selection(&mut vcx.cx, &editor).0, texto);
+    }
+
+    #[gpui_kit::test]
+    fn instrucao_de_duas_linhas_recolhida_esconde_a_segunda_linha(cx: &mut TestAppContext) {
+        let (window, editor) = open_editor(cx);
+        // sem `\n` final a segunda linha é a última (o trecho vai até o fim: cursor fica na 0);
+        // com `\n` final a linha vazia depois é a visível (cursor vai para a 2, a 1 some)
+        for (texto, linha_depois_do_down) in [("SELECT a\nFROM t;", 0), ("SELECT a\nFROM t;\n", 2)] {
+            recolhido(cx, window, &editor, texto);
+            cx.simulate_keystrokes(window, "down");
+            quadro(cx, window);
+            assert_eq!(linha_do_cursor(cx, &editor), linha_depois_do_down, "{texto:?}");
+        }
+    }
+
+    #[gpui_kit::test]
+    fn duas_instrucoes_vizinhas_recolhidas_juntas_dividem_a_linha_de_fronteira(cx: &mut TestAppContext) {
+        let (window, editor) = open_editor(cx);
+        let texto = "select\n  a\nfrom t;\nselect\n  b\nfrom u;\n";
+        recolhido(cx, window, &editor, texto);
+        cx.simulate_keystrokes(window, "down");
+        quadro(cx, window);
+        assert_eq!(linha_do_cursor(cx, &editor), 3, "a linha 3 é a de fronteira e fica visível");
+        cx.simulate_keystrokes(window, "down");
+        quadro(cx, window);
+        assert_eq!(linha_do_cursor(cx, &editor), 6);
     }
 
     #[gpui_kit::test]
@@ -1246,8 +1413,40 @@ mod tests {
 
     #[test]
     fn one_fold_per_multiline_statement() {
+        // a ponta de baixo é a linha do `from t;` + 1: a linha do `;` também some
         let r = fold_ranges("select 1;\nselect\n  2\nfrom t;\nselect 3;");
-        assert_eq!(r.iter().map(|f| (f.start_line, f.end_line)).collect::<Vec<_>>(), vec![(1, 3)]);
+        assert_eq!(r.iter().map(|f| (f.start_line, f.end_line)).collect::<Vec<_>>(), vec![(1, 4)]);
+    }
+
+    #[test]
+    fn instrucao_de_duas_linhas_tem_seta_que_esconde_a_segunda() {
+        assert_eq!(pontas("SELECT a\nFROM t;\n"), vec![(0, 2)]);
+        // no fim do arquivo a ponta de baixo fica depois da última linha: o trecho vai até o fim
+        assert_eq!(pontas("SELECT a\nFROM t;"), vec![(0, 2)]);
+    }
+
+    #[test]
+    fn ponto_e_virgula_com_outra_instrucao_na_linha_nao_recolhe_essa_instrucao() {
+        // a primeira não tem seta: o `; SELECT b` da linha 1 sumiria junto
+        assert_eq!(pontas("SELECT a\n; SELECT b\nFROM t;"), vec![(1, 3)]);
+    }
+
+    #[test]
+    fn comentario_depois_do_ponto_e_virgula_nao_ganha_seta_numa_instrucao_de_duas_linhas() {
+        // sem linha entre as pontas, a seta não esconderia nada
+        assert_eq!(pontas("SELECT a\nFROM t; -- fim\n"), vec![]);
+    }
+
+    #[test]
+    fn resto_da_linha_do_ponto_e_virgula_so_corta_a_ultima_linha() {
+        // a linha do `;` fica visível (tem comentário ou outra instrução); o meio some
+        assert_eq!(pontas("SELECT a,\n  b\nFROM t; -- fim\n"), vec![(0, 2)]);
+        assert_eq!(pontas("SELECT a,\n  b\nFROM t; SELECT 2;"), vec![(0, 2)]);
+    }
+
+    #[test]
+    fn instrucoes_vizinhas_dividem_a_linha_de_fronteira() {
+        assert_eq!(pontas("select\n  a\nfrom t;\nselect\n  b\nfrom u;\n"), vec![(0, 3), (3, 6)]);
     }
 
     /// `analyze_on_change` com o texto dado; diz também se o texto foi lido.

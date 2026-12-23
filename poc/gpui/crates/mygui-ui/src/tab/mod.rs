@@ -40,7 +40,7 @@ use mygui_core::target::use_database;
 use mygui_db::DbResult;
 
 use crate::connection::Connection;
-use crate::editor::{SqlCompletion, analyze_on_change, completion_keys};
+use crate::editor::{SqlCompletion, analyze_on_change, completion_keys, reticencias_do_recolhimento};
 use crate::grid::{ResultGrid, Source, Step};
 use crate::theme::Palette;
 pub(crate) use edit::downloads_dir;
@@ -264,8 +264,10 @@ impl Tab {
                 .placeholder("Escreva SQL…")
         });
         let completion = Rc::new(SqlCompletion::new(connection.clone()));
+        let reticencias = reticencias_do_recolhimento(editor.downgrade());
         editor.update(cx, |state, cx| {
             state.lsp_mut().completion_provider = Some(completion);
+            state.set_fold_placeholder_renderer(Some(reticencias), cx);
             cx.notify();
         });
         let subs = vec![cx.subscribe_in(&editor, window, |this: &mut Self, _, e: &InputEvent, window, cx| match e {
@@ -273,6 +275,7 @@ impl Tab {
                 this.query_map = None;
                 this.show_query_map = false;
                 this.apply_folds(cx);
+                this.abrir_recolhido_sob_o_cursor(cx);
                 this.update_title(cx);
                 cx.emit(TabEvent::Changed);
             }
@@ -368,6 +371,31 @@ impl Tab {
             self.syntax_error = error;
             cx.notify();
         }
+    }
+
+    /// Digitar numa linha escondida (um recolhimento deixou o cursor nela, como ao recolher com o
+    /// cursor no fim) abre o trecho: a digitação não fica invisível. Trecho já aberto não muda.
+    fn abrir_recolhido_sob_o_cursor(&mut self, cx: &mut Context<Self>) {
+        if self.spec_folds.is_empty() {
+            return;
+        }
+        let escondidos: Vec<usize> = {
+            let state = self.editor.read(cx);
+            let linha = state.value()[..state.cursor()].matches('\n').count();
+            self.spec_folds
+                .iter()
+                .filter(|f| f.start_line < linha && linha < f.end_line)
+                .map(|f| f.start_line)
+                .collect()
+        };
+        if escondidos.is_empty() {
+            return;
+        }
+        self.editor.update(cx, |state, cx| {
+            for inicio in escondidos {
+                state.set_folded(inicio, false, cx);
+            }
+        });
     }
 
     /// O realce do tree-sitter relê o texto em segundo plano e, ao terminar, troca os
@@ -832,16 +860,23 @@ impl Tab {
 
     /// Troca o texto do editor por `sql` (sem executar), como ao escolher um item do histórico.
     pub fn set_sql(&mut self, sql: &str, window: &mut Window, cx: &mut Context<Self>) {
-        self.editor.update(cx, |e, cx| e.set_value(sql.to_string(), window, cx));
-        self.update_title(cx);
+        self.trocar_texto(sql, window, cx);
         cx.emit(TabEvent::Changed);
     }
 
     /// Põe o SQL no editor (cursor no fim, dentro da instrução) e executa.
     pub fn set_sql_and_run(&mut self, sql: &str, window: &mut Window, cx: &mut Context<Self>) {
-        self.editor.update(cx, |e, cx| e.set_value(sql.to_string(), window, cx));
-        self.update_title(cx);
+        self.trocar_texto(sql, window, cx);
         self.run(false, window, cx);
+    }
+
+    /// `set_value` não emite `Change` (só a digitação e as edições por `replace` emitem), então as
+    /// setas, o aviso de erro e o título são recalculados aqui, senão as setas da análise anterior
+    /// voltam no próximo redesenho.
+    fn trocar_texto(&mut self, sql: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.editor.update(cx, |e, cx| e.set_value(sql.to_string(), window, cx));
+        self.apply_folds(cx);
+        self.update_title(cx);
     }
 
     pub fn cancel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1377,11 +1412,13 @@ pub(crate) mod teste_casa {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::editor::fold_ranges;
     use gpui_kit::test::TestWindowExt as _;
     use gpui_kit::{
         AnyWindowHandle, Bounds, KeyContext, Keymap, Keystroke, Pixels, TestAppContext, WindowBounds, WindowOptions,
         point, size,
     };
+    use mygui_core::sql::MAX_AUTO_SQL;
 
     struct TestTabs {
         tabs: [Entity<Tab>; 2],
@@ -1944,6 +1981,139 @@ mod tests {
         })
     }
 
+    /// Depois de uma troca do texto: um redesenho e um `notify` do editor (o que o mouse na margem
+    /// provoca), e os recolhimentos que o editor está mostrando.
+    fn setas_depois_do_redesenho(
+        cx: &mut TestAppContext,
+        handle: AnyWindowHandle,
+        tab: &Entity<Tab>,
+    ) -> Vec<FoldRange> {
+        cx.update_window(handle, |_, window, cx| window.render_frame(cx)).unwrap();
+        cx.run_until_parked();
+        cx.update_window(handle, |_, window, cx| {
+            tab.read(cx).editor.clone().update(cx, |_, cx| cx.notify());
+            window.render_frame(cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.read(|cx| tab.read(cx).editor.read(cx).fold_candidates().to_vec())
+    }
+
+    const DUAS_INSTRUCOES: &str = "select 1;\nselect\n  2\nfrom t;\nselect\n  3\nfrom u;\n";
+    const OUTRAS_INSTRUCOES: &str = "select\n  4\nfrom v;\nselect 5;\nselect\n  6\nfrom w;\n";
+
+    #[gpui_kit::test]
+    fn set_sql_mantem_as_setas_depois_do_redesenho(cx: &mut TestAppContext) {
+        let (handle, tab) = aba_de_teste(cx, "select 0");
+        cx.update_window(handle, |_, window, cx| {
+            tab.update(cx, |t, cx| t.set_sql(DUAS_INSTRUCOES, window, cx));
+        })
+        .unwrap();
+        let setas = setas_depois_do_redesenho(cx, handle, &tab);
+        assert!(!setas.is_empty(), "o texto novo tem instruções de várias linhas");
+        assert_eq!(setas, fold_ranges(DUAS_INSTRUCOES));
+
+        // trocar de novo: as setas são as do texto novo, não as do anterior
+        cx.update_window(handle, |_, window, cx| {
+            tab.update(cx, |t, cx| t.set_sql(OUTRAS_INSTRUCOES, window, cx));
+        })
+        .unwrap();
+        let setas = setas_depois_do_redesenho(cx, handle, &tab);
+        assert_eq!(setas, fold_ranges(OUTRAS_INSTRUCOES));
+    }
+
+    #[gpui_kit::test]
+    fn set_sql_and_run_mantem_as_setas_depois_do_redesenho(cx: &mut TestAppContext) {
+        let (handle, tab) = aba_de_teste(cx, "select 0");
+        cx.update_window(handle, |_, window, cx| {
+            tab.update(cx, |t, cx| t.set_sql_and_run(DUAS_INSTRUCOES, window, cx));
+        })
+        .unwrap();
+        let setas = setas_depois_do_redesenho(cx, handle, &tab);
+        assert!(!setas.is_empty());
+        assert_eq!(setas, fold_ranges(DUAS_INSTRUCOES));
+    }
+
+    /// Recolher com o cursor no fim (numa linha que o recolhimento esconde) e digitar: a digitação
+    /// abre o trecho, em vez de entrar numa linha que ninguém vê.
+    #[gpui_kit::test]
+    fn digitar_com_o_cursor_no_trecho_recolhido_abre_o_trecho(cx: &mut TestAppContext) {
+        let (handle, tab) = aba_de_teste(cx, "select 0");
+        cx.update_window(handle, |_, window, cx| {
+            tab.update(cx, |t, cx| t.set_sql("select\n  a\nfrom t;", window, cx));
+        })
+        .unwrap();
+        setas_depois_do_redesenho(cx, handle, &tab);
+        cx.update_window(handle, |_, window, cx| {
+            tab.update(cx, |t, cx| {
+                t.editor.update(cx, |state, cx| {
+                    let fim = state.value().len();
+                    state.set_selected_range(fim..fim, cx);
+                    assert!(state.set_folded(0, true, cx), "a seta da instrução recolhe");
+                });
+            });
+            window.render_frame(cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        let mut vcx = gpui_kit::VisualTestContext::from_window(handle, cx);
+        vcx.update(|window, cx| window.render_frame(cx));
+        assert!(vcx.debug_bounds("fold-linha-0").is_some(), "recolhido: o … aparece");
+
+        vcx.update(|window, cx| {
+            let editor = tab.read(cx).editor.clone();
+            editor.update(cx, |state, cx| state.focus(window, cx));
+        });
+        vcx.simulate_input("X");
+        vcx.run_until_parked();
+        vcx.update(|window, cx| window.render_frame(cx));
+        let texto = vcx.update(|_, cx| tab.read(cx).editor.read(cx).value().to_string());
+        assert_eq!(texto, "select\n  a\nfrom t;X");
+        assert!(vcx.debug_bounds("fold-linha-0").is_none(), "digitar abriu o trecho: o … sumiu");
+    }
+
+    /// `Tab::new` registra o `…` da linha recolhida: a aba recolhida mostra o elemento.
+    #[gpui_kit::test]
+    fn aba_mostra_as_reticencias_na_linha_recolhida(cx: &mut TestAppContext) {
+        let (handle, tab) = aba_de_teste(cx, "select\n  a,\n  b\nfrom t;\nselect 2;\n");
+        cx.update_window(handle, |_, window, cx| {
+            tab.update(cx, |t, cx| t.editor.update(cx, |state, cx| state.set_folded(0, true, cx)));
+            window.render_frame(cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        let mut vcx = gpui_kit::VisualTestContext::from_window(handle, cx);
+        vcx.update(|window, cx| window.render_frame(cx));
+        assert!(vcx.debug_bounds("fold-linha-0").is_some(), "o … da linha recolhida");
+    }
+
+    #[gpui_kit::test]
+    fn filtro_no_sql_mantem_as_setas_depois_do_redesenho(cx: &mut TestAppContext) {
+        let (handle, tab) = aba_de_teste(cx, "select 0");
+        // o botão "Aplicar ao SQL" troca o texto por `replace_all` (grid_controls::apply_grid_to_sql)
+        cx.update_window(handle, |_, window, cx| {
+            tab.update(cx, |t, cx| {
+                t.editor.update(cx, |e, cx| e.replace_all(DUAS_INSTRUCOES.to_string(), window, cx));
+            });
+        })
+        .unwrap();
+        let setas = setas_depois_do_redesenho(cx, handle, &tab);
+        assert_eq!(setas, fold_ranges(DUAS_INSTRUCOES));
+    }
+
+    #[gpui_kit::test]
+    fn set_sql_acima_do_limite_nao_deixa_setas(cx: &mut TestAppContext) {
+        let (handle, tab) = aba_de_teste(cx, DUAS_INSTRUCOES);
+        let grande = DUAS_INSTRUCOES.repeat(MAX_AUTO_SQL / DUAS_INSTRUCOES.len() + 1);
+        assert!(grande.len() > MAX_AUTO_SQL);
+        cx.update_window(handle, |_, window, cx| {
+            tab.update(cx, |t, cx| t.set_sql(&grande, window, cx));
+        })
+        .unwrap();
+        let setas = setas_depois_do_redesenho(cx, handle, &tab);
+        assert!(setas.is_empty(), "acima de 300 mil caracteres não há análise: {setas:?}");
+    }
+
     #[gpui_kit::test]
     fn ctrl_shift_f_formata_so_a_instrucao_e_ctrl_z_desfaz_de_uma_vez(cx: &mut TestAppContext) {
         let original = "select a,b from t;\nselect 1";
@@ -1980,7 +2150,7 @@ mod tests {
 
     #[gpui_kit::test]
     fn acima_do_limite_o_aviso_some_e_o_executar_continua_certo(cx: &mut TestAppContext) {
-        let limite = mygui_core::sql::MAX_AUTO_SQL;
+        let limite = MAX_AUTO_SQL;
         let rotina = "CREATE PROCEDURE p() BEGIN\n  SELECT 1;\nEND;";
         let (handle, tab) = aba_de_teste(cx, "SELECT 1");
         // troca o texto como uma edição (`replace`, como digitar ou colar): ela dispara `Change` e a análise

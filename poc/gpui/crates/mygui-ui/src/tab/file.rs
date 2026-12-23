@@ -189,8 +189,71 @@ impl Tab {
 mod tests {
     use super::*;
     use crate::connection::Connection;
+    use gpui_kit::test::TestWindowExt as _;
     use gpui_kit::{AppContext as _, TestAppContext, WindowOptions};
     use mygui_db::saved_queries::{ConsultasSalvas, Erro};
+
+    /// O recolhimento só esconde: executar, salvar e copiar continuam com o SQL inteiro.
+    #[gpui_kit::test]
+    fn sql_recolhido_vai_inteiro_para_executar_salvar_e_copiar(cx: &mut TestAppContext) {
+        let texto = "select\n  a,\n  b\nfrom t;\nselect 2;\n";
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("consulta.sql"), texto).unwrap();
+        let (handle, tab) = cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::init(cx);
+            gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+                let info = mygui_db::ConnInfo::from_url("mysql://test@localhost").unwrap();
+                let connection = cx.new(|cx| Connection::new(info, None, cx));
+                cx.new(|cx| Tab::new("", &connection, window, cx))
+            })
+            .unwrap()
+        });
+        let consultas = ConsultasSalvas::abrir(dir.path()).unwrap();
+        let raiz = consultas.raiz().to_path_buf();
+        let documento = consultas.ler(Path::new("consulta.sql")).unwrap();
+        cx.update_window(handle, |_, window, cx| {
+            tab.update(cx, |t, cx| {
+                t.abrir_arquivo(raiz.clone(), "consulta.sql".into(), documento.clone(), None, window, cx)
+            });
+        })
+        .unwrap();
+        // o cursor dentro da primeira instrução (no `b`, numa linha que o recolhimento esconde)
+        cx.update_window(handle, |_, window, cx| {
+            tab.update(cx, |t, cx| {
+                t.editor.update(cx, |state, cx| {
+                    state.set_selected_range(14..14, cx);
+                    assert!(state.set_folded(0, true, cx), "a seta da primeira instrução recolhe");
+                });
+            });
+            window.render_frame(cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        {
+            let mut vcx = gpui_kit::VisualTestContext::from_window(handle, cx);
+            vcx.update(|window, cx| window.render_frame(cx));
+            assert!(vcx.debug_bounds("fold-linha-0").is_some(), "o trecho está recolhido de fato");
+        }
+
+        // executar: a instrução sob o cursor, inteira
+        let executar = cx.read(|cx| tab.read(cx).current_sql(cx)).unwrap().unwrap();
+        assert!(executar.starts_with("select\n  a,\n  b\nfrom t"), "{executar:?}");
+        // salvar: o documento leva o SQL do editor, inteiro
+        let salvar = cx.read(|cx| tab.read(cx).documento_para_salvar(cx)).unwrap().1;
+        assert_eq!(salvar, texto);
+        // copiar: selecionar tudo e Ctrl+C leva o texto inteiro para a área de transferência
+        cx.update_window(handle, |_, window, cx| {
+            let editor = tab.read(cx).editor.clone();
+            editor.update(cx, |state, cx| state.focus(window, cx));
+        })
+        .unwrap();
+        cx.simulate_keystrokes(handle, "ctrl-a");
+        cx.simulate_keystrokes(handle, "ctrl-c");
+        cx.run_until_parked();
+        let copiado = cx.read_from_clipboard().and_then(|item| item.text());
+        assert_eq!(copiado.as_deref(), Some(texto));
+    }
 
     #[gpui_kit::test]
     fn editar_aba_ligada_marca_modificado_e_salvar_limpa(cx: &mut TestAppContext) {
