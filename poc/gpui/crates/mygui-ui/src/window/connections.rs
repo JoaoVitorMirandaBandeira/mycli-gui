@@ -209,10 +209,24 @@ impl ConnectionForm {
             self.save_queued = true;
             return;
         }
-        let existing = self.win.read_with(cx, |w, _| w.saved().to_vec()).unwrap_or_default();
+        let Some(path) = saved::myclirc_path() else {
+            self.error = Some("Não achei a pasta pessoal (HOME) para gravar o ~/.myclirc.".into());
+            cx.notify();
+            return;
+        };
+        // os nomes ocupados vêm do arquivo agora, legíveis ou não: um alias que o app não lê também
+        // não pode ser tomado em silêncio (e, se o arquivo não se lê, nada é gravado)
+        let taken = match saved::read_taken_aliases(&path) {
+            Ok(taken) => taken,
+            Err(e) => {
+                self.error = Some(format!("Não deu para ler {}: {e}", path.display()).into());
+                cx.notify();
+                return;
+            }
+        };
         let old = self.editing.as_ref().map(|s| s.alias.as_str());
         let draft = self.draft(cx);
-        let (name, mut info) = match draft.validate(self.editing.as_ref().map(|s| &s.info), &existing, old) {
+        let (name, mut info) = match draft.validate(self.editing.as_ref().map(|s| &s.info), &taken, old) {
             Ok(ok) => ok,
             Err(e) => {
                 self.error = Some(e.into());
@@ -220,11 +234,6 @@ impl ConnectionForm {
                 return;
             }
         };
-        if saved::myclirc_path().is_none() {
-            self.error = Some("Não achei a pasta pessoal (HOME) para gravar o ~/.myclirc.".into());
-            cx.notify();
-            return;
-        }
         let action =
             vault::on_save(&info, self.lookup, !draft.password.is_empty(), draft.ask_password && self.ask_touched);
         if action == vault::OnSave::Keep {
@@ -265,11 +274,16 @@ impl ConnectionForm {
         self.saving = false;
         let old = self.editing.as_ref().map(|s| s.alias.as_str());
         let file_info = if stored == Ok(true) { vault::without_secret(&info) } else { info.clone() };
-        let written = saved::myclirc_path().ok_or_else(|| "sem HOME".to_string()).and_then(|path| {
-            saved::save(&path, old, &name, &file_info).map_err(|e| format!("{}: {e}", path.display()))
-        });
+        let written =
+            saved::myclirc_path().ok_or_else(|| "Não deu para gravar sem HOME".to_string()).and_then(|path| {
+                saved::save(&path, old, &name, &file_info).map_err(|e| match e.kind() {
+                    // o nome apareceu no arquivo depois da checagem: mesma mensagem do formulário
+                    std::io::ErrorKind::AlreadyExists => e.to_string(),
+                    _ => format!("Não deu para gravar {}: {e}", path.display()),
+                })
+            });
         if let Err(e) = written {
-            self.error = Some(format!("Não deu para gravar {e}").into());
+            self.error = Some(e.into());
             cx.notify();
             return;
         }
