@@ -53,6 +53,11 @@
   </supports>
   <content_rating type="oars-1.1"/>
   <releases>
+    <release version="2.2.0" date="2026-12-23">
+      <description>
+        <p>Editor de tabelas, comparação de bancos e de resultados, consultas salvas, painel do servidor, mapa do banco e mais recursos de IA.</p>
+      </description>
+    </release>
     <release version="2.1.1" date="2026-12-18">
       <description>
         <p>Primeira versão no Flatpak.</p>
