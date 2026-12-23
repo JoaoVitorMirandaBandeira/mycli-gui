@@ -1248,6 +1248,11 @@ impl ResultGrid {
         }
     }
 
+    /// Há um resultado que a comparação aceita: uma grade com colunas (a sintética não entra).
+    pub(crate) fn comparable(&self) -> bool {
+        self.chart_result().is_some_and(|set| !set.columns.is_empty())
+    }
+
     /// Linhas do resultado local, na ordem da grade e depois dos filtros.
     pub(crate) fn export_snapshot(&self, selection: bool) -> ExportSnapshot {
         let range = if selection { self.selection_range().unwrap_or(0..0) } else { 0..self.matching() };

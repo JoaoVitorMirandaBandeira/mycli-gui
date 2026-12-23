@@ -24,6 +24,7 @@ use crate::grid::{FollowFk, InspectCell, ResultGrid, Source, Toast};
 use crate::plan_view::{PlanEvent, PlanInit, PlanView};
 use crate::theme::Palette;
 use crate::widgets::button;
+use crate::window::history::now_ms;
 
 /// Como o resultado terminou (a cor da sub-aba).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -476,6 +477,7 @@ impl Tab {
             col_filter_op: FilterOp::Eq,
             col_filter_val,
             col_filter_end,
+            quando: now_ms(),
         }))
     }
 

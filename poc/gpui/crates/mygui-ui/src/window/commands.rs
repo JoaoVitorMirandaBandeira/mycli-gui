@@ -31,6 +31,8 @@ pub(super) const COMMANDS: &[(&str, &str, CommandFn)] = &[
     ("Formatar SQL", key!("Shift+F"), |w, win, cx| tab(w, win, cx, Tab::format_sql)),
     ("Comentar ou descomentar linha", key!("/"), |w, win, cx| tab(w, win, cx, Tab::toggle_comment)),
     ("Abrir consulta SQL…", "", MainWindow::open_query_file),
+    ("Consultas salvas", "", MainWindow::abrir_consultas_salvas),
+    ("Salvar consulta em arquivo", key!("Shift+S"), MainWindow::salvar_aba),
     ("Nova aba", key!("T / Alt+N"), |w, win, cx| {
         w.new_tab("", win, cx);
     }),
@@ -41,6 +43,7 @@ pub(super) const COMMANDS: &[(&str, &str, CommandFn)] = &[
     ("Ir para objeto", key!("P"), MainWindow::open_goto),
     ("Buscar no histórico", key!("R"), MainWindow::open_fuzzy_history),
     ("Abrir painel de histórico", "Alt+H", MainWindow::open_history),
+    ("Painel do servidor", "", MainWindow::open_server_panel),
     ("Trocar conexão", "", MainWindow::open_connection_palette),
     ("Trocar banco", "", MainWindow::open_database_palette),
     ("Nova conexão", "", |w, win, cx| w.open_connection_form(None, win, cx)),
@@ -63,6 +66,7 @@ pub(super) const COMMANDS: &[(&str, &str, CommandFn)] = &[
     ("Gerar backup SQL do banco", "", |w, win, cx| tab(w, win, cx, Tab::dump_database)),
     ("Restaurar backup SQL no banco", "", |w, win, cx| tab(w, win, cx, Tab::restore_database)),
     ("Exportar resultados em CSV", "", |w, win, cx| tab(w, win, cx, Tab::export_csv)),
+    ("Comparar resultado com outra aba…", "", |w, win, cx| w.compare_active(win, cx)),
     ("Copiar resultados como JSON", "", |w, win, cx| tab(w, win, cx, |t, win, cx| t.copy_as(Format::Json, win, cx))),
     ("Copiar resultados como Markdown", "", |w, win, cx| {
         tab(w, win, cx, |t, win, cx| t.copy_as(Format::Markdown, win, cx))

@@ -49,6 +49,8 @@ pub struct GridOutput {
     pub col_filter_op: FilterOp,
     pub col_filter_val: Entity<InputState>,
     pub col_filter_end: Entity<InputState>,
+    /// Quando o resultado chegou (ms desde 1970): a comparação mostra a idade dele.
+    pub(super) quando: u64,
 }
 
 /// Barra de rolagem (horizontal ou vertical) acoplada fora da `DataTable`, evitando que
