@@ -25,6 +25,7 @@ pub(crate) use settings::AiRuntime;
 mod shutdown;
 mod sidebar;
 mod tab_bar;
+mod troca_senha;
 mod vault;
 pub(crate) use vault::read_ai_secret;
 
@@ -221,6 +222,8 @@ pub struct MainWindow {
     /// Destinos SSH com o pedido de frase aberto ou cancelado (#29), por `ssh_host`. Cancelar (Esc) mantém
     /// o destino aqui: as notificações da conexão não reabrem o pedido; o botão do estado pede de novo.
     prompting_frase: HashSet<String>,
+    /// Conexões (por alias) com o diálogo de troca de senha expirada aberto (#288): não abrir dois.
+    prompting_troca: HashSet<String>,
     /// Frases (#29) que o usuário marcou para guardar no cofre, por `ssh_host`, com as conexões que as
     /// esperavam: a frase só vai ao cofre quando uma dessas conexões abrir com ela.
     frases_a_guardar: HashMap<String, (String, Vec<EntityId>)>,
@@ -339,6 +342,7 @@ impl MainWindow {
             moving_to_vault: false,
             prompting: HashSet::new(),
             prompting_frase: HashSet::new(),
+            prompting_troca: HashSet::new(),
             frases_a_guardar: HashMap::new(),
             read_only,
             environments: state_file::environments(&doc),
@@ -1583,6 +1587,7 @@ impl MainWindow {
             moving_to_vault: false,
             prompting: HashSet::new(),
             prompting_frase: HashSet::new(),
+            prompting_troca: HashSet::new(),
             frases_a_guardar: HashMap::new(),
             read_only: HashSet::new(),
             environments: HashMap::new(),
@@ -1796,6 +1801,47 @@ mod tests {
         cx.update(|cx| view.update(cx, |w, cx| w.ask_passphrase(conn.clone(), true, cx)));
         cx.run_until_parked();
         assert!(alerta_aberto(cx, handle), "o botão do estado devia pedir a frase de novo");
+        fecha_alerta(cx, handle);
+    }
+
+    /// Senha expirada (#288) abre o diálogo de troca, não o pedido de senha: a chave da troca fica registrada
+    /// para não abrir dois, e o pedido de senha segue fechado.
+    #[gpui_kit::test]
+    fn senha_expirada_abre_a_troca_e_nao_o_pedido_de_senha(cx: &mut TestAppContext) {
+        let (handle, view) = janela_de_estado(cx);
+        let conn = cx.update(|cx| view.read(cx).active_connection(cx));
+        cx.update(|cx| {
+            conn.update(cx, |c, cx| {
+                c.status = Status::SenhaExpirada("A senha do usuário expirou.".into());
+                cx.notify();
+            })
+        });
+        cx.run_until_parked();
+        assert!(alerta_aberto(cx, handle), "a senha expirada devia abrir a troca");
+        assert!(cx.update(|cx| view.read(cx).prompting_troca.contains("local")), "a troca devia ficar registrada");
+        assert!(!cx.update(|cx| view.read(cx).prompting.contains("local")), "a senha expirada não é o pedido de senha");
+        fecha_alerta(cx, handle);
+        // fechada, a troca não volta sozinha a cada notificação da conexão
+        cx.update(|cx| conn.update(cx, |_, cx| cx.notify()));
+        cx.run_until_parked();
+        assert!(!alerta_aberto(cx, handle), "a troca fechada voltou sozinha");
+    }
+
+    /// Recusa de senha (1045) não é a troca: o pedido de senha abre e a troca fica fechada (#288).
+    #[gpui_kit::test]
+    fn recusa_de_senha_pede_a_senha_e_nao_abre_a_troca(cx: &mut TestAppContext) {
+        let (handle, view) = janela_de_estado(cx);
+        let conn = cx.update(|cx| view.read(cx).active_connection(cx));
+        cx.update(|cx| {
+            conn.update(cx, |c, cx| {
+                c.status = Status::Denied("Access denied".into());
+                cx.notify();
+            })
+        });
+        cx.run_until_parked();
+        assert!(alerta_aberto(cx, handle), "a recusa devia pedir a senha");
+        assert!(cx.update(|cx| view.read(cx).prompting.contains("local")), "a recusa devia abrir o pedido de senha");
+        assert!(!cx.update(|cx| view.read(cx).prompting_troca.contains("local")), "a recusa não é a troca de senha");
         fecha_alerta(cx, handle);
     }
 

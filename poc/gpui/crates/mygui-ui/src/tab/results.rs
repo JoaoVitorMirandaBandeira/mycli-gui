@@ -161,6 +161,17 @@ impl Tab {
         self.show_with(Ok(Answer::Plan(Box::new((*report).clone()))), 0.0, window, cx);
     }
 
+    /// Senha expirada numa sessão aberta (1820, #288): a conexão da aba passa a pedir a troca. Os resultados
+    /// passam por `push_answer`, e a paginação (que tem caminho próprio) chama este método também. Só vale
+    /// para os dados que a consulta usou (ver `Connection::senha_expirou`).
+    pub(super) fn avisa_senha_expirada(&self, erro: &DbError, cx: &mut Context<Self>) {
+        if erro.is_senha_expirada() {
+            let usado = self.runner.info().clone();
+            let motivo = erro.to_string();
+            self.connection.update(cx, |c, cx| c.senha_expirou(&usado, motivo, cx));
+        }
+    }
+
     /// Mostra a resposta da última instrução enviada (`last_sql`), que levou `ms`.
     pub(super) fn show_with(&mut self, answer: DbResult<Answer>, ms: f64, window: &mut Window, cx: &mut Context<Self>) {
         let mut built = Built::default();
@@ -180,6 +191,9 @@ impl Tab {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if let Err(e) = &answer {
+            self.avisa_senha_expirada(e, cx);
+        }
         let Executed { raw, source, sql, ms } = &done;
         let ms = *ms;
         let mut add = |health, output| built.push_output(raw.clone(), source.clone(), sql.clone(), health, output);
