@@ -354,6 +354,10 @@ fn connection_menu(win: &Entity<MainWindow>, label: String, p: &Palette) -> impl
         let menu = menu.item(PopupMenuItem::new("Mapa do banco").on_click(move |_, window, cx| {
             map_win.update(cx, |w, cx| w.open_er_map(window, cx));
         }));
+        let schemas_win = win.clone();
+        let menu = menu.item(PopupMenuItem::new("Comparar schemas…").on_click(move |_, window, cx| {
+            schemas_win.update(cx, |w, cx| w.open_compare(window, cx));
+        }));
         let menu = menu.separator().item(PopupMenuItem::new("＋ Nova conexão…").on_click(
             move |_, window: &mut Window, cx: &mut App| {
                 new.update(cx, |w, cx| w.open_connection_form(None, window, cx))

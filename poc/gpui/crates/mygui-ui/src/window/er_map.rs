@@ -32,12 +32,14 @@ pub(super) struct OpenMap {
 }
 
 impl MainWindow {
-    /// Mostra o editor da aba ativa: fecha o mapa e o painel do servidor, que cobrem a aba, e devolve o
-    /// foco ao editor. Informa se este acionamento apenas fechou algum dos dois (a ação não segue).
+    /// Mostra o editor da aba ativa: fecha o mapa, o painel do servidor e "Comparar schemas", que cobrem
+    /// a aba, e devolve o foco ao editor. Informa se este acionamento apenas fechou algum deles (a ação
+    /// não segue).
     pub(crate) fn revelar_aba(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let painel = self.server_panel.is_some();
         self.close_server_panel(cx);
-        if self.map.take().is_none() && !painel {
+        let comparacao = self.fechar_comparacao(cx);
+        if self.map.take().is_none() && !painel && !comparacao {
             return false;
         }
         window.focus(&self.active_tab().read(cx).editor.focus_handle(cx), cx);
@@ -71,6 +73,8 @@ impl MainWindow {
     }
 
     pub fn open_er_map(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // a comparação cobre o editor como o mapa: não ficam as duas telas juntas
+        self.fechar_comparacao(cx);
         let connection = self.active_connection(cx);
         let info = connection.read(cx).info.clone();
         let Some(db) = info.db.clone().filter(|db| !db.is_empty()) else {
