@@ -131,6 +131,8 @@ impl PastaGrok {
         // registrada já: se algo falhar daqui em diante, a pasta é apagada aqui mesmo
         pastas.push(raiz.clone());
         preparar_pasta(&mut pastas, &raiz, prompt).map_err(falha)?;
+        #[cfg(test)]
+        gancho_depois_de_gravar(&raiz);
         Ok(Self { raiz })
     }
 
@@ -147,6 +149,24 @@ impl Drop for PastaGrok {
     fn drop(&mut self) {
         let mut pastas = PASTAS_GROK.lock().unwrap_or_else(|e| e.into_inner());
         apagar_pasta(&mut pastas, &self.raiz);
+    }
+}
+
+// Gancho dos testes: roda uma vez, na thread que chama `criar`, depois que o prompt foi gravado e com a
+// trava de `PASTAS_GROK` ainda tomada. Por ser `thread_local`, não aparece em outras threads de teste.
+#[cfg(test)]
+type Gancho = Box<dyn FnOnce(&Path)>;
+
+#[cfg(test)]
+thread_local! {
+    static GANCHO_DEPOIS_DE_GRAVAR: std::cell::RefCell<Option<Gancho>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn gancho_depois_de_gravar(raiz: &Path) {
+    let gancho = GANCHO_DEPOIS_DE_GRAVAR.with(|g| g.borrow_mut().take());
+    if let Some(gancho) = gancho {
+        gancho(raiz);
     }
 }
 
@@ -1645,6 +1665,76 @@ mod tests {
         assert!(preparar_pasta(&mut pastas, &raiz, "SELECT 1").is_err());
         assert!(!raiz.exists(), "o preparo que falhou deixou a pasta no disco");
         assert!(pastas.is_empty(), "a pasta apagada continuou registrada");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn grok_close_all_durante_o_preparo_apaga_tudo_e_cancela() {
+        let _guard = CLI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let script = write_fake_script("grok_durante_o_preparo.sh", "exec sleep 30");
+        let cfg = cli_cfg_for("grok-cli", &script.to_string_lossy(), "");
+        let prompt = Prompt { system: "s".into(), user: "u".into() };
+        let cancel = Arc::new(Cancel::new());
+
+        // a chamada roda numa thread própria; o gancho para a preparação logo depois de gravar o prompt
+        let (raiz_tx, raiz_rx) = mpsc::channel::<PathBuf>();
+        let (liberar_tx, liberar_rx) = mpsc::channel::<()>();
+        let (cfg_bg, cancel_bg, prompt_bg) = (cfg.clone(), cancel.clone(), prompt.clone());
+        let chamada = thread::spawn(move || {
+            let gancho: Gancho = Box::new(move |raiz: &Path| {
+                _ = raiz_tx.send(raiz.to_path_buf());
+                // se o teste falhar antes de liberar, o `Sender` cai com a thread e a preparação segue, sem travar
+                _ = liberar_rx.recv();
+            });
+            GANCHO_DEPOIS_DE_GRAVAR.with(|g| *g.borrow_mut() = Some(gancho));
+            stream_cli(&cfg_bg, &prompt_bg, &cancel_bg, false, |_| {})
+        });
+
+        // 1. a preparação entrou na seção com a trava: a pasta existe e o prompt já foi gravado
+        let raiz = raiz_rx.recv().expect("a preparação não chegou ao gancho");
+        assert_eq!(std::fs::read_to_string(raiz.join("prompt.txt")).unwrap(), format_prompt(&prompt));
+
+        // 2. com a trava tomada pela preparação (e só por ela, antes de qualquer outra thread), o cancelamento
+        // é pedido e o close_all roda em outra thread
+        assert!(
+            matches!(PASTAS_GROK.try_lock(), Err(std::sync::TryLockError::WouldBlock)),
+            "a trava não estava tomada pela preparação"
+        );
+        cancel.cancel();
+        let (chamou_tx, chamou_rx) = mpsc::channel::<()>();
+        let fechar = thread::spawn(move || {
+            _ = chamou_tx.send(());
+            close_all();
+        });
+        // o aviso sai logo antes da chamada: a std não permite ver a thread bloqueada no mutex
+        chamou_rx.recv().unwrap();
+        // o close_all só termina depois de pegar a trava: enquanto a preparação a segura, ainda não terminou
+        assert!(!fechar.is_finished(), "close_all terminou com a trava tomada pela preparação");
+
+        // 3. liberada a preparação, o close_all retorna e não sobra pasta nem registro
+        _ = liberar_tx.send(());
+        fechar.join().unwrap();
+        assert!(!raiz.exists(), "close_all deixou a pasta do prompt no disco");
+        assert!(PASTAS_GROK.lock().unwrap_or_else(|e| e.into_inner()).is_empty(), "close_all deixou pasta registrada");
+
+        // 4. a chamada termina cancelada. Se o close_all apaga a pasta antes do `spawn`, o Grok nem chega a
+        // abrir e a chamada falha com o erro de iniciar: o produto não confere o cancelamento entre a
+        // preparação e o `spawn`, então as duas saídas são aceitas.
+        let resultado = chamada.join().unwrap();
+        assert!(
+            matches!(&resultado, Err(AiError::Cancelled))
+                || matches!(&resultado, Err(AiError::Cli(m)) if m.contains("não foi possível iniciar")),
+            "{resultado:?}"
+        );
+        // nenhum processo fica aberto: se o filho chegou a ser criado, ele sai do slot já recolhido
+        let slot = cancel.child.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        if let Some(slot) = slot {
+            let mut filho = slot.lock().unwrap_or_else(|e| e.into_inner());
+            assert!(
+                filho.as_mut().is_none_or(|c| matches!(c.try_wait(), Ok(Some(_)))),
+                "o processo do Grok ficou aberto"
+            );
+        }
     }
 
     #[cfg(unix)]
