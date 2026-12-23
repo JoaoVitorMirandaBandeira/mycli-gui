@@ -5,13 +5,16 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
 use std::time::Duration;
 
+use gpui_kit::TestSupportExt as _;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
+use gpui_kit::component::scroll::{Scrollbar, ScrollbarMode};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, App, AppContext as _, ClipboardItem, Context, Entity, EntityId, FocusHandle, Focusable as _,
-    InteractiveElement as _, IntoElement, KeyBinding, ParentElement, StatefulInteractiveElement as _, Styled as _,
-    Subscription, Task, Window, actions, div, px, uniform_list,
+    InteractiveElement as _, IntoElement, KeyBinding, ListHorizontalSizingBehavior, ParentElement,
+    StatefulInteractiveElement as _, Styled as _, Subscription, Task, UniformListScrollHandle, Window, actions, div,
+    px, uniform_list,
 };
 use mygui_core::schema_compare::{
     Classe, Comparacao, Detalhe, Filtro, Linha, Mudanca, arvore, classificar_script, comparar,
@@ -42,6 +45,13 @@ pub(crate) fn bind_keys(cx: &mut App) {
 
 /// Altura de toda linha das listas (a da lateral).
 const ROW_H: f32 = 22.;
+/// Tamanho da fonte do script.
+const TAMANHO_SCRIPT: f32 = 13.;
+/// Altura máxima de um grupo de avisos (cinco linhas): passando disso, ele rola por dentro.
+const ALTURA_AVISOS: f32 = 5. * ROW_H;
+/// Bancos de sistema: a leitura os recusa (ver `schema_read::banco_de_sistema`), então não entram nas
+/// listas. Mesmos nomes de lá, que é privado.
+const BANCOS_DE_SISTEMA: [&str; 4] = ["mysql", "information_schema", "performance_schema", "sys"];
 /// Quanto a leitura de um lado pode levar, no total, antes de ser cancelada.
 const LIMITE: Duration = Duration::from_secs(120);
 /// Intervalo entre os `KILL QUERY` repetidos de um cancelamento.
@@ -214,6 +224,8 @@ impl Drop for Lado {
 struct Vista {
     linhas: Arc<Vec<Linha>>,
     script: Arc<Vec<(Classe, String)>>,
+    /// Índice da linha mais longa: o `uniform_list` mede a rolagem horizontal por ela.
+    linha_mais_longa: usize,
 }
 
 /// Estado da tela "Comparar schemas". `geracao` muda a cada troca, nova leitura e cancelamento:
@@ -235,6 +247,10 @@ pub(super) struct Comparar {
     /// Linha da árvore cujo antes e depois aparecem inteiros no painel.
     selecionada: Option<usize>,
     aviso: Option<String>,
+    /// Os avisos da leitura (os que não escondem nada) abertos. Recolhidos a cada nova comparação.
+    avisos_abertos: bool,
+    /// Rolagem da lista do script: a vertical e a horizontal (pela linha mais longa).
+    script_scroll: UniformListScrollHandle,
     mudanca: Option<Mudanca>,
     filtro: Entity<InputState>,
     _filtro: Subscription,
@@ -317,8 +333,8 @@ fn rotulo_escolha(e: &Escolha) -> String {
     }
 }
 
-/// Frase do resumo: o que mudou, e para qual lado o script vai.
-fn resumo(comparacao: &Comparacao, destino: &str) -> String {
+/// Frase do resumo: o que mudou. Quem o script altera está no rótulo do destino, no topo.
+fn resumo(comparacao: &Comparacao) -> String {
     if comparacao.iguais() {
         return if comparacao.incompleta() {
             "Nenhuma diferença no que foi lido. Parte dos objetos ficou de fora (veja os avisos).".into()
@@ -327,9 +343,33 @@ fn resumo(comparacao: &Comparacao, destino: &str) -> String {
         };
     }
     let [criados, removidos, alterados] = comparacao.contagem();
-    format!(
-        "{criados} criado(s), {removidos} removido(s), {alterados} alterado(s). O script altera só o DESTINO ({destino}), para ficar igual à ORIGEM."
-    )
+    format!("{criados} criado(s), {removidos} removido(s), {alterados} alterado(s) no destino.")
+}
+
+/// Índice da linha mais longa do script (por caracteres). O `uniform_list` mede a largura da rolagem
+/// horizontal por essa linha, então ela cabe inteira.
+fn indice_da_linha_mais_longa(script: &[(Classe, String)]) -> usize {
+    script.iter().enumerate().max_by_key(|(_, (_, texto))| texto.chars().count()).map_or(0, |(i, _)| i)
+}
+
+/// Avisos da leitura em dois grupos: os que escondem remoções ou deixam a leitura incompleta (sempre
+/// visíveis) e os demais (recolhidos atrás de um clique).
+fn separar_avisos(comparacao: &Comparacao) -> (Vec<String>, Vec<String>) {
+    let mut sempre: Vec<String> = aviso_incompleta(&comparacao.omitidos).into_iter().collect();
+    if comparacao.sem_removidos {
+        sempre.push(
+            "Um aviso da leitura não diz o que ficou de fora: as tabelas, views e rotinas removidas foram \
+             escondidas. O script ainda pode ter DROP de coluna, índice ou FK: revise antes de usar."
+                .into(),
+        );
+    }
+    let recolhidos = comparacao.avisos.iter().chain(comparacao.dif.avisos.iter()).cloned().collect();
+    (sempre, recolhidos)
+}
+
+/// Os bancos que o seletor oferece: sem os de sistema, que a leitura recusa.
+fn bancos_escolhiveis(bancos: &[String]) -> Vec<&String> {
+    bancos.iter().filter(|banco| !BANCOS_DE_SISTEMA.contains(&banco.as_str())).collect()
 }
 
 fn texto_situacao(situacao: &Situacao, comparando: bool, lido: bool) -> String {
@@ -381,6 +421,8 @@ impl MainWindow {
             vista: None,
             selecionada: None,
             aviso: None,
+            avisos_abertos: false,
+            script_scroll: UniformListScrollHandle::new(),
             mudanca: None,
             filtro,
             _filtro,
@@ -653,7 +695,18 @@ impl MainWindow {
         }
         cmp.comparando = false;
         cmp.comparacao = Some(Arc::new(comparacao));
+        cmp.avisos_abertos = false;
+        // o script novo começa no topo, não na posição do anterior
+        cmp.script_scroll = UniformListScrollHandle::new();
         self.atualizar_vista(cx);
+    }
+
+    /// Abre ou recolhe os avisos da leitura (um clique).
+    pub(super) fn alternar_avisos(&mut self, cx: &mut Context<Self>) {
+        if let Some(cmp) = self.schemas.as_mut() {
+            cmp.avisos_abertos = !cmp.avisos_abertos;
+        }
+        cx.notify();
     }
 
     /// Refaz a árvore e o script classificado a partir da comparação e do filtro atuais. Chamado na
@@ -665,9 +718,11 @@ impl MainWindow {
             return;
         };
         let filtro = Filtro { texto: cmp.filtro.read(cx).value().to_string(), mudanca: cmp.mudanca };
+        let script = classificar_script(&comparacao.script);
         cmp.vista = Some(Vista {
             linhas: Arc::new(arvore(&comparacao, &filtro)),
-            script: Arc::new(classificar_script(&comparacao.script)),
+            linha_mais_longa: indice_da_linha_mais_longa(&script),
+            script: Arc::new(script),
         });
         cmp.selecionada = None;
         cx.notify();
@@ -806,21 +861,32 @@ impl MainWindow {
             })
     }
 
+    /// Os bancos que o seletor do lado `i` oferece: os de sistema ficam de fora.
+    fn opcoes_de_banco(&self, i: usize, cx: &App) -> Vec<String> {
+        let Some(cmp) = self.schemas.as_ref() else { return Vec::new() };
+        let conn = cmp.lado(i).conn.read(cx);
+        bancos_escolhiveis(&conn.databases).into_iter().cloned().collect()
+    }
+
     fn seletor_banco(&self, i: usize, p: &Palette, cx: &mut Context<Self>) -> impl IntoElement {
         let win = cx.entity();
-        let (label, bancos, alias) = match self.schemas.as_ref() {
+        let (label, carregados, bancos, alias) = match self.schemas.as_ref() {
             Some(c) => {
                 let lado = c.lado(i);
                 let label = lado.escolha.db.clone().unwrap_or_else(|| "escolha o banco".into());
-                (label, lado.conn.read(cx).databases.clone(), lado.escolha.alias.clone())
+                let carregados = !lado.conn.read(cx).databases.is_empty();
+                (label, carregados, self.opcoes_de_banco(i, cx), lado.escolha.alias.clone())
             }
-            None => (String::new(), Default::default(), None),
+            None => (String::new(), false, Vec::new(), None),
         };
         let atual = self.schemas.as_ref().and_then(|c| c.lado(i).escolha.db.clone());
         MenuTrigger::new(select_box(("cmp-db", i), label, p).min_w(px(120.)).max_w(px(220.)).flex_shrink(1.))
             .dropdown_menu(move |menu, _, _| {
-                if bancos.is_empty() {
+                if !carregados {
                     return menu.item(PopupMenuItem::label("bancos ainda não carregados"));
+                }
+                if bancos.is_empty() {
+                    return menu.item(PopupMenuItem::label("sem bancos de usuário neste servidor"));
                 }
                 let mut menu = menu.max_h(px(420.)).scrollable(true);
                 for nome in bancos.iter() {
@@ -840,48 +906,55 @@ impl MainWindow {
             })
     }
 
+    /// Uma linha do topo: o lado (origem ou destino), a conexão, o banco e o estado da leitura, com
+    /// "Tentar de novo" ou "Cancelar" quando couberem.
+    fn linha_lado(&self, i: usize, p: &Palette, cores: &Cores, cx: &mut Context<Self>) -> AnyElement {
+        let Some(cmp) = self.schemas.as_ref() else { return div().into_any_element() };
+        let lado = cmp.lado(i);
+        let lido = matches!(lado.situacao, Situacao::Lida(_));
+        let texto = texto_situacao(&lado.situacao, cmp.comparando, lido);
+        let rotulo = if i == 0 { "Origem (o desejado):" } else { "Destino (será alterado):" };
+        let mut linha = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_2()
+            .child(div().flex_none().w(px(170.)).text_color(cores.mut_).child(rotulo))
+            .child(self.seletor_conexao(i, p, cx))
+            .child(self.seletor_banco(i, p, cx))
+            .child(div().min_w_0().text_color(cores.mut_).child(texto));
+        if matches!(
+            lado.situacao,
+            Situacao::Falhou(_) | Situacao::Cancelada | Situacao::Expirou | Situacao::AguardandoSenha
+        ) {
+            linha = linha.child(
+                button(("cmp-retry", i), p)
+                    .child("Tentar de novo")
+                    .on_click(cx.listener(|w, _, _, cx| w.comparar_schemas(true, cx))),
+            );
+        }
+        if matches!(lado.situacao, Situacao::Lendo(_)) {
+            linha = linha.child(button(("cmp-stop", i), p).child("Cancelar").on_click(cx.listener(|w, _, _, cx| {
+                if let Some(cmp) = w.schemas.as_mut() {
+                    cmp.parar();
+                }
+                cx.notify();
+            })));
+        }
+        linha.into_any_element()
+    }
+
     /// A tela inteira, no lugar do editor enquanto estiver aberta.
     pub(super) fn render_comparacao(&self, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
         let Some(cmp) = self.schemas.as_ref() else { return div().into_any_element() };
         let cores = Cores::de(p);
-        let destino_nome = rotulo_escolha(&cmp.destino.escolha);
-        let origem_nome = rotulo_escolha(&cmp.origem.escolha);
         let mesmo = cmp.origem.escolha == cmp.destino.escolha;
         let ambiente = cmp.destino.conn.read(cx).environment;
         let somente_leitura = cmp.destino.conn.read(cx).read_only;
 
-        let mut topo = div()
-            .flex()
-            .flex_col()
-            .gap_2()
-            .p_3()
-            .bg(p.bg2)
-            .child(div().flex().items_center().gap_2().child(div().flex_1().child("Comparar schemas")).child(
-                button("cmp-close", p).child("Fechar (Esc)").on_click(cx.listener(|w, _, window, cx| {
-                    w.revelar_aba(window, cx);
-                })),
-            ))
-            .child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .gap_2()
-                    .child(div().text_color(cores.mut_).child("Origem (o desejado):"))
-                    .child(self.seletor_conexao(0, p, cx))
-                    .child(self.seletor_banco(0, p, cx))
-                    .child(button("cmp-swap", p).child("⇄ Trocar lados").on_click(cx.listener(|w, _, _, cx| {
-                        w.trocar_lados(cx);
-                    })))
-                    .child(div().text_color(cores.mut_).child("Destino (o script altera este):"))
-                    .child(self.seletor_conexao(1, p, cx))
-                    .child(self.seletor_banco(1, p, cx))
-                    .child(primary("cmp-run", p).child("Comparar").on_click(cx.listener(|w, _, _, cx| {
-                        w.comparar_schemas(false, cx);
-                    }))),
-            );
-
-        // Produção e somente leitura podem valer juntas: cada uma tem a sua linha
+        // Origem e destino, cada um numa linha (conexão, banco e estado da leitura); à direita, "Trocar
+        // lados" e "Comparar" juntos. Produção e somente leitura podem valer juntas: cada uma tem o seu
+        // aviso, do lado do destino (é nele que o script altera).
         let producao = matches!(ambiente, Environment::Production);
         let aviso_destino = [
             (producao, "DESTINO É PRODUÇÃO: nada é executado aqui; a aba só abre.", cores.err),
@@ -891,52 +964,48 @@ impl MainWindow {
         .filter(|(vale, _, _)| *vale)
         .map(|(_, texto, cor)| (texto, cor))
         .collect::<Vec<_>>();
-        topo = topo.child(
-            div()
-                .flex()
-                .flex_wrap()
-                .gap_3()
-                .child(
+        // título e "Fechar" na coluna da direita, acima de "Trocar lados" e "Comparar": a tela ganha uma
+        // linha para o script
+        let titulo =
+            div().flex().items_center().gap_3().child(div().text_color(cores.fg).child("Comparar schemas")).child(
+                button("cmp-close", p).child("Fechar (Esc)").on_click(cx.listener(|w, _, window, cx| {
+                    w.revelar_aba(window, cx);
+                })),
+            );
+        let lados = div()
+            .flex()
+            .gap_3()
+            .items_start()
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(self.linha_lado(0, p, &cores, cx))
+                    .child(self.linha_lado(1, p, &cores, cx)),
+            )
+            .child(
+                div().flex_none().flex().flex_col().items_end().gap_2().child(titulo).child(
                     div()
-                        .text_color(cores.fg)
-                        .child(format!("Origem: {origem_nome} · Destino: {destino_nome} (o script altera o destino)")),
-                )
-                .children(aviso_destino.into_iter().map(|(texto, cor)| div().text_color(cor).child(texto))),
-        );
+                        .flex()
+                        .gap_2()
+                        .child(button("cmp-swap", p).child("⇄ Trocar lados").on_click(cx.listener(|w, _, _, cx| {
+                            w.trocar_lados(cx);
+                        })))
+                        .child(primary("cmp-run", p).child("Comparar").on_click(cx.listener(|w, _, _, cx| {
+                            w.comparar_schemas(false, cx);
+                        }))),
+                ),
+            );
+        let mut topo = div().flex().flex_col().gap_2().px_3().py_2().bg(p.bg2).child(lados);
+        for (texto, cor) in aviso_destino {
+            topo = topo.child(div().text_color(cor).child(texto));
+        }
         if mesmo {
             topo = topo
                 .child(div().text_color(cores.warn).child("Origem e destino são o mesmo banco: escolha outro lado."));
-        }
-        for i in 0..2 {
-            let lado = cmp.lado(i);
-            let lido = matches!(lado.situacao, Situacao::Lida(_));
-            let texto = texto_situacao(&lado.situacao, cmp.comparando, lido);
-            let nome = if i == 0 { "Origem" } else { "Destino" };
-            let mut linha = div()
-                .flex()
-                .items_center()
-                .gap_2()
-                .child(div().text_color(cores.mut_).child(format!("{nome}: {texto}")));
-            if matches!(
-                lado.situacao,
-                Situacao::Falhou(_) | Situacao::Cancelada | Situacao::Expirou | Situacao::AguardandoSenha
-            ) {
-                linha = linha.child(
-                    button(("cmp-retry", i), p)
-                        .child("Tentar de novo")
-                        .on_click(cx.listener(|w, _, _, cx| w.comparar_schemas(true, cx))),
-                );
-            }
-            if matches!(lado.situacao, Situacao::Lendo(_)) {
-                linha =
-                    linha.child(button(("cmp-stop", i), p).child("Cancelar").on_click(cx.listener(|w, _, _, cx| {
-                        if let Some(cmp) = w.schemas.as_mut() {
-                            cmp.parar();
-                        }
-                        cx.notify();
-                    })));
-            }
-            topo = topo.child(linha);
         }
         if let Some(aviso) = cmp.aviso.clone() {
             topo = topo.child(div().text_color(cores.warn).child(aviso));
@@ -985,48 +1054,61 @@ impl MainWindow {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let destino = rotulo_escolha(&cmp.destino.escolha);
-        let frase = resumo(comparacao, &destino);
+        let frase = resumo(comparacao);
         let cores = *cores;
 
+        // a nota fixa diz o que a leitura não enxerga; é uma linha só
         let mut coluna_avisos = div().flex().flex_col().gap_1().px_3().child(div().text_color(cores.mut_).child(
-            "A leitura usa o information_schema: tabela que o usuário não enxerga não aparece nela. Some do lado \
-                 que não a vê e aparece como removida ou criada na comparação. Confira as permissões antes de aplicar.",
+            "A leitura usa o information_schema: tabela sem permissão de leitura não aparece e vira removida ou \
+             criada: confira as permissões.",
         ));
-        // os avisos de leitura vêm primeiro: a incompleta muda o que a árvore mostra
-        let mut avisos: Vec<String> = aviso_incompleta(&comparacao.omitidos).into_iter().collect();
-        if comparacao.sem_removidos {
-            avisos.push(
-                "Um aviso da leitura não diz o que ficou de fora: as tabelas, views e rotinas removidas foram \
-                 escondidas. O script ainda pode ter DROP de coluna, índice ou FK: revise antes de usar."
-                    .into(),
+        // os que escondem remoções ou deixam a leitura incompleta ficam sempre à vista, com rolagem se
+        // forem muitos; os demais ficam recolhidos atrás de um clique. Cada aviso ocupa `ROW_H`, para
+        // que as linhas do grupo fiquem alinhadas (sem metade de linha cortada no fim).
+        let (sempre, recolhidos) = separar_avisos(comparacao);
+        if !sempre.is_empty() {
+            coluna_avisos = coluna_avisos.child(
+                div()
+                    .id("cmp-avisos-sempre")
+                    .flex()
+                    .flex_col()
+                    .max_h(px(ALTURA_AVISOS))
+                    .overflow_y_scroll()
+                    .children(
+                        sempre
+                            .into_iter()
+                            .map(|aviso| div().line_height(px(ROW_H)).text_color(cores.warn).child(aviso)),
+                    )
+                    .test_support(),
             );
         }
-        avisos.extend(comparacao.avisos.iter().cloned());
-        avisos.extend(comparacao.dif.avisos.iter().cloned());
-        if !avisos.is_empty() {
-            let total = avisos.len();
-            coluna_avisos =
-                coluna_avisos.child(div().text_color(cores.warn).child(format!("Avisos da leitura ({total})"))).child(
-                    div().h(px(96.)).child(
-                        uniform_list(
-                            "cmp-avisos",
-                            total,
-                            cx.processor(move |_, range: std::ops::Range<usize>, _, _| {
-                                range
-                                    .map(|i| {
-                                        div()
-                                            .h(px(ROW_H))
-                                            .truncate()
-                                            .text_color(cores.warn)
-                                            .child(avisos[i].clone())
-                                            .into_any_element()
-                                    })
-                                    .collect()
-                            }),
-                        )
-                        .size_full(),
-                    ),
+        if !recolhidos.is_empty() {
+            let total = recolhidos.len();
+            let aberto = cmp.avisos_abertos;
+            let seta = if aberto { "▾" } else { "▸" };
+            coluna_avisos = coluna_avisos.child(
+                div().flex().child(
+                    button("cmp-avisos", p)
+                        .child(format!("{seta} Avisos da leitura ({total})"))
+                        .on_click(cx.listener(|w, _, _, cx| w.alternar_avisos(cx)))
+                        .test_support(),
+                ),
+            );
+            if aberto {
+                coluna_avisos = coluna_avisos.child(
+                    div()
+                        .id("cmp-avisos-lista")
+                        .flex()
+                        .flex_col()
+                        .max_h(px(ALTURA_AVISOS))
+                        .overflow_y_scroll()
+                        .children(
+                            recolhidos
+                                .into_iter()
+                                .map(|aviso| div().line_height(px(ROW_H)).text_color(cores.warn).child(aviso)),
+                        ),
                 );
+            }
         }
 
         let total_linhas = vista.linhas.len();
@@ -1061,6 +1143,10 @@ impl MainWindow {
 
         let total_script = vista.script.len();
         let script_linhas = vista.script.clone();
+        let linha_mais_longa = vista.linha_mais_longa;
+        let script_scroll = cmp.script_scroll.clone();
+        // o handle de rolagem comum, para a barra horizontal desenhar a posição da lista
+        let handle_barra = cmp.script_scroll.0.borrow().base_handle.clone();
         let mono = Palette::mono(cx);
         let script = uniform_list(
             "cmp-script",
@@ -1075,10 +1161,12 @@ impl MainWindow {
                             Classe::Destrutivo => cores.err,
                             Classe::Pendente => cores.warn,
                         };
+                        // sem corte: a linha inteira cabe na largura do script, que rola na horizontal
                         div()
                             .id(i)
                             .h(px(ROW_H))
-                            .truncate()
+                            .whitespace_nowrap()
+                            .text_size(px(TAMANHO_SCRIPT))
                             .text_color(cor)
                             .font_family(mono.clone())
                             .child(texto.clone())
@@ -1087,6 +1175,10 @@ impl MainWindow {
                     .collect()
             }),
         )
+        // a rolagem é da lista: vertical pela altura, horizontal pela linha mais longa (cabe inteira)
+        .with_horizontal_sizing_behavior(ListHorizontalSizingBehavior::Unconstrained)
+        .with_width_from_item((total_script > 0).then_some(linha_mais_longa))
+        .track_scroll(&script_scroll)
         .size_full();
 
         let filtros = [
@@ -1114,26 +1206,35 @@ impl MainWindow {
         }
         barra = barra.child(div().text_color(cores.mut_).child(frase));
 
+        // título numa linha própria (quebra, sem corte) e os botões embaixo
         let acoes = div()
             .flex()
-            .flex_wrap()
-            .items_center()
+            .flex_col()
             .gap_2()
             .px_3()
-            .child(div().flex_1().text_color(cores.mut_).child(format!(
+            .child(div().text_color(cores.mut_).child(format!(
                 "Script para o DESTINO ({destino}): nada é executado. Blocos DESTRUTIVO e PENDENTE vêm comentados."
             )))
-            .child(button("cmp-copy", p).child("Copiar").on_click(cx.listener(|w, _, _, cx| {
-                if let Some(script) = w.script_atual() {
-                    cx.write_to_clipboard(ClipboardItem::new_string(script));
-                }
-            })))
-            .child(button("cmp-save", p).child("Salvar .sql…").on_click(cx.listener(|w, _, _, cx| {
-                w.salvar_script(cx);
-            })))
-            .child(primary("cmp-open", p).child("Abrir em nova aba").on_click(cx.listener(|w, _, window, cx| {
-                w.abrir_script(window, cx);
-            })));
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_2()
+                    .child(button("cmp-copy", p).child("Copiar").on_click(cx.listener(|w, _, _, cx| {
+                        if let Some(script) = w.script_atual() {
+                            cx.write_to_clipboard(ClipboardItem::new_string(script));
+                        }
+                    })))
+                    .child(button("cmp-save", p).child("Salvar .sql…").on_click(cx.listener(|w, _, _, cx| {
+                        w.salvar_script(cx);
+                    })))
+                    .child(primary("cmp-open", p).child("Abrir em nova aba").on_click(cx.listener(
+                        |w, _, window, cx| {
+                            w.abrir_script(window, cx);
+                        },
+                    ))),
+            );
 
         let listas = div()
             .flex()
@@ -1151,13 +1252,21 @@ impl MainWindow {
                     .child(painel),
             )
             .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .flex_1()
-                    .min_w_0()
-                    .child(acoes)
-                    .child(div().flex_1().min_h_0().px_3().child(script)),
+                div().flex().flex_col().flex_1().min_w_0().child(acoes).child(
+                    div()
+                        .id("cmp-script-area")
+                        .flex()
+                        .flex_col()
+                        .flex_1()
+                        .min_h_0()
+                        .min_w_0()
+                        .px_3()
+                        .child(div().flex_1().min_h_0().child(script))
+                        // a barra horizontal tem a sua faixa, abaixo da lista: não cobre a última linha
+                        .child(div().flex_none().h(Scrollbar::width() + px(1.)).w_full().relative().child(
+                            Scrollbar::horizontal(&handle_barra).viewport_from_layout().mode(ScrollbarMode::Always),
+                        )),
+                ),
             );
 
         div()
@@ -1268,14 +1377,26 @@ fn linha_detalhe(d: &Detalhe, i: usize, cores: &Cores) -> AnyElement {
 mod tests {
     use super::*;
     use gpui_kit::test::TestWindowExt as _;
-    use gpui_kit::{TestAppContext, WindowOptions};
+    use gpui_kit::{Bounds, TestAppContext, WindowBounds, WindowOptions, point, size};
+
+    /// O mínimo de linhas do script que a área mostra em 1280x800.
+    const LINHAS_MINIMAS: f32 = 15.;
 
     /// Janela de teste com a conexão `url` (a porta 1 recusa na hora) e uma aba nela.
     fn janela(cx: &mut TestAppContext, url: &str) -> (gpui_kit::AnyWindowHandle, Entity<MainWindow>) {
+        janela_em(cx, url, WindowOptions::default())
+    }
+
+    /// Como `janela`, com as opções da janela (o tamanho, por exemplo).
+    fn janela_em(
+        cx: &mut TestAppContext,
+        url: &str,
+        options: WindowOptions,
+    ) -> (gpui_kit::AnyWindowHandle, Entity<MainWindow>) {
         cx.update(|cx| {
             gpui_kit::init(cx);
             crate::init(cx);
-            gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+            gpui_kit::open_window(options, cx, |window, cx| {
                 let info = ConnInfo::from_url(url).unwrap();
                 cx.new(|cx| {
                     MainWindow::for_test(
@@ -1706,9 +1827,172 @@ mod tests {
         let e = Escolha { alias: Some("a".into()), db: Some("b".into()) };
         assert_eq!(rotulo_escolha(&e), "a / b");
         let iguais = Comparacao::default();
-        assert!(resumo(&iguais, "d").starts_with("Os bancos são iguais"));
+        assert!(resumo(&iguais).starts_with("Os bancos são iguais"));
         let incompleta = Comparacao { sem_removidos: true, ..Default::default() };
-        assert!(resumo(&incompleta, "d").starts_with("Nenhuma diferença no que foi lido"));
+        assert!(resumo(&incompleta).starts_with("Nenhuma diferença no que foi lido"));
+    }
+
+    #[test]
+    fn indice_da_linha_mais_longa_conta_caracteres_e_nao_bytes() {
+        // por caracteres, 41 "x" vencem 40 "ç"; por bytes, os 40 "ç" (80 bytes) venceriam
+        let script = vec![
+            (Classe::Ativo, "ç".repeat(40)),
+            (Classe::Comentario, "a".repeat(30)),
+            (Classe::Ativo, "x".repeat(41)),
+            (Classe::Ativo, "curta".into()),
+        ];
+        assert_eq!(indice_da_linha_mais_longa(&script), 2);
+        assert_eq!(indice_da_linha_mais_longa(&[]), 0);
+    }
+
+    #[test]
+    fn avisos_que_escondem_remocoes_ficam_fora_do_grupo_recolhido() {
+        let comparacao = Comparacao {
+            omitidos: vec!["view ou rotina `v`".into()],
+            sem_removidos: true,
+            avisos: vec!["aviso comum".into()],
+            ..Default::default()
+        };
+        let (sempre, recolhidos) = separar_avisos(&comparacao);
+        assert_eq!(sempre.len(), 2);
+        assert!(sempre[0].starts_with("Leitura incompleta"), "{}", sempre[0]);
+        assert!(sempre[1].contains("escondidas"), "{}", sempre[1]);
+        assert_eq!(recolhidos, ["aviso comum"]);
+        let (sempre, recolhidos) = separar_avisos(&Comparacao::default());
+        assert!(sempre.is_empty() && recolhidos.is_empty());
+    }
+
+    #[test]
+    fn bancos_de_sistema_saem_das_listas() {
+        let bancos: Vec<String> = ["information_schema", "vendas", "mysql", "sys", "performance_schema", "estoque"]
+            .map(String::from)
+            .to_vec();
+        let escolhiveis: Vec<&str> = bancos_escolhiveis(&bancos).into_iter().map(String::as_str).collect();
+        assert_eq!(escolhiveis, ["vendas", "estoque"]);
+    }
+
+    #[gpui_kit::test]
+    fn bancos_de_sistema_nao_entram_nas_listas_dos_dois_lados(cx: &mut TestAppContext) {
+        let (handle, view) = janela(cx, "mysql://test:senha-sintetica@127.0.0.1:1/sintetico");
+        abrir_com_dois_lados(cx, handle, &view);
+        cx.update_window(handle, |_, _, cx| {
+            view.update(cx, |w, cx| {
+                let bancos: Arc<Vec<String>> = Arc::new(
+                    ["information_schema", "mysql", "performance_schema", "sys", "vendas"].map(String::from).to_vec(),
+                );
+                for i in 0..2 {
+                    let conn = w.schemas.as_ref().unwrap().lado(i).conn.clone();
+                    conn.update(cx, |c, _| c.databases = bancos.clone());
+                }
+                assert_eq!(w.opcoes_de_banco(0, cx), ["vendas"]);
+                assert_eq!(w.opcoes_de_banco(1, cx), ["vendas"]);
+            });
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn script_em_1280x800_mostra_15_linhas_e_rola_ate_a_linha_longa(cx: &mut TestAppContext) {
+        let options = WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(Bounds::new(point(px(0.), px(0.)), size(px(1280.), px(800.))))),
+            ..Default::default()
+        };
+        let (handle, view) = janela_em(cx, "mysql://test:senha-sintetica@127.0.0.1:1/sintetico", options);
+        abrir_com_dois_lados(cx, handle, &view);
+        // bancos diferentes nos dois lados: o aviso "mesmo banco" ocuparia uma linha do topo
+        cx.update_window(handle, |_, window, cx| {
+            view.update(cx, |w, cx| w.escolher_lado(1, Escolha { alias: None, db: Some("outro".into()) }, cx));
+            window.render_frame(cx);
+        })
+        .unwrap();
+        // típico (um aviso comum) e pior (os dois avisos críticos, que nunca somem, mais um comum)
+        for pior in [false, true] {
+            cx.update_window(handle, |_, window, cx| {
+                view.update(cx, |w, cx| {
+                    // 40 linhas de comentário e, no fim, uma instrução longa que só cabe rolando
+                    let mut linhas: Vec<String> = (0..40).map(|i| format!("-- passo {i}")).collect();
+                    linhas.push(format!("ALTER TABLE `t` COMMENT '{}';", "x".repeat(400)));
+                    let comparacao = Comparacao {
+                        script: linhas.join("\n"),
+                        avisos: vec!["aviso comum".into()],
+                        omitidos: if pior { vec!["view ou rotina `v`".into()] } else { Vec::new() },
+                        sem_removidos: pior,
+                        ..Default::default()
+                    };
+                    w.schemas.as_mut().unwrap().comparacao = Some(Arc::new(comparacao));
+                    w.atualizar_vista(cx);
+                });
+                window.render_frame(cx);
+                window.render_frame(cx);
+                // no pior caso, o grupo crítico está desenhado (o clique só acha elemento desenhado) e o
+                // grupo comum continua recolhido: clicar no crítico não o abre
+                if pior {
+                    window.click("cmp-avisos-sempre", cx);
+                    window.render_frame(cx);
+                    assert!(!view.read(cx).schemas.as_ref().unwrap().avisos_abertos);
+                }
+                let rolagem = view.read(cx).schemas.as_ref().unwrap().script_scroll.0.borrow().base_handle.clone();
+                let area = rolagem.bounds();
+                let janela = window.viewport_size();
+                let caso = if pior { "pior" } else { "típico" };
+                // no pior caso os avisos críticos ocupam a área e ela fica abaixo de 15 linhas (medido:
+                // 294,5 px). Esconder aviso crítico para cumprir a contagem seria pior: esse caso não exige
+                // as 15 linhas, só que a área caiba na janela.
+                if !pior {
+                    assert!(
+                        f32::from(area.size.height) >= LINHAS_MINIMAS * ROW_H,
+                        "{caso}: altura da área {:?}, menos que {LINHAS_MINIMAS} linhas",
+                        area.size.height
+                    );
+                }
+                let base = area.origin.y + area.size.height;
+                assert!(base <= janela.height, "{caso}: base {base:?} abaixo da janela {:?}", janela.height);
+                // a rolagem horizontal vai além de uma largura da área: a linha longa não é só 1 px maior
+                let maximo = rolagem.max_offset();
+                assert!(
+                    f32::from(maximo.x) > f32::from(area.size.width),
+                    "{caso}: a linha longa não rola além da área: {maximo:?}"
+                );
+            })
+            .unwrap();
+        }
+    }
+
+    /// Os avisos começam recolhidos, abrem e recolhem com um clique, e uma nova comparação os recolhe.
+    #[gpui_kit::test]
+    fn avisos_comecam_recolhidos_e_abrem_com_um_clique(cx: &mut TestAppContext) {
+        let (handle, view) = janela(cx, "mysql://test:senha-sintetica@127.0.0.1:1/sintetico");
+        abrir_com_dois_lados(cx, handle, &view);
+        cx.update_window(handle, |_, window, cx| {
+            window.activate_window();
+            view.update(cx, |w, cx| {
+                let geracao = w.schemas.as_ref().unwrap().geracao;
+                let com_aviso = Comparacao { avisos: vec!["aviso de teste".into()], ..Default::default() };
+                w.receber_comparacao(geracao, com_aviso, cx);
+                assert!(!w.schemas.as_ref().unwrap().avisos_abertos);
+            });
+            window.render_frame(cx);
+            window.render_frame(cx);
+            // o clique no botão "Avisos da leitura" abre o grupo
+            window.click("cmp-avisos", cx);
+            window.render_frame(cx);
+            assert!(view.read(cx).schemas.as_ref().unwrap().avisos_abertos);
+            // filtrar (que refaz a vista) não recolhe os avisos
+            view.update(cx, |w, cx| w.atualizar_vista(cx));
+            assert!(view.read(cx).schemas.as_ref().unwrap().avisos_abertos);
+            // outro clique recolhe
+            window.click("cmp-avisos", cx);
+            window.render_frame(cx);
+            assert!(!view.read(cx).schemas.as_ref().unwrap().avisos_abertos);
+            // uma nova comparação começa recolhida, mesmo com os avisos abertos antes
+            window.click("cmp-avisos", cx);
+            window.render_frame(cx);
+            let geracao = view.read(cx).schemas.as_ref().unwrap().geracao;
+            view.update(cx, |w, cx| w.receber_comparacao(geracao, Comparacao::default(), cx));
+            assert!(!view.read(cx).schemas.as_ref().unwrap().avisos_abertos);
+            window.render_frame(cx);
+        })
+        .unwrap();
     }
 
     #[test]
