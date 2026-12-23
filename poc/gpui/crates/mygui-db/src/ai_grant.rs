@@ -5,7 +5,9 @@
 //! sessão (o chamador guarda o `HashSet` de donos).
 //!
 //! [`decide`] é a trava: lê o `state.json` e o `~/.myclirc` de caminhos recebidos, e recusa quando não
-//! consegue ler, como o MCP faz para as conexões de Produção. Produção também vale pelo servidor: quem
+//! consegue ler. O `state.json` é lido sem cair no `.bak` ([`state_file::load_estrito`]): o `.bak` é o
+//! estado anterior, e pode não ter a marca de Produção ou ainda ter uma permissão já retirada. Produção
+//! também vale pelo servidor: quem
 //! aponta para o mesmo servidor de uma conexão salva marcada como Produção é recusado, qualquer que seja o
 //! usuário e mesmo sem alias. Com túnel SSH e host de loopback (`localhost`, `127.x.x.x`, `::1`), o host é
 //! visto de dentro do servidor SSH, então só conta o mesmo `ssh_host` (ver [`mesmo_servidor`]).
@@ -89,8 +91,9 @@ pub fn revoke(path: &Path, alias: &str, owner: &str) -> Result<(), StateError> {
 }
 
 fn edit(path: &Path, change: impl FnOnce(&mut Vec<Grant>)) -> Result<(), StateError> {
-    // lê com a checagem estrita: um `state.json` ilegível não pode ser regravado sem as outras seções
-    let mut doc = state_file::load_checked(path)?;
+    // lê só o `state.json`, com a checagem estrita: um `state.json` ilegível não pode ser regravado sem as
+    // outras seções, e o `.bak` (o estado anterior) não pode voltar a valer como se fosse o atual
+    let mut doc = state_file::load_estrito(path)?;
     let mut list = grants(&doc);
     change(&mut list);
     let entries: Vec<Value> = list.iter().map(|g| json!({ "alias": g.alias, "owner": g.owner })).collect();
@@ -155,7 +158,7 @@ pub fn decide(
     origin: &AskOrigin,
     session: &HashSet<String>,
 ) -> Result<Acesso, String> {
-    let doc = state_file::load_checked(state)
+    let doc = state_file::load_estrito(state)
         .map_err(|e| format!("não consegui ler o state.json ({e}), então não envio linhas"))?;
     let salvas = conexoes_salvas(myclirc)?;
     let marcadas = state_file::environments(&doc);
@@ -183,6 +186,8 @@ pub fn decide(
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
+
+    use mygui_core::session::Session;
 
     use super::*;
 
@@ -467,6 +472,147 @@ mod tests {
         fs::write(&state, "{ truncado").unwrap();
         assert!(grant(&state, "local", "root@127.0.0.1:3398").is_err());
         assert_eq!(fs::read_to_string(&state).unwrap(), "{ truncado");
+    }
+
+    const DONO: &str = "root@127.0.0.1:3398";
+
+    /// Os bytes do `state.json` e do `.bak` de `d`, para ver que nada foi regravado.
+    fn bytes(d: &Path) -> (Option<String>, Option<String>) {
+        let ler = |p: PathBuf| fs::read_to_string(p).ok();
+        (ler(d.join("state.json")), ler(d.join("state.json.bak")))
+    }
+
+    /// Recusa a trava e as duas gravações, e nada muda no disco.
+    fn recusa_sem_mexer(d: &Path, state: &Path, rc: &Path) {
+        let local = origem(Some("local"), "mysql://root@127.0.0.1:3398");
+        let antes = bytes(d);
+        assert!(decide(state, Some(rc), &local, &HashSet::new()).is_err(), "a trava recusa");
+        assert!(grant(state, "local", DONO).is_err(), "conceder recusa");
+        assert!(revoke(state, "local", DONO).is_err(), "retirar recusa");
+        assert_eq!(bytes(d), antes, "nada foi regravado");
+    }
+
+    #[test]
+    fn state_corrompido_nao_libera_pelo_bak_com_permissao() {
+        let d = dir("bak-permissao");
+        let state = d.join("state.json");
+        let rc = myclirc(&d, "root:segredo@127.0.0.1:3398/demo");
+        grant(&state, "local", DONO).unwrap();
+        // agora o `.bak` tem a permissão e o principal, vazio, vai para o `.bak`
+        state_file::save(&state, &json!({})).unwrap();
+        fs::write(&state, "{ truncado").unwrap();
+        // o `load_checked` daria a permissão do `.bak`: é o que a trava não pode usar
+        assert_eq!(grants(&state_file::load_checked(&state).unwrap()).len(), 1);
+        recusa_sem_mexer(&d, &state, &rc);
+    }
+
+    #[test]
+    fn state_corrompido_nao_libera_pelo_bak_com_permissao_retirada() {
+        let d = dir("bak-retirada");
+        let state = d.join("state.json");
+        let rc = myclirc(&d, "root:segredo@127.0.0.1:3398/demo");
+        // a permissão foi retirada no principal, mas o `.bak` ainda a tem
+        grant(&state, "local", DONO).unwrap();
+        revoke(&state, "local", DONO).unwrap();
+        fs::write(&state, "{ truncado").unwrap();
+        assert_eq!(grants(&state_file::load_checked(&state).unwrap()).len(), 1);
+        recusa_sem_mexer(&d, &state, &rc);
+        // o `.bak` sem a permissão (ela saiu antes) também recusa: não vira "pede de novo"
+        let d = dir("bak-sem-permissao");
+        let state = d.join("state.json");
+        let rc = myclirc(&d, "root:segredo@127.0.0.1:3398/demo");
+        grant(&state, "local", DONO).unwrap();
+        revoke(&state, "local", DONO).unwrap();
+        state_file::save(&state, &json!({})).unwrap(); // o `.bak` vira o estado sem permissão
+        fs::write(&state, "{ truncado").unwrap();
+        assert_eq!(grants(&state_file::load_checked(&state).unwrap()).len(), 0);
+        recusa_sem_mexer(&d, &state, &rc);
+    }
+
+    #[test]
+    fn state_corrompido_nao_libera_pelo_bak_sem_producao() {
+        let d = dir("bak-producao");
+        let state = d.join("state.json");
+        let rc = myclirc(&d, "root:segredo@127.0.0.1:3398/demo");
+        // o `.bak` é de antes da marca de Produção; o principal, com a marca, fica ilegível
+        state_file::save(&state, &json!({ "ai": { "result_grants": [{ "alias": "local", "owner": DONO }] } })).unwrap();
+        let com_producao = json!({
+            "connections": { "local": { "environment": "production" } },
+            "ai": { "result_grants": [{ "alias": "local", "owner": DONO }] }
+        });
+        state_file::save(&state, &com_producao).unwrap();
+        fs::write(&state, "{ truncado").unwrap();
+        assert_eq!(grants(&state_file::load_checked(&state).unwrap()).len(), 1);
+        recusa_sem_mexer(&d, &state, &rc);
+    }
+
+    #[test]
+    fn state_que_nao_e_objeto_recusa_mesmo_com_bak_bom() {
+        let d = dir("nao-objeto");
+        let state = d.join("state.json");
+        let rc = myclirc(&d, "root:segredo@127.0.0.1:3398/demo");
+        grant(&state, "local", DONO).unwrap();
+        state_file::save(&state, &json!({})).unwrap();
+        fs::write(&state, "[1, 2]").unwrap();
+        recusa_sem_mexer(&d, &state, &rc);
+    }
+
+    #[test]
+    fn state_faltando_com_bak_recusa() {
+        let d = dir("faltando-bak");
+        let state = d.join("state.json");
+        let rc = myclirc(&d, "root:segredo@127.0.0.1:3398/demo");
+        grant(&state, "local", DONO).unwrap();
+        state_file::save(&state, &json!({})).unwrap();
+        fs::remove_file(&state).unwrap();
+        recusa_sem_mexer(&d, &state, &rc);
+        assert!(!state.exists(), "conceder não criou o state.json");
+    }
+
+    #[test]
+    fn state_e_bak_faltando_pede_permissao() {
+        let d = dir("ambos-faltando");
+        let state = d.join("state.json");
+        let rc = myclirc(&d, "root:segredo@127.0.0.1:3398/demo");
+        let local = origem(Some("local"), "mysql://root@127.0.0.1:3398");
+        assert_eq!(decide(&state, Some(&rc), &local, &HashSet::new()), Ok(Acesso::Pedir));
+        grant(&state, "local", DONO).unwrap();
+        assert_eq!(decide(&state, Some(&rc), &local, &HashSet::new()), Ok(Acesso::Permitida));
+    }
+
+    #[test]
+    fn alias_com_outro_host_ou_porta_perde_a_permissao() {
+        let d = dir("host-porta");
+        let state = d.join("state.json");
+        let antigo = origem(Some("local"), "mysql://root@127.0.0.1:3398");
+        grant(&state, "local", &antigo.owner).unwrap();
+        let rc = myclirc(&d, "root:segredo@127.0.0.1:3398/demo");
+        assert_eq!(decide(&state, Some(&rc), &antigo, &HashSet::new()), Ok(Acesso::Permitida));
+        // o alias passa a outro host (mesmo usuário e porta): a origem antiga recusa, a nova pede de novo
+        let rc = myclirc(&d, "root:segredo@192.0.2.10:3398/demo");
+        assert!(decide(&state, Some(&rc), &antigo, &HashSet::new()).is_err());
+        let novo_host = origem(Some("local"), "mysql://root@192.0.2.10:3398");
+        assert_eq!(decide(&state, Some(&rc), &novo_host, &HashSet::new()), Ok(Acesso::Pedir));
+        // o alias passa a outra porta (mesmo usuário e host): o mesmo
+        let rc = myclirc(&d, "root:segredo@127.0.0.1:3399/demo");
+        assert!(decide(&state, Some(&rc), &antigo, &HashSet::new()).is_err());
+        let nova_porta = origem(Some("local"), "mysql://root@127.0.0.1:3399");
+        assert_eq!(decide(&state, Some(&rc), &nova_porta, &HashSet::new()), Ok(Acesso::Pedir));
+    }
+
+    #[test]
+    fn conceder_mantem_o_que_ja_estava_gravado() {
+        let d = dir("concede-mantem");
+        let state = d.join("state.json");
+        // a sessão e a marca de Produção de outra conexão já gravadas antes da permissão
+        let sessao = Session { alias: "prod".into(), ..Default::default() };
+        state_file::save_session(&state, &sessao).unwrap();
+        state_file::set_protection(&state, None, "prod", false, Environment::Production).unwrap();
+        grant(&state, "local", DONO).unwrap();
+        let doc = state_file::load(&state);
+        assert_eq!(state_file::load_session(&state).alias, "prod");
+        assert_eq!(state_file::environments(&doc).get("prod"), Some(&Environment::Production));
+        assert_eq!(grants(&doc), vec![Grant { alias: "local".into(), owner: DONO.into() }]);
     }
 
     #[test]

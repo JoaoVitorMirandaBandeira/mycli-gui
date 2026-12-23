@@ -603,8 +603,10 @@ impl Tab {
         self.iniciar(inicio, window, cx);
     }
 
-    /// "Permitir nesta conexão": grava a permissão de uma conexão salva (em segundo plano) ou a guarda
-    /// nesta sessão, se a conexão não tem alias. Não envia: a prévia e o "Enviar" ficam para o usuário.
+    /// "Permitir nesta conexão": grava a permissão de uma conexão salva ou a guarda nesta sessão, se a
+    /// conexão não tem alias. A gravação é na thread da interface, como as outras do `state.json` (sessão,
+    /// preferências, marcas): em segundo plano, duas gravações regravavam o mesmo `state.json.tmp` e uma
+    /// apagava a outra. Não envia: a prévia e o "Enviar" ficam para o usuário.
     pub(crate) fn permitir_pergunta(&mut self, cx: &mut Context<Self>) {
         let Some(a) = self.assist.as_mut() else { return };
         let Some(gate) = a.gate.clone() else { return };
@@ -624,17 +626,8 @@ impl Tab {
                     return;
                 };
                 let owner = gate.origin.owner.clone();
-                let work =
-                    cx.background_spawn(
-                        async move { ai_grant::grant(&state, &alias, &owner).map_err(|e| e.to_string()) },
-                    );
-                let task = cx.spawn(async move |this, cx| {
-                    let r = work.await;
-                    _ = this.update(cx, |t, cx| t.permissao_concedida(&token, r, cx));
-                });
-                if let Some(a) = self.assist.as_mut() {
-                    a._task = task;
-                }
+                let r = ai_grant::grant(&state, &alias, &owner).map_err(|e| e.to_string());
+                self.permissao_concedida(&token, r, cx);
             }
         }
         cx.notify();
@@ -2070,6 +2063,73 @@ mod tests {
         cx.run_until_parked();
         assert!(cx.update(|cx| cx.try_global::<AskSession>().is_some_and(|s| s.0.contains(owner))));
         assert_eq!(conexoes(&listener), 0, "conceder não envia");
+    }
+
+    /// Conceder com uma gravação de sessão e de Produção já pendente na fila da interface: a permissão já
+    /// está no disco antes de a fila andar (gravada na hora), e as duas gravações pendentes depois não a apagam.
+    #[gpui_kit::test]
+    fn conceder_com_gravacao_pendente_mantem_as_duas(cx: &mut TestAppContext) {
+        let (state, rc) = arquivos("concede-pendente", "{}");
+        let (handle, tab) = aba(cx, "SELECT 1");
+        let gate = Gate {
+            origin: origem_de(Some("local"), "mysql://root@127.0.0.1:3398"),
+            state: Some(state.clone()),
+            myclirc: Some(rc),
+        };
+        let pendente = state.clone();
+        cx.update_window(handle, |_, _, cx| {
+            tab.update(cx, |t, cx| {
+                t.assist = Some(perguntar(Stage::Permissao, gate));
+                // gravações da interface que ainda não rodaram quando a permissão é concedida
+                cx.spawn(async move |_, _| {
+                    let sessao = mygui_core::session::Session { alias: "sessao-pendente".into(), ..Default::default() };
+                    state_file::save_session(&pendente, &sessao).unwrap();
+                    state_file::set_protection(&pendente, None, "prod", false, state_file::Environment::Production)
+                        .unwrap();
+                })
+                .detach();
+                t.permitir_pergunta(cx);
+                assert!(matches!(t.assist.as_ref().map(|a| &a.stage), Some(Stage::Pronto)), "concedida: vai à prévia");
+            });
+        })
+        .unwrap();
+        // a permissão já está no disco: não depende da fila
+        assert_eq!(ai_grant::grants(&state_file::load(&state)).len(), 1, "gravada antes da fila andar");
+        cx.run_until_parked();
+        let doc = state_file::load(&state);
+        assert_eq!(ai_grant::grants(&doc).len(), 1, "a permissão segue depois das gravações pendentes");
+        assert_eq!(state_file::load_session(&state).alias, "sessao-pendente", "a sessão pendente foi gravada");
+        assert_eq!(
+            state_file::environments(&doc).get("prod"),
+            Some(&state_file::Environment::Production),
+            "a marca de Produção pendente foi gravada"
+        );
+    }
+
+    /// `state.json` ilegível: a concessão falha com a mensagem e não grava permissão nenhuma.
+    #[gpui_kit::test]
+    fn conceder_com_state_ilegivel_falha_sem_gravar(cx: &mut TestAppContext) {
+        let (state, rc) = arquivos("concede-ilegivel", "{ truncado");
+        let (handle, tab) = aba(cx, "SELECT 1");
+        let gate = Gate {
+            origin: origem_de(Some("local"), "mysql://root@127.0.0.1:3398"),
+            state: Some(state.clone()),
+            myclirc: Some(rc),
+        };
+        cx.update_window(handle, |_, _, cx| {
+            tab.update(cx, |t, cx| {
+                t.assist = Some(perguntar(Stage::Permissao, gate));
+                t.permitir_pergunta(cx);
+            });
+        })
+        .unwrap();
+        cx.run_until_parked();
+        let falhou = cx.read(|cx| match tab.read(cx).assist.as_ref().map(|a| &a.stage) {
+            Some(Stage::Falhou(msg)) => msg.to_string(),
+            _ => String::new(),
+        });
+        assert!(falhou.contains("state.json"), "a mensagem diz o que falhou: {falhou}");
+        assert_eq!(std::fs::read_to_string(&state).unwrap(), "{ truncado", "o arquivo não foi regravado");
     }
 
     /// "Permitir" numa conexão, com uma prévia de centenas de linhas (dados sintéticos), numa janela de
