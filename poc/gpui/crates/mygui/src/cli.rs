@@ -186,6 +186,15 @@ mod tests {
     }
 
     #[test]
+    fn cofre_filho_nao_e_mais_opcao() {
+        // o modo que devolvia a senha pela saída padrão foi removido (#41): é opção desconhecida
+        assert_eq!(run(&["--cofre-filho"]), Err(Error::UnknownOption("--cofre-filho".into())));
+        assert_eq!(run(&["--cofre-filho", "prod"]), Err(Error::UnknownOption("--cofre-filho".into())));
+        assert_eq!(run(&["--mcp", "--cofre-filho"]), Err(Error::UnknownOption("--cofre-filho".into())));
+        assert!(!HELP.contains("cofre-filho"));
+    }
+
+    #[test]
     fn double_dash_allows_alias_starting_with_dash() {
         let Ok(Parsed::Run(a)) = run(&["--", "-estranho"]) else { panic!("esperava Run") };
         assert_eq!(a.alias.as_deref(), Some("-estranho"));

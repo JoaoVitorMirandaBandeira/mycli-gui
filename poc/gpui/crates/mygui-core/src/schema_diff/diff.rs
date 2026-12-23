@@ -315,7 +315,7 @@ fn anterior(colunas: &[Coluna], nome: &str) -> String {
 
 /// Colunas da origem fora da maior sequência crescente de posições no destino, entre as que as
 /// duas têm em comum. Só essas mudaram de lugar: criar ou tirar outra coluna não move nenhuma.
-fn colunas_movidas(origem: &[Coluna], destino: &[Coluna]) -> HashSet<String> {
+pub(crate) fn colunas_movidas(origem: &[Coluna], destino: &[Coluna]) -> HashSet<String> {
     let posicao: HashMap<String, usize> = destino.iter().enumerate().map(|(i, c)| (chave_nome(&c.nome), i)).collect();
     let comuns: Vec<(String, usize)> = origem
         .iter()
@@ -394,7 +394,7 @@ fn familia_charset(collation: &str) -> String {
 /// Troca de conjunto de caracteres converte os dados, então é destrutiva; a exceção é
 /// utf8mb3 → utf8mb4, que só amplia. Trocar só a collation dentro do mesmo conjunto não mexe nos
 /// dados.
-fn troca_charset(antes: Option<&str>, depois: Option<&str>) -> bool {
+pub(crate) fn troca_charset(antes: Option<&str>, depois: Option<&str>) -> bool {
     match (antes, depois) {
         (Some(a), Some(d)) => {
             let (fa, fd) = (familia_charset(a), familia_charset(d));
@@ -418,7 +418,7 @@ fn sim_nao(valor: bool) -> String {
 
 /// Mudança de coluna. Tipo que pode perder valor, `NOT NULL` em coluna que aceitava `NULL` e
 /// troca entre gerada/comum ou VIRTUAL/STORED são destrutivos.
-fn mudanca_coluna(antes: &Coluna, depois: &Coluna) -> Option<Vec<Atributo>> {
+pub(crate) fn mudanca_coluna(antes: &Coluna, depois: &Coluna) -> Option<Vec<Atributo>> {
     let mut m = Vec::new();
     campo(
         &mut m,
@@ -502,7 +502,7 @@ fn chave_colunas_indice(i: &Indice) -> String {
         .join(",")
 }
 
-fn mudanca_indice(antes: &Indice, depois: &Indice) -> Option<Vec<Atributo>> {
+pub(crate) fn mudanca_indice(antes: &Indice, depois: &Indice) -> Option<Vec<Atributo>> {
     let mut m = Vec::new();
     campo(&mut m, "único", sim_nao(antes.unico), sim_nao(depois.unico), antes.unico != depois.unico, false);
     campo(
@@ -528,7 +528,7 @@ fn colunas_da_chave(colunas: &[String]) -> String {
     colunas.iter().map(|c| chave_nome(c)).collect::<Vec<_>>().join(",")
 }
 
-fn mudanca_chave(antes: &ChaveEstrangeira, depois: &ChaveEstrangeira) -> Option<Vec<Atributo>> {
+pub(crate) fn mudanca_chave(antes: &ChaveEstrangeira, depois: &ChaveEstrangeira) -> Option<Vec<Atributo>> {
     let mut m = Vec::new();
     campo(
         &mut m,

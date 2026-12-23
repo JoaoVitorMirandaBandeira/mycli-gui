@@ -105,6 +105,11 @@ impl Tab {
                     cx.notify();
                 }))
             }))
+            .children(super::ai::enabled(cx).then(|| {
+                button("explain-ai", p).child("✨ Explicar com IA").on_click(cx.listener(|tab, _, window, cx| {
+                    tab.explicar_ai(window, cx);
+                }))
+            }))
             .into_any_element()
     }
 
