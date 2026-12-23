@@ -5,11 +5,13 @@
 //! conexão ou o banco na aba ativa troca só o destino dela.
 mod commands;
 mod connections;
+mod datagrip;
 mod goto;
 mod header;
 pub use header::MACOS_TRAFFIC_LIGHTS;
 mod help;
 mod history;
+mod objects;
 mod password;
 mod settings;
 mod settings_mcp;
@@ -197,6 +199,11 @@ pub struct MainWindow {
     _save: Task<()>,
     /// Leitura do mapa do banco (◫ na lateral); um novo clique substitui o anterior.
     _er_map: Task<()>,
+    /// Leituras de definição de objetos em andamento (#35), uma por pedido; cada uma sai ao
+    /// terminar, e fechar a janela cancela todas.
+    definitions: HashMap<objects::DefinitionKey, Task<()>>,
+    /// Grupos de objetos recolhidos na lateral (procedures, functions...).
+    collapsed_groups: HashSet<sidebar::Group>,
     _subs: Vec<Subscription>,
 }
 
@@ -209,7 +216,7 @@ impl MainWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let filter = cx.new(|cx| InputState::new(window, cx).placeholder("filtrar tabelas…"));
+        let filter = cx.new(|cx| InputState::new(window, cx).placeholder("filtrar tabelas e objetos…"));
         let db_filter = cx.new(|cx| InputState::new(window, cx).placeholder("filtrar bancos…"));
         let updater = cx.new(|cx| Updater::new(relaunch, cx));
         let subs = vec![
@@ -268,6 +275,8 @@ impl MainWindow {
             close_prompt: false,
             _save: Task::ready(()),
             _er_map: Task::ready(()),
+            definitions: HashMap::new(),
+            collapsed_groups: HashSet::new(),
             _subs: subs,
         };
         // a sessão anterior volta: cada aba com o próprio alias e banco, e a aba ativa
@@ -510,10 +519,8 @@ impl MainWindow {
         cx.notify();
     }
 
-    /// O `~/.myclirc` mudou (criar, editar, apagar): relê as conexões e atualiza o seletor sem
-    /// reiniciar. Destinos abertos de uma conexão editada reconectam com os dados novos; os de
-    /// uma conexão apagada saem da lista (as abas que já os usam seguem até fechar).
-    pub fn saved_changed(&mut self, cx: &mut Context<Self>) {
+    /// Relê o `~/.myclirc` e as marcas do `state.json` sem mexer nos destinos já abertos.
+    fn reload_saved(&mut self) {
         if let Some(path) = mygui_db::saved::myclirc_path() {
             self.saved = mygui_db::saved::load(&path);
         }
@@ -522,6 +529,13 @@ impl MainWindow {
             self.read_only = state_file::read_only_aliases(&doc);
             self.environments = state_file::environments(&doc);
         }
+    }
+
+    /// O `~/.myclirc` mudou (criar, editar, apagar): relê as conexões e atualiza o seletor sem
+    /// reiniciar. Destinos abertos de uma conexão editada reconectam com os dados novos; os de
+    /// uma conexão apagada saem da lista (as abas que já os usam seguem até fechar).
+    pub fn saved_changed(&mut self, cx: &mut Context<Self>) {
+        self.reload_saved();
         let keys: Vec<(String, String)> = self.targets.keys().cloned().collect();
         for key in keys {
             if key.0.is_empty() {
@@ -614,7 +628,12 @@ impl MainWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Result<(), String> {
+        if !self.saved.iter().any(|s| s.alias == alias) {
+            // o alias pode ter sido salvo depois de a janela abrir: relê antes de recusar
+            self.reload_saved();
+        }
         let saved = self.saved.iter().any(|s| s.alias == alias);
+        // o ambiente também é o relido acima: Produção continua recusada mesmo com o alias novo
         let production = self.environment(alias) == state_file::Environment::Production;
         if let Some(motivo) = sql_tab_refusal(saved, production) {
             return Err(format!("'{alias}': {motivo}"));
@@ -1021,10 +1040,27 @@ impl Render for MainWindow {
         let width = f32::from(window.viewport_size().width);
         let header = header::render(self, &p, width, window.is_fullscreen(), cx);
         let active = self.active_connection(cx);
+        // os objetos do banco (#35) só são lidos com a lateral aberta: a leitura é preguiçosa
+        if self.sidebar {
+            active.update(cx, |c, cx| c.ensure_objects(cx));
+        }
         let schema = active.read(cx).schema.clone();
         let environment = crate::tab::protection::environment_color(active.read(cx).environment, &p);
+        let objects = sidebar::ObjectsView {
+            read: active.read(cx).objects(),
+            collapsed: self.collapsed_groups.clone(),
+            conn: active.clone(),
+        };
         let sidebar = self.sidebar.then(|| {
-            sidebar::render(&self.filter.clone(), &schema, &self.open_tables.clone(), self.sidebar_width, &p, cx)
+            sidebar::render(
+                &self.filter.clone(),
+                &schema,
+                &self.open_tables.clone(),
+                &objects,
+                self.sidebar_width,
+                &p,
+                cx,
+            )
         });
         let inset = window.client_inset().map_or(0.0, f32::from);
         let tab_bar = tab_bar::render(self.tabs.itens(), self.tabs.ativa(), &p, cx);
@@ -1128,6 +1164,8 @@ impl MainWindow {
             close_prompt: false,
             _save: Task::ready(()),
             _er_map: Task::ready(()),
+            definitions: HashMap::new(),
+            collapsed_groups: HashSet::new(),
             _subs: Vec::new(),
         };
         this.new_tab(initial_sql, window, cx);
@@ -1157,6 +1195,56 @@ mod tests {
         assert!(sql_tab_refusal(false, true).is_some());
         assert!(sql_tab_refusal(true, true).is_some());
         assert_eq!(sql_tab_refusal(true, false), None);
+    }
+
+    #[gpui_kit::test]
+    fn open_sql_tab_abre_aba_nova_com_o_sql_sem_executar_e_preserva_as_existentes(cx: &mut TestAppContext) {
+        let options = WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(Bounds::new(point(px(0.), px(0.)), size(px(900.), px(650.))))),
+            ..Default::default()
+        };
+        let (handle, view) = cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::init(cx);
+            gpui_kit::open_window(options, cx, |window, cx| {
+                let info_a = ConnInfo::from_url("mysql://test@127.0.0.1:1/db_a").unwrap();
+                let info_b = ConnInfo::from_url("mysql://test@127.0.0.1:1/db_b").unwrap();
+                let saved = vec![
+                    SavedConnection { alias: "a".into(), info: info_a.clone() },
+                    SavedConnection { alias: "b".into(), info: info_b },
+                ];
+                let home = Home { alias: Some("a".into()), info: info_a };
+                cx.new(|cx| MainWindow::for_test(home, saved, true, "SELECT 1", window, cx))
+            })
+            .unwrap()
+        });
+
+        cx.update_window(handle, |_, window, cx| {
+            view.update(cx, |win, cx| {
+                assert_eq!(win.tabs.itens().len(), 1);
+                let sql = "DELETE FROM pedidos WHERE id = 1;\n-- 'ação' \"aspas\"";
+                win.open_sql_tab("b", Some("db_b"), sql, window, cx).unwrap();
+                assert_eq!(win.tabs.itens().len(), 2);
+                assert_eq!(win.tabs.ativa(), 1);
+                // a aba que já existia fica como estava
+                let antiga = win.tabs.itens()[0].read(cx);
+                assert_eq!(antiga.editor.read(cx).value(), "SELECT 1");
+                assert_eq!(antiga.connection().read(cx).alias.as_deref(), Some("a"));
+                assert!(!antiga.is_running());
+                // a nova leva o SQL no editor, no destino pedido, e não dispara execução
+                let nova = win.tabs.itens()[1].read(cx);
+                assert_eq!(nova.editor.read(cx).value(), sql);
+                assert_eq!(nova.connection().read(cx).alias.as_deref(), Some("b"));
+                assert_eq!(nova.connection().read(cx).info.db.as_deref(), Some("db_b"));
+                assert!(!nova.is_running(), "open_sql_tab não pode executar o SQL");
+                // Produção com o dado de ambiente da janela continua recusada
+                win.environments.insert("b".into(), state_file::Environment::Production);
+                let r = win.open_sql_tab("b", None, "SELECT 2", window, cx);
+                assert!(r.unwrap_err().contains("Produção"));
+                assert_eq!(win.tabs.itens().len(), 2);
+            });
+        })
+        .unwrap();
     }
 
     #[test]

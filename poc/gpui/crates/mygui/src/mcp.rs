@@ -312,7 +312,9 @@ impl Server {
                 )))
             }
             Err(message) => {
-                (self.log)(&format!("mcp: open_in_my RECUSADA em '{alias}' ({message}): {shown}"));
+                // o motivo pode vir de uma janela que repete trecho do SQL: passa pelo mesmo corte
+                let motivo = shown_sql(&message);
+                (self.log)(&format!("mcp: open_in_my RECUSADA em '{alias}' ({motivo}): {shown}"));
                 Err(message)
             }
         }
@@ -462,21 +464,75 @@ fn max_rows_of(args: &Value) -> Result<usize, String> {
     }
 }
 
-/// O SQL como vai para o log: sem a senha que ele pode levar, e cortado em `MAX_LOGGED_SQL` (#41).
+/// O SQL como vai para o log: texto literal e comentário omitidos, instrução de conta fora, e
+/// cortado em `MAX_LOGGED_SQL` (#41).
 fn shown_sql(sql: &str) -> String {
     clip(&sem_senha(sql), MAX_LOGGED_SQL)
 }
 
-/// O SQL para o log. Se a instrução fala de senha ou de conta (`IDENTIFIED BY`, `PASSWORD(…)`…), corta
-/// na primeira aspa: a senha vem depois dela, e não dá para saber onde uma aspa "de verdade" começa
-/// (um `'` num comentário, por exemplo, desalinharia qualquer par). Sem aspa, não há literal a esconder.
+/// O SQL sem texto literal/hexadecimal e sem comentário; instrução de conta fica fora do log.
 fn sem_senha(sql: &str) -> String {
-    let lower = sql.to_ascii_lowercase();
-    let sensivel = ["password", "identified", "senha", "pwd"].iter().any(|k| lower.contains(k));
-    match sql.find(['\'', '"']) {
-        Some(i) if sensivel => format!("{}*** (omitido: pode ter senha)", &sql[..i]),
-        _ => sql.to_string(),
+    if is_account_sql(sql) { "*** (omitido: pode ter senha)".to_string() } else { redigir_sql(sql) }
+}
+
+/// Instrução que mexe em conta ou senha (`IDENTIFIED`, `SET PASSWORD`, `CREATE/ALTER USER`…):
+/// fica fora do log inteira, mesmo com o literal já trocado.
+fn is_account_sql(sql: &str) -> bool {
+    let words: Vec<String> = mygui_core::sql::lex(sql)
+        .into_iter()
+        .filter(|t| t.kind == mygui_core::sql::TokenKind::Word)
+        .map(|t| t.text.to_ascii_lowercase())
+        .collect();
+    for (i, word) in words.iter().enumerate() {
+        match word.as_str() {
+            "identified" => return true,
+            "set" if words.get(i + 1).is_some_and(|w| w == "password") => return true,
+            "alter" | "drop" | "rename" if words.get(i + 1).is_some_and(|w| w == "user") => return true,
+            "create" => {
+                let mut j = i + 1;
+                if words.get(j).is_some_and(|w| w == "or") && words.get(j + 1).is_some_and(|w| w == "replace") {
+                    j += 2;
+                }
+                if words.get(j).is_some_and(|w| w == "user") {
+                    return true;
+                }
+            }
+            _ => {}
+        }
     }
+    false
+}
+
+/// Troca todo literal de texto (e hexadecimal) por `'…'` e omite comentários, usando o analisador
+/// léxico do editor: aspas simples/duplas, escapes, literal não terminado e hexadecimal seguem o
+/// mesmo que o usuário vê no editor. O resto do SQL permanece como veio.
+fn redigir_sql(sql: &str) -> String {
+    let tokens = mygui_core::sql::lex(sql);
+    let mut out = String::new();
+    let mut last = 0;
+    for token in tokens {
+        out.push_str(&sql[last..token.pos]);
+        match token.kind {
+            mygui_core::sql::TokenKind::Comment => {
+                // um comentário de bloco no meio de dois tokens não pode colar um no outro
+                if token.text.starts_with("/*") && out.chars().next_back().is_some_and(|c| !c.is_whitespace()) {
+                    out.push(' ');
+                }
+            }
+            mygui_core::sql::TokenKind::Str => out.push_str("'…'"),
+            mygui_core::sql::TokenKind::Num
+                if token.text.len() >= 2
+                    && token.text.as_bytes()[0] == b'0'
+                    && matches!(token.text.as_bytes()[1], b'x' | b'X') =>
+            {
+                out.push_str("'…'");
+            }
+            _ => out.push_str(token.text),
+        }
+        last = token.pos + token.text.len();
+    }
+    out.push_str(&sql[last..]);
+    out
 }
 
 /// Entrega o pedido à janela do my-gui pelo socket da instância única. Sem janela ou sem socket, recusa:
@@ -488,11 +544,22 @@ fn entregar(socket: Option<&Path>, alias: &str, db: Option<&str>, sql: &str) -> 
         return Err("não sei onde fica o socket do my-gui (não há HOME nem XDG_RUNTIME_DIR). Nada foi aberto.".into());
     };
     let request = Request::OpenSql { alias: alias.into(), database: db.map(Into::into), sql: sql.into() };
-    instance::deliver(path, &request, instance::REPLY_TIMEOUT).map_err(|e| match e {
+    instance::deliver(path, &request, instance::OPEN_SQL_TIMEOUT).map_err(|e| match e {
         DeliverError::NoWindow => {
             "o my-gui não está aberto: abra o my-gui e peça de novo. Nada foi aberto nem executado.".to_string()
         }
         DeliverError::Refused => "a janela do my-gui não entendeu o pedido: ou ela é de uma versão antiga (atualize ou reabra o app), ou recusou o nome da conexão ou do banco. Nada foi aberto.".to_string(),
+        DeliverError::Denied(motivo) => format!(
+            "a janela do my-gui recusou abrir a aba: {motivo} Se nada foi aberto, confira a conexão e o banco no my-gui."
+        ),
+        DeliverError::Closed => {
+            "a janela do my-gui fechou antes de abrir a aba. Nada foi aberto nem executado.".to_string()
+        }
+        DeliverError::Io(e) if e.kind() == io::ErrorKind::TimedOut || e.kind() == io::ErrorKind::WouldBlock => {
+            format!(
+                "a janela do my-gui não respondeu a tempo ({e}): o pedido foi cancelado sem abrir a aba. Nada foi executado."
+            )
+        }
         DeliverError::Io(e) => format!(
             "a janela do my-gui não respondeu ({e}). Se ela for de uma versão antiga, atualize ou reabra o app. Confira no my-gui antes de pedir de novo: a aba pode ter sido aberta."
         ),
@@ -1204,19 +1271,86 @@ mod tests {
     }
 
     #[test]
-    fn sem_senha_corta_na_primeira_aspa_de_instrucao_de_conta() {
-        const OMITIDO: &str = "*** (omitido: pode ter senha)";
-        assert_eq!(sem_senha("CREATE USER 'u' IDENTIFIED BY 'segredo'"), format!("CREATE USER {OMITIDO}"));
-        assert_eq!(sem_senha("SET PASSWORD = PASSWORD('x''y')"), format!("SET PASSWORD = PASSWORD({OMITIDO}"));
-        assert_eq!(sem_senha("ALTER USER u IDENTIFIED BY 'a\\'b'"), format!("ALTER USER u IDENTIFIED BY {OMITIDO}"));
-        // um apóstrofo num comentário ou numa crase não pode fazer a senha sair
-        let com_comentario = sem_senha("-- don't\nALTER USER u IDENTIFIED BY 'segredo'");
+    fn log_troca_todo_literal_e_omite_comentario_e_instrucao_de_conta() {
+        assert_eq!(shown_sql("SELECT * FROM t WHERE passwd = 'x'"), "SELECT * FROM t WHERE passwd = '…'");
+        assert_eq!(shown_sql("SELECT * FROM t WHERE token = \"x\""), "SELECT * FROM t WHERE token = '…'");
+        // escapes, aspas dobradas, literal não terminado e hexadecimal não vazam
+        assert_eq!(shown_sql("SELECT 'a\\'b', 'c''d', \"e\\\"f\""), "SELECT '…', '…', '…'");
+        assert_eq!(shown_sql("SELECT 'segredo sem fechar"), "SELECT '…'");
+        assert_eq!(shown_sql("SELECT 0x736563726574, 10"), "SELECT '…', 10");
+        // comentários de linha, de bloco e `#` também saem
+        let com_comentario = shown_sql("SELECT 1 -- segredo\nFROM t /* outro segredo */ WHERE x = 2 # fim");
         assert!(!com_comentario.contains("segredo"), "{com_comentario}");
-        let com_crase = sem_senha("SELECT `d'agua` FROM t -- password 'x'");
-        assert!(!com_crase.contains("agua") || com_crase.ends_with(OMITIDO), "{com_crase}");
-        assert!(!sem_senha("/* it's */ SET PASSWORD = PASSWORD('segredo')").contains("segredo"));
-        // fora de instrução de conta, o SQL sai como veio
-        assert_eq!(sem_senha("SELECT 'a' FROM t WHERE x = \"b\""), "SELECT 'a' FROM t WHERE x = \"b\"");
+        assert!(!com_comentario.contains("outro"), "{com_comentario}");
+        assert!(!com_comentario.contains("fim"), "{com_comentario}");
+        assert!(com_comentario.contains("SELECT 1"), "{com_comentario}");
+        // instrução de conta fica fora do log inteira, com o literal já trocado ou não
+        for sql in [
+            "CREATE USER 'u' IDENTIFIED BY 'segredo'",
+            "CREATE USER u",
+            "ALTER USER u IDENTIFIED BY 'segredo'",
+            "SET PASSWORD = PASSWORD('x''y')",
+            "SET PASSWORD FOR 'u'@'h' = 'segredo'",
+            "CREATE OR REPLACE USER u",
+            "SELECT 'segredo' /* identificado */",
+        ] {
+            let out = shown_sql(sql);
+            assert!(!out.contains("segredo") && !out.contains("CREATE") && !out.contains("ALTER"), "{sql}: {out}");
+        }
+        // fora de conta e sem literal, o SQL sai como veio (comentário omitido)
+        assert_eq!(shown_sql("SELECT a + 1 FROM t"), "SELECT a + 1 FROM t");
+    }
+
+    #[test]
+    fn log_corta_depois_de_redigir_e_nao_vaza_literal_no_limite() {
+        let sql = format!("SELECT {} FROM t WHERE passwd = 'segredo'", "a".repeat(MAX_LOGGED_SQL + 100));
+        let out = shown_sql(&sql);
+        assert!(!out.contains("segredo"), "{out}");
+        assert!(out.chars().count() <= MAX_LOGGED_SQL + 1, "{}", out.chars().count());
+        assert!(out.ends_with('…'), "{out}");
+
+        let sql =
+            format!("SELECT {} FROM t WHERE token = '{}'", "a".repeat(MAX_LOGGED_SQL / 2), "x".repeat(MAX_LOGGED_SQL));
+        let out = shown_sql(&sql);
+        assert!(!out.contains(&"x".repeat(20)), "{out}");
+        assert!(out.contains("'…'"), "{out}");
+        assert!(out.chars().count() <= MAX_LOGGED_SQL + 1, "{}", out.chars().count());
+    }
+
+    #[test]
+    fn query_e_open_in_my_gravam_sql_redigido_mesmo_recusados() {
+        static SEEN: Mutex<Vec<String>> = Mutex::new(Vec::new());
+        let (myclirc, state) = files(RC);
+        let mut s = Server::new(Some(myclirc), Some(state), |m| SEEN.lock().unwrap().push(m.to_string()));
+        let segredos = ["passwd = 'x'", "token = \"x\"", "SELECT 'sem fechar", "SELECT 1 -- segredo"];
+        for sql in segredos {
+            tool(&mut s, "query", json!({ "connection": "local", "sql": sql }));
+            tool(&mut s, "open_in_my", json!({ "connection": "local", "sql": sql }));
+        }
+        // um literal que atravessaria o corte também sai inteiro como `'…'`
+        let longo = format!("SELECT '{}'", "s3cr3t".repeat(MAX_LOGGED_SQL / 6 + 20));
+        tool(&mut s, "query", json!({ "connection": "local", "sql": longo }));
+        tool(&mut s, "open_in_my", json!({ "connection": "local", "sql": longo }));
+        let seen = SEEN.lock().unwrap();
+        let tudo = seen.join("\n");
+        for segredo in ["'x'", "\"x\"", "sem fechar", "segredo", "s3cr3t"] {
+            assert!(!tudo.contains(segredo), "vazou {segredo:?} em:\n{tudo}");
+        }
+        assert!(tudo.contains("passwd = '…'"), "{tudo}");
+        assert!(tudo.contains("token = '…'"), "{tudo}");
+        assert!(seen.iter().any(|m| m.starts_with("mcp: query RECUSADA")), "{seen:?}");
+        assert!(seen.iter().any(|m| m.starts_with("mcp: open_in_my RECUSADA")), "{seen:?}");
+    }
+
+    #[test]
+    fn log_de_erro_nao_repete_o_sql() {
+        static SEEN: Mutex<Vec<String>> = Mutex::new(Vec::new());
+        let (myclirc, state) = files(RC);
+        let mut s = Server::new(Some(myclirc), Some(state), |m| SEEN.lock().unwrap().push(m.to_string()));
+        tool(&mut s, "open_in_my", json!({ "connection": "local", "sql": "SELECT 'segredo'" }));
+        let seen = SEEN.lock().unwrap();
+        let tudo = seen.join("\n");
+        assert!(!tudo.contains("segredo"), "{tudo}");
     }
 
     #[test]
@@ -1264,7 +1398,7 @@ mod tests {
     /// Os testes que falam com o socket da instância única (só Unix).
     #[cfg(unix)]
     mod entrega {
-        use std::io::Read as _;
+        use std::io::{BufReader, Read as _};
         use std::os::unix::net::UnixListener;
         use std::time::Duration;
 
@@ -1386,6 +1520,78 @@ mod tests {
             assert_eq!(r["result"]["isError"], true);
             let text = r["result"]["content"][0]["text"].as_str().unwrap();
             assert!(text.contains("atualize ou reabra o app"), "{text}");
+        }
+
+        #[test]
+        fn open_in_my_recusada_pela_janela_devolve_erro_e_nao_registra_aceita() {
+            static SEEN: Mutex<Vec<String>> = Mutex::new(Vec::new());
+            let path = dir().join("my-gui.sock");
+            let listener = UnixListener::bind(&path).unwrap();
+            let janela = std::thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut line = String::new();
+                BufReader::new(&stream).read_line(&mut line).unwrap();
+                stream.write_all(b"erro 'local': a conexao nao abriu\n").unwrap();
+            });
+            let (myclirc, state) = files(RC);
+            let mut s = Server::new(Some(myclirc), Some(state), |m| SEEN.lock().unwrap().push(m.to_string()))
+                .with_socket(Some(path));
+            let r = tool(&mut s, "open_in_my", json!({ "connection": "local", "sql": "SELECT 'segredo'" }));
+            janela.join().unwrap();
+            assert_eq!(r["result"]["isError"], true);
+            let text = r["result"]["content"][0]["text"].as_str().unwrap();
+            assert!(text.contains("a conexao nao abriu"), "{text}");
+            let seen = SEEN.lock().unwrap();
+            assert!(seen.iter().any(|m| m.starts_with("mcp: open_in_my RECUSADA")), "{seen:?}");
+            assert!(!seen.iter().any(|m| m.starts_with("mcp: open_in_my em")), "{seen:?}");
+            assert!(!seen.iter().any(|m| m.contains("segredo")), "{seen:?}");
+            assert!(seen.iter().any(|m| m.contains("'…'")), "{seen:?}");
+        }
+
+        #[test]
+        fn open_in_my_com_janela_que_fecha_antes_devolve_erro() {
+            static SEEN: Mutex<Vec<String>> = Mutex::new(Vec::new());
+            let path = dir().join("my-gui.sock");
+            let listener = UnixListener::bind(&path).unwrap();
+            let janela = std::thread::spawn(move || {
+                let (stream, _) = listener.accept().unwrap();
+                let mut line = String::new();
+                BufReader::new(&stream).read_line(&mut line).unwrap();
+                drop(stream);
+            });
+            let (myclirc, state) = files(RC);
+            let mut s = Server::new(Some(myclirc), Some(state), |m| SEEN.lock().unwrap().push(m.to_string()))
+                .with_socket(Some(path));
+            let r = tool(&mut s, "open_in_my", json!({ "connection": "local", "sql": "SELECT 1" }));
+            janela.join().unwrap();
+            assert_eq!(r["result"]["isError"], true);
+            let text = r["result"]["content"][0]["text"].as_str().unwrap();
+            assert!(text.contains("fechou antes"), "{text}");
+            let seen = SEEN.lock().unwrap();
+            assert!(seen.iter().any(|m| m.starts_with("mcp: open_in_my RECUSADA")), "{seen:?}");
+            assert!(!seen.iter().any(|m| m.starts_with("mcp: open_in_my em")), "{seen:?}");
+        }
+
+        #[test]
+        fn open_in_my_erro_no_log_nao_repete_sql_do_motivo() {
+            static SEEN: Mutex<Vec<String>> = Mutex::new(Vec::new());
+            let path = dir().join("my-gui.sock");
+            let listener = UnixListener::bind(&path).unwrap();
+            let janela = std::thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut line = String::new();
+                BufReader::new(&stream).read_line(&mut line).unwrap();
+                stream.write_all(b"erro CREATE USER 'u' IDENTIFIED BY 'segredo'\n").unwrap();
+            });
+            let (myclirc, state) = files(RC);
+            let mut s = Server::new(Some(myclirc), Some(state), |m| SEEN.lock().unwrap().push(m.to_string()))
+                .with_socket(Some(path));
+            let r = tool(&mut s, "open_in_my", json!({ "connection": "local", "sql": "SELECT 1" }));
+            janela.join().unwrap();
+            assert_eq!(r["result"]["isError"], true);
+            let seen = SEEN.lock().unwrap();
+            let tudo = seen.join("\n");
+            assert!(!tudo.contains("segredo") && !tudo.contains("CREATE USER"), "{tudo}");
         }
     }
 }

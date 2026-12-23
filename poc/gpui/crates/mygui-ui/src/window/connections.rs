@@ -558,7 +558,11 @@ fn import_beekeeper_summary() -> Result<String, String> {
 }
 
 /// Grava as conexões encontradas em `source` sem sobrescrever aliases e monta o resumo.
-fn import_summary(source: &str, path: &std::path::Path, found: &[SavedConnection]) -> Result<String, String> {
+pub(super) fn import_summary(
+    source: &str,
+    path: &std::path::Path,
+    found: &[SavedConnection],
+) -> Result<String, String> {
     if found.is_empty() {
         return Err(format!("O {source} não tem conexões MySQL/MariaDB para importar."));
     }
