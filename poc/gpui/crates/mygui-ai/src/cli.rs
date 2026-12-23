@@ -17,9 +17,14 @@ use crate::{Config, Prompt, Provider};
 
 const MAX_STDERR: usize = 16 * 1024;
 
-type ChildSlot = Arc<Mutex<Option<Child>>>;
+pub(crate) type ChildSlot = Arc<Mutex<Option<Child>>>;
 
 static ACTIVE: Mutex<Vec<Weak<Mutex<Option<Child>>>>> = Mutex::new(Vec::new());
+
+/// Trava dos testes que criam CLIs falsos ou que chamam `close_all` (que mata todos os processos
+/// ativos). Compartilhada com `claude_mcp`: um teste por vez, e nenhum fork enquanto um script é escrito.
+#[cfg(test)]
+pub(crate) static CLI_TEST_LOCK: Mutex<()> = Mutex::new(());
 
 /// Sinal de cancelamento compartilhado entre a interface e a thread de streaming. Em provedores
 /// via subprocesso (`ClaudeCli`), cancelar mata o processo filho na hora, sem esperar a próxima
@@ -52,7 +57,7 @@ impl Cancel {
     }
 
     /// Associa um processo filho recém-criado; devolve `false` se o cancelamento já aconteceu.
-    fn attach(&self, slot: &ChildSlot) -> bool {
+    pub(crate) fn attach(&self, slot: &ChildSlot) -> bool {
         let mut guard = self.child.lock().unwrap_or_else(|e| e.into_inner());
         *guard = Some(slot.clone());
         drop(guard);
@@ -60,7 +65,7 @@ impl Cancel {
     }
 }
 
-fn register_active(slot: &ChildSlot) {
+pub(crate) fn register_active(slot: &ChildSlot) {
     let mut active = ACTIVE.lock().unwrap_or_else(|e| e.into_inner());
     active.retain(|w| w.strong_count() > 0);
     active.push(Arc::downgrade(slot));
@@ -83,12 +88,12 @@ pub fn close_all() {
     }
 }
 
-struct ChildGuard {
-    slot: ChildSlot,
+pub(crate) struct ChildGuard {
+    pub(crate) slot: ChildSlot,
 }
 
 impl ChildGuard {
-    fn kill_and_wait(&self) {
+    pub(crate) fn kill_and_wait(&self) {
         let child = self.slot.lock().unwrap_or_else(|e| e.into_inner()).take();
         if let Some(mut c) = child {
             _ = c.kill();
@@ -624,8 +629,6 @@ mod tests {
 
     use super::*;
     use crate::Provider;
-
-    static CLI_TEST_LOCK: Mutex<()> = Mutex::new(());
 
     fn cli_cfg(path: &str, model: &str) -> Config {
         cli_cfg_for("claude-cli", path, model)

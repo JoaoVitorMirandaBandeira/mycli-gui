@@ -12,6 +12,7 @@ mod help;
 mod history;
 mod password;
 mod settings;
+mod settings_mcp;
 pub(crate) use settings::AiRuntime;
 mod shutdown;
 mod sidebar;
