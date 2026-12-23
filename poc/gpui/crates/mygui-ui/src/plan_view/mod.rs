@@ -3,7 +3,7 @@
 //! detalhes do nó selecionado. O modo JSON mostra o EXPLAIN formatado.
 mod ai;
 mod details;
-mod minimap;
+pub(crate) mod minimap;
 mod node;
 mod ribbon;
 pub use ribbon::{PREF_KEY as RIBBON_PREF_KEY, set_open as set_ribbon_open};
@@ -12,7 +12,7 @@ mod sqlcode;
 mod suggest;
 mod svg;
 mod tables;
-mod transform;
+pub(crate) mod transform;
 
 use std::cell::Cell;
 use std::collections::HashMap;

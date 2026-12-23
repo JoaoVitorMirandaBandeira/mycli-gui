@@ -5,7 +5,22 @@ Esta é a POC da casca nativa do my-gui. Ela traz:
 - editor SQL com destaque, autocomplete e recolhimento;
 - grade virtualizada;
 - consulta real com cancelamento;
-- diagrama do plano de execução com zoom e arrastar.
+- diagrama do plano de execução com zoom e arrastar;
+- mapa visual do banco pela paleta **Mapa do banco** ou pelo menu da conexão.
+
+O Mapa lê os metadados somente ao abrir e organiza os cartões em segundo plano. PK e IX
+marcam chaves primárias e colunas indexadas; linhas cheias são FKs declaradas, tracejadas
+são deduções pelo nome. Selecione uma ligação para ver colunas e confiança, gerar JOIN ou
+preparar uma FK (o servidor pode recusá-la por tipos, MyISAM ou valores órfãos).
+
+Busque tabelas pelo nome e clique num resultado para centralizá-lo. Ctrl+clique combina tabelas
+para gerar SELECT pelo caminho mais curto. Foco de 1 ou 2 saltos recorta os vizinhos; Esc
+volta ao mapa inteiro e depois fecha. Arraste para navegar, use a roda ou +/− para zoom,
+F para ajustar e o minimapa para saltar. SVG e PNG exportam o recorte inteiro; o PNG reduz
+mapas acima de 16 milhões de pixels ou 8192 px por lado. Também é possível copiar Mermaid.
+
+Todo SQL gerado abre em **nova aba, sem executar**, no destino do mapa. Mudar de aba,
+conexão ou banco fecha o mapa e descarta resultados atrasados, preservando o editor original.
 
 A organização já é a da v2: as regras ficam separadas da interface e são verificadas pelas mesmas fixtures da v1 (`tests/spec/`).
 

@@ -2,7 +2,7 @@ use gpui_kit::{Pixels, Point, point, px};
 
 /// Zoom e deslocamento do diagrama: coordenadas do plano → pixels da área visível.
 #[derive(Clone, Copy, Debug)]
-pub(super) struct Transform {
+pub(crate) struct Transform {
     pub zoom: f32,
     pub offset: Point<Pixels>,
 }

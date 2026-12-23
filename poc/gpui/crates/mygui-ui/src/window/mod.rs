@@ -5,6 +5,7 @@
 //! conexão ou o banco na aba ativa troca só o destino dela.
 mod commands;
 mod connections;
+mod er_map;
 mod goto;
 mod header;
 pub use header::MACOS_TRAFFIC_LIGHTS;
@@ -87,6 +88,10 @@ pub(crate) fn sidebar_extent(cx: &App) -> f32 {
 
 pub(crate) fn bind_keys(cx: &mut App) {
     cx.bind_keys([
+        KeyBinding::new(secondary!("enter"), crate::tab::RunStatement, Some("MainWindow")),
+        KeyBinding::new("f5", crate::tab::RunStatement, Some("MainWindow")),
+        KeyBinding::new(secondary!("e"), crate::tab::ExplainStatement, Some("MainWindow")),
+        KeyBinding::new(secondary!("shift-enter"), crate::tab::RunScript, Some("MainWindow")),
         KeyBinding::new(secondary!("t"), NewTab, None),
         KeyBinding::new("alt-n", NewTab, None),
         KeyBinding::new(secondary!("w"), CloseTab, None),
@@ -196,6 +201,7 @@ pub struct MainWindow {
     _save: Task<()>,
     /// Leitura do mapa do banco (◫ na lateral); um novo clique substitui o anterior.
     _er_map: Task<()>,
+    map: Option<er_map::OpenMap>,
     _subs: Vec<Subscription>,
 }
 
@@ -267,6 +273,7 @@ impl MainWindow {
             close_prompt: false,
             _save: Task::ready(()),
             _er_map: Task::ready(()),
+            map: None,
             _subs: subs,
         };
         // a sessão anterior volta: cada aba com o próprio alias e banco, e a aba ativa
@@ -416,6 +423,7 @@ impl MainWindow {
     }
 
     fn open_query_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.revelar_aba(window, cx);
         let origin = self.active_tab().clone();
         let conn = origin.read(cx).connection().clone();
         let paths = cx.prompt_for_paths(gpui_kit::PathPromptOptions {
@@ -623,6 +631,7 @@ impl MainWindow {
     }
 
     pub fn activate(&mut self, i: usize, window: &mut Window, cx: &mut Context<Self>) {
+        self.revelar_aba(window, cx);
         self.tabs.ativar(i);
         self.sync_sidebar_target(cx);
         self.prompt_if_needed(cx);
@@ -812,7 +821,7 @@ impl MainWindow {
 
     /// ▶ Executar do cabeçalho: roda na aba ativa, onde quer que esteja o foco.
     pub fn run_active(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.active_tab().clone().update(cx, |t, cx| t.run(false, window, cx));
+        self.executar_aba(window, cx, |t, window, cx| t.run(false, window, cx));
     }
 
     /// ■ Cancelar do cabeçalho: cancela a consulta da aba ativa.
@@ -822,6 +831,7 @@ impl MainWindow {
 
     /// Fecha a aba `i`; com alterações pendentes na grade, pergunta antes.
     pub fn close(&mut self, i: usize, window: &mut Window, cx: &mut Context<Self>) {
+        self.revelar_aba(window, cx);
         let Some(tab) = self.tabs.get(i) else { return };
         let transaction = tab.read(cx).has_managed_work();
         if !transaction && !tab.read(cx).has_pending_edits(cx) {
@@ -991,6 +1001,7 @@ impl MainWindow {
 
 impl Render for MainWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.check_map(cx);
         let p = Palette::of(cx);
         let width = f32::from(window.viewport_size().width);
         let header = header::render(self, &p, width, window.is_fullscreen(), cx);
@@ -1004,6 +1015,14 @@ impl Render for MainWindow {
         let tab_bar = tab_bar::render(self.tabs.itens(), self.tabs.ativa(), &p, cx);
         div()
             .key_context("MainWindow")
+            .on_action(cx.listener(|this, _: &crate::tab::RunStatement, window, cx| this.run_active(window, cx)))
+            .on_action(cx.listener(|this, _: &crate::tab::ExplainStatement, window, cx| {
+                this.executar_aba(window, cx, |t, window, cx| t.run(true, window, cx));
+            }))
+            .on_action(cx.listener(|this, _: &crate::tab::RunScript, window, cx| {
+                this.executar_aba(window, cx, Tab::run_script);
+            }))
+            .on_action(cx.listener(|this, _: &crate::tab::CancelRun, window, cx| this.cancel_active(window, cx)))
             .on_action(cx.listener(|this, _: &NewTab, window, cx| _ = this.new_tab("", window, cx)))
             .on_action(cx.listener(|this, _: &CloseTab, window, cx| this.close(this.tabs.ativa(), window, cx)))
             .on_action(cx.listener(|this, _: &NextTab, window, cx| this.cycle(1, window, cx)))
@@ -1042,17 +1061,14 @@ impl Render for MainWindow {
             .font_family(Palette::ui(cx))
             .text_size(px(14.))
             .child(header)
-            .child(
-                div().flex().flex_1().min_h_0().children(sidebar).child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .flex_1()
-                        .min_w_0()
-                        .child(tab_bar)
-                        .child(div().flex_1().min_h_0().child(self.active_tab().clone())),
-                ),
-            )
+            .child(div().flex().flex_1().min_h_0().children(sidebar).child(
+                div().flex().flex_col().flex_1().min_w_0().child(tab_bar).child(div().flex_1().min_h_0().child(
+                    match &self.map {
+                        Some(map) => map.view.clone().into_any_element(),
+                        None => self.active_tab().clone().into_any_element(),
+                    },
+                )),
+            ))
     }
 }
 
@@ -1102,6 +1118,7 @@ impl MainWindow {
             close_prompt: false,
             _save: Task::ready(()),
             _er_map: Task::ready(()),
+            map: None,
             _subs: Vec::new(),
         };
         this.new_tab(initial_sql, window, cx);
