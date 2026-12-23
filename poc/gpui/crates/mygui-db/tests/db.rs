@@ -1376,6 +1376,41 @@ fn aplicar_script(base: &db::Session, banco: &str, roteiro: &str) -> db::DbResul
 }
 
 #[test]
+fn aba_lenta_nao_bloqueia_outra_aba() {
+    let Ok(url) = std::env::var("MYGUI_TEST_DSN") else { return };
+    let info = db::ConnInfo::from_url(&url).unwrap();
+    let mut lenta = db::Session::connect(&info).expect("conectar aba lenta");
+    let mut rapida = db::Session::connect(&info).expect("conectar aba rápida");
+    let consulta = std::thread::spawn(move || lenta.query("SELECT SLEEP(3)", 1).map(|_| ()));
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    let inicio = std::time::Instant::now();
+    rapida.query("SELECT 1", 1).expect("aba rápida");
+    assert!(inicio.elapsed() < std::time::Duration::from_secs(2), "a aba rápida esperou a lenta");
+    consulta.join().unwrap().expect("aba lenta");
+}
+
+#[test]
+fn transacao_aberta_nao_aparece_na_outra_aba() {
+    let Ok(url) = std::env::var("MYGUI_TEST_DSN") else { return };
+    let info = db::ConnInfo::from_url(&url).unwrap();
+    let mut admin = db::Session::connect(&info).expect("conectar");
+    // a limpeza é declarada antes das abas: as abas fecham primeiro, e a transação aberta some antes do DROP
+    let _limpeza = LimpezaDeBancos::nova(&admin, &["_mygui_aba_transacao"]);
+    admin.query("CREATE DATABASE IF NOT EXISTS _mygui_aba_transacao", 0).unwrap();
+    admin.query("CREATE TABLE _mygui_aba_transacao.autores (id INT PRIMARY KEY)", 0).unwrap();
+    let mut aba_a = db::Session::connect(&info).expect("conectar aba A");
+    let mut aba_b = db::Session::connect(&info).expect("conectar aba B");
+    aba_a.query("BEGIN", 0).unwrap();
+    aba_a.query("INSERT INTO _mygui_aba_transacao.autores VALUES (99)", 0).unwrap();
+    let conta = "SELECT COUNT(*) FROM _mygui_aba_transacao.autores WHERE id = 99";
+    let vista_b = aba_b.query(conta, 1).unwrap();
+    assert_eq!(vista_b[0].rows[0][0].as_deref(), Some("0"), "a aba B viu a transação não confirmada");
+    let vista_a = aba_a.query(conta, 1).unwrap();
+    assert_eq!(vista_a[0].rows[0][0].as_deref(), Some("1"), "a própria aba não viu a inserção");
+    aba_a.query("ROLLBACK", 0).unwrap();
+}
+
+#[test]
 fn schema_read_de_dois_bancos_iguais_da_diff_vazio() {
     let Some(mut s) = session() else { return };
     let a = "_mygui_diff_37_igual_a";

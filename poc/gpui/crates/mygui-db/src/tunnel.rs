@@ -2,7 +2,9 @@
 //! O destino é um host do `~/.ssh/config` (ProxyJump, porta, usuário e chave vêm de lá) ou
 //! `usuário@bastion`. Um túnel por (destino, host do banco, porta), reaproveitado entre as abas;
 //! se o `ssh` morreu (VPN caiu, servidor fechou), o próximo `connect` abre outro.
-//! O `ssh` é filho do app: [`close_all`] encerra todos ao sair, e o `Drop` de cada um também.
+//! O `ssh` é filho do app: [`close_all`] encerra todos ao sair, e o `Drop` de cada um também. Se o app
+//! morre sem isso (SIGKILL, queda, fim da sessão gráfica), o vigia do grupo (unix, #29) mata o `ssh` e os
+//! saltos do ProxyJump: nenhum processo fica órfão.
 //!
 //! Frase da chave: o `ssh` roda primeiro sem perguntar nada (`BatchMode`), como sempre. Só se a
 //! autenticação falhar e o app tiver a frase do destino ([`definir_frase`]) há uma segunda tentativa,
@@ -63,17 +65,61 @@ struct Key {
 struct Tunnel {
     child: Child,
     local_port: u16,
+    /// O vigia é líder do grupo em que o `ssh` roda (#29, só unix). É colhido por último, para o pid (e o
+    /// grupo) não ser reaproveitado antes de o grupo ser morto.
+    #[cfg(unix)]
+    vigia: Vigia,
 }
 
 impl Drop for Tunnel {
     fn drop(&mut self) {
+        // o grupo (com os saltos do ProxyJump) é o do vigia: matá-lo antes de colher o `ssh`
         #[cfg(unix)]
-        if let Some(group) = rustix::process::Pid::from_raw(self.child.id() as i32) {
-            // O ProxyJump cria outros processos ssh no mesmo grupo do túnel.
-            _ = rustix::process::kill_process_group(group, rustix::process::Signal::KILL);
-        }
+        self.vigia.matar_grupo();
         _ = self.child.kill();
         _ = self.child.wait();
+    }
+}
+
+/// Script do vigia (#29, só unix): lê uma linha de stdin, cuja outra ponta só o app segura. Quando o app
+/// morre, a leitura termina e o vigia mata o próprio grupo (`kill 0`), onde está o `ssh`. Não há texto do
+/// túnel aqui: o que o `ssh` recebe nunca passa pelo shell.
+#[cfg(unix)]
+const VIGIA: &str = "read -r _; kill -9 0";
+
+/// O vigia do túnel (#29, só unix): um `sh` que é líder do próprio grupo de processos, e o `ssh` entra
+/// nele. Ele não faz nada além de esperar o pipe do app fechar. Sem o vigia, o túnel não abre.
+#[cfg(unix)]
+struct Vigia(Child);
+
+#[cfg(unix)]
+impl Vigia {
+    fn new() -> std::io::Result<Self> {
+        Command::new("/bin/sh")
+            .args(["-c", VIGIA, "mygui-vigia"])
+            .process_group(0)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map(Self)
+    }
+
+    /// Mata o grupo do túnel (o `ssh` e os saltos). Só vale enquanto o vigia não foi colhido: até lá o pid,
+    /// e com ele o grupo, não é reaproveitado.
+    fn matar_grupo(&self) {
+        if let Some(grupo) = rustix::process::Pid::from_raw(self.0.id() as i32) {
+            _ = rustix::process::kill_process_group(grupo, rustix::process::Signal::KILL);
+        }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for Vigia {
+    fn drop(&mut self) {
+        self.matar_grupo();
+        _ = self.0.kill();
+        _ = self.0.wait();
     }
 }
 
@@ -435,14 +481,18 @@ fn responder_askpass_para(socket: &Path, pedido: &str, saida: &mut dyn std::io::
 
 /// Inicia `cmd` (o `ssh`) e espera a porta local responder, ou o processo sair com erro.
 fn spawn(mut cmd: Command, key: &Key, local_port: u16, timeout: Duration, modo: Modo) -> Result<Tunnel, Falha> {
-    #[cfg(unix)]
-    cmd.process_group(0);
     let lote = matches!(modo, Modo::Lote);
     #[cfg(unix)]
     let mut askpass = match &modo {
         Modo::Lote => None,
         Modo::Frase { frase, programa } => Some(preparar_askpass(&mut cmd, frase, programa).map_err(Falha::Outra)?),
     };
+    // o vigia vem antes do `ssh`, que entra no grupo dele: sem vigia o túnel não abre (#29)
+    #[cfg(unix)]
+    let vigia = Vigia::new()
+        .map_err(|e| Falha::Outra(DbError::Tunnel(format!("não foi possível criar o vigia do túnel: {e}"))))?;
+    #[cfg(unix)]
+    cmd.process_group(vigia.0.id() as i32);
     let child = cmd
         .args(args(key, local_port, lote))
         .stdin(Stdio::null())
@@ -450,7 +500,12 @@ fn spawn(mut cmd: Command, key: &Key, local_port: u16, timeout: Duration, modo: 
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|e| Falha::Outra(DbError::Tunnel(format!("não foi possível iniciar o ssh: {e}"))))?;
-    let mut tunnel = Tunnel { child, local_port };
+    let mut tunnel = Tunnel {
+        child,
+        local_port,
+        #[cfg(unix)]
+        vigia,
+    };
     let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, local_port));
     let deadline = Instant::now() + timeout;
     loop {
@@ -1053,5 +1108,245 @@ mod tests {
     fn destino_invalido_nao_executa_nada() {
         let err = local_port("-oProxyCommand=touch /tmp/x", "h", 3306).unwrap_err();
         assert!(err.to_string().contains("inválido"), "{err}");
+    }
+
+    /// Script do `ssh` falso dos testes de processo (#29): um `sleep` em segundo plano, filho do `ssh`. O
+    /// `ssh` grava `$$ $!` (ele e o filho) em `$MYGUI_TESTE_PIDS`, com troca atômica, e espera.
+    #[cfg(unix)]
+    const SSH_COM_FILHO: &str = "sleep 30 & echo \"$$ $!\" > \"$MYGUI_TESTE_PIDS.tmp\" && mv \"$MYGUI_TESTE_PIDS.tmp\" \"$MYGUI_TESTE_PIDS\"\nwait";
+
+    /// Um `ssh` falso com o script acima, gravando os pids em `arquivo`.
+    #[cfg(unix)]
+    fn ssh_com_filho(arquivo: PathBuf) -> impl Fn() -> Command {
+        move || {
+            let mut cmd = fake_ssh(SSH_COM_FILHO);
+            cmd.env("MYGUI_TESTE_PIDS", &arquivo);
+            cmd
+        }
+    }
+
+    /// Grava `linha` em `arquivo` com troca atômica: quem lê nunca vê a linha pela metade.
+    #[cfg(unix)]
+    fn gravar(arquivo: &Path, linha: &str) {
+        let tmp = arquivo.with_extension("tmp");
+        std::fs::write(&tmp, format!("{linha}\n")).unwrap();
+        std::fs::rename(&tmp, arquivo).unwrap();
+    }
+
+    /// Espera `arquivo` ter uma linha completa e devolve os números dela.
+    #[cfg(unix)]
+    fn esperar_numeros(arquivo: &Path) -> Vec<u32> {
+        let fim = Instant::now() + Duration::from_secs(10);
+        loop {
+            if let Some(texto) = std::fs::read_to_string(arquivo).ok().filter(|t| t.ends_with('\n')) {
+                return texto.split_whitespace().map(|p| p.parse().unwrap()).collect();
+            }
+            assert!(Instant::now() < fim, "{} não apareceu", arquivo.display());
+            std::thread::sleep(POLL);
+        }
+    }
+
+    /// O processo está vivo? Zumbi (morto, ainda sem pai que o colha) conta como morto. `ps` vale no Linux e no macOS.
+    #[cfg(unix)]
+    fn vivo(pid: u32) -> bool {
+        let saida = Command::new("ps").args(["-o", "stat=", "-p", &pid.to_string()]).output().unwrap();
+        let stat = String::from_utf8_lossy(&saida.stdout);
+        let stat = stat.trim();
+        !stat.is_empty() && !stat.starts_with('Z')
+    }
+
+    /// Espera até 5 s pelo fim de `pid`.
+    #[cfg(unix)]
+    fn esperar_morto(pid: u32, quem: &str) {
+        let fim = Instant::now() + Duration::from_secs(5);
+        while vivo(pid) {
+            assert!(Instant::now() < fim, "{quem} (pid {pid}) continuou vivo depois de 5 s");
+            std::thread::sleep(POLL);
+        }
+    }
+
+    /// Limpeza dos testes de processo: se uma asserção falhar, o auxiliar e os pids anotados morrem mesmo
+    /// assim (o `sleep` alheio não sobra).
+    #[cfg(unix)]
+    struct Limpeza {
+        auxiliar: Child,
+        pids: Vec<u32>,
+    }
+
+    #[cfg(unix)]
+    impl Drop for Limpeza {
+        fn drop(&mut self) {
+            _ = self.auxiliar.kill();
+            _ = self.auxiliar.wait();
+            for &pid in self.pids.iter().filter(|&&p| vivo(p)) {
+                if let Some(pid) = rustix::process::Pid::from_raw(pid as i32) {
+                    _ = rustix::process::kill_process(pid, rustix::process::Signal::KILL);
+                }
+            }
+        }
+    }
+
+    /// O "app" dos testes de morte (#29): abre um túnel com o `ssh` falso, cria depois um filho alheio (que
+    /// não pode herdar a ponta do pipe do vigia) e espera. Só age com `MYGUI_TESTE_AUXILIAR` (a pasta dos
+    /// pids); nas execuções comuns, retorna logo. O teste de fora o mata.
+    #[cfg(unix)]
+    #[test]
+    fn processo_auxiliar_do_app() {
+        let Some(pasta) = std::env::var_os("MYGUI_TESTE_AUXILIAR") else { return };
+        let pasta = PathBuf::from(pasta);
+        let ouvinte = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let porta = ouvinte.local_addr().unwrap().port();
+        let tunel =
+            abrir(&chave("ssh-teste-auxiliar"), porta, &ssh_com_filho(pasta.join("ssh")), Path::new("/nao-usado"))
+                .unwrap();
+        let mut alheio = Command::new("sleep")
+            .arg("30")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        gravar(&pasta.join("app"), &format!("{} {}", tunel.vigia.0.id(), alheio.id()));
+        // o teste de fora mata este processo; se ele falhar antes, o sleep acaba sozinho
+        std::thread::sleep(Duration::from_secs(60));
+        _ = alheio.kill();
+        _ = alheio.wait();
+        drop(ouvinte);
+    }
+
+    /// Abre um túnel num processo auxiliar, mata-o com `sinal` e confere que o `ssh` falso, o filho dele e o
+    /// vigia somem em até 5 s, mesmo com um filho alheio do app ainda vivo.
+    #[cfg(unix)]
+    fn app_morto_leva_o_ssh_junto(sinal: rustix::process::Signal) {
+        let pasta = tempfile::tempdir().unwrap();
+        let auxiliar = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "tunnel::tests::processo_auxiliar_do_app", "--nocapture"])
+            .env("MYGUI_TESTE_AUXILIAR", pasta.path())
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let mut limpeza = Limpeza { auxiliar, pids: Vec::new() };
+        // cada leitura entra na guarda logo depois: se a seguinte falhar, o que já saiu é morto mesmo assim
+        let ssh_filho = esperar_numeros(&pasta.path().join("ssh"));
+        limpeza.pids.extend(&ssh_filho);
+        let app = esperar_numeros(&pasta.path().join("app"));
+        limpeza.pids.extend(&app);
+        let (ssh, filho, vigia, alheio) = (ssh_filho[0], ssh_filho[1], app[0], app[1]);
+        let auxiliar = rustix::process::Pid::from_raw(limpeza.auxiliar.id() as i32).unwrap();
+        rustix::process::kill_process(auxiliar, sinal).unwrap();
+        _ = limpeza.auxiliar.wait();
+        esperar_morto(ssh, "o ssh falso");
+        esperar_morto(filho, "o filho do ssh falso");
+        esperar_morto(vigia, "o vigia");
+        assert!(vivo(alheio), "o filho alheio do app morreu junto: o teste não provou o que devia");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ssh_morre_com_o_app_morto_por_sigkill() {
+        app_morto_leva_o_ssh_junto(rustix::process::Signal::KILL);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ssh_morre_com_o_app_morto_por_sigterm() {
+        app_morto_leva_o_ssh_junto(rustix::process::Signal::TERM);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fechamento_normal_nao_deixa_ssh_nem_vigia() {
+        let pasta = tempfile::tempdir().unwrap();
+        let ouvinte = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let porta = ouvinte.local_addr().unwrap().port();
+        let tunel =
+            abrir(&chave("ssh-teste-fechar"), porta, &ssh_com_filho(pasta.path().join("ssh")), Path::new("/nao-usado"))
+                .unwrap();
+        let ssh_filho = esperar_numeros(&pasta.path().join("ssh"));
+        let vigia = tunel.vigia.0.id();
+        assert!(vivo(vigia), "o vigia devia estar de pé enquanto o túnel está aberto");
+        drop(tunel);
+        esperar_morto(ssh_filho[0], "o ssh falso");
+        esperar_morto(ssh_filho[1], "o filho do ssh falso");
+        esperar_morto(vigia, "o vigia");
+        drop(ouvinte);
+    }
+
+    /// O `ssh` que sai com erro (sem abrir o túnel) também não deixa vigia nem grupo para trás.
+    #[cfg(unix)]
+    #[test]
+    fn ssh_que_falha_nao_deixa_vigia_para_tras() {
+        let pasta = tempfile::tempdir().unwrap();
+        // o pid do ssh e o do grupo (o vigia) saem antes da falha
+        let corpo = "echo \"$$ $(ps -o pgid= -p $$)\" > \"$MYGUI_TESTE_PIDS\"\n\
+                     echo 'ssh: connect to host bastion port 22: Connection refused' >&2\n\
+                     exit 255";
+        let mut ssh = fake_ssh(corpo);
+        ssh.env("MYGUI_TESTE_PIDS", pasta.path().join("ssh"));
+        let key = Key { dest: "bastion".into(), host: "db".into(), port: 3306 };
+        let resultado = spawn(ssh, &key, free_port().unwrap(), Duration::from_secs(5), Modo::Lote);
+        assert!(matches!(resultado, Err(Falha::Outra(_))), "a falha do ssh devia virar erro de túnel");
+        let ssh_grupo = esperar_numeros(&pasta.path().join("ssh"));
+        esperar_morto(ssh_grupo[0], "o ssh falso");
+        esperar_morto(ssh_grupo[1], "o vigia");
+    }
+
+    /// Tira do mapa os túneis dos testes, mesmo se uma asserção falhar (`fechar` é no-op para o que já saiu).
+    #[cfg(unix)]
+    struct FecharAoSair(Vec<&'static str>);
+
+    #[cfg(unix)]
+    impl Drop for FecharAoSair {
+        fn drop(&mut self) {
+            for dest in &self.0 {
+                fechar(dest, "db.interno", 3306);
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fechar_um_tunel_nao_derruba_o_outro() {
+        let pasta = tempfile::tempdir().unwrap();
+        let chave_de = |dest: &str| Key { dest: dest.into(), host: "db.interno".into(), port: 3306 };
+        let (a, b) = ("ssh-teste-dois-a", "ssh-teste-dois-b");
+        let _limpeza = FecharAoSair(vec![a, b]);
+        let ouvinte_a = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let ouvinte_b = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let tunel_a = abrir(
+            &chave_de(a),
+            ouvinte_a.local_addr().unwrap().port(),
+            &ssh_com_filho(pasta.path().join("a")),
+            Path::new("/nao-usado"),
+        )
+        .unwrap();
+        let tunel_b = abrir(
+            &chave_de(b),
+            ouvinte_b.local_addr().unwrap().port(),
+            &ssh_com_filho(pasta.path().join("b")),
+            Path::new("/nao-usado"),
+        )
+        .unwrap();
+        let (vigia_a, vigia_b) = (tunel_a.vigia.0.id(), tunel_b.vigia.0.id());
+        let pids_a = esperar_numeros(&pasta.path().join("a"));
+        let pids_b = esperar_numeros(&pasta.path().join("b"));
+        tunnels().get_or_insert_with(HashMap::new).insert(chave_de(a), tunel_a);
+        tunnels().get_or_insert_with(HashMap::new).insert(chave_de(b), tunel_b);
+
+        fechar(a, "db.interno", 3306);
+        esperar_morto(pids_a[0], "o ssh do túnel fechado");
+        esperar_morto(pids_a[1], "o filho do túnel fechado");
+        esperar_morto(vigia_a, "o vigia do túnel fechado");
+        // um tempo para o fechamento do primeiro ainda atingir o segundo, se fosse atingir
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(vivo(pids_b[0]), "fechar um túnel derrubou o ssh do outro");
+        assert!(vivo(pids_b[1]), "fechar um túnel derrubou o filho do ssh do outro");
+        assert!(vivo(vigia_b), "fechar um túnel derrubou o vigia do outro");
+
+        fechar(b, "db.interno", 3306);
+        esperar_morto(pids_b[0], "o ssh do segundo túnel");
+        esperar_morto(vigia_b, "o vigia do segundo túnel");
     }
 }
