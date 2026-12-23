@@ -1,7 +1,8 @@
 //! Permissão para mandar as linhas do resultado à IA ("Perguntar ao resultado", #40). Desligada de
 //! fábrica. Conexão salva: a permissão vai para `state.json`, na seção `ai`, em `result_grants`, presa
-//! ao alias E ao dono `usuário@host:porta` (se o alias passar a apontar para outro servidor ou usuário,
-//! não vale mais). Conexão sem alias: vale só nesta sessão (o chamador guarda o `HashSet` de donos).
+//! ao alias E ao dono `usuário@host:porta`, com ` via <ssh_host>` quando há túnel SSH (se o alias passar
+//! a apontar para outro servidor, usuário ou túnel, não vale mais). Conexão sem alias: vale só nesta
+//! sessão (o chamador guarda o `HashSet` de donos).
 //!
 //! [`decide`] é a trava: lê o `state.json` e o `~/.myclirc` de caminhos recebidos, e recusa quando não
 //! consegue ler, como o MCP faz para as conexões de Produção. Produção também vale pelo servidor: quem
@@ -19,7 +20,7 @@ use serde_json::{Value, json};
 use crate::state_file::{self, Environment, StateError};
 use crate::{ConnInfo, saved, vault};
 
-/// A conexão de onde veio o resultado: o alias (`None` se não é salva), o dono `usuário@host:porta` e o
+/// A conexão de onde veio o resultado: o alias (`None` se não é salva), o dono (ver [`dono`]) e o
 /// servidor (`host`, `porta` e o túnel `ssh_host`), para a trava de Produção pelo servidor.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AskOrigin {
@@ -32,13 +33,17 @@ pub struct AskOrigin {
 
 impl AskOrigin {
     pub fn new(alias: Option<String>, info: &ConnInfo) -> Self {
-        Self {
-            alias,
-            owner: vault::account(info),
-            host: info.host.clone(),
-            port: info.port,
-            ssh_host: info.ssh_host.clone(),
-        }
+        Self { alias, owner: dono(info), host: info.host.clone(), port: info.port, ssh_host: info.ssh_host.clone() }
+    }
+}
+
+/// O dono da permissão: `usuário@host:porta`, e ` via <ssh_host>` quando há túnel SSH. O túnel entra mesmo
+/// com host remoto, porque o mesmo `host:porta` por outro túnel pode ser outro servidor. A chave da senha no cofre
+/// continua sendo [`vault::account`].
+fn dono(info: &ConnInfo) -> String {
+    match &info.ssh_host {
+        Some(tunel) => format!("{} via {tunel}", vault::account(info)),
+        None => vault::account(info),
     }
 }
 
@@ -168,7 +173,7 @@ pub fn decide(
     if marcadas.get(alias).copied().unwrap_or_default() == Environment::Production {
         return Ok(Acesso::Producao);
     }
-    if !salvas.iter().any(|s| &s.alias == alias && vault::account(&s.info) == origin.owner) {
+    if !salvas.iter().any(|s| &s.alias == alias && dono(&s.info) == origin.owner) {
         return Err(format!("a conexão “{alias}” mudou ou não está mais no ~/.myclirc: execute a consulta de novo"));
     }
     let permitida = grants(&doc).iter().any(|g| &g.alias == alias && g.owner == origin.owner);
@@ -462,5 +467,90 @@ mod tests {
         fs::write(&state, "{ truncado").unwrap();
         assert!(grant(&state, "local", "root@127.0.0.1:3398").is_err());
         assert_eq!(fs::read_to_string(&state).unwrap(), "{ truncado");
+    }
+
+    #[test]
+    fn dono_com_tunel_inclui_o_via() {
+        let direta = ConnInfo::from_url("mysql://ana@127.0.0.1:3306/x").unwrap();
+        assert_eq!(dono(&direta), "ana@127.0.0.1:3306");
+        let via = ConnInfo::from_url("mysql://ana@127.0.0.1:3306/x?ssh_host=bastion-a").unwrap();
+        assert_eq!(dono(&via), "ana@127.0.0.1:3306 via bastion-a");
+        assert_eq!(AskOrigin::new(None, &via).owner, "ana@127.0.0.1:3306 via bastion-a");
+    }
+
+    #[test]
+    fn sessao_permissao_de_um_caminho_nao_vale_no_outro() {
+        let d = dir("sessao-tunel");
+        let state = d.join("state.json");
+        let direta = origem(None, "mysql://ana@127.0.0.1:3306/x");
+        let via_a = origem(None, "mysql://ana@127.0.0.1:3306/x?ssh_host=bastion-a");
+        let via_b = origem(None, "mysql://ana@127.0.0.1:3306/x?ssh_host=bastion-b");
+        // a permissão da conexão direta não vale pelo túnel, e o contrário também não vale
+        let mut sessao = HashSet::new();
+        sessao.insert(direta.owner.clone());
+        assert_eq!(decide(&state, None, &direta, &sessao), Ok(Acesso::Permitida));
+        assert_eq!(decide(&state, None, &via_a, &sessao), Ok(Acesso::Pedir));
+        let mut so_tunel = HashSet::new();
+        so_tunel.insert(via_a.owner.clone());
+        assert_eq!(decide(&state, None, &direta, &so_tunel), Ok(Acesso::Pedir));
+        // permissão pelo túnel A não vale pelo B, e vale pelo A
+        assert_eq!(decide(&state, None, &via_b, &so_tunel), Ok(Acesso::Pedir));
+        assert_eq!(decide(&state, None, &via_a, &so_tunel), Ok(Acesso::Permitida));
+        // o mesmo vale com host remoto: direto e pelo túnel são caminhos diferentes
+        let remoto = origem(None, "mysql://ana@db.exemplo:3306/x");
+        let remoto_via = origem(None, "mysql://ana@db.exemplo:3306/x?ssh_host=bastion-a");
+        sessao.insert(remoto.owner.clone());
+        assert_eq!(decide(&state, None, &remoto, &sessao), Ok(Acesso::Permitida));
+        assert_eq!(decide(&state, None, &remoto_via, &sessao), Ok(Acesso::Pedir));
+    }
+
+    #[test]
+    fn alias_salvo_permissao_de_um_caminho_nao_vale_no_outro() {
+        let d = dir("alias-tunel");
+        // o mesmo alias `local` em três caminhos: direto, túnel A e túnel B (dado sintético). Só o caminho
+        // muda; o alias e o servidor são os mesmos, então quem separa é o dono com o túnel.
+        let caminhos = ["", "?ssh_host=bastion-a", "?ssh_host=bastion-b"];
+        let none = HashSet::new();
+        for (i, concedido) in caminhos.into_iter().enumerate() {
+            let state = d.join(format!("state-{i}.json"));
+            let dono = origem(Some("local"), &format!("mysql://root@127.0.0.1:3306/demo{concedido}")).owner;
+            grant(&state, "local", &dono).unwrap();
+            for atual in caminhos {
+                let rc = myclirc(&d, &format!("root:segredo@127.0.0.1:3306/demo{atual}"));
+                let agora = origem(Some("local"), &format!("mysql://root@127.0.0.1:3306/demo{atual}"));
+                let esperado = if concedido == atual { Acesso::Permitida } else { Acesso::Pedir };
+                assert_eq!(
+                    decide(&state, Some(&rc), &agora, &none),
+                    Ok(esperado),
+                    "concedido {concedido:?}, agora {atual:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn alias_repontado_para_outro_tunel_perde_a_permissao() {
+        let d = dir("repontado-tunel");
+        let state = d.join("state.json");
+        let via_a = origem(Some("via"), "mysql://root@127.0.0.1:3306/demo?ssh_host=bastion-a");
+        grant(&state, "via", &via_a.owner).unwrap();
+        // o alias `via` passa a usar o bastion-b: pelo A recusa, e pelo B pede de novo (não herda a permissão)
+        let rc = d.join("myclirc");
+        fs::write(&rc, "[alias_dsn]\nvia = mysql://root:segredo@127.0.0.1:3306/demo?ssh_host=bastion-b\n").unwrap();
+        assert!(decide(&state, Some(&rc), &via_a, &HashSet::new()).is_err());
+        let via_b = origem(Some("via"), "mysql://root@127.0.0.1:3306/demo?ssh_host=bastion-b");
+        assert_eq!(decide(&state, Some(&rc), &via_b, &HashSet::new()), Ok(Acesso::Pedir));
+    }
+
+    #[test]
+    fn dono_sem_tunel_segue_igual_e_a_permissao_antiga_vale() {
+        let d = dir("sem-tunel-antigo");
+        let state = d.join("state.json");
+        let rc = myclirc(&d, "root:segredo@127.0.0.1:3306/demo");
+        // permissão gravada com o dono `usuário@host:porta`, como antes do túnel entrar no dono
+        grant(&state, "local", "root@127.0.0.1:3306").unwrap();
+        let direta = origem(Some("local"), "mysql://root@127.0.0.1:3306");
+        assert_eq!(direta.owner, "root@127.0.0.1:3306");
+        assert_eq!(decide(&state, Some(&rc), &direta, &HashSet::new()), Ok(Acesso::Permitida));
     }
 }

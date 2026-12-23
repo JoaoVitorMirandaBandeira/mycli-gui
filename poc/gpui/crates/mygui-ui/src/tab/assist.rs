@@ -2646,6 +2646,56 @@ mod tests {
         assert_eq!(acesso_liberado(&de_sessao, &sessao), Ok(Acesso::Pedir), "a próxima pergunta pede de novo");
     }
 
+    #[test]
+    fn remover_com_tunel_tira_so_o_caminho_do_tunel() {
+        // o mesmo alias `local` com duas permissões: a direta e a do túnel `bastion-a` (dado sintético)
+        let (state, rc) = arquivos(
+            "remover-tunel",
+            r#"{"ai":{"result_grants":[{"alias":"local","owner":"root@127.0.0.1:3398"},{"alias":"local","owner":"root@127.0.0.1:3398 via bastion-a"}]}}"#,
+        );
+        // o `~/.myclirc` com `local` direto (`rc`) e com `local` pelo túnel (`rc_via`): o alias é o mesmo
+        let rc_via = state.with_file_name("myclirc-via");
+        std::fs::write(&rc_via, "[alias_dsn]\nlocal = mysql://root:segredo@127.0.0.1:3398/demo?ssh_host=bastion-a\n")
+            .unwrap();
+        let direta = Gate {
+            origin: origem_de(Some("local"), "mysql://root@127.0.0.1:3398"),
+            state: Some(state.clone()),
+            myclirc: Some(rc.clone()),
+        };
+        let via_a = Gate {
+            origin: origem_de(Some("local"), "mysql://root@127.0.0.1:3398/demo?ssh_host=bastion-a"),
+            state: Some(state.clone()),
+            myclirc: Some(rc_via.clone()),
+        };
+        let mut sessao = HashSet::new();
+        assert_eq!(acesso_liberado(&direta, &sessao), Ok(Acesso::Permitida));
+        assert_eq!(acesso_liberado(&via_a, &sessao), Ok(Acesso::Permitida));
+        // "Remover" na linha do túnel: sai só ela do state.json, e a direta continua
+        tirar_permissao(&mut sessao, Some(&state), Some("local"), "root@127.0.0.1:3398 via bastion-a").unwrap();
+        let donos: Vec<String> = ai_grant::grants(&state_file::load(&state)).into_iter().map(|g| g.owner).collect();
+        assert_eq!(donos, vec!["root@127.0.0.1:3398".to_string()], "só a direta fica no state.json");
+        assert_eq!(acesso_liberado(&via_a, &sessao), Ok(Acesso::Pedir), "o túnel pede de novo");
+        assert_eq!(acesso_liberado(&direta, &sessao), Ok(Acesso::Permitida), "a direta segue");
+
+        // sessão, sem alias: "Remover" da linha do túnel tira só ela, e a direta desta sessão continua
+        let sem_alias_direta = Gate {
+            origin: origem_de(None, "mysql://ana@127.0.0.1:3398"),
+            state: Some(state.clone()),
+            myclirc: Some(rc.clone()),
+        };
+        let sem_alias_via = Gate {
+            origin: origem_de(None, "mysql://ana@127.0.0.1:3398/x?ssh_host=bastion-a"),
+            state: Some(state.clone()),
+            myclirc: Some(rc.clone()),
+        };
+        let mut sessao =
+            HashSet::from(["ana@127.0.0.1:3398".to_string(), "ana@127.0.0.1:3398 via bastion-a".to_string()]);
+        assert_eq!(acesso_liberado(&sem_alias_via, &sessao), Ok(Acesso::Permitida));
+        tirar_permissao(&mut sessao, Some(&state), None, "ana@127.0.0.1:3398 via bastion-a").unwrap();
+        assert_eq!(acesso_liberado(&sem_alias_via, &sessao), Ok(Acesso::Pedir), "o túnel pede de novo");
+        assert_eq!(acesso_liberado(&sem_alias_direta, &sessao), Ok(Acesso::Permitida), "a direta segue");
+    }
+
     #[gpui_kit::test]
     fn pergunta_nao_grava_a_pergunta_a_linha_nem_a_resposta_em_arquivo(cx: &mut TestAppContext) {
         let Some(casa) = em_casa_temporaria("pergunta_nao_grava_a_pergunta_a_linha_nem_a_resposta_em_arquivo") else {

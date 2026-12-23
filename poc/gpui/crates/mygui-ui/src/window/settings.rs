@@ -219,7 +219,7 @@ const AI_PRIVACY_BULLETS: [&str; 5] = [
 ];
 
 /// Uma conexão com permissão para "Perguntar ao resultado": `alias` se é salva (no `state.json`), ou
-/// `None` se vale só nesta sessão. O dono é `usuário@host:porta`.
+/// `None` se vale só nesta sessão. O dono é `usuário@host:porta`, com ` via <ssh_host>` se há túnel SSH.
 #[derive(Clone)]
 struct PermissaoLinha {
     alias: Option<String>,
@@ -1272,7 +1272,7 @@ impl SettingsDialog {
                     .items_center()
                     .justify_between()
                     .gap_2()
-                    .child(div().text_size(px(12.5)).text_color(p.fg).child(quem))
+                    .child(div().flex_1().min_w_0().text_size(px(12.5)).text_color(p.fg).child(quem))
                     .child(
                         button(("perm-remover", i), p)
                             .py(px(2.))
