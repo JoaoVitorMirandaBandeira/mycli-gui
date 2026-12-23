@@ -4,28 +4,54 @@
 //! linhas do script estão comentadas em bloco `DESTRUTIVO` ou `PENDENTE`.
 //!
 //! Leitura incompleta: o `information_schema` (e a leitura de definições) deixa de fora o que o
-//! usuário não enxerga, e os avisos contam isso em texto. Um objeto de fora de um lado não pode
-//! parecer removido do outro, nem gerar `CREATE` ou `DROP` no script. Por isso cada aviso tira do
-//! dois lados só o que ele aponta (índice, FK, tabela ou código) antes do `diff`; aviso que não diz
-//! o que saiu esconde os removidos. Assim a árvore e o script continuam batendo.
+//! usuário não enxerga. Um objeto de fora de um lado não pode parecer removido do outro, nem gerar
+//! `CREATE` ou `DROP` no script. Por isso cada aviso da leitura diz o `Efeito` que tem (o que ele
+//! tirou, se tirou algo) e a comparação tira dos dois lados só isso, antes do `diff`. Aviso sem efeito
+//! declarado esconde os removidos. Assim a árvore e o script continuam batendo. A comparação nunca lê
+//! o texto do aviso.
 use crate::schema_diff::{
     Atributo, Banco, ChaveEstrangeira, Codigo, Coluna, Delta, Diferencas, Indice, MudancaTabela, Tabela, TipoCodigo,
     diff, script,
 };
 
-/// O que um aviso de omissão tira da comparação, lido do texto que `schema_read` escreve.
+/// O que um aviso da leitura tira da comparação: um objeto que a leitura deixou de fora.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Alvo {
     /// Índice `nome` da tabela `tabela`: só ele sai.
     Indice { tabela: String, nome: String },
     /// Chave estrangeira `nome` da tabela `tabela`: só ela sai.
     ChaveEstrangeira { tabela: String, nome: String },
-    /// Tabela inteira (coluna gerada não lida).
+    /// Tabela inteira (coluna gerada que não pôde ser lida).
     Tabela(String),
-    /// View ou rotina com este nome.
-    Codigo(String),
-    /// Objeto de tipo que o aviso não diz (`Objeto `x` do tipo ...`): tabela e código com este nome.
+    /// View ou rotina com este nome e tipo (procedure e função podem ter o mesmo nome).
+    Codigo { tipo: TipoCodigo, nome: String },
+    /// Objeto de tipo que o modelo não representa: tabela e código com este nome.
     Ambos(String),
+}
+
+/// O efeito de um aviso da leitura na comparação. Quem escreve o aviso é quem diz o efeito.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Efeito {
+    /// Nada saiu: o objeto foi lido e o aviso só informa (recurso que o modelo não representa, ou
+    /// o que foi mantido como está).
+    Nada,
+    /// Tira da comparação só o alvo indicado.
+    Fora(Alvo),
+    /// Efeito não declarado: por precaução, as remoções de ambos os lados ficam escondidas.
+    Desconhecido,
+}
+
+/// Um aviso da leitura: o texto que a tela mostra e o efeito dele na comparação.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AvisoLeitura {
+    pub texto: String,
+    pub efeito: Efeito,
+}
+
+impl AvisoLeitura {
+    pub fn new(texto: impl Into<String>, efeito: Efeito) -> Self {
+        Self { texto: texto.into(), efeito }
+    }
 }
 
 /// Os alvos das omissões de um lado. `desconhecido` quando algum aviso não diz o que saiu: nada é
@@ -89,50 +115,15 @@ impl Comparacao {
     }
 }
 
-/// Avisos da leitura que não deixam nada de fora: informam recursos que o modelo não representa.
-fn informativo(aviso: &str) -> bool {
-    aviso.contains("usava DEFINER")
-        || aviso.contains("tem partição")
-        || aviso.starts_with("A restrição CHECK")
-        || aviso.starts_with("O trigger ")
-        || aviso.starts_with("O event ")
-}
-
-/// Textos entre crases de um aviso (`` `t`.`c` `` dá `t` e `c`).
-fn entre_crases(aviso: &str) -> Vec<String> {
-    aviso.split('`').enumerate().filter(|(i, s)| i % 2 == 1 && !s.is_empty()).map(|(_, s)| s.to_string()).collect()
-}
-
-/// O alvo de um aviso de omissão, lido do texto que `schema_read` escreve. `None` quando o aviso
-/// não diz o que ficou de fora (então não há como podar só aquilo).
-fn alvo(aviso: &str) -> Option<Alvo> {
-    let nomes = entre_crases(aviso);
-    let primeiro = nomes.first()?.clone();
-    if aviso.starts_with("O índice `") && nomes.len() >= 2 {
-        return Some(Alvo::Indice { nome: nomes[0].clone(), tabela: nomes[1].clone() });
-    }
-    if aviso.starts_with("A chave estrangeira `") && nomes.len() >= 2 {
-        return Some(Alvo::ChaveEstrangeira { nome: nomes[0].clone(), tabela: nomes[1].clone() });
-    }
-    if aviso.starts_with("A expressão da coluna gerada `") {
-        return Some(Alvo::Tabela(primeiro));
-    }
-    if aviso.starts_with("Objeto `") {
-        return Some(Alvo::Ambos(primeiro));
-    }
-    let codigo = ["view", "procedure", "função"]
-        .iter()
-        .any(|t| aviso.starts_with(&format!("A {t} `")) || aviso.contains(&format!("da {t} `")));
-    codigo.then_some(Alvo::Codigo(primeiro))
-}
-
-/// Os alvos das omissões que um lado deixou, pelos avisos da leitura.
-pub fn omitidos(avisos: &[String]) -> Poda {
+/// Os alvos das omissões que um lado deixou, pelos efeitos dos avisos. Aviso sem efeito (`Nada`)
+/// não tira nada.
+pub fn omitidos(avisos: &[AvisoLeitura]) -> Poda {
     let mut poda = Poda::default();
-    for aviso in avisos.iter().filter(|a| !informativo(a)) {
-        match alvo(aviso) {
-            Some(a) => poda.alvos.push(a),
-            None => poda.desconhecido = true,
+    for aviso in avisos {
+        match &aviso.efeito {
+            Efeito::Nada => {}
+            Efeito::Fora(alvo) => poda.alvos.push(alvo.clone()),
+            Efeito::Desconhecido => poda.desconhecido = true,
         }
     }
     poda
@@ -150,7 +141,8 @@ fn podar(banco: &mut Banco, alvos: &[Alvo]) {
     });
     banco.codigo.retain(|c| {
         !alvos.iter().any(|a| match a {
-            Alvo::Codigo(n) | Alvo::Ambos(n) => igual(n, &c.nome),
+            Alvo::Codigo { tipo, nome } => *tipo == c.tipo && igual(nome, &c.nome),
+            Alvo::Ambos(n) => igual(n, &c.nome),
             _ => false,
         })
     });
@@ -175,7 +167,7 @@ fn descricao(alvo: &Alvo) -> String {
         Alvo::Indice { tabela, nome } => format!("índice `{nome}` da tabela `{tabela}`"),
         Alvo::ChaveEstrangeira { tabela, nome } => format!("chave estrangeira `{nome}` da tabela `{tabela}`"),
         Alvo::Tabela(nome) => format!("tabela `{nome}`"),
-        Alvo::Codigo(nome) => format!("view ou rotina `{nome}`"),
+        Alvo::Codigo { nome, .. } => format!("view ou rotina `{nome}`"),
         Alvo::Ambos(nome) => format!("objeto `{nome}`"),
     }
 }
@@ -190,9 +182,9 @@ fn sem_removidos(dif: &mut Diferencas) {
 /// Compara a origem (o desejado) com o destino (o atual). `avisos_*` são as leituras de cada lado.
 pub fn comparar(
     mut origem: Banco,
-    avisos_origem: &[String],
+    avisos_origem: &[AvisoLeitura],
     mut destino: Banco,
-    avisos_destino: &[String],
+    avisos_destino: &[AvisoLeitura],
 ) -> Comparacao {
     let (po, pd) = (omitidos(avisos_origem), omitidos(avisos_destino));
     let alvos: Vec<Alvo> = po.alvos.iter().chain(pd.alvos.iter()).cloned().collect();
@@ -206,8 +198,8 @@ pub fn comparar(
     let script = script(&dif);
     let avisos = avisos_origem
         .iter()
-        .map(|a| format!("Origem: {a}"))
-        .chain(avisos_destino.iter().map(|a| format!("Destino: {a}")))
+        .map(|a| format!("Origem: {}", a.texto))
+        .chain(avisos_destino.iter().map(|a| format!("Destino: {}", a.texto)))
         .collect();
     let mut omitidos: Vec<String> = alvos.iter().map(descricao).collect();
     omitidos.sort();
@@ -529,73 +521,59 @@ mod tests {
         Banco { tabelas, codigo }
     }
 
-    fn sem_avisos() -> Vec<String> {
+    fn sem_avisos() -> Vec<AvisoLeitura> {
         Vec::new()
     }
 
+    fn fora(texto: &str, alvo: Alvo) -> AvisoLeitura {
+        AvisoLeitura::new(texto, Efeito::Fora(alvo))
+    }
+
+    /// O que a árvore mostra: nomes de objeto e os itens (coluna, índice, FK) de cada um.
+    fn itens(c: &Comparacao) -> Vec<String> {
+        arvore(c, &Filtro::default())
+            .into_iter()
+            .map(|l| match l {
+                Linha::Objeto { nome, .. } => nome,
+                Linha::Detalhe(d) => d.item,
+                Linha::Secao { .. } => String::new(),
+            })
+            .collect()
+    }
+
     #[test]
-    fn omitidos_tira_nomes_entre_crases_e_ignora_os_informativos() {
+    fn omitidos_so_olha_o_efeito_e_ignora_os_que_nao_tiram_nada() {
         let avisos = vec![
-            "A tabela `t` tem partição, recurso que o modelo não representa.".to_string(),
-            "O trigger `trg` da tabela `t` não é representado no modelo.".to_string(),
-            "A restrição CHECK `ck` da tabela `t` não é representada no modelo.".to_string(),
-            "O event `ev` não é representado no modelo.".to_string(),
-            "A definição da view `v` usava DEFINER; o DEFINER foi removido.".to_string(),
-            "O índice `ix` da tabela `pedidos` usa expressão, que não é representada no modelo: índice ignorado."
-                .to_string(),
-            "Sem permissão para ver a definição da procedure `p`: objeto ignorado.".to_string(),
+            AvisoLeitura::new("A tabela `t` tem partição, recurso que o modelo não representa.", Efeito::Nada),
+            AvisoLeitura::new("O event `ev` não é representado no modelo.", Efeito::Nada),
+            fora(
+                "O índice `ix` da tabela `pedidos` usa expressão.",
+                Alvo::Indice { tabela: "pedidos".into(), nome: "ix".into() },
+            ),
+            fora(
+                "Sem permissão para ver a definição da procedure `p`.",
+                Alvo::Codigo { tipo: TipoCodigo::Procedure, nome: "p".into() },
+            ),
         ];
         let poda = omitidos(&avisos);
         assert_eq!(
             poda.alvos,
-            [Alvo::Indice { tabela: "pedidos".into(), nome: "ix".into() }, Alvo::Codigo("p".into()),]
+            [
+                Alvo::Indice { tabela: "pedidos".into(), nome: "ix".into() },
+                Alvo::Codigo { tipo: TipoCodigo::Procedure, nome: "p".into() },
+            ]
         );
         assert!(!poda.desconhecido);
-        assert!(omitidos(&["aviso sem crase: objeto ignorado.".to_string()]).desconhecido);
-    }
-
-    #[test]
-    fn textos_reais_de_aviso_do_schema_read_viram_o_alvo_certo() {
-        // os textos são os de `mygui-db/src/schema_read.rs`; se um mudar, este teste acusa
-        let casos: [(&str, Option<Alvo>); 10] = [
-            (
-                "O índice `ix` da tabela `t` usa expressão, que não é representada no modelo: índice ignorado.",
-                Some(Alvo::Indice { nome: "ix".into(), tabela: "t".into() }),
-            ),
-            (
-                "O índice `ix` da tabela `t` é invisível, que não é representado no modelo: índice ignorado.",
-                Some(Alvo::Indice { nome: "ix".into(), tabela: "t".into() }),
-            ),
-            (
-                "A chave estrangeira `fk` da tabela `t` aponta para outro (banco `outro`) e não é representada no modelo.",
-                Some(Alvo::ChaveEstrangeira { nome: "fk".into(), tabela: "t".into() }),
-            ),
-            (
-                "A chave estrangeira `fk` da tabela `t` não tem tabela referenciada e foi ignorada.",
-                Some(Alvo::ChaveEstrangeira { nome: "fk".into(), tabela: "t".into() }),
-            ),
-            (
-                "A chave estrangeira `fk` da tabela `t` tem metadados incompletos e foi ignorada.",
-                Some(Alvo::ChaveEstrangeira { nome: "fk".into(), tabela: "t".into() }),
-            ),
-            (
-                "A expressão da coluna gerada `t`.`c` não pôde ser lida: atributo gerado ignorado.",
-                Some(Alvo::Tabela("t".into())),
-            ),
-            ("Objeto `x` do tipo `EVENTO` não é representado no modelo.", Some(Alvo::Ambos("x".into()))),
-            ("A view `v` sumiu entre a listagem e o SHOW CREATE: objeto ignorado.", Some(Alvo::Codigo("v".into()))),
-            ("Não foi possível ler a definição da função `f`: objeto ignorado.", Some(Alvo::Codigo("f".into()))),
-            ("Algo que não diz o que saiu.", None),
-        ];
-        for (aviso, esperado) in casos {
-            assert_eq!(alvo(aviso), esperado, "{aviso}");
-        }
+        // o texto não importa: sem efeito declarado, esconde as remoções
+        assert!(omitidos(&[AvisoLeitura::new("aviso sem crase: objeto ignorado.", Efeito::Desconhecido)]).desconhecido);
     }
 
     #[test]
     fn coluna_gerada_tira_a_tabela_e_nunca_um_objeto_chamado_como_a_coluna() {
-        let avisos =
-            vec!["A expressão da coluna gerada `t`.`c` não pôde ser lida: atributo gerado ignorado.".to_string()];
+        let avisos = vec![fora(
+            "A expressão da coluna gerada `t`.`c` não pôde ser lida: atributo gerado ignorado.",
+            Alvo::Tabela("t".into()),
+        )];
         assert_eq!(omitidos(&avisos).alvos, [Alvo::Tabela("t".into())]);
         let origem =
             banco(vec![tabela("t", vec![coluna("id", "int")]), tabela("c", vec![coluna("id", "int")])], vec![]);
@@ -615,7 +593,10 @@ mod tests {
         // a origem não conseguiu ler a view `v`: ela existe no destino, mas não some de propósito
         let origem = banco(vec![], vec![]);
         let destino = banco(vec![], vec![view("v", "CREATE VIEW `v` AS SELECT 1")]);
-        let avisos = vec!["Sem permissão para ver a definição da view `v`: objeto ignorado.".to_string()];
+        let avisos = vec![fora(
+            "Sem permissão para ver a definição da view `v`: objeto ignorado.",
+            Alvo::Codigo { tipo: TipoCodigo::View, nome: "v".into() },
+        )];
         let c = comparar(origem, &avisos, destino, &sem_avisos());
         assert!(c.dif.codigo.is_empty(), "{:?}", c.dif);
         assert!(!c.script.contains("DROP VIEW"), "{}", c.script);
@@ -627,7 +608,10 @@ mod tests {
     fn view_omitida_nao_tira_tabela_de_mesmo_nome() {
         let origem = banco(vec![tabela("v", vec![coluna("id", "int")])], vec![]);
         let destino = banco(vec![tabela("v", vec![coluna("id", "int"), coluna("x", "int")])], vec![]);
-        let avisos = vec!["A view `v` sumiu entre a listagem e o SHOW CREATE: objeto ignorado.".to_string()];
+        let avisos = vec![fora(
+            "A view `v` sumiu entre a listagem e o SHOW CREATE: objeto ignorado.",
+            Alvo::Codigo { tipo: TipoCodigo::View, nome: "v".into() },
+        )];
         let c = comparar(origem, &avisos, destino, &sem_avisos());
         assert_eq!(c.dif.tabelas.len(), 1, "{:?}", c.dif);
     }
@@ -638,10 +622,10 @@ mod tests {
         let mut no_destino = tabela("pedidos", vec![coluna("id", "int"), coluna("extra", "int")]);
         no_destino.indices.push(indice("ix_novo", "id"));
         let destino = banco(vec![no_destino], vec![]);
-        let avisos = vec![
-            "O índice `ix_novo` da tabela `pedidos` usa expressão, que não é representada no modelo: índice ignorado."
-                .to_string(),
-        ];
+        let avisos = vec![fora(
+            "O índice `ix_novo` da tabela `pedidos` usa expressão, que não é representada no modelo: índice ignorado.",
+            Alvo::Indice { tabela: "pedidos".into(), nome: "ix_novo".into() },
+        )];
         let c = comparar(origem, &avisos, destino, &sem_avisos());
         // o cabeçalho do script cita "DROP INDEX" em texto; o que importa é o índice não aparecer
         assert!(!c.script.contains("ix_novo"), "{}", c.script);
@@ -655,10 +639,10 @@ mod tests {
         no_destino.indices.push(indice("ix_novo", "id"));
         let origem = banco(vec![tabela("pedidos", vec![coluna("id", "int")])], vec![]);
         let destino = banco(vec![no_destino], vec![]);
-        let avisos = vec![
-            "O índice `ix_novo` da tabela `pedidos` usa expressão, que não é representada no modelo: índice ignorado."
-                .to_string(),
-        ];
+        let avisos = vec![fora(
+            "O índice `ix_novo` da tabela `pedidos` usa expressão, que não é representada no modelo: índice ignorado.",
+            Alvo::Indice { tabela: "pedidos".into(), nome: "ix_novo".into() },
+        )];
         let c = comparar(origem, &avisos, destino, &sem_avisos());
         assert!(c.dif.tabelas.is_empty(), "{:?}", c.dif);
         assert!(!c.script.contains("ix_novo"), "{}", c.script);
@@ -670,7 +654,7 @@ mod tests {
         let origem = banco(vec![tabela("a", vec![coluna("id", "int")])], vec![]);
         let destino =
             banco(vec![tabela("a", vec![coluna("id", "int")]), tabela("sumiu", vec![coluna("id", "int")])], vec![]);
-        let avisos = vec!["Algo ficou de fora sem nome: objeto ignorado.".to_string()];
+        let avisos = vec![AvisoLeitura::new("Algo ficou de fora sem nome: objeto ignorado.", Efeito::Desconhecido)];
         let c = comparar(origem, &avisos, destino, &sem_avisos());
         assert!(c.sem_removidos);
         assert!(!c.script.contains("DROP TABLE"), "{}", c.script);
@@ -679,24 +663,139 @@ mod tests {
 
     #[test]
     fn aviso_desconhecido_com_crase_ainda_esconde_os_removidos() {
-        // o aviso cita um nome entre crases, mas não diz o tipo nem o que saiu: não dá para podar
+        // o texto cita um nome entre crases, mas o efeito não diz o que saiu: esconde as remoções
         let origem = banco(vec![tabela("a", vec![coluna("id", "int")])], vec![]);
         let destino = banco(vec![tabela("a", vec![coluna("id", "int")]), tabela("sumiu", vec![])], vec![]);
-        let avisos = vec!["Algo do `servidor` ficou de fora.".to_string()];
+        let avisos = vec![AvisoLeitura::new("Algo do `servidor` ficou de fora.", Efeito::Desconhecido)];
         let c = comparar(origem, &avisos, destino, &sem_avisos());
         assert!(c.sem_removidos);
         assert!(!c.script.contains("DROP TABLE"), "{}", c.script);
     }
 
     #[test]
-    fn avisos_informativos_nao_podam_nada() {
+    fn avisos_sem_efeito_nao_podam_nada() {
         let origem = banco(vec![tabela("t", vec![coluna("id", "int")])], vec![]);
         let destino = banco(vec![tabela("t", vec![coluna("id", "int"), coluna("extra", "int")])], vec![]);
-        let avisos = vec!["A tabela `t` tem partição, recurso que o modelo não representa.".to_string()];
+        let avisos =
+            vec![AvisoLeitura::new("A tabela `t` tem partição, recurso que o modelo não representa.", Efeito::Nada)];
         let c = comparar(origem, &avisos, destino, &sem_avisos());
         assert!(!c.incompleta());
         assert_eq!(c.dif.tabelas.len(), 1);
         assert!(c.script.contains("DROP COLUMN `extra`"), "{}", c.script);
+    }
+
+    #[test]
+    fn view_com_aviso_de_qualificador_nos_dois_lados_mostra_a_diferenca_real() {
+        // as duas views foram lidas; o aviso só diz que um qualificador foi mantido: a diferença aparece
+        let aviso = |nome: &str| {
+            AvisoLeitura::new(
+                format!(
+                    "Na definição da view `{nome}`, o qualificador `loja.` estava em posição ambígua e foi mantido como está."
+                ),
+                Efeito::Nada,
+            )
+        };
+        let origem = banco(vec![], vec![view("v", "CREATE VIEW `v` AS SELECT 1")]);
+        let destino = banco(vec![], vec![view("v", "CREATE VIEW `v` AS SELECT 2")]);
+        let c = comparar(origem, &[aviso("v")], destino, &[aviso("v")]);
+        assert!(
+            c.dif.codigo.iter().any(|d| matches!(d, Delta::Alterado { antes, .. } if antes.nome == "v")),
+            "{:?}",
+            c.dif
+        );
+        assert!(c.script.contains("`v`"), "{}", c.script);
+        assert!(
+            arvore(&c, &Filtro::default())
+                .iter()
+                .any(|l| matches!(l, Linha::Objeto { nome, mudanca: Mudanca::Alterado, .. } if nome == "v")),
+            "{:?}",
+            c.dif
+        );
+        assert!(!c.incompleta());
+    }
+
+    #[test]
+    fn aviso_de_escape_nao_esconde_a_tabela_removida() {
+        let origem = banco(vec![tabela("a", vec![coluna("id", "int")])], vec![]);
+        let destino =
+            banco(vec![tabela("a", vec![coluna("id", "int")]), tabela("sumiu", vec![coluna("id", "int")])], vec![]);
+        let avisos = vec![AvisoLeitura::new(
+            "Não foi possível extrair a expressão gerada da coluna `a`.`x` do SHOW CREATE TABLE; o escape do information_schema foi desfeito.",
+            Efeito::Nada,
+        )];
+        let c = comparar(origem, &avisos, destino, &sem_avisos());
+        assert!(!c.sem_removidos);
+        assert!(
+            c.dif.tabelas.iter().any(|d| matches!(d, Delta::Removido { item, .. } if item.nome == "sumiu")),
+            "{:?}",
+            c.dif
+        );
+        assert!(c.script.contains("DROP TABLE `sumiu`"), "{}", c.script);
+    }
+
+    #[test]
+    fn cada_efeito_poda_so_o_seu_alvo() {
+        // o destino tem, de cada tipo, um item que o aviso tira e um que deve continuar na árvore
+        let fk = |nome: &str| ChaveEstrangeira {
+            nome: nome.into(),
+            colunas: vec!["id".into()],
+            tabela_ref: "pai".into(),
+            colunas_ref: vec!["id".into()],
+            on_delete: "RESTRICT".into(),
+            on_update: "RESTRICT".into(),
+        };
+        let mut t = tabela("t", vec![coluna("id", "int")]);
+        t.indices = vec![indice("ix_alvo", "id"), indice("ix_outro", "id")];
+        t.chaves_estrangeiras = vec![fk("fk_alvo"), fk("fk_outra")];
+        let destino = banco(
+            vec![
+                t,
+                tabela("tab_alvo", vec![]),
+                tabela("tab_outra", vec![]),
+                tabela("obj_alvo", vec![]),
+                tabela("obj_outro", vec![]),
+            ],
+            vec![
+                view("v_alvo", "CREATE VIEW `v_alvo` AS SELECT 1"),
+                view("v_outra", "CREATE VIEW `v_outra` AS SELECT 1"),
+            ],
+        );
+        let origem = banco(vec![tabela("t", vec![coluna("id", "int")])], vec![]);
+        let casos = [
+            (Alvo::Indice { tabela: "t".into(), nome: "ix_alvo".into() }, "ix_alvo", "ix_outro"),
+            (Alvo::ChaveEstrangeira { tabela: "t".into(), nome: "fk_alvo".into() }, "fk_alvo", "fk_outra"),
+            (Alvo::Tabela("tab_alvo".into()), "tab_alvo", "tab_outra"),
+            (Alvo::Codigo { tipo: TipoCodigo::View, nome: "v_alvo".into() }, "v_alvo", "v_outra"),
+            (Alvo::Ambos("obj_alvo".into()), "obj_alvo", "obj_outro"),
+        ];
+        for (alvo, some, fica) in casos {
+            let aviso = AvisoLeitura::new("aviso de teste", Efeito::Fora(alvo.clone()));
+            let c = comparar(origem.clone(), &[], destino.clone(), &[aviso]);
+            let nomes = itens(&c);
+            assert!(!nomes.iter().any(|n| n.contains(some)), "{alvo:?} deixou {some}: {nomes:?}");
+            assert!(nomes.iter().any(|n| n.contains(fica)), "{alvo:?} tirou {fica}: {nomes:?}");
+        }
+    }
+
+    #[test]
+    fn procedure_e_funcao_de_mesmo_nome_nao_se_podam_juntas() {
+        let rotina = |tipo: TipoCodigo| Codigo { tipo, nome: "r".into(), definicao: "CREATE ...".into() };
+        let destino = banco(vec![], vec![rotina(TipoCodigo::Procedure), rotina(TipoCodigo::Function)]);
+        let avisos = vec![fora(
+            "Sem permissão para ver a definição da procedure `r`: objeto ignorado.",
+            Alvo::Codigo { tipo: TipoCodigo::Procedure, nome: "r".into() },
+        )];
+        let c = comparar(banco(vec![], vec![]), &avisos, destino, &sem_avisos());
+        let removidos: Vec<TipoCodigo> = c
+            .dif
+            .codigo
+            .iter()
+            .filter_map(|d| match d {
+                Delta::Removido { item, .. } => Some(item.tipo),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(removidos, [TipoCodigo::Function], "{:?}", c.dif);
     }
 
     #[test]

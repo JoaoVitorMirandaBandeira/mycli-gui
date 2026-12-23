@@ -1,8 +1,9 @@
 //! Comparar schemas (#37): escolhe origem e destino, lê os dois bancos em segundo plano e mostra
 //! as diferenças e o script. O script altera só o DESTINO, para ficar igual à ORIGEM. Esta tela só
 //! LÊ: "Abrir em nova aba" abre a aba no destino sem executar nada.
-use std::sync::Arc;
+use std::future::Future;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use gpui_kit::TestSupportExt as _;
@@ -20,7 +21,7 @@ use mygui_core::schema_compare::{
     Classe, Comparacao, Detalhe, Filtro, Linha, Mudanca, arvore, classificar_script, comparar,
 };
 use mygui_db::state_file::Environment;
-use mygui_db::{ConnInfo, DbError, Leitura, Session, kill_query};
+use mygui_db::{ConnInfo, DbError, DbResult, Leitura, Session, kill_query};
 
 use super::MainWindow;
 use crate::connection::Connection;
@@ -54,13 +55,12 @@ const ALTURA_AVISOS: f32 = 5. * ROW_H;
 const BANCOS_DE_SISTEMA: [&str; 4] = ["mysql", "information_schema", "performance_schema", "sys"];
 /// Quanto a leitura de um lado pode levar, no total, antes de ser cancelada.
 const LIMITE: Duration = Duration::from_secs(120);
-/// Intervalo entre os `KILL QUERY` repetidos de um cancelamento.
+/// Primeiro intervalo entre os `KILL QUERY` repetidos de um cancelamento; dobra a cada rodada.
 const INTERVALO_KILL: Duration = Duration::from_millis(250);
-/// Quantos `KILL QUERY` um cancelamento tenta antes de desistir.
-const TENTATIVAS_KILL: u32 = 40;
-/// Quanto o fechamento espera as leituras pararem antes de fechar o túnel delas assim mesmo.
-const ESPERA_TUNEIS: Duration = Duration::from_secs(12);
-/// Passo da espera acima.
+/// Teto do intervalo entre os `KILL QUERY`: a leitura pode durar, e o kill continua pedindo.
+const INTERVALO_MAX: Duration = Duration::from_secs(4);
+/// Passo das esperas: dentro de cada intervalo do `KILL` (para a leitura que termina soltar o laço
+/// logo) e entre as conferências do fechamento do túnel.
 const PASSO_ESPERA: Duration = Duration::from_millis(100);
 /// Fases da leitura de um lado, para mostrar o progresso.
 const CONECTANDO: u8 = 0;
@@ -75,14 +75,15 @@ fn chave(escolha: &Escolha) -> Chave {
 
 /// Controle de uma leitura: o id da conexão de leitura (para o `KILL QUERY`), a fase e os sinais de
 /// cancelamento, de tempo esgotado e de fim. Cada lado tem o seu.
-struct Controle {
+pub(super) struct Controle {
     info: ConnInfo,
     id: AtomicU32,
     fase: AtomicU8,
     cancelado: AtomicBool,
     expirou: AtomicBool,
     terminou: AtomicBool,
-    /// Laços de `KILL QUERY` ainda rodando: o túnel só fecha depois deles.
+    /// Laços de `KILL QUERY` ainda rodando (contados antes de a thread nascer): o túnel só fecha
+    /// depois deles.
     kills: AtomicU32,
 }
 
@@ -113,52 +114,86 @@ impl Controle {
         !self.cancelado.swap(true, Ordering::SeqCst)
     }
 
-    /// Cancela a leitura sem esperar: o `KILL QUERY` repetido roda em outra thread.
+    /// Cancela a leitura sem esperar: o laço de `KILL QUERY` roda em outra thread. O laço é contado
+    /// antes de a thread nascer, para o fechamento do túnel nunca ver a leitura parada sem ele.
     fn cancelar(self: &Arc<Self>) {
         if self.marcar() {
+            self.kills.fetch_add(1, Ordering::SeqCst);
             let controle = self.clone();
             std::thread::spawn(move || controle.laco_de_kill());
         }
     }
 
-    /// Cancela e espera os `KILL QUERY` (ou o prazo de tentativas). Usado ao fechar o app, onde o
+    /// Cancela e espera o laço de `KILL QUERY`, até a leitura terminar. Usado ao fechar o app, onde o
     /// tempo é limitado por `run_bounded`.
     fn cancelar_bloqueante(&self) {
-        self.marcar();
-        self.laco_de_kill();
+        if self.marcar() {
+            self.kills.fetch_add(1, Ordering::SeqCst);
+            self.laco_de_kill();
+        }
     }
 
-    /// Repete o `KILL QUERY` até a leitura terminar. Um kill entre duas consultas do `ler_banco` não
-    /// pega nada, por isso a repetição.
     fn laco_de_kill(&self) {
-        self.kills.fetch_add(1, Ordering::SeqCst);
-        for _ in 0..TENTATIVAS_KILL {
-            if self.terminou.load(Ordering::SeqCst) {
-                break;
-            }
+        self.laco(|id| kill_query(&self.info, id), std::thread::sleep);
+    }
+
+    /// Repete o `KILL QUERY` até a leitura terminar, com intervalo crescente até `INTERVALO_MAX`. Não
+    /// há limite de tentativas: enquanto a leitura roda, o túnel dela não pode fechar. Um kill entre
+    /// duas consultas do `ler_banco` não pega nada, por isso a repetição. `matar` e `dormir` vêm de
+    /// fora para o teste; a espera anda em passos de `PASSO_ESPERA`.
+    fn laco(&self, mut matar: impl FnMut(u32) -> DbResult<()>, mut dormir: impl FnMut(Duration)) {
+        let mut intervalo = INTERVALO_KILL;
+        while !self.terminou.load(Ordering::SeqCst) {
             let id = self.id.load(Ordering::SeqCst);
             if id != 0 {
-                _ = kill_query(&self.info, id);
+                // um kill que falha (servidor fora do ar, por exemplo) só espera a próxima rodada
+                _ = matar(id);
             }
-            std::thread::sleep(INTERVALO_KILL);
+            let mut esperado = Duration::ZERO;
+            while esperado < intervalo && !self.terminou.load(Ordering::SeqCst) {
+                let passo = PASSO_ESPERA.min(intervalo - esperado);
+                dormir(passo);
+                esperado += passo;
+            }
+            intervalo = (intervalo * 2).min(INTERVALO_MAX);
         }
         self.kills.fetch_sub(1, Ordering::SeqCst);
     }
 }
 
-/// Lê o banco numa sessão própria, que fecha ao sair (com a conexão e o túnel dela).
+/// Marca a leitura como terminada ao sair de escopo. Vale também quando a tarefa é descartada sem
+/// rodar (a tela solta o lado antes de ela começar) e quando a leitura entra em pânico: sem isso, o
+/// laço de `KILL` nunca pararia.
+struct Terminou(Arc<Controle>);
+
+impl Drop for Terminou {
+    fn drop(&mut self) {
+        self.0.terminou.store(true, Ordering::SeqCst);
+    }
+}
+
+/// A leitura de um lado, para rodar em segundo plano. O `Terminou` vai junto no futuro.
+fn leitura_em_segundo_plano(controle: Arc<Controle>, db: String) -> impl Future<Output = Result<Leitura, DbError>> {
+    let terminou = Terminou(controle.clone());
+    async move {
+        let _terminou = terminou;
+        ler(&controle, &db)
+    }
+}
+
+/// Lê o banco numa sessão própria, que fecha ao sair (com a conexão e o túnel dela). Não abre
+/// conexão nem manda consulta depois do cancelamento.
 fn ler(controle: &Controle, db: &str) -> Result<Leitura, DbError> {
-    let resultado = (|| {
-        let mut sessao = Session::connect(&controle.info)?;
-        controle.id.store(sessao.connection_id(), Ordering::SeqCst);
-        if controle.cancelado.load(Ordering::SeqCst) {
-            return Err(DbError::Cancelled);
-        }
-        controle.fase.store(LENDO, Ordering::SeqCst);
-        sessao.ler_banco(db)
-    })();
-    controle.terminou.store(true, Ordering::SeqCst);
-    resultado
+    if controle.cancelado.load(Ordering::SeqCst) {
+        return Err(DbError::Cancelled);
+    }
+    let mut sessao = Session::connect(&controle.info)?;
+    controle.id.store(sessao.connection_id(), Ordering::SeqCst);
+    if controle.cancelado.load(Ordering::SeqCst) {
+        return Err(DbError::Cancelled);
+    }
+    controle.fase.store(LENDO, Ordering::SeqCst);
+    sessao.ler_banco_cancelavel(db, &|| controle.cancelado.load(Ordering::SeqCst))
 }
 
 /// Conexão e banco escolhidos para um lado. `alias` `None` é a conexão da URL (`MYGUI_DSN`).
@@ -219,13 +254,69 @@ impl Drop for Lado {
     }
 }
 
+/// O script classificado e a linha mais longa dele. Calculado uma vez por comparação: a tecla do
+/// filtro só refaz a árvore.
+struct Roteiro {
+    linhas: Vec<(Classe, String)>,
+    /// Índice da linha mais longa: o `uniform_list` mede a rolagem horizontal por ela.
+    linha_mais_longa: usize,
+}
+
+impl Roteiro {
+    fn de(script: &str) -> Self {
+        let linhas = classificar_script(script);
+        Self { linha_mais_longa: indice_da_linha_mais_longa(&linhas), linhas }
+    }
+}
+
 /// Árvore e script já prontos para desenhar: refeitos quando a comparação chega, o filtro muda ou um
 /// chip é clicado, e não a cada repintura.
 struct Vista {
+    /// A comparação que deu esta vista: se a atual for outra, o roteiro é refeito.
+    comparacao: Arc<Comparacao>,
     linhas: Arc<Vec<Linha>>,
-    script: Arc<Vec<(Classe, String)>>,
-    /// Índice da linha mais longa: o `uniform_list` mede a rolagem horizontal por ela.
-    linha_mais_longa: usize,
+    roteiro: Arc<Roteiro>,
+}
+
+/// Leituras soltas por uma tela fechada (ou trocada) que ainda rodam ou têm `KILL QUERY` em curso.
+/// Ficam na janela, não na tela: a próxima tela que fechar espera por elas antes de fechar um túnel.
+pub(super) type LeiturasSoltas = Arc<Mutex<Vec<Arc<Controle>>>>;
+
+/// Há leitura solta ainda lendo ou com `KILL QUERY` em curso? Tira do registro as que terminaram.
+fn leituras_pendentes(soltas: &LeiturasSoltas) -> bool {
+    let mut lista = soltas.lock().unwrap_or_else(PoisonError::into_inner);
+    lista.retain(|c| !c.encerrada());
+    !lista.is_empty()
+}
+
+/// Fecha os túneis só quando nenhuma leitura solta roda mais (`pendentes`): um laço de `KILL` ainda em
+/// curso abriria outro `ssh` depois do fechamento. Espera com `passo` entre as conferências, sem
+/// limite; depois `fechar` confere cada túnel e o fecha.
+async fn fechar_tuneis_quando_livres<Espera: Future<Output = ()>>(
+    pendentes: impl Fn() -> bool,
+    tuneis: &[Arc<ConnInfo>],
+    mut passo: impl FnMut() -> Espera,
+    mut fechar: impl FnMut(&Arc<ConnInfo>),
+) {
+    while pendentes() {
+        passo().await;
+    }
+    for info in tuneis {
+        fechar(info);
+    }
+}
+
+/// Cancelamentos das leituras soltas, para o encerramento do app (com prazo, em `run_bounded`).
+pub(super) fn jobs_de_cancelamento_soltas(soltas: &LeiturasSoltas) -> Vec<Box<dyn FnOnce() + Send>> {
+    let lista = soltas.lock().unwrap_or_else(PoisonError::into_inner);
+    lista
+        .iter()
+        .filter(|c| !c.encerrada())
+        .map(|controle| {
+            let controle = controle.clone();
+            Box::new(move || controle.cancelar_bloqueante()) as Box<dyn FnOnce() + Send>
+        })
+        .collect()
 }
 
 /// Estado da tela "Comparar schemas". `geracao` muda a cada troca, nova leitura e cancelamento:
@@ -443,12 +534,17 @@ impl MainWindow {
     /// os túneis que ficaram sem uso. Devolve se havia tela.
     pub(super) fn fechar_comparacao(&mut self, cx: &mut Context<Self>) -> bool {
         let Some(cmp) = self.schemas.take() else { return false };
-        let controles = cmp.controles();
-        let Comparar { origem, destino, criados, .. } = cmp;
-        // soltar os lados cancela as leituras deles (ver `Lado::drop`)
+        let Comparar { origem, destino, criados, leituras, .. } = cmp;
+        // soltar os lados cancela as leituras deles (ver `Lado::drop`); só depois disso o que ainda
+        // roda vai para o registro da janela, que o fechamento dos túneis espera
         drop(origem);
         drop(destino);
-        self.soltar_criados(criados, controles, cx);
+        {
+            let mut soltas = self.leituras_soltas.lock().unwrap_or_else(PoisonError::into_inner);
+            soltas.retain(|c| !c.encerrada());
+            soltas.extend(leituras.into_iter().filter(|c| !c.encerrada()));
+        }
+        self.soltar_criados(criados, cx);
         true
     }
 
@@ -470,9 +566,9 @@ impl MainWindow {
     }
 
     /// Solta os destinos que a tela abriu e que nenhuma aba usa, e fecha os túneis deles que ficaram
-    /// sem uso. O túnel só fecha depois que as leituras param (até `ESPERA_TUNEIS`), em segundo plano:
-    /// a tela não espera e um `KILL QUERY` ainda em curso não reabre um túnel já fechado.
-    fn soltar_criados(&mut self, criados: Vec<Chave>, controles: Vec<Arc<Controle>>, cx: &mut Context<Self>) {
+    /// sem uso. O túnel só fecha depois que as leituras soltas param, em segundo plano: a tela não
+    /// espera, e um `KILL QUERY` ainda em curso não reabre um túnel já fechado.
+    fn soltar_criados(&mut self, criados: Vec<Chave>, cx: &mut Context<Self>) {
         let mut tuneis = Vec::new();
         for chave in criados {
             let Some(target) = self.targets.get(&chave) else { continue };
@@ -490,23 +586,23 @@ impl MainWindow {
         if tuneis.is_empty() {
             return;
         }
+        let soltas = self.leituras_soltas.clone();
+        let executor = cx.background_executor().clone();
         cx.spawn(async move |this, cx| {
-            let passos = ESPERA_TUNEIS.as_millis() / PASSO_ESPERA.as_millis();
-            for _ in 0..passos {
-                if controles.iter().all(|c| c.encerrada()) {
-                    break;
-                }
-                cx.background_executor().timer(PASSO_ESPERA).await;
-            }
-            for info in tuneis {
-                let Some(dest) = info.ssh_host.clone() else { continue };
-                // rechecado na hora: uma aba pode ter aberto o mesmo túnel enquanto esperávamos
-                let livre = this.update(cx, |w, cx| !w.tunel_em_uso(&info, cx)).unwrap_or(false);
-                if livre {
-                    let (host, porta) = (info.host.clone(), info.port);
-                    cx.background_executor().spawn(async move { mygui_db::tunnel::fechar(&dest, &host, porta) }).await;
-                }
-            }
+            fechar_tuneis_quando_livres(
+                || leituras_pendentes(&soltas),
+                &tuneis,
+                || executor.timer(PASSO_ESPERA),
+                |info| {
+                    // conferido na hora: uma aba pode ter aberto o mesmo túnel enquanto esperávamos
+                    let livre = this.update(cx, |w, cx| !w.tunel_em_uso(info, cx)).unwrap_or(false);
+                    if livre && let Some(dest) = info.ssh_host.clone() {
+                        let (host, porta) = (info.host.clone(), info.port);
+                        executor.spawn(async move { mygui_db::tunnel::fechar(&dest, &host, porta) }).detach();
+                    }
+                },
+            )
+            .await;
         })
         .detach();
     }
@@ -593,10 +689,7 @@ impl MainWindow {
         let snapshot = instantanea(conn.read(cx));
         let controle = Controle::novo((*conn.read(cx).info).clone());
         let executor = cx.background_executor().clone();
-        let leitura = cx.background_spawn({
-            let controle = controle.clone();
-            async move { ler(&controle, &db) }
-        });
+        let leitura = cx.background_spawn(leitura_em_segundo_plano(controle.clone(), db));
         let limite = cx.background_spawn({
             let controle = controle.clone();
             let executor = executor.clone();
@@ -710,21 +803,21 @@ impl MainWindow {
         cx.notify();
     }
 
-    /// Refaz a árvore e o script classificado a partir da comparação e do filtro atuais. Chamado na
-    /// chegada da comparação, a cada tecla do filtro e a cada chip: a repintura só desenha o que cabe.
+    /// Refaz a árvore a partir da comparação e do filtro atuais. Chamado na chegada da comparação, a
+    /// cada tecla do filtro e a cada chip: a repintura só desenha o que cabe. O script só se classifica
+    /// de novo quando a comparação é outra (ver `Roteiro`).
     pub(super) fn atualizar_vista(&mut self, cx: &mut Context<Self>) {
         let Some(cmp) = self.schemas.as_mut() else { return };
         let Some(comparacao) = cmp.comparacao.clone() else {
             cmp.vista = None;
             return;
         };
+        let roteiro = match cmp.vista.as_ref().filter(|v| Arc::ptr_eq(&v.comparacao, &comparacao)) {
+            Some(vista) => vista.roteiro.clone(),
+            None => Arc::new(Roteiro::de(&comparacao.script)),
+        };
         let filtro = Filtro { texto: cmp.filtro.read(cx).value().to_string(), mudanca: cmp.mudanca };
-        let script = classificar_script(&comparacao.script);
-        cmp.vista = Some(Vista {
-            linhas: Arc::new(arvore(&comparacao, &filtro)),
-            linha_mais_longa: indice_da_linha_mais_longa(&script),
-            script: Arc::new(script),
-        });
+        cmp.vista = Some(Vista { linhas: Arc::new(arvore(&comparacao, &filtro)), roteiro, comparacao });
         cmp.selecionada = None;
         cx.notify();
     }
@@ -1142,9 +1235,9 @@ impl MainWindow {
         .size_full();
         let painel = painel_selecao(selecionada.and_then(|i| vista.linhas.get(i)), &cores);
 
-        let total_script = vista.script.len();
-        let script_linhas = vista.script.clone();
-        let linha_mais_longa = vista.linha_mais_longa;
+        let total_script = vista.roteiro.linhas.len();
+        let script_linhas = vista.roteiro.clone();
+        let linha_mais_longa = vista.roteiro.linha_mais_longa;
         let script_scroll = cmp.script_scroll.clone();
         // o handle de rolagem comum, para a barra horizontal desenhar a posição da lista
         let handle_barra = cmp.script_scroll.0.borrow().base_handle.clone();
@@ -1155,7 +1248,7 @@ impl MainWindow {
             cx.processor(move |_, range: std::ops::Range<usize>, _, _| {
                 range
                     .map(|i| {
-                        let (classe, texto) = &script_linhas[i];
+                        let (classe, texto) = &script_linhas.linhas[i];
                         let cor = match classe {
                             Classe::Ativo => cores.fg,
                             Classe::Comentario => cores.mut_,
@@ -1462,6 +1555,8 @@ mod tests {
                 w.schemas.as_mut().unwrap().origem.situacao = Situacao::Lendo(controle.clone());
                 // a escolha muda: a geração avança e o resultado antigo não entra
                 w.schemas.as_mut().unwrap().parar();
+                // o laço de `KILL` que `parar` iniciou sai quando a leitura (aqui, fingida) terminar
+                controle.terminou.store(true, Ordering::SeqCst);
                 w.receber(0, geracao_antiga, controle, Ok(leitura("velha")), cx);
                 assert!(matches!(w.schemas.as_ref().unwrap().origem.situacao, Situacao::Parada));
             });
@@ -1482,6 +1577,8 @@ mod tests {
                 let outro = Controle::novo((*w.active_connection(cx).read(cx).info).clone());
                 w.receber(1, geracao, outro, Ok(leitura("x")), cx);
                 assert!(matches!(w.schemas.as_ref().unwrap().destino.situacao, Situacao::Lendo(_)));
+                // a janela solta esta leitura ao fechar: ela não pode ficar sem fim
+                atual.terminou.store(true, Ordering::SeqCst);
             });
         })
         .unwrap();
@@ -1669,6 +1766,7 @@ mod tests {
                 assert!(matches!(cmp.origem.situacao, Situacao::Parada));
                 // parada, a leitura ainda está no fechamento e no cancelamento do app
                 assert_eq!(cmp.jobs_de_cancelamento().len(), 1);
+                cmp.leituras[0].terminou.store(true, Ordering::SeqCst);
             });
         })
         .unwrap();
@@ -2002,5 +2100,181 @@ mod tests {
         let aviso = aviso_incompleta(&["view ou rotina `v`".into(), "índice `ix` da tabela `t`".into()]).unwrap();
         assert!(aviso.starts_with("Leitura incompleta"), "{aviso}");
         assert!(aviso.contains("view ou rotina `v`, índice `ix` da tabela `t`"), "{aviso}");
+    }
+
+    /// Conexão sintética que nunca responde (a porta 1 recusa): os testes de cancelamento não usam rede.
+    fn info_sintetica() -> ConnInfo {
+        ConnInfo::from_url("mysql://test@127.0.0.1:1/sintetico").unwrap()
+    }
+
+    /// Roda um futuro até o fim, sem executor: os futuros dos testes não esperam nada de verdade.
+    fn executar<F: Future>(futuro: F) -> F::Output {
+        let mut futuro = std::pin::pin!(futuro);
+        let mut contexto = std::task::Context::from_waker(std::task::Waker::noop());
+        loop {
+            if let std::task::Poll::Ready(valor) = futuro.as_mut().poll(&mut contexto) {
+                return valor;
+            }
+        }
+    }
+
+    #[test]
+    fn kill_que_falha_muitas_vezes_nao_encerra_o_laco_antes_da_leitura() {
+        let controle = Controle::novo(info_sintetica());
+        controle.id.store(7, Ordering::SeqCst);
+        // como `cancelar` faria: o laço já conta como em curso
+        controle.kills.fetch_add(1, Ordering::SeqCst);
+        let tentativas = std::cell::Cell::new(0u32);
+        controle.laco(
+            |id| {
+                assert_eq!(id, 7);
+                tentativas.set(tentativas.get() + 1);
+                if tentativas.get() == 60 {
+                    controle.terminou.store(true, Ordering::SeqCst);
+                }
+                // o `KILL` falha, como com o servidor fora do ar
+                Err(DbError::Cancelled)
+            },
+            |_| {},
+        );
+        // 60 falhas seguidas (mais que o antigo limite de 40) e só então o laço para
+        assert_eq!(tentativas.get(), 60);
+        assert!(controle.encerrada());
+    }
+
+    #[test]
+    fn intervalo_entre_kills_cresce_ate_o_teto() {
+        let controle = Controle::novo(info_sintetica());
+        controle.id.store(7, Ordering::SeqCst);
+        controle.kills.fetch_add(1, Ordering::SeqCst);
+        let decorrido = std::cell::Cell::new(Duration::ZERO);
+        let instantes = std::cell::RefCell::new(Vec::new());
+        controle.laco(
+            |_| {
+                instantes.borrow_mut().push(decorrido.get());
+                if instantes.borrow().len() == 12 {
+                    controle.terminou.store(true, Ordering::SeqCst);
+                }
+                Err(DbError::Cancelled)
+            },
+            |d| decorrido.set(decorrido.get() + d),
+        );
+        let entre: Vec<Duration> = instantes.borrow().windows(2).map(|w| w[1] - w[0]).collect();
+        assert_eq!(entre[0], INTERVALO_KILL, "{entre:?}");
+        assert!(entre.windows(2).all(|w| w[0] <= w[1]), "{entre:?}");
+        assert_eq!(entre.last(), Some(&INTERVALO_MAX), "{entre:?}");
+    }
+
+    #[test]
+    fn cancelar_conta_o_laco_antes_de_a_thread_nascer() {
+        let controle = Controle::novo(info_sintetica());
+        controle.cancelar();
+        // a thread não sai enquanto a leitura roda, então a contagem é a do próprio `cancelar`
+        assert!(!controle.encerrada(), "o laço devia estar contado antes da thread");
+        controle.terminou.store(true, Ordering::SeqCst);
+    }
+
+    #[test]
+    fn tarefa_de_leitura_descartada_sem_rodar_marca_a_leitura_como_terminada() {
+        let controle = Controle::novo(info_sintetica());
+        let futuro = leitura_em_segundo_plano(controle.clone(), "sintetico".into());
+        // a tela soltou o lado antes de a tarefa começar: ela nunca roda
+        drop(futuro);
+        assert!(controle.encerrada());
+    }
+
+    #[test]
+    fn leitura_cancelada_nao_conecta_nem_manda_consulta() {
+        let controle = Controle::novo(info_sintetica());
+        controle.cancelado.store(true, Ordering::SeqCst);
+        // se tentasse conectar, o erro seria o da porta recusada, não o cancelamento
+        assert!(matches!(ler(&controle, "sintetico"), Err(DbError::Cancelled)));
+    }
+
+    #[test]
+    fn tunel_so_fecha_depois_que_o_laco_de_kill_acaba() {
+        let controle = Controle::novo(info_sintetica());
+        controle.terminou.store(true, Ordering::SeqCst);
+        // laço ativo: a leitura terminou, mas o `KILL` ainda pode abrir outro `ssh`
+        controle.kills.fetch_add(1, Ordering::SeqCst);
+        let soltas: LeiturasSoltas = Arc::new(Mutex::new(vec![controle.clone()]));
+        let tunel = Arc::new(info_sintetica());
+        let passos = std::cell::Cell::new(0u32);
+        let fechados = std::cell::RefCell::new(Vec::new());
+        executar(fechar_tuneis_quando_livres(
+            || leituras_pendentes(&soltas),
+            std::slice::from_ref(&tunel),
+            || {
+                passos.set(passos.get() + 1);
+                // o laço termina só no passo 200 (20 s, bem depois dos 12 s do antigo prazo)
+                if passos.get() == 200 {
+                    controle.kills.fetch_sub(1, Ordering::SeqCst);
+                }
+                std::future::ready(())
+            },
+            |info| {
+                assert_eq!(passos.get(), 200, "o túnel fechou com o laço ainda ativo");
+                assert!(!leituras_pendentes(&soltas));
+                fechados.borrow_mut().push(info.host.clone());
+            },
+        ));
+        assert_eq!(fechados.borrow().len(), 1);
+    }
+
+    #[test]
+    fn tunel_fecha_sem_espera_quando_nao_ha_leitura_pendente() {
+        let soltas: LeiturasSoltas = Arc::new(Mutex::new(Vec::new()));
+        let tunel = Arc::new(info_sintetica());
+        let fechados = std::cell::Cell::new(0u32);
+        executar(fechar_tuneis_quando_livres(
+            || leituras_pendentes(&soltas),
+            std::slice::from_ref(&tunel),
+            || -> std::future::Ready<()> { panic!("não devia esperar") },
+            |_| fechados.set(fechados.get() + 1),
+        ));
+        assert_eq!(fechados.get(), 1);
+    }
+
+    #[gpui_kit::test]
+    fn fechar_com_leitura_em_curso_a_leva_para_o_registro_da_janela(cx: &mut TestAppContext) {
+        let (handle, view) = janela(cx, "mysql://test:senha-sintetica@127.0.0.1:1/sintetico");
+        abrir_com_dois_lados(cx, handle, &view);
+        cx.update_window(handle, |_, _, cx| {
+            view.update(cx, |w, cx| {
+                let controle = Controle::novo(info_sintetica());
+                let cmp = w.schemas.as_mut().unwrap();
+                cmp.leituras.push(controle.clone());
+                cmp.origem.situacao = Situacao::Lendo(controle.clone());
+                w.fechar_comparacao(cx);
+                assert!(!w.comparacao_aberta());
+                // a leitura saiu com a tela e segue no registro até o fim dela
+                assert_eq!(w.leituras_soltas.lock().unwrap().len(), 1);
+                controle.terminou.store(true, Ordering::SeqCst);
+            });
+        })
+        .unwrap();
+    }
+
+    fn roteiro_da_vista(w: &MainWindow) -> Arc<Roteiro> {
+        w.schemas.as_ref().unwrap().vista.as_ref().unwrap().roteiro.clone()
+    }
+
+    #[gpui_kit::test]
+    fn filtrar_reaproveita_o_roteiro_e_comparacao_nova_o_refaz(cx: &mut TestAppContext) {
+        let (handle, view) = janela(cx, "mysql://test:senha-sintetica@127.0.0.1:1/sintetico");
+        abrir_com_dois_lados(cx, handle, &view);
+        cx.update_window(handle, |_, _, cx| {
+            view.update(cx, |w, cx| {
+                mostrar_resultado(w, cx);
+                let primeiro = roteiro_da_vista(w);
+                // tecla do filtro: a árvore é refeita, o script continua o mesmo
+                w.atualizar_vista(cx);
+                assert!(Arc::ptr_eq(&primeiro, &roteiro_da_vista(w)));
+                // comparação nova: o script é classificado de novo
+                mostrar_resultado(w, cx);
+                assert!(!Arc::ptr_eq(&primeiro, &roteiro_da_vista(w)));
+            });
+        })
+        .unwrap();
     }
 }

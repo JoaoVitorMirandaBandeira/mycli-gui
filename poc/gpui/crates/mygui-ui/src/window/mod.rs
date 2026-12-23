@@ -212,6 +212,8 @@ pub struct MainWindow {
     map: Option<er_map::OpenMap>,
     /// Tela "Comparar schemas" (#37): no lugar do editor enquanto estiver aberta.
     schemas: Option<schemas::Comparar>,
+    /// Leituras de telas de comparação já fechadas que ainda rodam (ver `schemas::LeiturasSoltas`).
+    leituras_soltas: schemas::LeiturasSoltas,
     /// Leituras de definição de objetos em andamento (#35), uma por pedido; cada uma sai ao
     /// terminar, e fechar a janela cancela todas.
     definitions: HashMap<objects::DefinitionKey, Task<()>>,
@@ -296,6 +298,7 @@ impl MainWindow {
             _er_map: Task::ready(()),
             map: None,
             schemas: None,
+            leituras_soltas: Default::default(),
             definitions: HashMap::new(),
             collapsed_groups: HashSet::new(),
             consultas,
@@ -376,10 +379,12 @@ impl MainWindow {
             .filter_map(|t| t.read(cx).kill_on_close())
             .map(|(runner, id)| Box::new(move || runner.kill(id)) as Box<dyn FnOnce() + Send>)
             .collect();
-        // a leitura de "Comparar schemas" tem `KILL QUERY` próprio, no mesmo prazo
+        // a leitura de "Comparar schemas" tem `KILL QUERY` próprio, no mesmo prazo (também a de uma
+        // tela já fechada que ainda roda)
         if let Some(cmp) = &self.schemas {
             jobs.extend(cmp.jobs_de_cancelamento());
         }
+        jobs.extend(schemas::jobs_de_cancelamento_soltas(&self.leituras_soltas));
         // o `KILL QUERY` da consulta do painel do servidor, se ele estiver lendo
         jobs.extend(self.server_panel_kill_job(cx));
         for tab in self.tabs.itens() {
@@ -1275,6 +1280,7 @@ impl MainWindow {
             _er_map: Task::ready(()),
             map: None,
             schemas: None,
+            leituras_soltas: Default::default(),
             definitions: HashMap::new(),
             collapsed_groups: HashSet::new(),
             consultas: consultas::Painel::novo(None, window, cx),
