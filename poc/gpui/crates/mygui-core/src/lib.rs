@@ -21,6 +21,7 @@ pub mod schema_diff;
 pub mod session;
 pub mod sort;
 pub mod sql;
+pub mod table_edit;
 pub mod tabs;
 pub mod target;
 pub mod value_filter;
