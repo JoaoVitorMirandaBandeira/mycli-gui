@@ -134,25 +134,31 @@ pub fn accepted_at(previous: &str, current: &str, cursor: usize) -> Option<(usiz
         return None;
     }
     for (snippet, expanded) in SNIPPETS.iter().zip(expansions()) {
-        let Some(insert_start) = cursor.checked_sub(expanded.text.len()) else {
-            continue;
-        };
-        if !current.is_char_boundary(insert_start) || current.get(insert_start..cursor) != Some(expanded.text.as_str())
-        {
-            continue;
+        for inserted in [expanded.text.as_str(), expanded.text.trim_end_matches(';')] {
+            let Some(insert_start) = cursor.checked_sub(inserted.len()) else {
+                continue;
+            };
+            if !current.is_char_boundary(insert_start) || current.get(insert_start..cursor) != Some(inserted) {
+                continue;
+            }
+            if inserted.len() != expanded.text.len()
+                && !current[..insert_start].trim_end_matches(super::is_js_space).ends_with('(')
+            {
+                continue;
+            }
+            let trigger = snippet.trigger;
+            let trigger_end = insert_start + trigger.len();
+            if previous.len() != current.len() - inserted.len() + trigger.len()
+                || !previous.is_char_boundary(insert_start)
+                || !previous.is_char_boundary(trigger_end)
+                || previous[..insert_start] != current[..insert_start]
+                || !previous.get(insert_start..trigger_end).is_some_and(|text| text.eq_ignore_ascii_case(trigger))
+                || previous.get(trigger_end..) != current.get(cursor..)
+            {
+                continue;
+            }
+            return Some((insert_start, expanded));
         }
-        let trigger = snippet.trigger;
-        let trigger_end = insert_start + trigger.len();
-        if previous.len() != current.len() - expanded.text.len() + trigger.len()
-            || !previous.is_char_boundary(insert_start)
-            || !previous.is_char_boundary(trigger_end)
-            || previous[..insert_start] != current[..insert_start]
-            || !previous.get(insert_start..trigger_end).is_some_and(|text| text.eq_ignore_ascii_case(trigger))
-            || previous.get(trigger_end..) != current.get(cursor..)
-        {
-            continue;
-        }
-        return Some((insert_start, expanded));
     }
     None
 }

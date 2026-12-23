@@ -92,7 +92,7 @@ fn kind(k: ItemKind) -> CompletionItemKind {
     }
 }
 
-fn completions_for(
+pub(super) fn completions_for(
     catalog: &Catalog,
     text: &Rope,
     offset: usize,
@@ -119,6 +119,13 @@ fn completions_for(
         .map(|it| {
             let mut new_text = it.insert_text(&found.prefix);
             let mut range = range;
+            if it.kind == ItemKind::Snippet {
+                let start = offset - it.label.len();
+                range.start = text.offset_to_position(start);
+                if sql[..start].trim_end_matches(mygui_core::sql::is_js_space).ends_with('(') {
+                    new_text = new_text.trim_end_matches(';').to_string();
+                }
+            }
             if let Some(alias) = alias.as_ref().filter(|_| it.kind == ItemKind::Table) {
                 new_text.push_str(if alias_style == AliasStyle::WithAs { " AS " } else { " " });
                 new_text.push_str(&alias.alias_for(&it.label));

@@ -525,14 +525,14 @@ pub fn complete(catalog: &Catalog, text: &str, pos: usize, force: bool) -> Optio
     let raw_start = pos - raw_prefix.len();
     let raw_q = raw_prefix.strip_prefix('`').unwrap_or(raw_prefix).to_lowercase();
     let snippet = snippet_at(before_cursor);
-    let (start, prefix) = match snippet {
-        Some((s, rel_start)) if !raw_prefix.eq_ignore_ascii_case(s.trigger) => {
-            (a + rel_start, &before_cursor[rel_start..])
-        }
-        _ => (raw_start, raw_prefix),
-    };
+    let (start, prefix) = (raw_start, raw_prefix);
     let (stmt, st_before) = (&text[a..b], &text[a..raw_start]);
-    let snippet_item = snippet.map(|(s, _)| item(ItemKind::Snippet, s.trigger, s.description));
+    let snippet_item = snippet
+        .filter(|(s, _)| {
+            expanded_for(s.trigger)
+                .is_some_and(|expanded| js_len(text) + js_len(&expanded.text) - s.trigger.len() <= MAX_AUTO_SQL)
+        })
+        .map(|(s, _)| item(ItemKind::Snippet, s.trigger, s.description));
     let done = |items: Vec<Item>| {
         let mut ranked = rank(items, &raw_q);
         if let Some(snippet) = snippet_item.clone() {
@@ -677,8 +677,8 @@ mod tests {
         assert_eq!(snippet.insert_text("del"), "DELETE FROM tabela WHERE condicao;");
 
         let sel = complete(&c, "sel*", 4, false).expect("snippet sel*");
-        assert_eq!(sel.start, 0);
-        assert_eq!(sel.prefix, "sel*");
+        assert_eq!(sel.start, 4);
+        assert_eq!(sel.prefix, "");
         assert_eq!(sel.items.len(), 1);
         assert_eq!(sel.items[0].kind, ItemKind::Snippet);
         assert_eq!(sel.items[0].label, "sel*");
@@ -749,6 +749,10 @@ mod tests {
         let c = Catalog::default();
         let text = format!("SELECT '{}'", "x".repeat(MAX_AUTO_SQL));
         assert!(complete(&c, &format!("{text} del"), text.len() + 4, false).is_none());
+        let expanded = expanded_for("ord").expect("snippet");
+        let prefix = " ".repeat(MAX_AUTO_SQL - expanded.text.len());
+        assert!(snippet_index(&format!("{prefix}ord"), "ord").is_some());
+        assert_eq!(snippet_index(&format!("{prefix} ord"), "ord"), None);
     }
 
     #[test]

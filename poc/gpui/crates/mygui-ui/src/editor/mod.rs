@@ -143,20 +143,25 @@ fn same_text(rope: &Rope, text: &str) -> bool {
     rest.is_empty()
 }
 
-fn diff_range(old: &str, new: &str) -> Option<(usize, usize, usize)> {
+fn diff_range(old: &str, new: &str, cursor: usize) -> Option<(usize, usize, usize)> {
     if old == new {
         return None;
     }
+    // O cursor desambigua caracteres iguais ao sufixo logo depois do marcador.
+    let end = cursor.min(new.len());
+    let old_end = old.len().checked_sub(new.len() - end);
+    let anchored = old_end.filter(|&i| old.is_char_boundary(i) && old[i..] == new[end..]);
+    let (old_limit, new_limit) = anchored.map_or((old.len(), new.len()), |i| (i, end));
     let mut start = 0;
-    for (a, b) in old.chars().zip(new.chars()) {
+    for (a, b) in old[..old_limit].chars().zip(new[..new_limit].chars()) {
         if a != b {
             break;
         }
         start += a.len_utf8();
     }
-    let mut old_end = old.len();
-    let mut new_end = new.len();
-    for (a, b) in old[start..].chars().rev().zip(new[start..].chars().rev()) {
+    let mut old_end = old_limit;
+    let mut new_end = new_limit;
+    for (a, b) in old[start..old_limit].chars().rev().zip(new[start..new_limit].chars().rev()) {
         if a != b {
             break;
         }
@@ -186,13 +191,7 @@ fn apply_edit(active: &mut ActiveSnippet, start: usize, old_end: usize, new_end:
 
 fn stop_holds(active: &ActiveSnippet, selected: &Range<usize>, cursor: usize) -> bool {
     let Some(stop) = active.stops.get(active.current) else { return false };
-    if selected == stop {
-        return true;
-    }
-    if !selected.is_empty() {
-        return false;
-    }
-    cursor >= stop.start && cursor <= stop.end
+    selected.start >= stop.start && selected.end <= stop.end && cursor >= stop.start && cursor <= stop.end
 }
 
 fn select_stop(editor: &Entity<EditorState>, stop: &Range<usize>, cx: &mut App) {
@@ -214,7 +213,7 @@ fn sync_snippets(editor: &Entity<EditorState>, cx: &mut App) -> bool {
     let id = editor.entity_id();
     let (current, len, text_unchanged) = {
         let state = editor.read(cx);
-        let len = state.text().len();
+        let len = state.text().len_utf16();
         let current = observed(state);
         let same = len <= MAX_AUTO_SQL
             && cx
@@ -239,41 +238,6 @@ fn sync_snippets(editor: &Entity<EditorState>, cx: &mut App) -> bool {
     if !changed {
         return false;
     }
-    if had_active {
-        if text_unchanged {
-            let tracker = cx.default_global::<SnippetTracker>();
-            if let Some(entry) = tracker.editors.get_mut(&id) {
-                let valid =
-                    entry.active.as_ref().is_some_and(|active| stop_holds(active, &current.selected, current.cursor));
-                if !valid {
-                    entry.active = None;
-                }
-                entry.observed = current;
-            }
-            return false;
-        }
-        let Some(mut active) =
-            cx.default_global::<SnippetTracker>().editors.get_mut(&id).and_then(|entry| entry.active.take())
-        else {
-            return false;
-        };
-        let text = editor.read(cx).text().to_string();
-        let mut valid = true;
-        if active.snapshot != text {
-            if let Some((start, old_end, new_end)) = diff_range(&active.snapshot, &text) {
-                valid = apply_edit(&mut active, start, old_end, new_end);
-            }
-            active.snapshot = text.clone();
-        }
-        valid = valid && stop_holds(&active, &current.selected, current.cursor);
-        let tracker = cx.default_global::<SnippetTracker>();
-        if let Some(entry) = tracker.editors.get_mut(&id) {
-            entry.observed = current;
-            entry.text = text;
-            entry.active = valid.then_some(active);
-        }
-        return false;
-    }
     if !text_unchanged {
         let text = editor.read(cx).text().to_string();
         let previous_text =
@@ -295,6 +259,44 @@ fn sync_snippets(editor: &Entity<EditorState>, cx: &mut App) -> bool {
                 return true;
             }
         }
+    }
+    if had_active {
+        if text_unchanged {
+            let tracker = cx.default_global::<SnippetTracker>();
+            if let Some(entry) = tracker.editors.get_mut(&id) {
+                let valid =
+                    entry.active.as_ref().is_some_and(|active| stop_holds(active, &current.selected, current.cursor));
+                if !valid {
+                    entry.active = None;
+                }
+                entry.observed = current;
+            }
+            return false;
+        }
+        let Some(mut active) =
+            cx.default_global::<SnippetTracker>().editors.get_mut(&id).and_then(|entry| entry.active.take())
+        else {
+            return false;
+        };
+        let text = editor.read(cx).text().to_string();
+        let mut valid = true;
+        if active.snapshot != text {
+            if let Some((start, old_end, new_end)) = diff_range(&active.snapshot, &text, current.cursor) {
+                valid = apply_edit(&mut active, start, old_end, new_end);
+            }
+            active.snapshot = text.clone();
+        }
+        valid = valid && stop_holds(&active, &current.selected, current.cursor);
+        let tracker = cx.default_global::<SnippetTracker>();
+        if let Some(entry) = tracker.editors.get_mut(&id) {
+            entry.observed = current;
+            entry.text = text;
+            entry.active = valid.then_some(active);
+        }
+        return false;
+    }
+    if !text_unchanged {
+        let text = editor.read(cx).text().to_string();
         let tracker = cx.default_global::<SnippetTracker>();
         if let Some(entry) = tracker.editors.get_mut(&id) {
             entry.observed = current;
@@ -357,10 +359,6 @@ pub(crate) fn completion_keys(container: Div, editor: &Entity<EditorState>) -> D
     let prepaint_editor = editor.clone();
     container
         .capture_action(move |_: &IndentInline, window, cx| {
-            if snippet_tab(&tab_editor, true, window, cx) {
-                cx.stop_propagation();
-                return;
-            }
             let state = tab_editor.read(cx);
             if Preferences::of(cx).accept_with_tab
                 && state.focus_handle(cx).is_focused(window)
@@ -371,7 +369,11 @@ pub(crate) fn completion_keys(container: Div, editor: &Entity<EditorState>) -> D
                 });
                 if accepted {
                     cx.stop_propagation();
+                    return;
                 }
+            }
+            if snippet_tab(&tab_editor, true, window, cx) {
+                cx.stop_propagation();
             }
         })
         .capture_action(move |_: &OutdentInline, window, cx| {
@@ -538,6 +540,229 @@ mod tests {
             let state = editor.read(cx);
             (state.text().to_string(), state.selected_range(), state.cursor())
         })
+    }
+
+    struct Sugestoes;
+
+    impl gpui_kit::component::input::CompletionProvider for Sugestoes {
+        fn is_completion_trigger(&self, _: usize, _: &str, _: &mut App) -> bool {
+            false
+        }
+
+        fn completions(
+            &self,
+            text: &Rope,
+            offset: usize,
+            context: lsp_types::CompletionContext,
+            _: &mut Window,
+            _: &mut App,
+        ) -> gpui_kit::Task<anyhow::Result<lsp_types::CompletionResponse>> {
+            let catalog = mygui_core::sql::Catalog {
+                db: "app".into(),
+                tables: [(
+                    "app".into(),
+                    vec![mygui_core::sql::TableEntry { name: "clientes".into(), kind: "BASE TABLE".into() }],
+                )]
+                .into(),
+                ..Default::default()
+            };
+            gpui_kit::Task::ready(Ok(lsp_types::CompletionResponse::Array(completion::completions_for(
+                &catalog,
+                text,
+                offset,
+                context,
+                AliasStyle::Off,
+            ))))
+        }
+    }
+
+    fn preparar_sugestoes(cx: &mut TestAppContext, window: gpui_kit::AnyWindowHandle, editor: &Entity<EditorState>) {
+        cx.update_window(window, |_, _, cx| {
+            crate::tab::bind_keys(cx);
+            editor.update(cx, |state, _| state.lsp_mut().completion_provider = Some(std::rc::Rc::new(Sugestoes)));
+        })
+        .unwrap();
+    }
+
+    fn limpar(cx: &mut TestAppContext, window: gpui_kit::AnyWindowHandle, editor: &Entity<EditorState>) {
+        cx.update_window(window, |_, window, cx| {
+            editor.update(cx, |state, cx| state.set_value("", window, cx));
+        })
+        .unwrap();
+        quadro(cx, window);
+    }
+
+    fn quadro(cx: &mut TestAppContext, window: gpui_kit::AnyWindowHandle) {
+        cx.run_until_parked();
+        cx.update_window(window, |_, window, cx| window.render_frame(cx)).unwrap();
+        cx.run_until_parked();
+    }
+
+    fn digitar(cx: &mut TestAppContext, window: gpui_kit::AnyWindowHandle, texto: &str) {
+        for ch in texto.chars() {
+            cx.simulate_input(window, &ch.to_string());
+            quadro(cx, window);
+        }
+    }
+
+    fn aceitar(
+        cx: &mut TestAppContext,
+        window: gpui_kit::AnyWindowHandle,
+        editor: &Entity<EditorState>,
+        rotulo: &str,
+        tecla: &str,
+    ) {
+        cx.simulate_keystrokes(window, "ctrl-space");
+        quadro(cx, window);
+        quadro(cx, window);
+        let indice = cx
+            .read(|cx| editor.read(cx).completion_menu_state().items.iter().position(|i| i.label == rotulo))
+            .unwrap_or_else(|| panic!("sugestão ausente: {rotulo}"));
+        for _ in 0..indice {
+            cx.simulate_keystrokes(window, "down");
+            quadro(cx, window);
+        }
+        cx.simulate_keystrokes(window, tecla);
+        quadro(cx, window);
+    }
+
+    fn selecionado(cx: &mut TestAppContext, editor: &Entity<EditorState>) -> String {
+        let (texto, selecao, _) = text_and_selection(cx, editor);
+        texto[selecao].to_string()
+    }
+
+    #[gpui_kit::test]
+    fn caracteres_iguais_ao_sufixo_preservam_marcadores(cx: &mut TestAppContext) {
+        let (window, editor) = open_editor(cx);
+        preparar_sugestoes(cx, window, &editor);
+        for (inicio, gatilho, tabs, texto, proximo) in [
+            ("", "ord", 0, "id, nome", "tabela"),
+            ("SELECT * FROM clientes ", "join", 0, "pedidos p", "condicao"),
+            ("", "upd", 2, "'João Silva'", "condicao"),
+            ("", "grp", 0, "id,", "tabela"),
+            ("", "cte", 1, "count(*)", "tabela"),
+        ] {
+            limpar(cx, window, &editor);
+            digitar(cx, window, &format!("{inicio}{gatilho}"));
+            aceitar(cx, window, &editor, gatilho, "enter");
+            for _ in 0..tabs {
+                cx.simulate_keystrokes(window, "tab");
+            }
+            digitar(cx, window, texto);
+            cx.simulate_keystrokes(window, "tab");
+            assert_eq!(selecionado(cx, &editor), proximo, "{gatilho}");
+            cx.simulate_keystrokes(window, "shift-tab");
+            assert_eq!(selecionado(cx, &editor), texto, "{gatilho}");
+        }
+    }
+
+    #[gpui_kit::test]
+    fn novo_snippet_substitui_o_ativo(cx: &mut TestAppContext) {
+        let (window, editor) = open_editor(cx);
+        preparar_sugestoes(cx, window, &editor);
+        digitar(cx, window, "SELECT * FROM clientes join");
+        aceitar(cx, window, &editor, "join", "enter");
+        digitar(cx, window, "pedidos p");
+        cx.simulate_keystrokes(window, "tab");
+        digitar(cx, window, "true join");
+        aceitar(cx, window, &editor, "join", "enter");
+        assert_eq!(selecionado(cx, &editor), "tabela");
+        cx.simulate_keystrokes(window, "tab");
+        assert_eq!(selecionado(cx, &editor), "condicao");
+
+        limpar(cx, window, &editor);
+        digitar(cx, window, "cte");
+        aceitar(cx, window, &editor, "cte", "enter");
+        cx.simulate_keystrokes(window, "tab");
+        digitar(cx, window, "sel*");
+        aceitar(cx, window, &editor, "sel*", "enter");
+        assert_eq!(selecionado(cx, &editor), "tabela");
+        assert_eq!(
+            text_and_selection(cx, &editor).0,
+            "WITH nome AS (SELECT * FROM tabela LIMIT 100) SELECT * FROM tabela;"
+        );
+    }
+
+    #[gpui_kit::test]
+    fn selects_em_parenteses_nao_inserem_ponto_e_virgula(cx: &mut TestAppContext) {
+        let (window, editor) = open_editor(cx);
+        preparar_sugestoes(cx, window, &editor);
+        for gatilho in ["sel*", "selc", "grp", "ord"] {
+            limpar(cx, window, &editor);
+            digitar(cx, window, &format!("SELECT ({gatilho}"));
+            aceitar(cx, window, &editor, gatilho, "enter");
+            let modelo = mygui_core::sql::expanded_for(gatilho).expect("modelo");
+            assert_eq!(text_and_selection(cx, &editor).0, format!("SELECT ({})", modelo.text.trim_end_matches(';')));
+            assert_eq!(selecionado(cx, &editor), &modelo.text[modelo.stops[0].clone()]);
+        }
+    }
+
+    #[gpui_kit::test]
+    fn tab_aceita_menu_e_preserva_marcador(cx: &mut TestAppContext) {
+        let (window, editor) = open_editor(cx);
+        preparar_sugestoes(cx, window, &editor);
+        digitar(cx, window, "ord");
+        aceitar(cx, window, &editor, "ord", "enter");
+        cx.update(|cx| cx.set_global(Preferences { accept_with_tab: true, ..Default::default() }));
+        cx.simulate_keystrokes(window, "tab");
+        digitar(cx, window, "cl");
+        aceitar(cx, window, &editor, "clientes", "tab");
+        assert_eq!(text_and_selection(cx, &editor).0, "SELECT colunas FROM clientes ORDER BY coluna;");
+        cx.simulate_keystrokes(window, "tab");
+        assert_eq!(selecionado(cx, &editor), "coluna");
+        cx.simulate_keystrokes(window, "shift-tab");
+        assert_eq!(selecionado(cx, &editor), "clientes");
+    }
+
+    #[gpui_kit::test]
+    fn ctrl_espaco_em_sel_estrela_preserva_edicoes_comuns(cx: &mut TestAppContext) {
+        let (window, editor) = open_editor(cx);
+        preparar_sugestoes(cx, window, &editor);
+        for (rotulo, esperado) in [("clientes", "sel*clientes"), ("add", "sel*add")] {
+            limpar(cx, window, &editor);
+            digitar(cx, window, "sel*");
+            aceitar(cx, window, &editor, rotulo, "enter");
+            assert_eq!(text_and_selection(cx, &editor).0, esperado);
+            assert!(text_and_selection(cx, &editor).1.is_empty());
+        }
+    }
+
+    #[gpui_kit::test]
+    fn selecao_parcial_do_marcador_pode_ser_reescrita(cx: &mut TestAppContext) {
+        let (window, editor) = open_editor(cx);
+        preparar_sugestoes(cx, window, &editor);
+        digitar(cx, window, "ord");
+        aceitar(cx, window, &editor, "ord", "enter");
+        digitar(cx, window, "id, nome");
+        cx.simulate_keystrokes(window, "ctrl-shift-left");
+        quadro(cx, window);
+        assert_eq!(selecionado(cx, &editor), "nome");
+        digitar(cx, window, "titulo");
+        cx.simulate_keystrokes(window, "tab");
+        assert_eq!(selecionado(cx, &editor), "tabela");
+        cx.simulate_keystrokes(window, "shift-tab");
+        assert_eq!(selecionado(cx, &editor), "id, titulo");
+    }
+
+    #[gpui_kit::test]
+    fn limite_utf16_preserva_snippet_com_prefixo_multibyte(cx: &mut TestAppContext) {
+        let (window, editor) = open_editor(cx);
+        preparar_sugestoes(cx, window, &editor);
+        let prefixo = format!("SELECT '{}'; ", "😀".repeat((MAX_AUTO_SQL - 100) / 2));
+        cx.update_window(window, |_, window, cx| {
+            editor.update(cx, |state, cx| {
+                state.set_value(prefixo.clone(), window, cx);
+                state.set_selected_range(prefixo.len()..prefixo.len(), cx);
+            });
+        })
+        .unwrap();
+        quadro(cx, window);
+        digitar(cx, window, "ord");
+        aceitar(cx, window, &editor, "ord", "enter");
+        assert_eq!(selecionado(cx, &editor), "colunas");
+        digitar(cx, window, "id, nome");
+        cx.simulate_keystrokes(window, "tab");
+        assert_eq!(selecionado(cx, &editor), "tabela");
     }
 
     #[gpui_kit::test]
