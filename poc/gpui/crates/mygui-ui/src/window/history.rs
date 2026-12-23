@@ -154,6 +154,7 @@ impl MainWindow {
 
     /// Escolheu um item: o SQL vai para o editor da aba ativa.
     pub(super) fn insert_history(&mut self, sql: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.revelar_aba(window, cx);
         let tab = self.active_tab().clone();
         tab.update(cx, |t, cx| t.set_sql(sql, window, cx));
         let editor = tab.read(cx).editor.clone();

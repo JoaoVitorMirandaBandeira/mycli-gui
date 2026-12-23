@@ -1,6 +1,7 @@
 //! Executar o script inteiro (Ctrl+Shift+Enter): divide em instruções (`DELIMITER`, rotinas),
 //! manda uma por vez pela sessão da aba, mede cada uma e para no primeiro erro ou no cancelamento,
 //! sem perder o que já voltou.
+use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
@@ -11,13 +12,16 @@ use mygui_core::target::use_database;
 use mygui_db::DbResult;
 
 use super::output::Output;
+use super::params::{Prepared, Then};
 use super::results::{Built, Executed, Health};
 use super::runner::{Answer, Request, Runner};
 use super::{Tab, TabEvent};
 
-/// Uma instrução já executada: o texto, quanto demorou e o que o servidor respondeu.
+/// Uma instrução já executada: o texto enviado, como o usuário a escreveu, quanto demorou e o que o
+/// servidor respondeu.
 pub(super) struct Step {
     pub sql: String,
+    pub source: String,
     pub ms: f64,
     pub answer: DbResult<Answer>,
 }
@@ -65,12 +69,25 @@ impl Tab {
         self.execute_script(sql, window, cx);
     }
 
-    /// Divide `sql` e executa as instruções. Pergunta antes se há alterações pendentes na grade
-    /// ou comando perigoso.
+    /// Divide `sql` e executa as instruções. Com parâmetros, o formulário pede os valores antes.
     pub(super) fn execute_script(&mut self, sql: String, window: &mut Window, cx: &mut Context<Self>) {
         if self.is_running() {
             return;
         }
+        let then: Then = Rc::new(|t, prepared, window, cx| t.execute_script_prepared(prepared, window, cx));
+        if self.ask_params(&sql, then, window, cx) {
+            return;
+        }
+        self.execute_script_prepared(Prepared::plain(sql), window, cx);
+    }
+
+    /// Como `execute_script`, com o SQL já substituído. Pergunta antes se há alterações pendentes na
+    /// grade ou comando perigoso; as proteções veem o SQL que vai ao servidor.
+    pub(super) fn execute_script_prepared(&mut self, prepared: Prepared, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_running() {
+            return;
+        }
+        let sql = prepared.sql.clone();
         let items = match split(&sql) {
             Ok(items) if items.is_empty() => return,
             Ok(items) => items,
@@ -80,15 +97,26 @@ impl Tab {
                 return;
             }
         };
+        // o texto com os marcadores divide nas mesmas instruções que o texto substituído
+        let sources = match split(&prepared.source) {
+            Ok(sources) if sources.len() == items.len() => sources,
+            _ => {
+                self.protection_error("Não foi possível preparar o script com os parâmetros.", cx);
+                return;
+            }
+        };
+        let steps: Vec<Prepared> =
+            items.iter().zip(sources).map(|(sql, source)| Prepared { sql: sql.clone(), source }).collect();
         if self.refuse_write(&sql, cx) {
             return;
         }
         if self.has_pending_edits(cx) {
-            self.confirm_discard(move |t, window, cx| t.execute_script(sql.clone(), window, cx), window, cx);
+            let again = prepared.clone();
+            self.confirm_discard(move |t, window, cx| t.execute_script_prepared(again.clone(), window, cx), window, cx);
             return;
         }
         if self.is_production(cx) {
-            let to_run = items.clone();
+            let to_run = steps.clone();
             if self.confirm_production(
                 &items,
                 move |t, window, cx| {
@@ -104,27 +132,27 @@ impl Tab {
             self.confirm_danger(
                 reason,
                 &statement,
-                move |t, window, cx| t.start_script(items.clone(), window, cx),
+                move |t, window, cx| t.start_script(steps.clone(), window, cx),
                 window,
                 cx,
             );
             return;
         }
-        self.start_script(items, window, cx);
+        self.start_script(steps, window, cx);
     }
 
     /// Manda as instruções, uma de cada vez, em segundo plano: a interface nunca espera o banco.
-    fn start_script(&mut self, items: Vec<String>, window: &mut Window, cx: &mut Context<Self>) {
-        if self.is_running() || !self.sync_runner(cx) || items.iter().any(|sql| self.refuse_write(sql, cx)) {
+    fn start_script(&mut self, items: Vec<Prepared>, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_running() || !self.sync_runner(cx) || items.iter().any(|p| self.refuse_write(&p.sql, cx)) {
             return;
         }
-        if items.len() > 1 && self.runner.policy().1 && items.iter().any(|sql| use_database(sql).is_some()) {
+        if items.len() > 1 && self.runner.policy().1 && items.iter().any(|p| use_database(&p.sql).is_some()) {
             self.protection_error("Execute USE separadamente no modo transação manual.", cx);
             return;
         }
-        self.begin_execution(items.last().map_or("", String::as_str), cx);
-        for sql in &items {
-            cx.emit(TabEvent::Ran { sql: sql.clone() });
+        self.begin_execution(&items.last().cloned().unwrap_or_default(), cx);
+        for item in &items {
+            cx.emit(TabEvent::Ran { sql: item.source.clone() });
         }
         let cancel = Arc::new(AtomicBool::new(false));
         self.script = Some(ScriptRun { total: items.len(), steps: Vec::new(), cancel: cancel.clone() });
@@ -136,11 +164,13 @@ impl Tab {
         cx.notify();
         self.spawn_tick(cx);
         self.task = cx.spawn_in(window, async move |this, cx| {
-            for (i, sql) in items.into_iter().enumerate() {
+            for (i, item) in items.into_iter().enumerate() {
                 _ = this.update(cx, |t, cx| t.set_script_step(i + 1, cx));
                 let (r, c) = (runner.clone(), cancel.clone());
+                let (sql, source) = (item.sql, item.source);
                 let work = cx.background_executor().spawn(async move { run_step(&r, &c, sql, limit) });
-                let Some(step) = work.await else { break };
+                let Some(mut step) = work.await else { break };
+                step.source = source;
                 let stop = step.answer.is_err();
                 if this.update(cx, |t, _| t.script.as_mut().map(|s| s.steps.push(step))).is_err() || stop {
                     break;
@@ -162,8 +192,11 @@ impl Tab {
         let Some(ScriptRun { total, steps, .. }) = self.script.take() else { return };
         let total_ms = started.elapsed().as_secs_f64() * 1000.0;
         let done = steps.len();
-        // um `USE` no meio do script vale para a aba, como numa sessão do cliente
-        if let Some(db) = steps.iter().rev().filter(|s| s.answer.is_ok()).find_map(|s| use_database(&s.sql)) {
+        // um `USE` no meio do script vale para a aba, como numa sessão do cliente; com parâmetro, não
+        // (o nome do banco viria do formulário)
+        let last_use =
+            steps.iter().rev().filter(|s| s.answer.is_ok() && s.sql == s.source).find_map(|s| use_database(&s.source));
+        if let Some(db) = last_use {
             cx.emit(TabEvent::UseDb { db });
         }
         // cada instrução vira um ou mais resultados (sub-abas), na ordem em que rodaram
@@ -171,7 +204,8 @@ impl Tab {
         let mut failed = false;
         for (i, step) in steps.into_iter().enumerate() {
             failed = step.answer.is_err();
-            self.push_answer(&mut built, step.answer, Executed::new(step.sql, step.ms), window, cx);
+            let done = Executed::new(step.sql, step.ms).with_source(step.source);
+            self.push_answer(&mut built, step.answer, done, window, cx);
             if failed && let Some(e) = built.last_error_mut() {
                 *e = format!("Comando {} de {total}: {e}", i + 1).into();
             }
@@ -180,6 +214,7 @@ impl Tab {
         if !failed && done < total {
             let meta = format!("Script cancelado após {done} de {total} comando(s) · {total_ms:.0} ms");
             built.push_output(
+                String::new(),
                 String::new(),
                 "script".into(),
                 Health::Cancelled,
@@ -203,7 +238,8 @@ pub(super) fn run_step(runner: &Runner, cancel: &AtomicBool, sql: String, limit:
     }
     let started = Instant::now();
     let answer = runner.execute(Some(run_id), Request::Query { sql: sql.clone(), limit });
-    Some(Step { sql, ms: started.elapsed().as_secs_f64() * 1000.0, answer })
+    // quem chama põe o texto como o usuário escreveu (com os marcadores)
+    Some(Step { source: sql.clone(), sql, ms: started.elapsed().as_secs_f64() * 1000.0, answer })
 }
 
 #[cfg(test)]

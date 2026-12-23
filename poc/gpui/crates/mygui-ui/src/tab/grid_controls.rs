@@ -20,6 +20,7 @@ use mygui_db::state_file;
 use super::Tab;
 use super::TabEvent;
 use super::output::{GridOutput, Output};
+use super::params::Prepared;
 use crate::grid::ResultGrid;
 use crate::theme::Palette;
 use crate::widgets::{MenuTrigger, button, primary};
@@ -27,6 +28,7 @@ use crate::widgets::{MenuTrigger, button, primary};
 /// Estado da grade preservado entre a saída para o servidor e a chegada do novo resultado.
 pub(super) struct PendingGridState {
     pub base_sql: String,
+    pub base_source: String,
     pub column_filters: Vec<(String, FilterOp, String, String)>,
     pub value_filters: Vec<(String, Option<String>, bool)>,
     pub sort: Option<(String, bool)>,
@@ -136,6 +138,7 @@ impl Tab {
     pub(super) fn sort_column_from_header(&mut self, col: usize, window: &mut Window, cx: &mut Context<Self>) {
         let Output::Grid(g) = &self.output else { return };
         let base_sql = g.base_sql.clone();
+        let base_source = g.base_source.clone();
         let (incomplete, predicates, next_sort, col_filters, val_filters) = {
             let grid = g.table.read(cx).delegate();
             let next = grid.next_sort_for(col);
@@ -162,14 +165,16 @@ impl Tab {
             && !self.has_pending_edits(cx)
         {
             let reason = if sort_ref.is_some() { "Ordenado no servidor" } else { "Ordem original do servidor" };
+            let source = rewrite_source(&base_source, &predicates, sort_ref);
             self.pending_grid_state = Some(PendingGridState {
                 base_sql,
+                base_source,
                 column_filters: col_filters,
                 value_filters: val_filters,
                 sort: sort_name,
                 reason,
             });
-            self.rerun_grid_sql(rewritten, window, cx);
+            self.rerun_grid_sql(rewritten, source, window, cx);
             return;
         }
         g.table.update(cx, |t, cx| {
@@ -190,6 +195,7 @@ impl Tab {
     ) {
         let Output::Grid(g) = &self.output else { return };
         let base_sql = g.base_sql.clone();
+        let base_source = g.base_source.clone();
         let was_rewritten = self.last_raw != base_sql;
         let grid = g.table.read(cx).delegate();
         if !grid.is_incomplete() && !was_rewritten {
@@ -208,26 +214,32 @@ impl Tab {
         if rewritten == self.last_raw {
             return;
         }
+        let source = rewrite_source(&base_source, &predicates, sort_ref);
         self.pending_grid_state = Some(PendingGridState {
             base_sql,
+            base_source,
             column_filters: snapshot_column_filters(grid),
             value_filters: snapshot_value_filters(grid),
             sort: sort_name,
             reason,
         });
-        self.rerun_grid_sql(rewritten, window, cx);
+        self.rerun_grid_sql(rewritten, source, window, cx);
     }
 
-    fn rerun_grid_sql(&mut self, sql: String, window: &mut Window, cx: &mut Context<Self>) {
+    /// Reexecuta a grade com o SQL reescrito. Os valores dos parâmetros são os da execução que
+    /// trouxe a grade: o formulário não se abre de novo.
+    fn rerun_grid_sql(&mut self, sql: String, source: String, window: &mut Window, cx: &mut Context<Self>) {
         self.grid_rerun = true;
-        self.start(sql, false, window, cx);
+        let prepared = Prepared { sql, source };
+        self.start(prepared, false, window, cx);
         self.grid_rerun = false;
     }
 
     /// Botão "Aplicar ao SQL": escreve os filtros e ordenação da grade na consulta do editor.
     pub(super) fn apply_grid_to_sql(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Output::Grid(g) = &self.output else { return };
-        let base_sql = g.base_sql.clone();
+        // o editor recebe o texto com os marcadores, nunca os valores digitados
+        let base_source = g.base_source.clone();
         let grid = g.table.read(cx).delegate();
         let predicates = grid.active_where_predicates();
         let sort_name = grid.active_sort().map(|(n, asc)| (n.to_string(), asc));
@@ -235,7 +247,7 @@ impl Tab {
         if predicates.is_empty() && sort_ref.is_none() {
             return;
         }
-        let Some(sql) = apply_grid_clauses(&base_sql, &predicates, sort_ref) else {
+        let Some(sql) = apply_grid_clauses(&base_source, &predicates, sort_ref) else {
             self.toast("Esta consulta não aceita WHERE/ORDER BY automático", window, cx);
             return;
         };
@@ -663,7 +675,10 @@ fn snapshot_value_filters(grid: &ResultGrid) -> Vec<(String, Option<String>, boo
     grid.value_filters().iter().filter_map(|f| Some((names.get(f.col)?.clone(), f.value.clone(), f.exclude))).collect()
 }
 
-pub(super) fn restore_pending_grid_state(grid: &mut ResultGrid, pending: PendingGridState) -> (String, &'static str) {
+pub(super) fn restore_pending_grid_state(
+    grid: &mut ResultGrid,
+    pending: PendingGridState,
+) -> (String, String, &'static str) {
     let names = grid.column_names().to_vec();
     let col_idx = |name: &str| names.iter().position(|n| n == name);
     let col_filters: Vec<ColumnFilter> = pending
@@ -678,7 +693,13 @@ pub(super) fn restore_pending_grid_state(grid: &mut ResultGrid, pending: Pending
         .collect();
     let sort = pending.sort.and_then(|(name, asc)| Some((col_idx(&name)?, asc)));
     grid.restore_server_state(col_filters, val_filters, sort);
-    (pending.base_sql, pending.reason)
+    (pending.base_sql, pending.base_source, pending.reason)
+}
+
+/// O SQL com os marcadores reescrito com os mesmos filtros e ordenação do servidor (o que vai ao
+/// histórico e ao editor). Se a reescrita não couber no texto, fica o texto de antes.
+fn rewrite_source(base_source: &str, predicates: &[String], sort: Option<(&str, bool)>) -> String {
+    apply_grid_clauses(base_source, predicates, sort).unwrap_or_else(|| base_source.to_string())
 }
 
 pub(super) fn load_table_widths(grid: &mut ResultGrid, editable: Option<(&str, &str)>) {

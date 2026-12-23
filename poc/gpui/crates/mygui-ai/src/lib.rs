@@ -6,6 +6,7 @@
 //! - **Claude local (CLI) ou HTTPS direto** (API Messages da Anthropic, ou endpoint compatível
 //!   com OpenAI / Ollama local), com streaming; sem SDK. A resposta só vira sugestão: nada é
 //!   executado sozinho.
+pub mod claude_mcp;
 mod cli;
 mod client;
 mod config;
