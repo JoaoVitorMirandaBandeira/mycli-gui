@@ -53,6 +53,11 @@
   </supports>
   <content_rating type="oars-1.1"/>
   <releases>
+    <release version="2.3.0" date="2026-12-23">
+      <description>
+        <p>Grok local no Assistente de IA e correções na abertura de conexões, nos avisos e no editor.</p>
+      </description>
+    </release>
     <release version="2.2.0" date="2026-12-23">
       <description>
         <p>Editor de tabelas, comparação de bancos e de resultados, consultas salvas, painel do servidor, mapa do banco e mais recursos de IA.</p>

@@ -5,7 +5,7 @@ exclude = ["vendor/mysql"]
 default-members = ["crates/mygui"]
 
 [workspace.package]
-version = "2.2.0"
+version = "2.3.0"
 edition = "2024"
 rust-version = "1.88"
 license = "GPL-3.0-only"
