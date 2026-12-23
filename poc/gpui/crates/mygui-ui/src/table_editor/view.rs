@@ -15,7 +15,7 @@ use gpui_kit::{
     StatefulInteractiveElement as _, Styled, Subscription, Task, Window, div, px, uniform_list,
 };
 use mygui_core::history::Outcome;
-use mygui_core::table_edit::{Alvo, Escolha, Nivel, Onde, Rascunho};
+use mygui_core::table_edit::{CAMPO_PADRAO, Escolha, Nivel, Onde, Problema, Rascunho, TextosChave};
 use mygui_db::alteracao::Cancelamento;
 use mygui_db::{ConnInfo, LeituraTabela, Session};
 
@@ -103,8 +103,6 @@ pub struct TabelaEditor {
     campos: Campos,
     /// Foco ainda por dar: a tela o pega no primeiro desenho (o campo raiz só existe depois dele).
     focar_ao_abrir: bool,
-    /// Erro do campo que a pessoa está editando (padrão recusado, chave inválida).
-    erro_campo: Option<String>,
     mensagem: Option<(bool, SharedString)>,
     aplicando: Option<Arc<Cancelamento>>,
     /// A tabela mudou por fora: o botão Recarregar aparece.
@@ -125,20 +123,15 @@ fn tem_ai(extra: &str) -> bool {
     extra.split_whitespace().any(|t| t.eq_ignore_ascii_case("auto_increment"))
 }
 
-/// Valores de uma chave como aparecem nos campos: nome, colunas locais, tabela e colunas referenciadas.
-fn valores_chave(r: &Rascunho, i: usize) -> Option<(String, String, String, String)> {
-    let f = r.chaves.get(i)?;
-    let locais = f.colunas.iter().map(|&id| r.nome_coluna(id)).collect::<Vec<_>>().join(", ");
-    let refs = f
-        .colunas_ref
-        .iter()
-        .map(|a| match a {
-            Alvo::Propria(id) => r.nome_coluna(*id),
-            Alvo::Externa(n) => n.clone(),
-        })
-        .collect::<Vec<_>>()
-        .join(", ");
-    Some((f.nome.clone(), locais, f.tabela_ref.clone(), refs))
+/// Mensagens dos problemas que `filtro` escolhe, na ordem em que a validação os achou.
+fn mensagens(problemas: &[Problema], filtro: impl Fn(&Problema) -> bool) -> Vec<String> {
+    problemas.iter().filter(|p| filtro(p)).map(|p| p.mensagem.clone()).collect()
+}
+
+/// Posições de índices ou de chaves com problema: `de` diz, para cada `Onde`, a posição dos que são
+/// do tipo de item da lista (índice ou chave), ou `None` para os outros.
+fn posicoes(problemas: &[Problema], de: impl Fn(Onde) -> Option<usize>) -> Vec<usize> {
+    problemas.iter().filter_map(|p| de(p.onde)).collect()
 }
 
 /// Mesmo servidor, banco e usuário (a senha não entra: digitá-la não muda o destino).
@@ -221,7 +214,6 @@ impl TabelaEditor {
             chave: None,
             campos,
             focar_ao_abrir: true,
-            erro_campo: None,
             mensagem: None,
             aplicando: None,
             recarregar_oferecido: false,
@@ -305,7 +297,7 @@ impl TabelaEditor {
             (c.coluna.nome.clone(), c.coluna.tipo.clone(), padrao, c.coluna.comentario.clone())
         });
         let ix = self.indice.and_then(|i| r.indices.get(i)).map(|ix| ix.nome.clone());
-        let fk = self.chave.and_then(|i| valores_chave(r, i));
+        let fk = self.chave.and_then(|i| r.chave_texto(i));
         let c = &self.campos;
         if let Some((nome, tipo, padrao, comentario)) = col {
             c.col_nome.update(cx, |s, cx| s.set_value(nome, window, cx));
@@ -316,11 +308,11 @@ impl TabelaEditor {
         if let Some(nome) = ix {
             c.ix_nome.update(cx, |s, cx| s.set_value(nome, window, cx));
         }
-        if let Some((nome, locais, tabela, refs)) = fk {
+        if let Some(TextosChave { nome, locais, tabela_ref, referenciadas }) = fk {
             c.fk_nome.update(cx, |s, cx| s.set_value(nome, window, cx));
             c.fk_locais.update(cx, |s, cx| s.set_value(locais, window, cx));
-            c.fk_tabela.update(cx, |s, cx| s.set_value(tabela, window, cx));
-            c.fk_refs.update(cx, |s, cx| s.set_value(refs, window, cx));
+            c.fk_tabela.update(cx, |s, cx| s.set_value(tabela_ref, window, cx));
+            c.fk_refs.update(cx, |s, cx| s.set_value(referenciadas, window, cx));
         }
     }
 
@@ -369,18 +361,18 @@ impl TabelaEditor {
                             });
                         }
                     }
-                    // padrão: só o texto, e só quando é texto ou expressão e o texto mudou
-                    let mut erro = None;
+                    // padrão: só o texto, e só quando é texto ou expressão e o texto mudou. Expressão
+                    // vazia também entra (fica marcada e a validação a recusa): nada digitado se perde.
+                    // Texto e expressão nunca recusam aqui; só NULL recusa, e ele não tem campo.
                     match e.rascunho.coluna(id).map(|x| Escolha::de(&x.coluna)) {
                         Some(Escolha::Texto(atual)) if atual != padrao => {
-                            erro = e.definir_padrao_campo(id, &Escolha::Texto(padrao)).err().map(|e| e.to_string());
+                            _ = e.definir_padrao_campo(id, &Escolha::Texto(padrao));
                         }
                         Some(Escolha::Expressao(atual)) if atual != padrao => {
-                            erro = e.definir_padrao_campo(id, &Escolha::Expressao(padrao)).err().map(|e| e.to_string());
+                            _ = e.definir_padrao_campo(id, &Escolha::Expressao(padrao));
                         }
                         _ => {}
                     }
-                    self.erro_campo = erro;
                 }
             }
             Aba::Indices => {
@@ -394,47 +386,50 @@ impl TabelaEditor {
             }
             Aba::Chaves => {
                 if let Some(i) = self.chave {
-                    let (nome, locais, tabela, refs) =
-                        (text(&c.fk_nome), text(&c.fk_locais), text(&c.fk_tabela), text(&c.fk_refs));
-                    let igual = valores_chave(&e.rascunho, i)
-                        == Some((nome.clone(), locais.clone(), tabela.clone(), refs.clone()));
-                    self.erro_campo =
-                        if igual { None } else { e.definir_chave(i, &nome, &locais, &tabela, &refs).err() };
+                    let texto = TextosChave {
+                        nome: text(&c.fk_nome),
+                        locais: text(&c.fk_locais),
+                        tabela_ref: text(&c.fk_tabela),
+                        referenciadas: text(&c.fk_refs),
+                    };
+                    // o que já está no rascunho (ou digitado e pendente) não é edição nova
+                    if e.rascunho.chave_texto(i).as_ref() != Some(&texto) {
+                        _ = e.definir_chave(i, texto);
+                    }
                 }
             }
         }
         cx.notify();
     }
 
+    /// Os campos mostram o que está no rascunho (inclusive o digitado que ainda não resolve), então
+    /// trocar de item ou de aba não descarta nada: quando a pessoa volta, o texto está lá.
     fn selecionar_coluna(&mut self, id: usize, window: &mut Window, cx: &mut Context<Self>) {
         self.coluna = Some(id);
-        self.erro_campo = None;
         self.carregar_campos_item(window, cx);
         cx.notify();
     }
 
     fn selecionar_indice(&mut self, i: usize, window: &mut Window, cx: &mut Context<Self>) {
         self.indice = Some(i);
-        self.erro_campo = None;
         self.carregar_campos_item(window, cx);
         cx.notify();
     }
 
     fn selecionar_chave(&mut self, i: usize, window: &mut Window, cx: &mut Context<Self>) {
         self.chave = Some(i);
-        self.erro_campo = None;
         self.carregar_campos_item(window, cx);
         cx.notify();
     }
 
     fn trocar_aba(&mut self, aba: Aba, window: &mut Window, cx: &mut Context<Self>) {
         self.aba = aba;
-        self.erro_campo = None;
         self.carregar_campos_item(window, cx);
         cx.notify();
     }
 
-    /// Escolhe o padrão da coluna selecionada.
+    /// Escolhe o padrão da coluna selecionada. Expressão sem texto fica marcada (a validação mostra
+    /// o motivo ao lado do campo) e não se perde ao trocar de item.
     fn escolher_padrao(&mut self, kind: &str, window: &mut Window, cx: &mut Context<Self>) {
         let texto = self.campos.col_padrao.read(cx).value().to_string();
         let (Some(id), Some(e)) = (self.coluna, self.edicao.as_mut()) else { return };
@@ -444,7 +439,10 @@ impl TabelaEditor {
             "texto" => Escolha::Texto(texto),
             _ => Escolha::Expressao(texto),
         };
-        self.erro_campo = e.definir_padrao(id, &escolha).err().map(|e| e.to_string());
+        let erro = e.definir_padrao(id, &escolha).err();
+        if let Some(erro) = erro {
+            self.dizer(true, erro.to_string(), cx);
+        }
         self.carregar_campos_item(window, cx);
         cx.notify();
     }
@@ -483,12 +481,20 @@ impl TabelaEditor {
         if let Some(m) = &self.bloqueio_incerto {
             return Some(m.clone());
         }
-        if let Some(e) = &self.erro_campo {
-            return Some(format!("Corrija o campo destacado: {e}"));
-        }
         let Some(r) = self.resumo() else {
             return Some("A tabela ainda não carregou.".into());
         };
+        // o primeiro problema diz o campo e o motivo, para a pessoa achar sem procurar na tela
+        if let Some(p) = r.problemas.first() {
+            let onde = match p.onde {
+                Onde::Coluna(id) if p.campo == CAMPO_PADRAO => {
+                    let nome = self.edicao.as_ref().map(|e| e.rascunho.nome_coluna(id)).unwrap_or_default();
+                    format!("o padrão da coluna `{nome}`")
+                }
+                _ => p.campo.clone(),
+            };
+            return Some(format!("Aplicar bloqueado: corrija {onde}: {}", p.mensagem));
+        }
         if let Some(b) = r.bloqueios.first() {
             return Some(b.clone());
         }
@@ -526,6 +532,8 @@ impl TabelaEditor {
             self.dizer(true, motivo, cx);
             return;
         }
+        // o que se confirma é o que o rascunho guarda: a chave digitada que agora resolve entra nele
+        self.alterar(|e| e.resolver_pendentes());
         let Some(r) = self.resumo() else { return };
         let Some(plano) = self.plano_atual() else { return };
         if r.perde_dados() {
@@ -843,10 +851,7 @@ impl TabelaEditor {
             self.connection.update(cx, |c, cx| c.reload(cx));
         }
         self.carregar_campos_tabela(window, cx);
-        // com um campo inválido na tela, o texto que a pessoa digitou fica como está
-        if self.erro_campo.is_none() {
-            self.carregar_campos_item(window, cx);
-        }
+        self.carregar_campos_item(window, cx);
     }
 
     /// Recarregar. Com rascunho, pede confirmação: a tabela mudou por fora, e aplicar o rascunho
@@ -960,7 +965,6 @@ impl TabelaEditor {
                     this.coluna = None;
                     this.indice = None;
                     this.chave = None;
-                    this.erro_campo = None;
                     this.carregar_campos_tabela(window, cx);
                     this.carregar_campos_item(window, cx);
                     this.dizer(false, "Tabela recarregada. O rascunho anterior foi descartado.", cx);
@@ -1028,7 +1032,7 @@ impl TabelaEditor {
 
     /// Há rascunho a guardar: mudança na tabela ou texto inválido ainda digitado num campo.
     pub fn sujo(&self) -> bool {
-        self.erro_campo.is_some() || self.edicao.as_ref().is_some_and(|e| e.sujo())
+        self.edicao.as_ref().is_some_and(|e| e.sujo())
     }
 
     /// Há uma aplicação rodando (a janela não deve fechar nem a tela sair).
@@ -1131,6 +1135,7 @@ impl TabelaEditor {
                     button(("aba", i), p)
                         .px_2()
                         .py_1()
+                        .debug_selector(move || format!("aba-{i}"))
                         .when(ativa, |b| b.font_weight(FontWeight::SEMIBOLD).text_color(p.fg))
                         .on_click(cx.listener(move |this, _, window, cx| this.trocar_aba(aba, window, cx)))
                         .child(rotulo)
@@ -1141,16 +1146,19 @@ impl TabelaEditor {
             Aba::Indices => self.aba_indices(p, &campos, cx),
             Aba::Chaves => self.aba_chaves(p, &campos, cx),
         };
+        // os erros da tabela ficam ao lado do campo que os causou (o nome, o motor…)
+        let erros_da_tabela =
+            |campo: &str| mensagens(&resumo.problemas, |pr| pr.onde == Onde::Tabela && pr.campo == campo);
         let campos_tabela = div()
             .flex()
             .flex_wrap()
             .gap_2()
             .px_3()
             .py_2()
-            .child(campo_texto("Nome", &campos.nome, p))
-            .child(campo_texto("Motor", &campos.motor, p))
-            .child(campo_texto("Conjunto", &campos.conjunto, p))
-            .child(campo_texto("Collation", &campos.collation, p))
+            .child(campo_com_erros("Nome", &campos.nome, p, &erros_da_tabela("tabela")))
+            .child(campo_com_erros("Motor", &campos.motor, p, &erros_da_tabela("motor")))
+            .child(campo_com_erros("Conjunto", &campos.conjunto, p, &erros_da_tabela("conjunto de caracteres")))
+            .child(campo_com_erros("Collation", &campos.collation, p, &erros_da_tabela("collation")))
             .child(campo_texto("Comentário", &campos.comentario, p));
         let painel = self.painel_lateral(&resumo, p, cx);
         let rodape = self.rodape(p, cx);
@@ -1178,7 +1186,17 @@ impl TabelaEditor {
 
     fn aba_colunas(&mut self, p: &Palette, campos: &Campos, cx: &mut Context<Self>) -> AnyElement {
         let Some(e) = &self.edicao else { return div().into_any_element() };
-        let linhas: Vec<(usize, String, String, bool, bool, bool)> = e
+        let problemas = e.resumo().problemas;
+        // colunas com problema pintam o nome de vermelho; o problema da lista toda vai junto dela
+        let com_erro: Vec<usize> = problemas
+            .iter()
+            .filter_map(|pr| match pr.onde {
+                Onde::Coluna(id) => Some(id),
+                _ => None,
+            })
+            .collect();
+        let geral = mensagens(&problemas, |pr| pr.onde == Onde::Colunas);
+        let linhas: Vec<(usize, String, String, bool, bool, bool, bool)> = e
             .rascunho
             .colunas
             .iter()
@@ -1190,6 +1208,7 @@ impl TabelaEditor {
                     c.coluna.nulo,
                     tem_ai(&c.coluna.extra),
                     c.coluna.gerada.is_some(),
+                    com_erro.contains(&c.id),
                 )
             })
             .collect();
@@ -1204,7 +1223,7 @@ impl TabelaEditor {
                 LINHAS_DESENHADAS.with(|c| c.set(c.get().max(range.len())));
                 range
                     .map(|i| {
-                        let (id, nome, tipo, nulo, ai, gerada) = linhas[i].clone();
+                        let (id, nome, tipo, nulo, ai, gerada, erro) = linhas[i].clone();
                         let sel = selecionada == Some(id);
                         div()
                             .id(("col", i))
@@ -1222,6 +1241,7 @@ impl TabelaEditor {
                                     .flex_1()
                                     .min_w_0()
                                     .truncate()
+                                    .when(erro, |d| d.text_color(p.err))
                                     .child(nome)
                                     .debug_selector(move || format!("col-nome-{i}")),
                             )
@@ -1318,6 +1338,7 @@ impl TabelaEditor {
             .gap_2()
             .child(acoes)
             .child(lista)
+            .children(geral.into_iter().map(|t| div().text_color(p.err).child(t)))
             .child(
                 div()
                     .id("coluna-formulario")
@@ -1342,13 +1363,11 @@ impl TabelaEditor {
         let nulo = c.coluna.nulo;
         let ai = tem_ai(&c.coluna.extra);
         let gerada = c.coluna.gerada.is_some();
-        let problemas: Vec<String> = e
-            .resumo()
-            .problemas
-            .iter()
-            .filter(|pr| pr.onde == Onde::Coluna(id))
-            .map(|pr| pr.mensagem.clone())
-            .collect();
+        let problemas: Vec<Problema> =
+            e.resumo().problemas.into_iter().filter(|pr| pr.onde == Onde::Coluna(id)).collect();
+        // o erro do padrão fica ao lado do campo do valor; o da coluna (nome, tipo…) fica no fim
+        let erros_padrao = mensagens(&problemas, |pr| pr.campo == CAMPO_PADRAO);
+        let erros_coluna = mensagens(&problemas, |pr| pr.campo != CAMPO_PADRAO);
         let kind = |k: &'static str| {
             matches!(
                 (k, &escolha),
@@ -1358,19 +1377,23 @@ impl TabelaEditor {
                     | ("expr", Escolha::Expressao(_))
             )
         };
-        let padrao_botoes = div().flex().gap_1().children(
-            [("nenhum", "Nenhum"), ("nulo", "NULL"), ("texto", "Texto"), ("expr", "Expressão")].map(|(k, r)| {
-                button(k, p)
-                    .px_2()
-                    .when(kind(k), |b| b.font_weight(FontWeight::SEMIBOLD))
-                    .when(gerada, |b| b.opacity(0.5).cursor_default())
-                    .when(!gerada, |b| {
-                        b.on_click(cx.listener(move |this, _, window, cx| this.escolher_padrao(k, window, cx)))
-                    })
-                    .child(r)
-            }),
-        );
-        let erro = self.erro_campo.clone();
+        // NULL e "Nenhum" são o mesmo no servidor (sem padrão): só mostra o que faz sentido para a coluna
+        let opcoes = [("nenhum", "Nenhum"), ("nulo", "NULL"), ("texto", "Texto"), ("expr", "Expressão")]
+            .into_iter()
+            .filter(|(k, _)| if nulo { *k != "nenhum" } else { *k != "nulo" });
+        let padrao_botoes = div().flex().gap_1().children(opcoes.map(|(k, r)| {
+            button(k, p)
+                .px_2()
+                .debug_selector(move || format!("padrao-{k}"))
+                .when(kind(k), |b| b.font_weight(FontWeight::SEMIBOLD))
+                .when(gerada, |b| b.opacity(0.5).cursor_default())
+                .when(!gerada, |b| {
+                    b.on_click(cx.listener(move |this, _, window, cx| this.escolher_padrao(k, window, cx)))
+                })
+                .child(r)
+        }));
+        // sem padrão (NULL ou Nenhum), não há texto para digitar: o campo do valor só existe com texto ou expressão
+        let mostra_valor = matches!(escolha, Escolha::Texto(_) | Escolha::Expressao(_));
         div()
             .flex()
             .flex_col()
@@ -1414,11 +1437,17 @@ impl TabelaEditor {
                     ))),
             )
             .child(div().flex().flex_col().gap_1().child(div().text_color(p.mut_).child("Padrão")).child(padrao_botoes))
-            .child(campo_texto("Valor do padrão (texto ou expressão)", &campos.col_padrao, p))
+            .children(mostra_valor.then(|| {
+                div().debug_selector(|| "campo-col-padrao".into()).child(campo_com_erros(
+                    "Valor do padrão (texto ou expressão)",
+                    &campos.col_padrao,
+                    p,
+                    &erros_padrao,
+                ))
+            }))
             .child(campo_texto("Comentário", &campos.col_comentario, p))
             .children(gerada.then(|| div().text_color(p.mut_).child("Coluna gerada: a expressão não é editada aqui.")))
-            .children(erro.map(|t| div().text_color(p.err).child(t)))
-            .children(problemas.into_iter().map(|t| div().text_color(p.err).child(t)))
+            .children(erros_coluna.into_iter().map(|t| div().text_color(p.err).child(t)))
             .into_any_element()
     }
 
@@ -1426,6 +1455,10 @@ impl TabelaEditor {
         let Some(e) = &self.edicao else { return div().into_any_element() };
         let indices: Vec<(usize, String, usize)> =
             e.rascunho.indices.iter().enumerate().map(|(i, ix)| (i, ix.nome.clone(), ix.colunas.len())).collect();
+        let com_erro = posicoes(&e.resumo().problemas, |o| match o {
+            Onde::Indice(i) => Some(i),
+            _ => None,
+        });
         let lista = div().flex().flex_col().gap_1().children(indices.into_iter().map(|(i, nome, n)| {
             let sel = self.indice == Some(i);
             div()
@@ -1434,6 +1467,7 @@ impl TabelaEditor {
                 .py_1()
                 .cursor_pointer()
                 .when(sel, |d| d.bg(p.bg3))
+                .when(com_erro.contains(&i), |d| d.text_color(p.err))
                 .on_click(cx.listener(move |this, _, window, cx| this.selecionar_indice(i, window, cx)))
                 .child(format!("{nome} ({n} coluna(s))"))
         }));
@@ -1569,7 +1603,6 @@ impl TabelaEditor {
                     .child(ordem)
                     .child(div().text_color(p.mut_).child("Adicionar coluna"))
                     .child(picker)
-                    .children(self.erro_campo.clone().map(|t| div().text_color(p.err).child(t)))
                     .children(problemas.into_iter().map(|t| div().text_color(p.err).child(t)))
                     .into_any_element()
             }
@@ -1589,8 +1622,14 @@ impl TabelaEditor {
 
     fn aba_chaves(&mut self, p: &Palette, campos: &Campos, cx: &mut Context<Self>) -> AnyElement {
         let Some(e) = &self.edicao else { return div().into_any_element() };
-        let chaves: Vec<(usize, String)> =
-            e.rascunho.chaves.iter().enumerate().map(|(i, f)| (i, f.nome.clone())).collect();
+        // o nome que aparece é o digitado, se a chave tem texto pendente
+        let chaves: Vec<(usize, String)> = (0..e.rascunho.chaves.len())
+            .map(|i| (i, e.rascunho.chave_texto(i).map(|t| t.nome).unwrap_or_default()))
+            .collect();
+        let com_erro = posicoes(&e.resumo().problemas, |o| match o {
+            Onde::Chave(i) => Some(i),
+            _ => None,
+        });
         let lista = div().flex().flex_col().gap_1().children(chaves.into_iter().map(|(i, nome)| {
             let sel = self.chave == Some(i);
             div()
@@ -1599,26 +1638,32 @@ impl TabelaEditor {
                 .py_1()
                 .cursor_pointer()
                 .when(sel, |d| d.bg(p.bg3))
+                .when(com_erro.contains(&i), |d| d.text_color(p.err))
+                .debug_selector(move || format!("fk-item-{i}"))
                 .on_click(cx.listener(move |this, _, window, cx| this.selecionar_chave(i, window, cx)))
                 .child(nome)
         }));
         let acoes = div()
             .flex()
             .gap_2()
-            .child(button("fk-add", p).child("＋ Chave").on_click(cx.listener(|this, _, window, cx| {
-                this.alterar(|e| e.adicionar_chave());
-                let n = this.edicao.as_ref().map_or(0, |e| e.rascunho.chaves.len());
-                if n > 0 {
-                    this.selecionar_chave(n - 1, window, cx);
-                }
-            })))
-            .child(button("fk-remove", p).child("Remover").on_click(cx.listener(|this, _, window, cx| {
-                if let Some(i) = this.chave.take() {
-                    this.alterar(|e| e.remover_chave(i));
-                    this.carregar_campos_item(window, cx);
-                    cx.notify();
-                }
-            })));
+            .child(button("fk-add", p).debug_selector(|| "fk-add".into()).child("＋ Chave").on_click(cx.listener(
+                |this, _, window, cx| {
+                    this.alterar(|e| e.adicionar_chave());
+                    let n = this.edicao.as_ref().map_or(0, |e| e.rascunho.chaves.len());
+                    if n > 0 {
+                        this.selecionar_chave(n - 1, window, cx);
+                    }
+                },
+            )))
+            .child(button("fk-remove", p).debug_selector(|| "fk-remove".into()).child("Remover").on_click(
+                cx.listener(|this, _, window, cx| {
+                    if let Some(i) = this.chave.take() {
+                        this.alterar(|e| e.remover_chave(i));
+                        this.carregar_campos_item(window, cx);
+                        cx.notify();
+                    }
+                }),
+            ));
         let detalhe = match self.chave {
             Some(i) if i < e.rascunho.chaves.len() => {
                 let f = &e.rascunho.chaves[i];
@@ -1658,7 +1703,6 @@ impl TabelaEditor {
                     .child(acao(true, &f.on_delete))
                     .child(div().text_color(p.mut_).child("ON UPDATE"))
                     .child(acao(false, &f.on_update))
-                    .children(self.erro_campo.clone().map(|t| div().text_color(p.err).child(t)))
                     .children(problemas.into_iter().map(|t| div().text_color(p.err).child(t)))
                     .into_any_element()
             }
@@ -1680,7 +1724,14 @@ impl TabelaEditor {
     /// Painel da direita: bloqueios, problemas, avisos, mudanças, algoritmo e o SQL.
     fn painel_lateral(&self, r: &Resumo, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
         let bloqueios = r.bloqueios.iter().map(|b| div().text_color(p.err).child(b.clone()));
-        let problemas = r.problemas.iter().map(|pr| div().text_color(p.err).child(pr.mensagem.clone()));
+        // uma mensagem que vale para mais de um campo (AUTO_INCREMENT nas duas colunas) aparece uma vez só
+        let mut vistas: Vec<String> = Vec::new();
+        for pr in &r.problemas {
+            if !vistas.contains(&pr.mensagem) {
+                vistas.push(pr.mensagem.clone());
+            }
+        }
+        let problemas = vistas.into_iter().map(|m| div().text_color(p.err).child(m));
         let avisos = r.avisos.iter().map(|a| div().text_color(p.warn).child(a.clone()));
         let mudancas = r.mudancas.iter().map(|m| {
             div().text_color(if m.perde_dados { p.err } else { p.fg }).child(format!(
@@ -1808,17 +1859,27 @@ impl TabelaEditor {
     }
 }
 
-/// Rótulo acima de um campo de texto.
-fn campo_texto(rotulo: &str, input: &Entity<InputState>, p: &Palette) -> AnyElement {
+/// Rótulo acima de um campo de texto, com os erros dele logo abaixo (em vermelho).
+fn campo_com_erros(rotulo: &str, input: &Entity<InputState>, p: &Palette, erros: &[String]) -> AnyElement {
+    // com erro, o rótulo também fica vermelho: o campo está destacado, e a mensagem vem logo abaixo
+    let cor_rotulo = if erros.is_empty() { p.mut_ } else { p.err };
     div()
         .flex()
         .flex_col()
         .gap_1()
         .min_w(px(160.))
         .flex_1()
-        .child(div().text_size(px(12.5)).text_color(p.mut_).child(rotulo.to_string()))
+        .child(div().text_size(px(12.5)).text_color(cor_rotulo).child(rotulo.to_string()))
         .child(Input::new(input))
+        .children(erros.iter().map(|t| {
+            div().debug_selector(|| "erro-campo".into()).text_size(px(12.5)).text_color(p.err).child(t.clone())
+        }))
         .into_any_element()
+}
+
+/// Rótulo acima de um campo de texto.
+fn campo_texto(rotulo: &str, input: &Entity<InputState>, p: &Palette) -> AnyElement {
+    campo_com_erros(rotulo, input, p, &[])
 }
 
 /// Gancho dos testes de janela: põe uma tabela lida (ou nenhuma, ao criar) sem falar com servidor.
@@ -1892,6 +1953,32 @@ impl TabelaEditor {
     pub(crate) fn teste_confirmar_sql(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(plano) = self.plano_atual() else { return };
         self.confirmar_sql(plano, window, cx);
+    }
+
+    /// Campo de texto pelo nome que os testes de janela usam: o valor do padrão e os da chave.
+    fn teste_campo(&self, campo: &str) -> Option<&Entity<InputState>> {
+        let c = &self.campos;
+        match campo {
+            "nome" => Some(&c.nome),
+            "motor" => Some(&c.motor),
+            "valor_padrao" => Some(&c.col_padrao),
+            "fk_nome" => Some(&c.fk_nome),
+            "fk_locais" => Some(&c.fk_locais),
+            "fk_tabela" => Some(&c.fk_tabela),
+            "fk_refs" => Some(&c.fk_refs),
+            _ => None,
+        }
+    }
+
+    /// Foco do campo `campo` (ver `teste_campo`): a janela de teste digita nele com `simulate_input`.
+    pub(crate) fn teste_foco_campo(&self, campo: &str, cx: &App) -> Option<FocusHandle> {
+        use gpui_kit::Focusable as _;
+        self.teste_campo(campo).map(|i| i.read(cx).focus_handle(cx))
+    }
+
+    /// Texto que o campo mostra agora: o que a pessoa vê, que é o do rascunho ou o digitado pendente.
+    pub(crate) fn teste_texto_campo(&self, campo: &str, cx: &App) -> Option<String> {
+        self.teste_campo(campo).map(|i| i.read(cx).value().to_string())
     }
 
     /// Foco dos campos da tabela (Nome, Motor, Conjunto, Collation, Comentário), na ordem da tela.

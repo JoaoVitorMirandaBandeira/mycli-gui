@@ -16,7 +16,20 @@ pub struct Rascunho {
     pub colunas: Vec<ColunaRascunho>,
     pub indices: Vec<IndiceRascunho>,
     pub chaves: Vec<ChaveRascunho>,
+    /// Chaves com texto digitado que ainda não resolve, por posição em `chaves`. O texto mora aqui, e
+    /// não no `ChaveRascunho`, para que o desfazer, a comparação com a tabela e a aplicação o vejam.
+    /// A validação recusa o rascunho enquanto houver algum.
+    pub chaves_digitadas: Vec<(usize, TextosChave)>,
     proximo_id: usize,
+}
+
+/// Textos de uma chave estrangeira como a pessoa os digita (colunas separadas por vírgula).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TextosChave {
+    pub nome: String,
+    pub locais: String,
+    pub tabela_ref: String,
+    pub referenciadas: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -79,6 +92,7 @@ impl Rascunho {
             colunas: Vec::new(),
             indices: Vec::new(),
             chaves: Vec::new(),
+            chaves_digitadas: Vec::new(),
             proximo_id: 0,
         }
     }
@@ -149,6 +163,114 @@ impl Rascunho {
         self.coluna(id).map_or_else(String::new, |c| c.coluna.nome.clone())
     }
 
+    /// Textos da chave `i` como aparecem nos campos: o digitado, se houver, senão o que a chave tem.
+    pub fn chave_texto(&self, i: usize) -> Option<TextosChave> {
+        if let Some((_, texto)) = self.chaves_digitadas.iter().find(|(k, _)| *k == i) {
+            return Some(texto.clone());
+        }
+        let f = self.chaves.get(i)?;
+        let locais = f.colunas.iter().map(|&id| self.nome_coluna(id)).collect::<Vec<_>>().join(", ");
+        let referenciadas = f
+            .colunas_ref
+            .iter()
+            .map(|a| match a {
+                Alvo::Propria(id) => self.nome_coluna(*id),
+                Alvo::Externa(n) => n.clone(),
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        Some(TextosChave { nome: f.nome.clone(), locais, tabela_ref: f.tabela_ref.clone(), referenciadas })
+    }
+
+    /// Define a chave `i` pelos textos. Se não resolve (coluna local que não existe, ou referência a
+    /// coluna que a própria tabela não tem), os textos ficam digitados, a chave antiga não muda, e o
+    /// motivo volta. Se resolve, a chave muda e o texto digitado some.
+    pub fn definir_chave(&mut self, i: usize, texto: TextosChave) -> Result<(), String> {
+        if i >= self.chaves.len() {
+            return Ok(());
+        }
+        self.chaves_digitadas.retain(|(k, _)| *k != i);
+        match self.resolver_chave(&texto) {
+            Ok((colunas, colunas_ref)) => {
+                self.gravar_chave(i, texto, colunas, colunas_ref);
+                Ok(())
+            }
+            Err(motivo) => {
+                self.chaves_digitadas.push((i, texto));
+                Err(motivo)
+            }
+        }
+    }
+
+    /// Resolve os textos de uma chave contra as colunas do rascunho: os ids das locais e os alvos das
+    /// referenciadas (própria tabela, pelo id; outra tabela, pelo nome).
+    pub(super) fn resolver_chave(&self, texto: &TextosChave) -> Result<(Vec<usize>, Vec<Alvo>), String> {
+        let nomes =
+            |t: &str| -> Vec<String> { t.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect() };
+        let achar = |n: &str| self.colunas.iter().find(|c| c.coluna.nome.eq_ignore_ascii_case(n)).map(|c| c.id);
+        let mut ids = Vec::new();
+        for n in nomes(&texto.locais) {
+            match achar(&n) {
+                Some(id) => ids.push(id),
+                None => return Err(format!("a coluna `{n}` não existe nesta tabela")),
+            }
+        }
+        let proprio = texto.tabela_ref == self.nome;
+        let mut refs = Vec::new();
+        for n in nomes(&texto.referenciadas) {
+            if proprio {
+                match achar(&n) {
+                    Some(id) => refs.push(Alvo::Propria(id)),
+                    None => return Err(format!("a coluna `{n}` não existe nesta tabela")),
+                }
+            } else {
+                refs.push(Alvo::Externa(n));
+            }
+        }
+        Ok((ids, refs))
+    }
+
+    /// Grava a chave `i` já resolvida e tira o texto digitado dela.
+    fn gravar_chave(&mut self, i: usize, texto: TextosChave, colunas: Vec<usize>, colunas_ref: Vec<Alvo>) {
+        self.chaves_digitadas.retain(|(k, _)| *k != i);
+        if let Some(f) = self.chaves.get_mut(i) {
+            f.nome = texto.nome;
+            f.colunas = colunas;
+            f.tabela_ref = texto.tabela_ref;
+            f.colunas_ref = colunas_ref;
+        }
+    }
+
+    /// Tenta de novo as chaves com texto digitado: a coluna que faltava pode ter aparecido. As que
+    /// resolvem entram no rascunho; as outras continuam digitadas.
+    pub fn resolver_pendentes(&mut self) {
+        for (i, texto) in self.chaves_digitadas.clone() {
+            if let Ok((colunas, colunas_ref)) = self.resolver_chave(&texto) {
+                self.gravar_chave(i, texto, colunas, colunas_ref);
+            }
+        }
+    }
+
+    /// Tira as chaves que `sair` aponta (pela posição e pela chave). Os textos digitados seguem a sua
+    /// chave: o da chave tirada sai junto, e os das outras mudam de posição.
+    pub fn retirar_chaves(&mut self, sair: impl Fn(usize, &ChaveRascunho) -> bool) {
+        let mut novas: Vec<Option<usize>> = Vec::with_capacity(self.chaves.len());
+        let mut prox = 0;
+        for (k, f) in self.chaves.iter().enumerate() {
+            if sair(k, f) {
+                novas.push(None);
+            } else {
+                novas.push(Some(prox));
+                prox += 1;
+            }
+        }
+        let antigas = std::mem::take(&mut self.chaves);
+        self.chaves = antigas.into_iter().zip(&novas).filter_map(|(f, n)| n.map(|_| f)).collect();
+        let digitadas = std::mem::take(&mut self.chaves_digitadas);
+        self.chaves_digitadas =
+            digitadas.into_iter().filter_map(|(k, t)| novas.get(k).copied().flatten().map(|n| (n, t))).collect();
+    }
+
     /// Mesmo conteúdo que `outro`, sem contar os `id`s (que crescem a cada coluna nova): colunas,
     /// índices e FKs são comparados pelos nomes que têm agora.
     pub fn equivale(&self, outro: &Rascunho) -> bool {
@@ -190,6 +312,7 @@ impl Rascunho {
                     on_update: f.on_update.clone(),
                 })
                 .collect(),
+            digitadas: self.chaves_digitadas.clone(),
         }
     }
 
@@ -295,6 +418,7 @@ struct Forma {
     colunas: Vec<(Option<String>, Coluna)>,
     indices: Vec<IndiceForma>,
     chaves: Vec<ChaveForma>,
+    digitadas: Vec<(usize, TextosChave)>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -322,6 +446,7 @@ struct ChaveForma {
 mod tests {
     use super::*;
     use crate::schema_diff::testes::{chave, coluna, indice, tabela};
+    use crate::table_edit::{Onde, validar};
 
     #[test]
     fn rascunho_de_tabela_guarda_a_origem_de_cada_item() {
@@ -440,5 +565,53 @@ mod tests {
         r.rebasear(&tabela("t", vec![coluna("b", "int"), coluna("a", "int")]), &aplicado);
         assert_eq!(r.colunas[0].origem.as_deref(), Some("b"));
         assert_eq!(r.colunas[1].origem.as_deref(), Some("a"));
+    }
+
+    fn texto(locais: &str) -> TextosChave {
+        TextosChave { nome: "fk".into(), locais: locais.into(), tabela_ref: "outra".into(), referenciadas: "id".into() }
+    }
+
+    #[test]
+    fn chave_que_nao_resolve_fica_digitada_e_a_antiga_nao_muda() {
+        let mut t = tabela("pedidos", vec![coluna("id", "int"), coluna("cliente_id", "int")]);
+        t.chaves_estrangeiras = vec![chave("fk", &["cliente_id"], "outra", &["id"])];
+        let mut r = Rascunho::de(&t);
+        let antes = r.chaves[0].clone();
+        assert_eq!(
+            r.definir_chave(0, texto("nao_existe")),
+            Err("a coluna `nao_existe` não existe nesta tabela".into())
+        );
+        assert_eq!(r.chaves[0], antes, "a chave antiga continua valendo até o texto resolver");
+        assert_eq!(r.chave_texto(0), Some(texto("nao_existe")));
+        assert!(!r.equivale(&Rascunho::de(&t)), "o texto digitado deixa o rascunho diferente da tabela");
+        assert!(validar(&r).iter().any(|p| p.onde == Onde::Chave(0) && p.mensagem.contains("nao_existe")));
+    }
+
+    #[test]
+    fn chave_digitada_resolve_quando_a_coluna_aparece_e_o_texto_some() {
+        let mut t = tabela("pedidos", vec![coluna("id", "int")]);
+        t.chaves_estrangeiras = vec![chave("fk", &["id"], "outra", &["id"])];
+        let mut r = Rascunho::de(&t);
+        assert!(r.definir_chave(0, texto("novo")).is_err());
+        let novo = r.adicionar_coluna(coluna("novo", "int"));
+        r.resolver_pendentes();
+        assert!(r.chaves_digitadas.is_empty(), "a coluna apareceu: o texto entrou na chave");
+        assert_eq!(r.chaves[0].colunas, vec![novo]);
+        assert_eq!(r.chave_texto(0).map(|t| t.locais), Some("novo".into()));
+    }
+
+    #[test]
+    fn retirar_uma_chave_leva_so_o_texto_dela() {
+        let mut t = tabela("pedidos", vec![coluna("a", "int"), coluna("b", "int")]);
+        t.chaves_estrangeiras = vec![chave("fk_a", &["a"], "outra", &["id"]), chave("fk_b", &["b"], "outra", &["id"])];
+        let mut r = Rascunho::de(&t);
+        assert!(r.definir_chave(1, texto("nao_existe")).is_err());
+        r.retirar_chaves(|k, _| k == 0);
+        assert_eq!(r.chaves.len(), 1);
+        assert_eq!(r.chaves_digitadas, vec![(0, texto("nao_existe"))], "o texto da chave 1 agora é o da posição 0");
+        // tirar a chave que tem o texto: o texto sai junto
+        r.retirar_chaves(|k, _| k == 0);
+        assert!(r.chaves.is_empty());
+        assert!(r.chaves_digitadas.is_empty());
     }
 }

@@ -327,7 +327,7 @@ fn expressao_gerada(t: &[Token], as_: usize, fim: usize) -> Option<usize> {
 }
 
 /// Valor de `DEFAULT` ou de `ON UPDATE` que começa em `v`: texto, número, `NULL`, `-n`, função com
-/// parênteses ou `_charset'texto'`. Devolve o índice logo depois dele.
+/// parênteses, `_charset'texto'`, `b'0'`, `X'0A'` ou `0x0A`. Devolve o índice logo depois dele.
 fn valor(t: &[Token], v: usize, fim: usize) -> Option<usize> {
     let k = &t[v];
     match k.kind {
@@ -337,7 +337,8 @@ fn valor(t: &[Token], v: usize, fim: usize) -> Option<usize> {
             let n = prox(t, v + 1, fim)?;
             (t[n].kind == TokenKind::Num).then_some(n + 1)
         }
-        TokenKind::Word if k.text.starts_with('_') => {
+        // introdutor de literal: `_utf8mb4'x'`, `b'0'` (bit) e `X'0A'` (binário em hexadecimal)
+        TokenKind::Word if k.text.starts_with('_') || matches!(k.text, "b" | "B" | "x" | "X") => {
             let s = prox(t, v + 1, fim)?;
             (t[s].kind == TokenKind::Str).then_some(s + 1)
         }
@@ -430,6 +431,15 @@ mod tests {
     fn atributos_de_coluna_que_o_modelo_le_nao_viram_sobra() {
         let c = create(
             "  `a` int(11) unsigned NOT NULL DEFAULT '0' COMMENT 'c',\n  `b` varchar(10) CHARACTER SET latin1 COLLATE latin1_bin DEFAULT NULL,\n  `d` datetime DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,\n  `e` int DEFAULT (-1),\n  `f` int GENERATED ALWAYS AS (`a` + 1) VIRTUAL,\n  `g` int AS (`a` * 2) STORED,\n  `h` int NOT NULL AUTO_INCREMENT,\n  `k` varchar(5) DEFAULT _utf8mb4'x'",
+        );
+        let s = sobras(&c).expect("legível");
+        assert!(s.is_empty(), "{s:?}");
+    }
+
+    #[test]
+    fn literais_de_bit_binario_e_hex_como_padrao_nao_sao_sobra() {
+        let c = create(
+            "  `bit` bit(1) NOT NULL DEFAULT b'0',\n  `bin` varbinary(4) NULL DEFAULT X'0A',\n  `hex` varbinary(4) NULL DEFAULT 0x0A,\n  `bin2` binary(2) NOT NULL DEFAULT x'0a0b'",
         );
         let s = sobras(&c).expect("legível");
         assert!(s.is_empty(), "{s:?}");

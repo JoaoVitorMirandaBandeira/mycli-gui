@@ -35,17 +35,15 @@ impl Escolha {
         }
     }
 
-    /// Põe a escolha na coluna. Recusa o que o servidor recusaria: NULL numa coluna NOT NULL e
-    /// expressão vazia. O texto de expressão com caractere perigoso é recusado pela validação.
+    /// Põe a escolha na coluna. Recusa só o que a coluna não aceita: NULL numa coluna NOT NULL. Expressão
+    /// vazia entra como `Expressao("")`: a validação a recusa, e a tela a mostra marcada até a pessoa
+    /// digitar a expressão. O texto com caractere perigoso também é recusado pela validação.
     pub fn aplicar(&self, coluna: &mut Coluna) -> Result<(), EscolhaError> {
         match self {
             Escolha::Nenhum => coluna.padrao = None,
             Escolha::Nulo if !coluna.nulo => return Err(EscolhaError::NulaNaoAceita),
             Escolha::Nulo => coluna.padrao = None,
             Escolha::Texto(texto) => coluna.padrao = Some(Padrao::Texto(texto.clone())),
-            Escolha::Expressao(expressao) if expressao.trim().is_empty() => {
-                return Err(EscolhaError::ExpressaoVazia);
-            }
             Escolha::Expressao(expressao) => coluna.padrao = Some(Padrao::Expressao(expressao.trim().to_string())),
         }
         Ok(())
@@ -78,15 +76,34 @@ mod tests {
     }
 
     #[test]
-    fn nulo_limpa_o_padrao_e_expressao_vazia_e_recusada() {
+    fn nulo_limpa_o_padrao_e_expressao_vazia_fica_marcada() {
         let mut c = coluna("a", "int");
         c.nulo = true;
         c.padrao = Some(Padrao::Texto("1".into()));
         Escolha::Nulo.aplicar(&mut c).unwrap();
         assert_eq!(c.padrao, None);
-        assert_eq!(Escolha::Expressao("  ".into()).aplicar(&mut c), Err(EscolhaError::ExpressaoVazia));
+        // a expressão vazia entra como está: a escolha continua marcada, e a validação a recusa
+        Escolha::Expressao("  ".into()).aplicar(&mut c).unwrap();
+        assert_eq!(c.padrao, Some(Padrao::Expressao(String::new())));
+        assert_eq!(Escolha::de(&c), Escolha::Expressao(String::new()));
         Escolha::Expressao(" uuid() ".into()).aplicar(&mut c).unwrap();
         assert_eq!(c.padrao, Some(Padrao::Expressao("uuid()".into())));
+    }
+
+    #[test]
+    fn trocar_a_nulidade_acompanha_a_escolha_sem_inventar_padrao() {
+        let mut c = coluna("a", "int");
+        c.nulo = true;
+        assert_eq!(Escolha::de(&c), Escolha::Nulo);
+        c.nulo = false;
+        assert_eq!(Escolha::de(&c), Escolha::Nenhum);
+        assert_eq!(c.padrao, None, "a troca não põe padrão");
+        c.nulo = true;
+        assert_eq!(Escolha::de(&c), Escolha::Nulo);
+        // com padrão, a troca de nulidade não mexe nele
+        c.padrao = Some(Padrao::Expressao("uuid()".into()));
+        c.nulo = false;
+        assert_eq!(Escolha::de(&c), Escolha::Expressao("uuid()".into()));
     }
 
     #[test]

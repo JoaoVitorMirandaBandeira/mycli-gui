@@ -1,9 +1,13 @@
 //! Validação do rascunho antes de gerar SQL. Cada problema diz onde está (`Onde`, para a interface
 //! pôr a mensagem ao lado do campo), o campo e a mensagem em português. `alterar` e `criar` recusam
 //! rascunho com problema.
+use super::padrao::EscolhaError;
 use super::rascunho::{Alvo, Rascunho, tem_auto_increment};
 use crate::schema_diff::{Padrao, chave_nome};
 use crate::sql::{TokenKind, lex};
+
+/// Campo do padrão de uma coluna: os problemas dele aparecem ao lado do campo do valor, na tela.
+pub const CAMPO_PADRAO: &str = "padrão";
 
 /// Onde o problema está. Coluna pelo `id`; índice e FK pela posição no rascunho (a validação roda
 /// de novo a cada mudança, então a posição vale para a lista mostrada).
@@ -13,7 +17,7 @@ pub enum Onde {
     Coluna(usize),
     Indice(usize),
     Chave(usize),
-    /// Regra que vale para o conjunto de colunas (uma só AUTO_INCREMENT).
+    /// Regra do conjunto de colunas como um todo (a tabela precisa de pelo menos uma).
     Colunas,
 }
 
@@ -110,7 +114,7 @@ pub(super) fn texto_cru(texto: &str) -> Option<&'static str> {
 fn validar_tabela(r: &Rascunho, out: &mut Vec<Problema>) {
     nome_ok(&r.nome, Onde::Tabela, "tabela", out);
     if r.colunas.is_empty() {
-        problema(out, Onde::Tabela, "tabela", "a tabela precisa de pelo menos uma coluna");
+        problema(out, Onde::Colunas, "colunas", "a tabela precisa de pelo menos uma coluna");
     }
     for (campo, valor) in [("motor", &r.engine), ("conjunto de caracteres", &r.charset), ("collation", &r.collation)] {
         if !valor.is_empty() && !palavra_simples(valor) {
@@ -166,10 +170,16 @@ fn validar_colunas(r: &Rascunho, out: &mut Vec<Problema>) {
         } else if let Some(motivo) = texto_cru(&c.coluna.tipo) {
             problema(out, onde, &campo, format!("o tipo {motivo}"));
         }
-        if let Some(Padrao::Expressao(expressao)) = &c.coluna.padrao
-            && let Some(motivo) = texto_cru(expressao)
-        {
-            problema(out, onde, &campo, format!("o padrão como expressão {motivo}"));
+        match &c.coluna.padrao {
+            Some(Padrao::Expressao(expressao)) if expressao.trim().is_empty() => {
+                problema(out, onde, CAMPO_PADRAO, EscolhaError::ExpressaoVazia.to_string());
+            }
+            Some(Padrao::Expressao(expressao)) => {
+                if let Some(motivo) = texto_cru(expressao) {
+                    problema(out, onde, CAMPO_PADRAO, format!("o padrão como expressão {motivo}"));
+                }
+            }
+            _ => {}
         }
         if let Some(g) = &c.coluna.gerada {
             if g.expressao.trim().is_empty() {
@@ -193,17 +203,14 @@ fn validar_colunas(r: &Rascunho, out: &mut Vec<Problema>) {
             com_auto_increment.push((c.id, campo));
         }
     }
-    if com_auto_increment.len() > 1 {
-        problema(
-            out,
-            Onde::Colunas,
-            "colunas",
-            format!("só uma coluna pode ter AUTO_INCREMENT (há {})", com_auto_increment.len()),
-        );
-    }
+    let total = com_auto_increment.len();
     for (id, campo) in com_auto_increment {
         let onde = Onde::Coluna(id);
         let Some(c) = r.coluna(id) else { continue };
+        // a regra vale para a tabela, mas o aviso vai em cada coluna que tem AUTO_INCREMENT: é ali que a pessoa olha
+        if total > 1 {
+            problema(out, onde, &campo, format!("só uma coluna pode ter AUTO_INCREMENT (há {total})"));
+        }
         if !tipo_aceita_auto_increment(&c.coluna.tipo) {
             problema(out, onde, &campo, "AUTO_INCREMENT só vale para coluna inteira ou de ponto flutuante");
         }
@@ -294,6 +301,13 @@ fn validar_chaves(r: &Rascunho, out: &mut Vec<Problema>) {
                 );
             }
             origens.push(chave);
+        }
+        // texto digitado que não resolve: o motivo é o que a pessoa precisa ver, e os valores antigos não valem
+        if let Some((_, texto)) = r.chaves_digitadas.iter().find(|(k, _)| *k == i)
+            && let Err(motivo) = r.resolver_chave(texto)
+        {
+            problema(out, onde, &campo, motivo);
+            continue;
         }
         if nome_ok(&f.nome, onde, &campo, out) {
             let chave = chave_nome(&f.nome);
@@ -398,6 +412,7 @@ mod tests {
     #[test]
     fn tabela_sem_coluna_e_nome_de_tabela_invalido() {
         assert!(tem(&Rascunho::nova("t"), "pelo menos uma coluna"));
+        assert!(validar(&Rascunho::nova("t")).iter().any(|p| p.onde == Onde::Colunas));
         let mut r = com_colunas(&[("a", "int")]);
         r.engine = "InnoDB; DROP".into();
         assert!(tem(&r, "só pode ter letras"));
@@ -415,6 +430,19 @@ mod tests {
         assert!(tem(&com_colunas(&[("a", "int, DROP COLUMN b")]), "vírgula fora de parênteses"));
         assert!(validar(&com_colunas(&[("a", "decimal(10,2)")])).is_empty());
         assert!(validar(&com_colunas(&[("a", "enum('x,y','z')")])).is_empty());
+    }
+
+    #[test]
+    fn padrao_expressao_vazia_e_recusado_no_campo_do_padrao() {
+        let mut r = com_colunas(&[("a", "int")]);
+        r.colunas[0].coluna.padrao = Some(Padrao::Expressao(String::new()));
+        let p = validar(&r);
+        assert!(
+            p.iter().any(|x| x.campo == CAMPO_PADRAO && x.mensagem == EscolhaError::ExpressaoVazia.to_string()),
+            "{p:?}"
+        );
+        r.colunas[0].coluna.padrao = Some(Padrao::Expressao("uuid()".into()));
+        assert!(validar(&r).is_empty());
     }
 
     #[test]
@@ -451,6 +479,20 @@ mod tests {
             colunas: vec![ColunaIndiceRascunho { coluna: texto.colunas[0].id, prefixo: None, desc: false }],
         });
         assert!(tem(&texto, "só vale para coluna inteira"));
+    }
+
+    #[test]
+    fn dois_auto_increment_aparecem_em_cada_coluna_que_tem() {
+        let mut r = com_colunas(&[("a", "int"), ("b", "int")]);
+        let (a, b) = (r.colunas[0].id, r.colunas[1].id);
+        r.colunas[0].coluna.extra = "auto_increment".into();
+        r.colunas[1].coluna.extra = "auto_increment".into();
+        let ondes: Vec<Onde> = validar(&r)
+            .iter()
+            .filter(|p| p.mensagem.contains("só uma coluna pode ter AUTO_INCREMENT"))
+            .map(|p| p.onde)
+            .collect();
+        assert_eq!(ondes, vec![Onde::Coluna(a), Onde::Coluna(b)]);
     }
 
     #[test]

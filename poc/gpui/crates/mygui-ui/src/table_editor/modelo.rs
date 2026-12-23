@@ -2,8 +2,8 @@
 //! desfazer e o resumo que a tela mostra (SQL, problemas, mudanças, bloqueios e avisos). As regras
 //! são de `mygui_core::table_edit`; aqui só guarda-se o estado e pergunta-se a elas.
 use mygui_core::table_edit::{
-    Algoritmo, Alteracao, Alvo, ChaveRascunho, ColunaIndiceRascunho, EdicaoError, Escolha, EscolhaError,
-    IndiceRascunho, Item, Mudanca, Nivel, Operacao, Problema, Rascunho, Versao, algoritmo, alterar, com_auto_increment,
+    Algoritmo, Alteracao, ChaveRascunho, ColunaIndiceRascunho, EdicaoError, Escolha, EscolhaError, IndiceRascunho,
+    Item, Mudanca, Nivel, Operacao, Problema, Rascunho, TextosChave, Versao, algoritmo, alterar, com_auto_increment,
     criar, perdas, validar,
 };
 use mygui_db::LeituraTabela;
@@ -109,6 +109,12 @@ impl Edicao {
     /// Edição de campo (nome, tipo, texto): vale direto, sem desfazer próprio.
     pub fn editar_campo(&mut self, f: impl FnOnce(&mut Rascunho)) {
         f(&mut self.rascunho);
+    }
+
+    /// Chaves com texto digitado que resolvem agora entram no rascunho. Feito antes de confirmar a
+    /// aplicação, para que o que a pessoa confirmou seja o que o rascunho guarda.
+    pub fn resolver_pendentes(&mut self) {
+        self.rascunho.resolver_pendentes();
     }
 
     /// Desfaz a última mudança estrutural. `false` quando não há o que desfazer.
@@ -245,7 +251,8 @@ impl Edicao {
     }
 
     /// Remove a coluna `id`. Índices perdem a coluna (e índice que fica sem nenhuma sai), e FKs que
-    /// usam a coluna saem: o `ALTER` mostra essas mudanças.
+    /// usam a coluna saem: o `ALTER` mostra essas mudanças. Chave com texto digitado não sai: o texto
+    /// é o que a pessoa escreveu, e ele pode resolver numa coluna que ainda vai ser criada.
     pub fn remover_coluna(&mut self, id: usize) {
         self.editar(|r| {
             r.colunas.retain(|c| c.id != id);
@@ -254,7 +261,8 @@ impl Edicao {
             }
             // índice sem nenhuma coluna não é válido: sai junto
             r.indices.retain(|ix| !ix.colunas.is_empty());
-            r.chaves.retain(|f| !f.colunas.contains(&id));
+            let digitadas: Vec<usize> = r.chaves_digitadas.iter().map(|(k, _)| *k).collect();
+            r.retirar_chaves(|k, f| f.colunas.contains(&id) && !digitadas.contains(&k));
         });
     }
 
@@ -370,54 +378,16 @@ impl Edicao {
     }
 
     pub fn remover_chave(&mut self, i: usize) {
-        self.editar(|r| {
-            if i < r.chaves.len() {
-                r.chaves.remove(i);
-            }
-        });
+        self.editar(|r| r.retirar_chaves(|k, _| k == i));
     }
 
-    /// Campos de texto de uma FK, com as colunas por nome (separadas por vírgula). Um nome de coluna
-    /// local que não existe, ou referenciada de outra tabela sem a própria tabela, é erro e nada muda.
-    pub fn definir_chave(
-        &mut self,
-        i: usize,
-        nome: &str,
-        locais: &str,
-        tabela_ref: &str,
-        referenciadas: &str,
-    ) -> Result<(), String> {
-        let nomes = |texto: &str| -> Vec<String> {
-            texto.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect()
-        };
-        let mut ids = Vec::new();
-        for n in nomes(locais) {
-            match self.rascunho.colunas.iter().find(|c| c.coluna.nome.eq_ignore_ascii_case(&n)) {
-                Some(c) => ids.push(c.id),
-                None => return Err(format!("a coluna `{n}` não existe nesta tabela")),
-            }
-        }
-        let proprio = tabela_ref == self.rascunho.nome;
-        let mut refs = Vec::new();
-        for n in nomes(referenciadas) {
-            if proprio {
-                match self.rascunho.colunas.iter().find(|c| c.coluna.nome.eq_ignore_ascii_case(&n)) {
-                    Some(c) => refs.push(Alvo::Propria(c.id)),
-                    None => return Err(format!("a coluna `{n}` não existe nesta tabela")),
-                }
-            } else {
-                refs.push(Alvo::Externa(n));
-            }
-        }
-        self.editar_campo(|r| {
-            if let Some(f) = r.chaves.get_mut(i) {
-                f.nome = nome.to_string();
-                f.colunas = ids;
-                f.tabela_ref = tabela_ref.to_string();
-                f.colunas_ref = refs;
-            }
-        });
-        Ok(())
+    /// Textos de uma FK (nome, colunas locais, tabela e referenciadas), como a pessoa digitou. Texto que
+    /// não resolve (coluna que não existe) fica digitado no rascunho: a validação mostra o motivo, Aplicar
+    /// fica bloqueado e o rascunho conta como sujo. Devolve o motivo nesse caso.
+    pub fn definir_chave(&mut self, i: usize, texto: TextosChave) -> Result<(), String> {
+        let mut resultado = Ok(());
+        self.editar_campo(|r| resultado = r.definir_chave(i, texto));
+        resultado
     }
 
     /// Regra de ação da FK (`ON DELETE`/`ON UPDATE`), pelo texto da ação (vazio é o padrão).
@@ -435,7 +405,12 @@ impl Edicao {
 
     /// Projeção da edição: SQL, problemas, mudanças, bloqueios e avisos.
     pub fn resumo(&self) -> Resumo {
-        let problemas = validar(&self.rascunho);
+        // chave com texto digitado entra aqui como resolvida, se a coluna que ela nomeia já existe; o
+        // rascunho guardado só muda quando a pessoa confirma (`resolver_pendentes`)
+        let mut resolvido = self.rascunho.clone();
+        resolvido.resolver_pendentes();
+        let rascunho = &resolvido;
+        let problemas = validar(rascunho);
         let mut bloqueios = Vec::new();
         let mut avisos = Vec::new();
         let mut instrucoes = Vec::new();
@@ -445,7 +420,7 @@ impl Edicao {
         match self.modo {
             Modo::Criar => {
                 if problemas.is_empty() {
-                    match criar(&self.rascunho) {
+                    match criar(rascunho) {
                         Ok(sql) => instrucoes.push(sql),
                         Err(e) => bloqueios.push(e.to_string()),
                     }
@@ -455,7 +430,7 @@ impl Edicao {
                 if let Some(lida) = &self.lida {
                     let mut recriados: Vec<Item> = Vec::new();
                     if problemas.is_empty() {
-                        match alterar(&lida.tabela, &self.rascunho, self.versao) {
+                        match alterar(&lida.tabela, rascunho, self.versao) {
                             Ok(Alteracao { instrucoes: i, mudancas: m, recriados: r, .. }) => {
                                 if !i.is_empty() {
                                     algo = Some(algoritmo(&m, self.versao));
@@ -783,5 +758,139 @@ mod tests {
     fn rotulo_do_algoritmo_diz_quando_copia() {
         let copia = Algoritmo { nivel: Nivel::CopiaTabela, motivo: String::new() };
         assert_eq!(rotulo_algoritmo(&copia), "vai copiar a tabela");
+    }
+
+    fn texto_fk(locais: &str) -> TextosChave {
+        TextosChave {
+            nome: "fk_cli".into(),
+            locais: locais.into(),
+            tabela_ref: "clientes".into(),
+            referenciadas: "id".into(),
+        }
+    }
+
+    #[test]
+    fn chave_que_nao_resolve_fica_digitada_bloqueia_e_deixa_sujo() {
+        let mut e = Edicao::de("loja", lida(vec![], vec![]), v());
+        e.adicionar_chave();
+        let texto = texto_fk("cliente_id");
+        assert_eq!(e.definir_chave(0, texto.clone()), Err("a coluna `cliente_id` não existe nesta tabela".into()));
+        assert_eq!(e.rascunho.chave_texto(0), Some(texto));
+        assert!(e.sujo(), "o texto digitado ainda não foi aplicado");
+        let r = e.resumo();
+        assert!(r.instrucoes.is_empty());
+        assert_eq!(r.bloqueios.first().map(String::as_str), Some("corrija os campos destacados"));
+        assert!(r.problemas.iter().any(|p| p.onde == mygui_core::table_edit::Onde::Chave(0)));
+    }
+
+    #[test]
+    fn coluna_que_faltava_entra_depois_e_a_chave_resolve_no_sql() {
+        let mut e = Edicao::de("loja", lida(vec![], vec![]), v());
+        e.adicionar_chave();
+        assert!(e.definir_chave(0, texto_fk("cliente_id")).is_err());
+        let id = e.adicionar_coluna();
+        e.renomear_coluna(id, "cliente_id");
+        // o SQL já mostra a chave, mas o texto segue pendente até a confirmação
+        let r = e.resumo();
+        assert!(r.instrucoes.iter().any(|i| i.contains("FOREIGN KEY (`cliente_id`)")), "{:?}", r.instrucoes);
+        assert!(r.bloqueios.is_empty(), "{:?}", r.bloqueios);
+        assert_eq!(e.rascunho.chaves_digitadas.len(), 1, "a resolução só entra no rascunho ao confirmar");
+        // a pessoa segue digitando outro nome: a chave deixa de resolver, o SQL some e o texto não muda
+        e.renomear_coluna(id, "cliente_idx");
+        let r = e.resumo();
+        assert!(r.instrucoes.is_empty());
+        assert!(!r.bloqueios.is_empty());
+        assert_eq!(e.rascunho.chave_texto(0).map(|t| t.locais), Some("cliente_id".into()));
+        // confirmar com o nome certo grava a chave resolvida
+        e.renomear_coluna(id, "cliente_id");
+        e.resolver_pendentes();
+        assert!(e.rascunho.chaves_digitadas.is_empty());
+        assert_eq!(e.rascunho.chaves[0].colunas, vec![id]);
+    }
+
+    #[test]
+    fn chave_digitada_sobrevive_a_remover_a_coluna_que_a_chave_tinha() {
+        let mut l = lida(vec![], vec![]);
+        l.tabela.chaves_estrangeiras = vec![mygui_core::schema_diff::ChaveEstrangeira {
+            nome: "fk_cli".into(),
+            colunas: vec!["total".into()],
+            tabela_ref: "clientes".into(),
+            colunas_ref: vec!["id".into()],
+            on_delete: String::new(),
+            on_update: String::new(),
+        }];
+        let mut e = Edicao::de("loja", l, v());
+        let total = e.rascunho.colunas[1].id;
+        assert!(e.definir_chave(0, texto_fk("cliente_ref")).is_err());
+        // a coluna que a FK usava sai, e o texto digitado da chave fica
+        e.remover_coluna(total);
+        assert_eq!(e.rascunho.chave_texto(0).map(|t| t.locais), Some("cliente_ref".into()));
+        assert!(e.sujo());
+        // a coluna que o texto nomeia é criada: a chave resolve no SQL
+        let novo = e.adicionar_coluna();
+        e.renomear_coluna(novo, "cliente_ref");
+        let r = e.resumo();
+        assert!(r.instrucoes.iter().any(|i| i.contains("FOREIGN KEY (`cliente_ref`)")), "{:?}", r.instrucoes);
+    }
+
+    #[test]
+    fn remover_outra_chave_e_desfazer_mantem_o_digitado() {
+        let mut e = Edicao::de("loja", lida(vec![], vec![]), v());
+        e.adicionar_chave();
+        e.adicionar_chave();
+        assert!(e.definir_chave(1, texto_fk("nao_existe")).is_err());
+        e.remover_chave(0);
+        assert_eq!(e.rascunho.chave_texto(0).map(|t| t.locais), Some("nao_existe".into()), "o texto seguiu a chave");
+        assert!(e.desfazer(), "remover a chave 0 pode ser desfeito");
+        assert_eq!(e.rascunho.chave_texto(1).map(|t| t.locais), Some("nao_existe".into()));
+        assert!(e.sujo());
+    }
+
+    #[test]
+    fn digitado_durante_a_aplicacao_continua_no_rascunho() {
+        let mut e = Edicao::de("loja", lida(vec![], vec![]), v());
+        let id = e.rascunho.colunas[1].id;
+        e.renomear_coluna(id, "valor");
+        let aplicado = e.rascunho.clone();
+        // a pessoa adicionou uma chave e digitou algo que não resolve enquanto a execução rodava
+        e.adicionar_chave();
+        assert!(e.definir_chave(0, texto_fk("nao_existe")).is_err());
+        let mut nova = lida(vec![], vec![]);
+        nova.tabela.colunas[1].nome = "valor".into();
+        e.depois_de_aplicar(nova, &aplicado);
+        assert!(e.sujo());
+        assert_eq!(e.rascunho.chave_texto(0).map(|t| t.locais), Some("nao_existe".into()));
+    }
+
+    #[test]
+    fn padrao_expressao_vazia_fica_marcado_e_o_texto_digitado_vira_o_default() {
+        let mut e = Edicao::de("loja", lida(vec![], vec![]), v());
+        let id = e.rascunho.colunas[1].id;
+        e.definir_padrao(id, &Escolha::Expressao(String::new())).unwrap();
+        assert_eq!(e.rascunho.coluna(id).map(|c| Escolha::de(&c.coluna)), Some(Escolha::Expressao(String::new())));
+        let r = e.resumo();
+        assert!(r.instrucoes.is_empty());
+        assert!(
+            r.problemas.iter().any(|p| p.onde == mygui_core::table_edit::Onde::Coluna(id)
+                && p.campo == mygui_core::table_edit::CAMPO_PADRAO)
+        );
+        e.definir_padrao_campo(id, &Escolha::Expressao("uuid()".into())).unwrap();
+        let r = e.resumo();
+        assert!(r.problemas.is_empty(), "{:?}", r.problemas);
+        assert!(r.instrucoes.iter().any(|i| i.contains("DEFAULT (uuid())")), "{:?}", r.instrucoes);
+    }
+
+    #[test]
+    fn trocar_a_nulidade_acompanha_a_escolha_sem_inventar_padrao() {
+        let mut e = Edicao::de("loja", lida(vec![], vec![]), v());
+        let id = e.rascunho.colunas[1].id;
+        assert_eq!(e.rascunho.coluna(id).map(|c| Escolha::de(&c.coluna)), Some(Escolha::Nulo));
+        e.editar(|r| r.colunas[1].coluna.nulo = false);
+        assert_eq!(e.rascunho.coluna(id).map(|c| Escolha::de(&c.coluna)), Some(Escolha::Nenhum));
+        let sql = e.resumo().instrucoes.join("\n");
+        assert!(sql.contains("NOT NULL") && !sql.contains("DEFAULT"), "{sql}");
+        e.definir_padrao(id, &Escolha::Texto("0".into())).unwrap();
+        e.editar(|r| r.colunas[1].coluna.nulo = true);
+        assert_eq!(e.rascunho.coluna(id).map(|c| Escolha::de(&c.coluna)), Some(Escolha::Texto("0".into())));
     }
 }

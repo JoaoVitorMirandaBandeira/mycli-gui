@@ -988,4 +988,186 @@ mod tests {
         }
         assert!(vcx.debug_bounds("col-marcas-0").is_some(), "a marca tem o seu espaço mesmo com AI");
     }
+
+    /// Janela alta, com a senha sintética (sem ela o diálogo de senha toma o foco e a digitação não chega à tela).
+    fn janela_alta(cx: &mut TestAppContext) -> (gpui_kit::AnyWindowHandle, Entity<MainWindow>) {
+        let options = WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(Bounds::new(point(px(0.), px(0.)), size(px(1280.), px(900.))))),
+            ..Default::default()
+        };
+        janela_com(cx, "mysql://test:senha-sintetica@127.0.0.1:1/sintetico", options)
+    }
+
+    /// Tela da tabela `pedido` com `leitura` (sem falar com o servidor). Devolve a janela e a tela.
+    fn tela_de_teste(
+        cx: &mut TestAppContext,
+        leitura: LeituraTabela,
+    ) -> (gpui_kit::AnyWindowHandle, Entity<TabelaEditor>) {
+        let (handle, view) = janela_alta(cx);
+        let tela = abrir(cx, handle, &view, Some("pedido".into()));
+        na_tela(cx, handle, &tela, |t, window, cx| t.teste_injetar(Some(leitura), window, cx));
+        (handle, tela)
+    }
+
+    /// Clica no elemento de seletor `sel`, com a janela desenhada antes, como a pessoa faz.
+    fn clicar(vcx: &mut VisualTestContext, sel: &'static str) {
+        vcx.update(|window, cx| window.render_frame(cx));
+        let alvo = vcx.debug_bounds(sel).unwrap_or_else(|| panic!("{sel} na tela"));
+        vcx.simulate_click(alvo.center(), Modifiers::default());
+        vcx.run_until_parked();
+    }
+
+    /// Põe o foco no campo `campo` (ver `teste_campo`), já desenhado.
+    fn focar(vcx: &mut VisualTestContext, tela: &Entity<TabelaEditor>, campo: &str) {
+        vcx.update(|window, cx| window.render_frame(cx));
+        let foco = vcx
+            .read(|cx| tela.read(cx).teste_foco_campo(campo, cx))
+            .unwrap_or_else(|| panic!("campo `{campo}` na tela"));
+        vcx.update(|window, cx| window.focus(&foco, cx));
+    }
+
+    /// Foca o campo `campo` e digita `texto` pelo teclado.
+    fn digitar(vcx: &mut VisualTestContext, tela: &Entity<TabelaEditor>, campo: &str, texto: &str) {
+        focar(vcx, tela, campo);
+        vcx.simulate_input(texto);
+        vcx.run_until_parked();
+    }
+
+    /// Apaga `n` caracteres do campo que tem o foco.
+    fn apagar(vcx: &mut VisualTestContext, n: usize) {
+        vcx.simulate_keystrokes(&vec!["backspace"; n].join(" "));
+        vcx.run_until_parked();
+    }
+
+    fn sql_de(vcx: &mut VisualTestContext, tela: &Entity<TabelaEditor>) -> String {
+        vcx.read(|cx| tela.read(cx).teste_sql())
+    }
+
+    fn motivo_de(vcx: &mut VisualTestContext, tela: &Entity<TabelaEditor>) -> Option<String> {
+        vcx.read(|cx| tela.read(cx).teste_motivo(cx))
+    }
+
+    fn texto_de(vcx: &mut VisualTestContext, tela: &Entity<TabelaEditor>, campo: &str) -> Option<String> {
+        vcx.read(|cx| tela.read(cx).teste_texto_campo(campo, cx))
+    }
+
+    /// Expressão vazia: a escolha fica marcada, Aplicar mostra o motivo, e digitar a expressão gera o DEFAULT.
+    #[gpui_kit::test]
+    fn padrao_expressao_vazia_fica_marcada_e_o_texto_digitado_vira_default(cx: &mut TestAppContext) {
+        let (handle, tela) = tela_de_teste(cx, pedido(&[("total", "int")]));
+        let mut vcx = VisualTestContext::from_window(handle, cx);
+        clicar(&mut vcx, "col-nome-0");
+        // com NULL marcado não há campo de valor para digitar
+        assert!(vcx.debug_bounds("campo-col-padrao").is_none(), "NULL marcado não mostra o campo do valor");
+        clicar(&mut vcx, "padrao-expr");
+        assert!(sql_de(&mut vcx, &tela).is_empty());
+        let motivo = motivo_de(&mut vcx, &tela).expect("aplicar bloqueado enquanto a expressão está vazia");
+        assert!(motivo.contains("a expressão do padrão está vazia"), "{motivo}");
+        // a escolha segue marcada: o campo do valor continua na tela, e o texto digitado entra nela
+        assert!(vcx.debug_bounds("campo-col-padrao").is_some());
+        digitar(&mut vcx, &tela, "valor_padrao", "uuid()");
+        let sql = sql_de(&mut vcx, &tela);
+        assert!(sql.contains("DEFAULT (uuid())"), "{sql}");
+        assert_eq!(motivo_de(&mut vcx, &tela), None);
+    }
+
+    /// Texto: clicar em Texto e digitar gera o DEFAULT entre aspas.
+    #[gpui_kit::test]
+    fn padrao_texto_digitado_vira_default_entre_aspas(cx: &mut TestAppContext) {
+        let (handle, tela) = tela_de_teste(cx, pedido(&[("total", "int")]));
+        let mut vcx = VisualTestContext::from_window(handle, cx);
+        clicar(&mut vcx, "col-nome-0");
+        clicar(&mut vcx, "padrao-texto");
+        digitar(&mut vcx, &tela, "valor_padrao", "uuid()");
+        let sql = sql_de(&mut vcx, &tela);
+        assert!(sql.contains("DEFAULT 'uuid()'"), "{sql}");
+        assert_eq!(motivo_de(&mut vcx, &tela), None);
+    }
+
+    /// NULL só aparece em coluna que aceita NULL, e Nenhum só em coluna NOT NULL.
+    #[gpui_kit::test]
+    fn nulo_e_nenhum_aparecem_conforme_a_coluna_aceita_null(cx: &mut TestAppContext) {
+        let (handle, tela) = tela_de_teste(cx, pedido(&[("total", "int")]));
+        let mut vcx = VisualTestContext::from_window(handle, cx);
+        clicar(&mut vcx, "col-nome-0");
+        assert!(vcx.debug_bounds("padrao-nulo").is_some());
+        assert!(vcx.debug_bounds("padrao-nenhum").is_none());
+        let mut nao_nula = pedido(&[("total", "int")]);
+        nao_nula.tabela.colunas[0].nulo = false;
+        vcx.update(|window, cx| tela.update(cx, |t, cx| t.teste_injetar(Some(nao_nula), window, cx)));
+        vcx.update(|window, cx| window.render_frame(cx));
+        assert!(vcx.debug_bounds("padrao-nenhum").is_some());
+        assert!(vcx.debug_bounds("padrao-nulo").is_none());
+    }
+
+    /// Chave que não resolve: o texto sobrevive a trocar de aba e de item, Aplicar fica bloqueado com o
+    /// motivo, e completar a chave gera o `FOREIGN KEY`.
+    #[gpui_kit::test]
+    fn chave_que_nao_resolve_sobrevive_a_trocar_de_aba_e_de_item(cx: &mut TestAppContext) {
+        let (handle, tela) = tela_de_teste(cx, pedido(&[("id", "int"), ("cliente", "int")]));
+        let mut vcx = VisualTestContext::from_window(handle, cx);
+        clicar(&mut vcx, "aba-2");
+        clicar(&mut vcx, "fk-add");
+        digitar(&mut vcx, &tela, "fk_locais", "nao_existe");
+        let motivo = motivo_de(&mut vcx, &tela).expect("aplicar bloqueado pela chave");
+        assert!(motivo.contains("nao_existe"), "{motivo}");
+        assert!(vcx.read(|cx| tela.read(cx).sujo()), "o texto que não resolve ainda não foi aplicado");
+        // trocar de aba e voltar: o texto digitado está no campo
+        clicar(&mut vcx, "aba-0");
+        clicar(&mut vcx, "aba-2");
+        assert_eq!(texto_de(&mut vcx, &tela, "fk_locais").as_deref(), Some("nao_existe"));
+        // trocar de item: a chave nova começa vazia (e sem coluna local ela bloqueia, então sai), e a
+        // primeira volta com o seu texto
+        clicar(&mut vcx, "fk-add");
+        assert_eq!(texto_de(&mut vcx, &tela, "fk_locais").as_deref(), Some(""));
+        clicar(&mut vcx, "fk-remove");
+        clicar(&mut vcx, "fk-item-0");
+        assert_eq!(texto_de(&mut vcx, &tela, "fk_locais").as_deref(), Some("nao_existe"));
+        // completar: troca a coluna pela que existe, e preenche a tabela e as colunas referenciadas
+        focar(&mut vcx, &tela, "fk_locais");
+        apagar(&mut vcx, "nao_existe".len());
+        vcx.simulate_input("cliente");
+        vcx.run_until_parked();
+        digitar(&mut vcx, &tela, "fk_tabela", "clientes");
+        digitar(&mut vcx, &tela, "fk_refs", "id");
+        let sql = sql_de(&mut vcx, &tela);
+        let estado = format!(
+            "sql={sql:?} motivo={:?} locais={:?} tabela={:?} refs={:?}",
+            motivo_de(&mut vcx, &tela),
+            texto_de(&mut vcx, &tela, "fk_locais"),
+            texto_de(&mut vcx, &tela, "fk_tabela"),
+            texto_de(&mut vcx, &tela, "fk_refs"),
+        );
+        assert!(sql.contains("FOREIGN KEY (`cliente`)") && sql.contains("REFERENCES `clientes` (`id`)"), "{estado}");
+        assert_eq!(motivo_de(&mut vcx, &tela), None, "{estado}");
+    }
+
+    /// Nome da tabela apagado: o motivo diz o campo, a mensagem aparece junto dele, e some ao corrigir.
+    #[gpui_kit::test]
+    fn nome_vazio_destaca_o_campo_e_some_ao_corrigir(cx: &mut TestAppContext) {
+        let (handle, tela) = tela_de_teste(cx, pedido(&[("total", "int")]));
+        let mut vcx = VisualTestContext::from_window(handle, cx);
+        focar(&mut vcx, &tela, "nome");
+        apagar(&mut vcx, "pedido".len());
+        let motivo = motivo_de(&mut vcx, &tela).expect("aplicar bloqueado pelo nome vazio");
+        assert!(motivo.contains("corrija tabela") && motivo.contains("o nome está vazio"), "{motivo}");
+        assert!(vcx.debug_bounds("erro-campo").is_some(), "a mensagem aparece junto do campo Nome");
+        digitar(&mut vcx, &tela, "nome", "pedido");
+        assert!(vcx.debug_bounds("erro-campo").is_none(), "corrigido, a mensagem some");
+        assert!(!motivo_de(&mut vcx, &tela).unwrap_or_default().contains("corrija"));
+    }
+
+    /// Fechar com uma chave digitada que não resolve pede confirmação: o rascunho ainda não foi aplicado.
+    #[gpui_kit::test]
+    fn chave_digitada_que_nao_resolve_pede_confirmacao_ao_fechar(cx: &mut TestAppContext) {
+        let (handle, tela) = tela_de_teste(cx, pedido(&[("id", "int")]));
+        let mut vcx = VisualTestContext::from_window(handle, cx);
+        clicar(&mut vcx, "aba-2");
+        clicar(&mut vcx, "fk-add");
+        digitar(&mut vcx, &tela, "fk_locais", "nao_existe");
+        vcx.update(|window, cx| tela.update(cx, |t, cx| t.pedir_fechar(window, cx)));
+        vcx.run_until_parked();
+        assert!(vcx.read(|cx| tela.read(cx).sujo()));
+        assert!(vcx.update(|window, cx| window.has_active_dialog(cx)), "fechar pergunta antes de descartar");
+    }
 }
