@@ -704,6 +704,11 @@ impl MainWindow {
             self.ask_password(conn, force, cx);
             return;
         }
+        if conn.read(cx).status.needs_troca_senha() {
+            cmp.lado_mut(i).situacao = Situacao::AguardandoSenha;
+            self.ask_troca_senha(conn, force, cx);
+            return;
+        }
         let db = cmp.lado(i).escolha.db.clone().unwrap_or_default();
         let snapshot = instantanea(conn.read(cx));
         let controle = Controle::novo((*conn.read(cx).info).clone());
@@ -861,7 +866,9 @@ impl MainWindow {
     fn lado_mudou(&mut self, i: usize, cx: &mut Context<Self>) {
         let Some(cmp) = self.schemas.as_ref() else { return };
         let lado = cmp.lado(i);
-        if matches!(lado.situacao, Situacao::AguardandoSenha) && !lado.conn.read(cx).status.needs_password() {
+        let status = &lado.conn.read(cx).status;
+        if matches!(lado.situacao, Situacao::AguardandoSenha) && !status.needs_password() && !status.needs_troca_senha()
+        {
             self.comparar_schemas(false, cx);
         }
     }

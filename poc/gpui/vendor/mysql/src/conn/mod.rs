@@ -215,6 +215,8 @@ struct ConnInner {
     // TODO: clean this up
     server_version: Option<(u16, u16, u16)>,
     mariadb_server_version: Option<(u16, u16, u16)>,
+    /// O servidor se diz MariaDB pelo texto da versão (ver `Conn::is_mariadb`).
+    mariadb_flavor: bool,
 
     /// Last Ok packet, if any.
     ok_packet: Option<OkPacket<'static>>,
@@ -250,6 +252,7 @@ impl ConnInner {
             has_results: false,
             server_version: None,
             mariadb_server_version: None,
+            mariadb_flavor: false,
             mariadb_ext_capabilities: MariadbCapabilities::empty(),
             local_infile_handler: None,
             auth_plugin: AuthPlugin::MysqlNativePassword,
@@ -282,6 +285,11 @@ impl Conn {
             .server_version
             .or(self.0.mariadb_server_version)
             .unwrap()
+    }
+
+    /// `true` quando o handshake anunciou MariaDB (`10.11.6-MariaDB`, `5.5.5-10.11.6-MariaDB`); `server_version` não distingue.
+    pub fn is_mariadb(&self) -> bool {
+        self.0.mariadb_flavor
     }
 
     /// Returns connection identifier.
@@ -623,6 +631,8 @@ impl Conn {
         self.0.character_set = hp.default_collation();
         self.0.server_version = hp.server_version_parsed();
         self.0.mariadb_server_version = hp.maria_db_server_version_parsed();
+        // o texto da versão diz o sabor mesmo sem o prefixo `5.5.5-` que o parser usa
+        self.0.mariadb_flavor = hp.server_version_str().to_ascii_lowercase().contains("mariadb");
         // If we have a MariaDB server version, we are using mariadb extended capabilities from the handshake packet.
         // MariaDB does not set 1 standard capability flag bit to indicate that it supports extended capabilities.
         if self.0.mariadb_server_version.is_some()

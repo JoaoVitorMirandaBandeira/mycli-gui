@@ -605,7 +605,7 @@ impl Runner {
                 if !rolled_back {
                     *guard = None;
                 }
-                if error.is_connectivity_error() || matches!(error, DbError::Cancelled) {
+                if error.is_connectivity_error() || error.is_senha_expirada() || matches!(error, DbError::Cancelled) {
                     Err(error)
                 } else {
                     Err(DbError::Edit(format!("Transação encerrada após erro: {error}")))

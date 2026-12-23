@@ -3141,3 +3141,32 @@ fn schema_read_banco_de_sistema_e_erro_claro() {
         assert!(err.to_string().contains("sistema") && err.to_string().contains(nome), "{err}");
     }
 }
+
+#[test]
+fn troca_senha_de_usuario_expirado() {
+    // cria um usuário com `PASSWORD EXPIRE`, troca a senha pelo my-gui, entra com a nova e apaga o usuário
+    let Ok(url) = std::env::var("MYGUI_TEST_DSN") else { return };
+    let root = db::ConnInfo::from_url(&url).unwrap();
+    let mut admin = db::Session::connect(&root).expect("conectar como root");
+    let usuario = "mygui_expira_288";
+    let antiga = "Antiga-288-aB";
+    let nova = "Nova'288\\\"aZ";
+    admin.query(&format!("DROP USER IF EXISTS '{usuario}'@'%'"), 0).unwrap();
+    admin.query(&format!("CREATE USER '{usuario}'@'%' IDENTIFIED BY '{antiga}' PASSWORD EXPIRE"), 0).unwrap();
+    // sem TLS, o caching_sha2 pede a chave pública do servidor: o teste a permite
+    let expirado = db::ConnInfo {
+        user: usuario.into(),
+        password: Some(antiga.into()),
+        db: None,
+        allow_public_key_retrieval: true,
+        ..root.clone()
+    };
+    let recusada = db::Session::connect(&expirado).err();
+    let troca = db::troca_senha::trocar_senha(&expirado, nova);
+    let nova_info = db::ConnInfo { password: Some(nova.into()), ..expirado.clone() };
+    let entrou = db::Session::connect(&nova_info).map(|mut s| s.current_db());
+    let _ = admin.query(&format!("DROP USER IF EXISTS '{usuario}'@'%'"), 0);
+    assert!(recusada.is_some_and(|e| e.is_senha_expirada()), "o login com a senha expirada devia ser recusado");
+    troca.expect("a troca de senha");
+    entrou.expect("entrar com a senha nova").expect("consultar com a senha nova");
+}

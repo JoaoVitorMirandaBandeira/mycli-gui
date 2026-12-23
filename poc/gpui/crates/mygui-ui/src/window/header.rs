@@ -78,6 +78,7 @@ pub(super) fn render(
         Status::Failed(e) => (p.err, e.clone(), p.err),
         Status::NeedsPassword => (p.err, "senha necessária: clique para informar".into(), p.err),
         Status::Denied(_) => (p.err, "acesso negado: clique para informar a senha".into(), p.err),
+        Status::SenhaExpirada(_) => (p.err, "senha expirada: clique para trocar".into(), p.err),
         Status::NeedsPassphrase { recusada: false, .. } => {
             (p.err, "frase da chave SSH necessária: clique para informar".into(), p.err)
         }
@@ -103,9 +104,14 @@ pub(super) fn render(
     let disconnected = connection.is_disconnected();
     let ask_password = connection.status.needs_password();
     let ask_passphrase = connection.status.needs_passphrase();
+    let ask_troca = connection.status.needs_troca_senha();
     let via = connection.info.ssh_host.clone();
     let denied_detail = match &connection.status {
         Status::Denied(e) => Some(e.clone()),
+        _ => None,
+    };
+    let troca_motivo = match &connection.status {
+        Status::SenhaExpirada(m) => Some(m.clone()),
         _ => None,
     };
     let warning = connection.warning.clone();
@@ -120,6 +126,8 @@ pub(super) fn render(
         Some("Desconectado. Clique para conectar de novo (rodar uma consulta também conecta).".into())
     } else if failed {
         Some(format!("{status}\n\nClique para tentar de novo.").into())
+    } else if let Some(motivo) = troca_motivo {
+        Some(format!("{motivo}\n\nClique para trocar a senha.").into())
     } else if let Some(detail) = denied_detail {
         Some(format!("{detail}\n\nClique para informar a senha de novo (ela fica só na memória).").into())
     } else if ask_password {
@@ -162,6 +170,14 @@ pub(super) fn render(
                 d.cursor_pointer().on_click(move |_, _: &mut Window, cx: &mut App| {
                     let conn = conn.clone();
                     win.update(cx, |w, cx| w.ask_passphrase(conn, true, cx));
+                })
+            })
+            .when(ask_troca, |d| {
+                let conn = conn_entity.clone();
+                let win = win.clone();
+                d.cursor_pointer().on_click(move |_, _: &mut Window, cx: &mut App| {
+                    let conn = conn.clone();
+                    win.update(cx, |w, cx| w.ask_troca_senha(conn, true, cx));
                 })
             })
             .when_some(hint, |d, hint| d.tooltip(move |window, cx| Tooltip::new(hint.clone()).build(window, cx)))
@@ -319,6 +335,7 @@ fn database_hint(c: &crate::connection::Connection) -> SharedString {
         (Status::NeedsPassphrase { .. }, _) => {
             "informe a frase da chave SSH (clique no estado) para listar os bancos".into()
         }
+        (Status::SenhaExpirada(_), _) => "troque a senha expirada (clique no estado) para listar os bancos".into(),
         (_, Some(w)) => format!("não foi possível ler: {w}").into(),
         _ => "nenhum banco visível para este usuário".into(),
     }

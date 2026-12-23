@@ -10,6 +10,15 @@ pub const ER_QUERY_TIMEOUT: u16 = 3024;
 /// Código MariaDB para estouro de `max_statement_time` (`ER_STATEMENT_TIMEOUT`).
 pub const ER_STATEMENT_TIMEOUT: u16 = 1969;
 
+/// Senha expirada: recusada no login (`ER_MUST_CHANGE_PASSWORD_LOGIN`) ou sessão restrita (`ER_MUST_CHANGE_PASSWORD`).
+pub const ER_MUST_CHANGE_PASSWORD_LOGIN: u16 = 1862;
+
+/// Sessão restrita de senha expirada: só a troca de senha funciona (`ER_MUST_CHANGE_PASSWORD`).
+pub const ER_MUST_CHANGE_PASSWORD: u16 = 1820;
+
+/// Senha nova fora da política do servidor (`ER_NOT_VALID_PASSWORD`).
+pub const ER_NOT_VALID_PASSWORD: u16 = 1819;
+
 /// Sem permissão de leitura na tabela (`ER_TABLEACCESS_DENIED_ERROR`).
 pub const ER_TABLEACCESS_DENIED: u16 = 1142;
 
@@ -66,12 +75,31 @@ pub enum DbError {
     Sha256PasswordNeedsTlsOrPublicKey,
     #[error("Este servidor não tem TLS habilitado. Use DISABLED.")]
     TlsNotSupported,
+    /// A senha do usuário expirou (#288): a janela oferece a troca; sem janela, o usuário troca com o cliente do servidor.
+    #[error(
+        "A senha do usuário expirou. Troque-a pela janela da conexão no my-gui ou com o cliente do servidor, e conecte de novo."
+    )]
+    SenhaExpirada,
+    /// A troca de senha foi recusada antes de aplicar, ou não pôde ser feita, com o motivo para o usuário (#288).
+    /// Nunca leva o texto do servidor nem a senha.
+    #[error("{0}")]
+    TrocaSenha(String),
+    /// A conexão caiu depois de enviar a troca: o servidor pode ter aplicado ou não (#288).
+    #[error(
+        "A conexão caiu durante a troca de senha. Ela pode ter sido aplicada ou não: tente entrar com a senha nova; se não entrar, use a antiga. O my-gui não repete a troca sozinho."
+    )]
+    TrocaSenhaIncerta,
 }
 
 impl From<mysql::Error> for DbError {
     fn from(err: mysql::Error) -> Self {
         match &err {
             mysql::Error::MySqlError(e) if e.code == ER_QUERY_INTERRUPTED => Self::Cancelled,
+            mysql::Error::MySqlError(e)
+                if e.code == ER_MUST_CHANGE_PASSWORD_LOGIN || e.code == ER_MUST_CHANGE_PASSWORD =>
+            {
+                Self::SenhaExpirada
+            }
             mysql::Error::DriverError(mysql::DriverError::TlsNotSupported) => Self::TlsNotSupported,
             mysql::Error::DriverError(mysql::DriverError::PublicKeyRetrievalNotAllowed) => {
                 Self::Sha256PasswordNeedsTlsOrPublicKey
@@ -104,6 +132,11 @@ impl DbError {
     /// `1045 Access denied`: usuário ou senha recusados pelo servidor.
     pub fn is_access_denied(&self) -> bool {
         matches!(self, Self::Mysql(mysql::Error::MySqlError(e)) if e.code == ER_ACCESS_DENIED)
+    }
+
+    /// Senha expirada (#288): o pedido de troca abre em vez de só mostrar o erro.
+    pub fn is_senha_expirada(&self) -> bool {
+        matches!(self, Self::SenhaExpirada)
     }
 }
 

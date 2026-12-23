@@ -154,7 +154,10 @@ impl Tab {
                 t.tx_busy = false;
                 match result {
                     Ok(_) => t.toast(if commit { "Transação confirmada" } else { "Transação revertida" }, window, cx),
-                    Err(error) => t.protection_error(error.to_string(), cx),
+                    Err(error) => {
+                        t.avisa_senha_expirada(&error, cx);
+                        t.protection_error(error.to_string(), cx);
+                    }
                 }
             });
         });

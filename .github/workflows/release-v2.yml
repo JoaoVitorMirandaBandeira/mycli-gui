@@ -148,7 +148,8 @@ jobs:
   build-macos:
     name: Build e pacote (macOS arm64)
     needs: version
-    runs-on: macos-15
+    # macos-15 sem máquina disponível no GitHub em 2026-12-23 ("job not acquired"); macos-26 no lugar.
+    runs-on: macos-26
     timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
@@ -208,7 +209,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-15, windows-2022]
+        os: [macos-26, windows-2022]
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable

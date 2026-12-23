@@ -117,7 +117,10 @@ impl Tab {
                     this.toast("Índice excluído", window, cx);
                     this.refresh_indexes(window, cx);
                 }
-                Err(e) => this.toast(format!("Não excluiu: {e}"), window, cx),
+                Err(e) => {
+                    this.avisa_senha_expirada(&e, cx);
+                    this.toast(format!("Não excluiu: {e}"), window, cx);
+                }
             });
         });
     }
@@ -265,7 +268,10 @@ impl IndexForm {
                             t.refresh_indexes(window, cx);
                         });
                     }
-                    Err(e) => this.message = Some((true, e.to_string().into())),
+                    Err(e) => {
+                        _ = this.tab.update(cx, |t, cx| t.avisa_senha_expirada(&e, cx));
+                        this.message = Some((true, e.to_string().into()));
+                    }
                 }
                 cx.notify();
             });
