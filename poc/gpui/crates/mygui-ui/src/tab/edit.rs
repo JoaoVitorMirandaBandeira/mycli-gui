@@ -479,6 +479,15 @@ impl Tab {
                 )
             },
         )
+        // "Perguntar ao resultado" (#40): só com a IA configurada; o comando da paleta segue a mesma regra
+        .when(super::ai::enabled(cx), |row| {
+            row.child(
+                compact(button("ask", p))
+                    .on_click(cx.listener(|this, _, window, cx| this.open_perguntar(window, cx)))
+                    .child("✨ Perguntar…")
+                    .test_support(),
+            )
+        })
         .when(grid.comparable(), |row| {
             row.child(
                 compact(button("compare", p))

@@ -371,15 +371,19 @@ impl MainWindow {
         let items = match mode {
             Mode::Objects | Mode::Databases => vec![],
             Mode::Connections => self.connection_items(cx),
-            Mode::Commands => super::commands::COMMANDS
-                .iter()
-                .map(|&(name, keys, run)| Item {
-                    name: name.into(),
-                    detail: keys.into(),
-                    search: format!("{name} {keys}"),
-                    target: Target::Command(run),
-                })
-                .collect(),
+            Mode::Commands => {
+                let perguntar = self.active_tab().read(cx).can_perguntar(cx);
+                super::commands::COMMANDS
+                    .iter()
+                    .filter(|c| comando_visivel(c.0, perguntar))
+                    .map(|&(name, keys, run)| Item {
+                        name: name.into(),
+                        detail: keys.into(),
+                        search: format!("{name} {keys}"),
+                        target: Target::Command(run),
+                    })
+                    .collect()
+            }
             Mode::History => self
                 .hist
                 .iter()
@@ -502,6 +506,12 @@ impl MainWindow {
     }
 }
 
+/// Um comando da paleta aparece? "Perguntar ao resultado" só quando o botão "✨ Perguntar…" aparece
+/// (`perguntar`, de `Tab::can_perguntar`), para a paleta e o botão seguirem a mesma regra.
+pub(super) fn comando_visivel(nome: &str, perguntar: bool) -> bool {
+    nome != super::commands::PERGUNTAR_RESULTADO || perguntar
+}
+
 fn ident(name: &str) -> String {
     format!("`{}`", name.replace('`', "``"))
 }
@@ -536,6 +546,15 @@ fn object_sql(object: &CatalogObject, how: Pick) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn perguntar_ao_resultado_so_na_paleta_quando_o_botao_aparece() {
+        use super::super::commands::PERGUNTAR_RESULTADO;
+        assert!(!comando_visivel(PERGUNTAR_RESULTADO, false), "sem IA ou sem grade: fora da paleta");
+        assert!(comando_visivel(PERGUNTAR_RESULTADO, true));
+        // os outros comandos não dependem disso
+        assert!(comando_visivel("Copiar resultados como JSON", false));
+    }
+
     use super::*;
 
     #[test]
