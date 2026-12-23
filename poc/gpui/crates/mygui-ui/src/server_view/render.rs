@@ -159,7 +159,8 @@ impl ServerView {
                     .child("Conexão somente leitura: encerrar processo está desligado nesta conexão."),
             );
         }
-        corpo = corpo.child(Input::new(&self.filtro_processos));
+        corpo =
+            corpo.child(div().debug_selector(|| "filtro-processos".into()).child(Input::new(&self.filtro_processos)));
         let lista = match &self.processos {
             None => return corpo.child(div().text_color(p.mut_).child("Carregando…")),
             Some(Err(motivo)) => return corpo.child(div().text_color(p.err).child(motivo.clone())),
@@ -167,7 +168,7 @@ impl ServerView {
         };
         let linhas: Vec<Processo> = regras::lista_processos(lista, &filtro).into_iter().cloned().collect();
         corpo = corpo.child(div().text_size(px(12.)).text_color(p.mut_).child(format!(
-            "{} de {} processo(s) · mais tempo primeiro",
+            "{} de {} processo(s) · ativos primeiro, por tempo",
             linhas.len(),
             lista.len()
         )));
@@ -188,7 +189,7 @@ impl ServerView {
 
     fn linha_processo(&self, proc: &Processo, somente: bool, p: &Palette, cx: &mut Context<Self>) -> Div {
         let proprio = e_deste_painel(proc, self.proprio);
-        let longo = e_longo(proc.tempo_s);
+        let longo = e_longo(proc);
         let bloqueado = somente || proprio;
         let motivo = if proprio {
             "este painel"
@@ -200,7 +201,7 @@ impl ServerView {
         let sql = proc.sql.as_deref().map(|s| corta_sql(s, SQL_NA_LINHA)).unwrap_or_default();
         let snap = proc.clone();
         let snap_q = proc.clone();
-        let mut acoes = div().flex().gap_1().flex_none();
+        let mut acoes = div().flex().items_center().gap_1().flex_none();
         if !motivo.is_empty() {
             acoes = acoes.child(div().text_size(px(11.)).text_color(p.mut_).child(motivo));
         }
@@ -340,6 +341,10 @@ impl ServerView {
             Some(Err(motivo)) => return corpo.child(div().text_color(p.err).child(motivo.clone())),
             Some(Ok(lista)) => lista,
         };
+        if let Some(aviso) = &lista.aviso {
+            corpo = corpo.child(div().text_color(p.warn).child(aviso.clone()));
+        }
+        let lista = &lista.consultas;
         if lista.is_empty() {
             return corpo.child(div().text_color(p.mut_).child("Nenhuma consulta registrada ainda."));
         }

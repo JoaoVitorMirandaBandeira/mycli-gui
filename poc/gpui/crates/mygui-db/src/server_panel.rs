@@ -38,7 +38,7 @@ pub struct Processo {
     pub comando: String,
     pub tempo_s: u64,
     pub estado: Option<String>,
-    /// A instrução em curso, cortada em `SQL_MAX_CHARS`.
+    /// A instrução completa em curso, preservada para reconferir o alvo de `KILL QUERY`.
     pub sql: Option<String>,
 }
 
@@ -111,12 +111,19 @@ pub struct TopConsulta {
     pub linhas_examinadas: u64,
 }
 
+/// Ranking e aviso quando a coleta parou, preservando os números já registrados.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TopConsultas {
+    pub consultas: Vec<TopConsulta>,
+    pub aviso: Option<String>,
+}
+
 impl Session {
     /// Processos do servidor. MySQL 8.0.22+ lê `performance_schema.processlist`; se ele não existir,
     /// ou vier vazio (o Performance Schema desligado), cai para `information_schema.processlist`.
     pub fn processos(&mut self, info: &ServerInfo) -> PainelResult<Vec<Processo>> {
         // as duas tabelas têm as mesmas colunas (ID, USER, HOST, DB, COMMAND, TIME, STATE, INFO)
-        let colunas = format!("ID, USER, HOST, DB, COMMAND, TIME, STATE, LEFT(INFO, {SQL_MAX_CHARS})");
+        let colunas = "ID, USER, HOST, DB, COMMAND, TIME, STATE, INFO";
         if !info.is_mariadb() && info.numbers() >= [8, 0, 22] {
             let sql = format!("SELECT {colunas} FROM performance_schema.processlist");
             match self.query(&sql, usize::MAX) {
@@ -207,16 +214,21 @@ impl Session {
         replicas_de(&primeiro(self.query(sql, usize::MAX)?))
     }
 
-    /// As `limite` consultas que mais tempo somaram, pelo `performance_schema`. Sem ele, ou com o
-    /// consumidor `statements_digest` desligado, o motivo vem em `Indisponivel`.
-    pub fn top_consultas(&mut self, limite: usize) -> PainelResult<Vec<TopConsulta>> {
+    /// As `limite` consultas que mais tempo somaram, pelo `performance_schema`. Consumidor desligado
+    /// preserva os dados com aviso; sem dados, o motivo vem em `Indisponivel`.
+    pub fn top_consultas(&mut self, limite: usize) -> PainelResult<TopConsultas> {
         if !self.performance_schema_ligado()? {
             return Err(indisponivel_sem_performance_schema());
         }
         let sql = format!(
-            "SELECT LEFT(DIGEST_TEXT, {SQL_MAX_CHARS}), SCHEMA_NAME, COUNT_STAR, SUM_TIMER_WAIT, AVG_TIMER_WAIT, \
-             SUM_ROWS_EXAMINED FROM performance_schema.events_statements_summary_by_digest \
-             WHERE DIGEST_TEXT IS NOT NULL ORDER BY SUM_TIMER_WAIT DESC LIMIT {limite}"
+            "SELECT d.*, c.ligado FROM \
+             (SELECT EXISTS(SELECT 1 FROM performance_schema.setup_consumers \
+              WHERE NAME = 'statements_digest' AND ENABLED = 'YES') AS ligado) c \
+             LEFT JOIN (SELECT LEFT(DIGEST_TEXT, {SQL_MAX_CHARS}), SCHEMA_NAME, COUNT_STAR, \
+              SUM_TIMER_WAIT, AVG_TIMER_WAIT, SUM_ROWS_EXAMINED \
+              FROM performance_schema.events_statements_summary_by_digest \
+              WHERE DIGEST_TEXT IS NOT NULL ORDER BY SUM_TIMER_WAIT DESC LIMIT {limite}) d ON TRUE \
+             ORDER BY d.SUM_TIMER_WAIT DESC"
         );
         // tabela ausente ou sem permissão: o motivo do servidor vai como "não disponível";
         // conexão caída e consulta cancelada são outra coisa e seguem como erro de banco
@@ -224,24 +236,12 @@ impl Session {
             primeiro(self.query(&sql, usize::MAX).map_err(|e| {
                 if deve_parar(&e) { PainelError::Db(e) } else { PainelError::Indisponivel(e.to_string()) }
             })?);
-        // tabela vazia com o Performance Schema ligado: só o consumidor explica isso
-        if set.rows.is_empty() && !self.consumidor_digest_ligado()? {
-            return Err(PainelError::Indisponivel("o consumidor statements_digest está desligado ou ausente".into()));
-        }
-        Ok(top_de(&set))
+        ranking_de(&set)
     }
 
     fn performance_schema_ligado(&mut self) -> DbResult<bool> {
         let set = primeiro(self.query("SELECT @@performance_schema", usize::MAX)?);
         Ok(set.rows.first().and_then(|row| texto(row, 0)).is_some_and(|v| v == "1"))
-    }
-
-    fn consumidor_digest_ligado(&mut self) -> DbResult<bool> {
-        let set = primeiro(self.query(
-            "SELECT ENABLED FROM performance_schema.setup_consumers WHERE NAME = 'statements_digest'",
-            usize::MAX,
-        )?);
-        Ok(set.rows.first().and_then(|row| texto(row, 0)).is_some_and(|v| v.eq_ignore_ascii_case("YES")))
     }
 
     /// Duas colunas `nome`/`valor` de um `SHOW` como mapa.
@@ -522,6 +522,18 @@ fn bloqueios_de(set: &ResultSet) -> Vec<Bloqueio> {
     out
 }
 
+/// O ranking e a situação do consumidor, inclusive na linha vazia da junção.
+fn ranking_de(set: &ResultSet) -> PainelResult<TopConsultas> {
+    let consultas = top_de(set);
+    let ligado = set.rows.first().and_then(|r| texto(r, 6)).is_some_and(|v| v == "1");
+    if !ligado && consultas.is_empty() {
+        return Err(PainelError::Indisponivel("o consumidor statements_digest está desligado ou ausente".into()));
+    }
+    let aviso =
+        (!ligado).then(|| "O consumidor statements_digest está desligado: os números pararam de atualizar.".into());
+    Ok(TopConsultas { consultas, aviso })
+}
+
 /// Ranking das colunas `digest, banco, execuções, soma (ps), média (ps), linhas examinadas`.
 fn top_de(set: &ResultSet) -> Vec<TopConsulta> {
     set.rows
@@ -595,6 +607,49 @@ mod tests {
 
     fn amostra(em: Instant, pares: &[(&str, &str)]) -> Amostra {
         Amostra { em, status: pares.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect() }
+    }
+
+    #[test]
+    fn ranking_avisa_coleta_parada_e_preserva_numeros() {
+        for ligado in ["0", "1"] {
+            let vazio = set(&[], vec![linha(&[None, None, None, None, None, None, Some(ligado)])]);
+            let r = ranking_de(&vazio);
+            if ligado == "0" {
+                assert!(r.unwrap_err().to_string().contains("statements_digest está desligado ou ausente"));
+            } else {
+                let r = r.unwrap();
+                assert!(r.consultas.is_empty());
+                assert!(r.aviso.is_none());
+            }
+            let antigo = set(
+                &[],
+                vec![linha(&[
+                    Some("SELECT ?"),
+                    None,
+                    Some("4"),
+                    Some("10000000000"),
+                    Some("2500000000"),
+                    Some("12"),
+                    Some(ligado),
+                ])],
+            );
+            let r = ranking_de(&antigo).unwrap();
+            assert_eq!(r.consultas[0].execucoes, 4);
+            assert_eq!(r.aviso.is_some(), ligado == "0");
+            if let Some(aviso) = r.aviso {
+                assert!(aviso.contains("os números pararam de atualizar"));
+            }
+        }
+    }
+
+    #[test]
+    fn processo_preserva_sql_alem_do_corte_da_tela() {
+        let sql = format!("SELECT '{}'", "é".repeat(1500));
+        let s = set(
+            &[],
+            vec![linha(&[Some("7"), Some("app"), Some("h"), None, Some("Query"), Some("1"), None, Some(&sql)])],
+        );
+        assert_eq!(processos_de(&s)[0].sql.as_deref(), Some(sql.as_str()));
     }
 
     #[test]

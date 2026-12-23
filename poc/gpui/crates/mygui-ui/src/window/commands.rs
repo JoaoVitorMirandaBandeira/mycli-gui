@@ -21,9 +21,11 @@ fn tab(
 }
 
 pub(super) const COMMANDS: &[(&str, &str, CommandFn)] = &[
-    ("Executar consulta", key!("Enter / F5"), |w, win, cx| tab(w, win, cx, |t, win, cx| t.run(false, win, cx))),
-    ("Executar script inteiro", key!("Shift+Enter"), |w, win, cx| tab(w, win, cx, Tab::run_script)),
-    ("Explicar plano de execução", key!("E"), |w, win, cx| tab(w, win, cx, |t, win, cx| t.run(true, win, cx))),
+    ("Executar consulta", key!("Enter / F5"), MainWindow::run_active),
+    ("Executar script inteiro", key!("Shift+Enter"), |w, win, cx| w.executa_na_aba(win, cx, Tab::run_script)),
+    ("Explicar plano de execução", key!("E"), |w, win, cx| {
+        w.executa_na_aba(win, cx, |t, win, cx| t.run(true, win, cx))
+    }),
     ("Cancelar execução", "Esc", |w, win, cx| tab(w, win, cx, Tab::cancel)),
     ("Formatar SQL", key!("Shift+F"), |w, win, cx| tab(w, win, cx, Tab::format_sql)),
     ("Comentar ou descomentar linha", key!("/"), |w, win, cx| tab(w, win, cx, Tab::toggle_comment)),

@@ -14,12 +14,12 @@ pub const SQL_VISTO: usize = 300;
 /// Linhas da árvore de bloqueios desenhadas no máximo; passando disso, o painel avisa.
 pub const LINHAS_ARVORE: usize = 400;
 
-/// Os processos que casam com o filtro, na ordem da tela: mais tempo primeiro e, em empate, pelo id
-/// (assim as linhas não trocam de lugar a cada leitura).
+/// Os processos que casam com o filtro: ativos primeiro, mais tempo dentro de cada grupo e, em
+/// empate, pelo id (assim as linhas não trocam de lugar a cada leitura).
 pub fn lista_processos<'a>(processos: &'a [Processo], filtro: &str) -> Vec<&'a Processo> {
     let needle = filtro.trim().to_lowercase();
     let mut out: Vec<&Processo> = processos.iter().filter(|p| needle.is_empty() || casa(p, &needle)).collect();
-    out.sort_by(|a, b| b.tempo_s.cmp(&a.tempo_s).then(a.id.cmp(&b.id)));
+    out.sort_by(|a, b| e_inativo(a).cmp(&e_inativo(b)).then(b.tempo_s.cmp(&a.tempo_s)).then(a.id.cmp(&b.id)));
     out
 }
 
@@ -36,8 +36,13 @@ fn casa(p: &Processo, needle: &str) -> bool {
 }
 
 /// Passou do limite: o processo aparece destacado.
-pub fn e_longo(tempo_s: u64) -> bool {
-    tempo_s > LONGO_S
+pub fn e_longo(p: &Processo) -> bool {
+    !e_inativo(p) && p.tempo_s > LONGO_S
+}
+
+fn e_inativo(p: &Processo) -> bool {
+    let comando = p.comando.to_ascii_lowercase();
+    matches!(comando.as_str(), "sleep" | "daemon") || comando.starts_with("binlog dump")
 }
 
 /// É o processo da própria conexão do painel? Esse não pode ser encerrado por engano.
@@ -52,22 +57,26 @@ pub struct Alvo {
     pub id: u64,
     pub usuario: String,
     pub host: String,
+    pub sql: Option<String>,
 }
 
 impl Alvo {
     pub fn de(p: &Processo) -> Self {
-        Alvo { id: p.id, usuario: p.usuario.clone(), host: p.host.clone() }
+        Alvo { id: p.id, usuario: p.usuario.clone(), host: p.host.clone(), sql: p.sql.clone() }
     }
 }
 
 /// Confere o alvo com a lista mais nova do servidor. `Err` traz o motivo para o usuário: nesse caso
 /// nada é encerrado.
-pub fn confere_alvo(atual: &[Processo], alvo: &Alvo) -> Result<(), String> {
+pub fn confere_alvo(atual: &[Processo], alvo: &Alvo, so_consulta: bool) -> Result<(), String> {
     let Some(p) = atual.iter().find(|p| p.id == alvo.id) else {
         return Err(format!("O processo {} já não existe. Nada foi encerrado.", alvo.id));
     };
     if p.usuario != alvo.usuario || p.host != alvo.host {
         return Err(format!("O id {} agora é de outro usuário ou host. Nada foi encerrado.", alvo.id));
+    }
+    if so_consulta && (alvo.sql.as_deref().is_none_or(|s| s.trim().is_empty()) || p.sql != alvo.sql) {
+        return Err("o processo já está em outra consulta. Nada foi encerrado.".into());
     }
     Ok(())
 }
@@ -221,6 +230,35 @@ mod tests {
     }
 
     #[test]
+    fn inativos_ficam_no_fim_sem_destaque() {
+        let mut lista = vec![proc(1, "app", "h", 11, None), proc(2, "app", "h", 20, None)];
+        for (i, comando) in ["sLeEp", "DAEMON", "Binlog Dump", "binlog dump GTID"].iter().enumerate() {
+            let mut p = proc(i as u64 + 3, "app", "h", 100 + i as u64, None);
+            p.comando = comando.to_string();
+            assert!(!e_longo(&p));
+            lista.push(p);
+        }
+        assert!(e_longo(&lista[0]));
+        assert_eq!(lista_processos(&lista, "").iter().map(|p| p.id).collect::<Vec<_>>(), [2, 1, 6, 5, 4, 3]);
+    }
+
+    #[test]
+    fn kill_query_confere_sql_completo_e_kill_so_confere_dono() {
+        let sql = format!("SELECT '{}'", "a".repeat(1100));
+        let p = proc(7, "app", "h", 30, Some(&sql));
+        let alvo = Alvo::de(&p);
+        assert_eq!(confere_alvo(std::slice::from_ref(&p), &alvo, true), Ok(()));
+        let outro_sql = format!("{sql} + 1");
+        for sql in [Some(outro_sql.as_str()), None, Some("")] {
+            let atual = [proc(7, "app", "h", 1, sql)];
+            assert!(confere_alvo(&atual, &alvo, true).unwrap_err().contains("o processo já está em outra consulta"));
+            assert_eq!(confere_alvo(&atual, &alvo, false), Ok(()));
+        }
+        let sem_sql = proc(7, "app", "h", 0, None);
+        assert!(confere_alvo(std::slice::from_ref(&sem_sql), &Alvo::de(&sem_sql), true).is_err());
+    }
+
+    #[test]
     fn processos_mais_longos_primeiro_e_empate_pelo_id() {
         let lista = [proc(3, "a", "h", 5, None), proc(9, "b", "h", 20, None), proc(4, "c", "h", 5, None)];
         let ids: Vec<u64> = lista_processos(&lista, "").iter().map(|p| p.id).collect();
@@ -243,8 +281,8 @@ mod tests {
 
     #[test]
     fn destaque_so_acima_do_limite() {
-        assert!(!e_longo(LONGO_S));
-        assert!(e_longo(LONGO_S + 1));
+        assert!(!e_longo(&proc(1, "app", "h", LONGO_S, None)));
+        assert!(e_longo(&proc(1, "app", "h", LONGO_S + 1, None)));
     }
 
     #[test]
@@ -259,17 +297,17 @@ mod tests {
     fn alvo_confere_quando_o_processo_segue_igual() {
         let alvo = Alvo::de(&proc(7, "app", "10.0.0.5", 3, None));
         let atual = [proc(7, "app", "10.0.0.5", 40, None)];
-        assert_eq!(confere_alvo(&atual, &alvo), Ok(()));
+        assert_eq!(confere_alvo(&atual, &alvo, false), Ok(()));
     }
 
     #[test]
     fn alvo_recusa_processo_que_sumiu_ou_trocou_de_dono() {
         let alvo = Alvo::de(&proc(7, "app", "10.0.0.5", 3, None));
-        let sumiu = confere_alvo(&[proc(8, "app", "10.0.0.5", 1, None)], &alvo).unwrap_err();
+        let sumiu = confere_alvo(&[proc(8, "app", "10.0.0.5", 1, None)], &alvo, false).unwrap_err();
         assert!(sumiu.contains("já não existe"), "{sumiu}");
-        let outro_user = confere_alvo(&[proc(7, "outra", "10.0.0.5", 1, None)], &alvo).unwrap_err();
+        let outro_user = confere_alvo(&[proc(7, "outra", "10.0.0.5", 1, None)], &alvo, false).unwrap_err();
         assert!(outro_user.contains("outro usuário ou host"), "{outro_user}");
-        let outro_host = confere_alvo(&[proc(7, "app", "10.0.0.9", 1, None)], &alvo).unwrap_err();
+        let outro_host = confere_alvo(&[proc(7, "app", "10.0.0.9", 1, None)], &alvo, false).unwrap_err();
         assert!(outro_host.contains("Nada foi encerrado"), "{outro_host}");
     }
 

@@ -835,7 +835,22 @@ impl MainWindow {
 
     /// ▶ Executar do cabeçalho: roda na aba ativa, onde quer que esteja o foco.
     pub fn run_active(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.active_tab().clone().update(cx, |t, cx| t.run(false, window, cx));
+        self.executa_na_aba(window, cx, |t, window, cx| t.run(false, window, cx));
+    }
+
+    /// SQL da aba coberta só pode rodar depois que o usuário voltar a vê-la.
+    fn executa_na_aba(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        run: impl FnOnce(&mut Tab, &mut Window, &mut Context<Tab>),
+    ) {
+        if self.server_panel.is_some() {
+            self.close_server_panel(cx);
+            self.foca_editor(window, cx);
+            return;
+        }
+        self.active_tab().clone().update(cx, |t, cx| run(t, window, cx));
     }
 
     /// ■ Cancelar do cabeçalho: cancela a consulta da aba ativa.
@@ -1044,6 +1059,15 @@ impl Render for MainWindow {
         let tab_bar = tab_bar::render(self.tabs.itens(), self.tabs.ativa(), &p, cx);
         div()
             .key_context("MainWindow")
+            .when(self.server_panel.is_some(), |d| {
+                d.on_action(cx.listener(|this, _: &crate::tab::RunStatement, window, cx| this.run_active(window, cx)))
+                    .on_action(cx.listener(|this, _: &crate::tab::ExplainStatement, window, cx| {
+                        this.executa_na_aba(window, cx, |t, window, cx| t.run(true, window, cx))
+                    }))
+                    .on_action(cx.listener(|this, _: &crate::tab::RunScript, window, cx| {
+                        this.executa_na_aba(window, cx, Tab::run_script)
+                    }))
+            })
             .on_action(cx.listener(|this, _: &NewTab, window, cx| _ = this.new_tab("", window, cx)))
             .on_action(cx.listener(|this, _: &CloseTab, window, cx| this.close(this.tabs.ativa(), window, cx)))
             .on_action(cx.listener(|this, _: &NextTab, window, cx| this.cycle(1, window, cx)))
@@ -1248,6 +1272,79 @@ mod tests {
             });
         })
         .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn painel_impede_sql_oculto_pelo_botao_paleta_e_atalhos(cx: &mut TestAppContext) {
+        use gpui_kit::test::TestWindowExt as _;
+        use gpui_kit::{Modifiers, VisualTestContext};
+        use std::cell::Cell;
+        use std::rc::Rc;
+
+        let (handle, view) = cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::init(cx);
+            gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+                let info = ConnInfo::from_url("mysql://test@127.0.0.1:1/demo").unwrap();
+                cx.new(|cx| MainWindow::for_test(Home { alias: None, info }, vec![], false, "SELECT 42", window, cx))
+            })
+            .unwrap()
+        });
+        let mut cx = VisualTestContext::from_window(handle, cx);
+        let executou = Rc::new(Cell::new(0));
+        let eventos = executou.clone();
+        let tab = view.read_with(&cx, |w, _| w.active_tab().clone());
+        let _sub = cx.update(|_, cx| {
+            cx.subscribe(&tab, move |_, e, _| {
+                if matches!(e, TabEvent::Ran { .. }) {
+                    eventos.set(eventos.get() + 1);
+                }
+            })
+        });
+        for entrada in [
+            "botão",
+            "Executar consulta",
+            "Executar script inteiro",
+            "Explicar plano de execução",
+            "f5",
+            secondary!("enter"),
+            secondary!("e"),
+            secondary!("shift-enter"),
+        ] {
+            cx.update(|window, cx| {
+                view.update(cx, |w, cx| w.open_server_panel(window, cx));
+                window.activate_window();
+            });
+            cx.run_until_parked();
+            cx.update(|window, cx| window.render_frame(cx));
+            let filtro = cx.debug_bounds("filtro-processos").expect("filtro na tela");
+            cx.simulate_click(filtro.center(), Modifiers::default());
+            cx.simulate_input("app");
+            match entrada {
+                "botão" => {
+                    let botao = cx.debug_bounds("executar").expect("botão na tela");
+                    cx.simulate_click(botao.center(), Modifiers::default());
+                }
+                "Executar consulta" | "Executar script inteiro" | "Explicar plano de execução" => {
+                    cx.update(|window, cx| view.update(cx, |w, cx| w.open_command_palette(window, cx)));
+                    cx.run_until_parked();
+                    cx.simulate_input(entrada);
+                    cx.simulate_keystrokes("enter");
+                }
+                tecla => cx.simulate_keystrokes(tecla),
+            }
+            cx.run_until_parked();
+            cx.update(|window, cx| {
+                assert!(view.read(cx).server_panel.is_none(), "{entrada}");
+                assert!(tab.read(cx).editor.focus_handle(cx).is_focused(window), "{entrada}");
+                assert_eq!(tab.read(cx).editor.read(cx).value(), "SELECT 42");
+                assert!(!tab.read(cx).is_running(), "{entrada}");
+            });
+            assert_eq!(executou.get(), 0, "{entrada}");
+        }
+        cx.simulate_keystrokes("f5");
+        cx.run_until_parked();
+        assert_eq!(executou.get(), 1, "a segunda tentativa executa com o editor visível");
     }
 
     #[gpui_kit::test]

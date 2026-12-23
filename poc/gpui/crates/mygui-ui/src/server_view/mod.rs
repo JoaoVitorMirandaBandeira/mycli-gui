@@ -16,7 +16,7 @@ use gpui_kit::{
     Subscription, Task, WeakEntity, Window, actions,
 };
 use mygui_db::server_panel::{
-    self, Amostra, Bloqueio, Cadeias, PainelError, PainelResult, Processo, Pulso, Replica, TopConsulta, kill_processo,
+    self, Amostra, Bloqueio, Cadeias, PainelError, PainelResult, Processo, Pulso, Replica, TopConsultas, kill_processo,
     kill_sql,
 };
 use mygui_db::{ConnInfo, DbResult, ServerInfo, Session, kill_query};
@@ -33,7 +33,10 @@ const INTERVALO: Duration = Duration::from_secs(2);
 const TOP_LIMITE: usize = 50;
 
 pub(crate) fn bind_keys(cx: &mut App) {
-    cx.bind_keys([KeyBinding::new("escape", FecharPainel, Some("ServerPanel"))]);
+    cx.bind_keys([
+        KeyBinding::new("escape", FecharPainel, Some("ServerPanel")),
+        KeyBinding::new(secondary!("enter"), crate::tab::RunStatement, Some("ServerPanel")),
+    ]);
 }
 
 /// As seções do painel. Só a que está à vista é lida.
@@ -101,7 +104,7 @@ struct Lida {
     deadlock: Option<Res<Option<String>>>,
     amostra: Option<Res<Amostra>>,
     replicas: Option<Res<Vec<Replica>>>,
-    top: Option<Res<Vec<TopConsulta>>>,
+    top: Option<Res<TopConsultas>>,
     variaveis: Option<Res<BTreeMap<String, String>>>,
     status: Option<Res<BTreeMap<String, String>>>,
     queda: Option<String>,
@@ -144,7 +147,7 @@ pub(crate) struct ServerView {
     tendencias: Tendencias,
     pulso: Option<Res<Pulso>>,
     replicas: Option<Res<Vec<Replica>>>,
-    top: Option<Res<Vec<TopConsulta>>>,
+    top: Option<Res<TopConsultas>>,
     variaveis: Option<Res<BTreeMap<String, String>>>,
     status: Option<Res<BTreeMap<String, String>>>,
     filtro_processos: Entity<InputState>,
@@ -650,7 +653,7 @@ fn encerra_processo(info: &ConnInfo, alvo: &Alvo, so_consulta: bool) -> Result<(
     let servidor = s.server_info().map_err(|e| e.to_string())?;
     let atual = s.processos(&servidor).map_err(|e| e.to_string())?;
     drop(s);
-    regras::confere_alvo(&atual, alvo)?;
+    regras::confere_alvo(&atual, alvo, so_consulta)?;
     kill_processo(info, alvo.id, so_consulta).map_err(|e| e.to_string())
 }
 

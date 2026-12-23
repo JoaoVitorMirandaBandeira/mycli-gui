@@ -214,6 +214,7 @@ pub(super) fn render(
 /// "Ctrl+↵" só quando a linha tem espaço.
 fn run_button(p: &Palette, hint: bool, running: bool, cx: &mut Context<MainWindow>) -> impl IntoElement {
     primary("run", p)
+        .debug_selector(|| "executar".into())
         .on_click(cx.listener(move |this, _, window, cx| {
             if running {
                 this.cancel_active(window, cx);
