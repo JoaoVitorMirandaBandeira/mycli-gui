@@ -271,6 +271,9 @@ pub struct MainWindow {
     aviso_aberto: bool,
     /// A pendência já apareceu num fechar desta janela: o fechar seguinte fecha, sem prender a pessoa (#274).
     aviso_ao_fechar: bool,
+    /// As Configurações abertas: o teste de conexão delas pode estar usando a IA. Fraco, para o diálogo não
+    /// ficar vivo por causa desta referência.
+    ajustes: Option<WeakEntity<settings::SettingsDialog>>,
     /// Carimbo da pendência que o alerta já mostrou nesta janela ([`state_file::recuperacao_quando`]). A gravação só
     /// reabre o alerta de uma pendência ainda não mostrada: o dispensado (Esc, X) não volta a cada tecla (#274).
     aviso_visto: Option<u64>,
@@ -383,6 +386,7 @@ impl MainWindow {
             close_prompt: false,
             aviso_aberto: false,
             aviso_ao_fechar: false,
+            ajustes: None,
             aviso_visto: None,
             _save: Task::ready(()),
             _er_map: Task::ready(()),
@@ -473,6 +477,33 @@ impl MainWindow {
         {
             self.activate(i, window, cx);
         }
+    }
+
+    /// Encerra a IA antes de o app sair: cancela o pedido em curso de cada aba (e o assistente) e o teste de
+    /// conexão das Configurações abertas, e só então mata os processos e apaga as pastas do Grok (`close_all`).
+    /// Cancelar antes é o que impede um pedido ainda em preparação de criar a pasta do prompt depois do `close_all`.
+    fn encerrar_ia(&self, cx: &mut Context<Self>) {
+        for t in self.tabs.itens().to_vec() {
+            t.update(cx, |t, cx| {
+                t.cancel_ai(cx);
+                t.fechar_assist(cx);
+            });
+        }
+        if let Some(ajustes) = self.ajustes.as_ref().and_then(WeakEntity::upgrade) {
+            ajustes.update(cx, |f, _| f.cancel_probe());
+        }
+        mygui_ai::close_all();
+    }
+
+    /// Instala a atualização. Se der certo, o app sai (`cx.quit()`) sem passar pelo fechamento da janela:
+    /// por isso a IA é encerrada logo antes, já no momento da saída.
+    fn instalar_atualizacao(&self, cx: &mut Context<Self>) {
+        let this = cx.entity().downgrade();
+        self.updater.update(cx, |u, cx| {
+            u.install(cx, move |app| {
+                _ = this.update(app, |w, cx| w.encerrar_ia(cx));
+            });
+        });
     }
 
     /// `KILL QUERY` de toda aba que está executando, esperando no máximo `KILL_DEADLINE`.
@@ -1347,13 +1378,7 @@ impl MainWindow {
             .map(|e| (e.view.read(cx).sujo(), e.view.read(cx).aplicando()))
             .unwrap_or((false, false));
         if pending == 0 && !rascunho && !aplicando {
-            for t in self.tabs.itens().to_vec() {
-                t.update(cx, |t, cx| {
-                    t.cancel_ai(cx);
-                    t.fechar_assist(cx);
-                });
-            }
-            mygui_ai::close_all();
+            self.encerrar_ia(cx);
             self.kill_running_queries(cx);
             return true;
         }
@@ -1393,13 +1418,7 @@ impl MainWindow {
                     // a sessão (abas e SQL) já foi gravada acima; só as edições da grade se perdem
                     _ = this.update(cx, |w, cx| {
                         w.close_prompt = false;
-                        for t in w.tabs.itens().to_vec() {
-                            t.update(cx, |t, cx| {
-                                t.cancel_ai(cx);
-                                t.fechar_assist(cx);
-                            });
-                        }
-                        mygui_ai::close_all();
+                        w.encerrar_ia(cx);
                         w.kill_running_queries(cx);
                     });
                     window.remove_window();
@@ -1438,7 +1457,7 @@ impl MainWindow {
         }
         let pending = self.tabs.itens().iter().filter(|t| t.read(cx).has_pending_edits(cx)).count();
         if pending == 0 {
-            self.updater.update(cx, |u, cx| u.install(cx));
+            self.instalar_atualizacao(cx);
             return;
         }
         let this = cx.entity().downgrade();
@@ -1453,9 +1472,7 @@ impl MainWindow {
                 .cancel_text("Voltar")
                 .show_cancel(true)
                 .on_ok(move |_, _, cx| {
-                    _ = this.update(cx, |w, cx| {
-                        w.updater.update(cx, |u, cx| u.install(cx));
-                    });
+                    _ = this.update(cx, |w, cx| w.instalar_atualizacao(cx));
                     true
                 })
         });
@@ -1654,6 +1671,7 @@ impl MainWindow {
             close_prompt: false,
             aviso_aberto: false,
             aviso_ao_fechar: false,
+            ajustes: None,
             aviso_visto: None,
             _save: Task::ready(()),
             _er_map: Task::ready(()),
@@ -2969,6 +2987,18 @@ mod tests {
                 .collect(),
             ..Default::default()
         }
+    }
+
+    #[gpui_kit::test]
+    fn encerrar_ia_cancela_o_pedido_em_curso_da_aba(cx: &mut TestAppContext) {
+        let (handle, view, tab) = janela_com_duas_abas(cx);
+        let cancel = std::sync::Arc::new(mygui_ai::Cancel::new());
+        cx.update_window(handle, |_, _, cx| {
+            tab.update(cx, |t, _| t.pedido_em_curso_para_teste(cancel.clone()));
+            view.update(cx, |w, cx| w.encerrar_ia(cx));
+        })
+        .unwrap();
+        assert!(cancel.is_cancelled(), "encerrar a IA deixou o pedido em curso andando");
     }
 
     /// Janela com duas abas de resultado: a segunda (ativa) é a origem; a primeira é a outra opção.

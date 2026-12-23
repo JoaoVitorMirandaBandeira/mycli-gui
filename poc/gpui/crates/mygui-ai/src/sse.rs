@@ -50,7 +50,7 @@ pub fn parse_data(provider: Provider, data: &str) -> Event {
             Some(t) if !t.is_empty() => Event::Text(t.to_string()),
             _ => Event::Ignore,
         },
-        Provider::ClaudeCli | Provider::GeminiCli | Provider::CodexCli => Event::Ignore,
+        Provider::ClaudeCli | Provider::GeminiCli | Provider::CodexCli | Provider::GrokCli => Event::Ignore,
     }
 }
 

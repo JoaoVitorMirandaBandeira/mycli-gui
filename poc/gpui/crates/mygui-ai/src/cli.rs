@@ -1,13 +1,18 @@
-//! Execução dos CLIs locais de IA (`claude`, `gemini`, `codex`).
+//! Execução dos CLIs locais de IA (`claude`, `gemini`, `codex`, `grok`).
 //!
-//! O prompt vai sempre via `stdin` (nunca em argumentos de linha de comando, para não aparecer no
-//! `ps`) e o processo filho é encerrado imediatamente em qualquer cancelamento ou fechamento
-//! (`Cancel` ou [`close_all`]), garantindo zero processos órfãos.
-use std::io::{BufRead, BufReader, Read as _, Write};
+//! O prompt vai sempre fora da linha de comando (para não aparecer no `ps`): via `stdin` no Claude,
+//! no Gemini e no Codex; num arquivo temporário privado, passado por `--prompt-file`, no Grok (ver
+//! [`PastaGrok`]). O processo filho é encerrado imediatamente em qualquer cancelamento ou fechamento
+//! (`Cancel` ou [`close_all`]), garantindo zero processos órfãos, e o arquivo do Grok é apagado.
+use std::ffi::OsString;
+use std::fs::OpenOptions;
+use std::io::{BufRead, BufReader, ErrorKind, Read as _, Write};
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::thread;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::Value;
 
@@ -20,6 +25,10 @@ const MAX_STDERR: usize = 16 * 1024;
 pub(crate) type ChildSlot = Arc<Mutex<Option<Child>>>;
 
 static ACTIVE: Mutex<Vec<Weak<Mutex<Option<Child>>>>> = Mutex::new(Vec::new());
+
+/// Pastas temporárias do Grok ainda existentes. `close_all` as apaga ao fechar o app, mesmo que a
+/// thread da chamada ainda não tenha rodado o `Drop` de [`PastaGrok`].
+static PASTAS_GROK: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
 
 /// Trava dos testes que criam CLIs falsos ou que chamam `close_all` (que mata todos os processos
 /// ativos). Compartilhada com `claude_mcp`: um teste por vez, e nenhum fork enquanto um script é escrito.
@@ -71,7 +80,8 @@ pub(crate) fn register_active(slot: &ChildSlot) {
     active.push(Arc::downgrade(slot));
 }
 
-/// Encerra e recolhe todos os processos do Claude CLI ainda ativos (chamado ao fechar o app).
+/// Encerra e recolhe todos os processos de CLI de IA ainda ativos e apaga as pastas temporárias do
+/// Grok (chamado ao fechar o app).
 pub fn close_all() {
     let slots: Vec<Weak<Mutex<Option<Child>>>> = {
         let mut active = ACTIVE.lock().unwrap_or_else(|e| e.into_inner());
@@ -86,6 +96,130 @@ pub fn close_all() {
             }
         }
     }
+    // só depois de os processos terem saído: nenhum deles ainda lê o arquivo do prompt. Tira do registro
+    // só o que saiu do disco; a pasta que não pôde ser apagada continua registrada.
+    let mut pastas = PASTAS_GROK.lock().unwrap_or_else(|e| e.into_inner());
+    pastas.retain(|p| std::fs::remove_dir_all(p).is_err() && p.exists());
+}
+
+/// Pasta exclusiva de uma chamada do Grok: `prompt.txt` (o SQL, arquivo novo e privado) e
+/// `trabalho/`, vazia, que vira o diretório atual do processo para ele não carregar regras de
+/// projeto. Apaga tudo ao sair do escopo (sucesso, erro, cancelamento ou falha ao iniciar).
+struct PastaGrok {
+    raiz: PathBuf,
+}
+
+impl PastaGrok {
+    /// Cria a pasta em `base`, grava o prompt e registra a pasta, tudo sob a trava de [`PASTAS_GROK`], que o
+    /// `close_all` também usa para limpar. O cancelamento é conferido dentro dessa trava: ou o `close_all` já
+    /// vê a pasta e a apaga, ou esta chamada vê o cancelamento e não cria nada.
+    fn criar(base: &Path, prompt: &str, cancel: &Cancel) -> Result<Self, AiError> {
+        let falha = |e: std::io::Error| AiError::Cli(format!("não foi possível preparar o prompt do Grok: {e}"));
+        let mut pastas = PASTAS_GROK.lock().unwrap_or_else(|e| e.into_inner());
+        if cancel.is_cancelled() {
+            return Err(AiError::Cancelled);
+        }
+        let mut tentativas = 0;
+        let raiz = loop {
+            let raiz = base.join(format!("mygui-grok-{}", nome_imprevisivel()));
+            match criar_pasta_privada(&raiz) {
+                Ok(()) => break raiz,
+                Err(e) if e.kind() == ErrorKind::AlreadyExists && tentativas < 8 => tentativas += 1,
+                Err(e) => return Err(falha(e)),
+            }
+        };
+        // registrada já: se algo falhar daqui em diante, a pasta é apagada aqui mesmo
+        pastas.push(raiz.clone());
+        preparar_pasta(&mut pastas, &raiz, prompt).map_err(falha)?;
+        #[cfg(test)]
+        gancho_depois_de_gravar(&raiz);
+        Ok(Self { raiz })
+    }
+
+    fn arquivo_prompt(&self) -> PathBuf {
+        self.raiz.join("prompt.txt")
+    }
+
+    fn pasta_trabalho(&self) -> PathBuf {
+        self.raiz.join("trabalho")
+    }
+}
+
+impl Drop for PastaGrok {
+    fn drop(&mut self) {
+        let mut pastas = PASTAS_GROK.lock().unwrap_or_else(|e| e.into_inner());
+        apagar_pasta(&mut pastas, &self.raiz);
+    }
+}
+
+// Gancho dos testes: roda uma vez, na thread que chama `criar`, depois que o prompt foi gravado e com a
+// trava de `PASTAS_GROK` ainda tomada. Por ser `thread_local`, não aparece em outras threads de teste.
+#[cfg(test)]
+type Gancho = Box<dyn FnOnce(&Path)>;
+
+#[cfg(test)]
+thread_local! {
+    static GANCHO_DEPOIS_DE_GRAVAR: std::cell::RefCell<Option<Gancho>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn gancho_depois_de_gravar(raiz: &Path) {
+    let gancho = GANCHO_DEPOIS_DE_GRAVAR.with(|g| g.borrow_mut().take());
+    if let Some(gancho) = gancho {
+        gancho(raiz);
+    }
+}
+
+/// Preenche a pasta recém-criada e registrada: `trabalho/` e `prompt.txt`. Se falhar, apaga a pasta e a tira
+/// de `pastas`. Recebe o registro já travado, e não um `PastaGrok`, porque o `Drop` dele trava de novo.
+fn preparar_pasta(pastas: &mut Vec<PathBuf>, raiz: &Path, prompt: &str) -> std::io::Result<()> {
+    let preparo =
+        criar_pasta_privada(&raiz.join("trabalho")).and_then(|()| escrever_privado(&raiz.join("prompt.txt"), prompt));
+    if preparo.is_err() {
+        apagar_pasta(pastas, raiz);
+    }
+    preparo
+}
+
+/// Apaga a pasta do Grok e a tira do registro só se ela saiu do disco: se a remoção falhou, continua
+/// registrada para o `close_all`. Chamada com a trava de [`PASTAS_GROK`] já tomada.
+fn apagar_pasta(pastas: &mut Vec<PathBuf>, raiz: &Path) {
+    _ = std::fs::remove_dir_all(raiz);
+    if !raiz.exists() {
+        pastas.retain(|p| p != raiz);
+    }
+}
+
+/// Nome difícil de adivinhar: `RandomState` é semeado pelo sistema. A pasta é criada com `create_dir`
+/// (exclusivo), então um nome já existente nunca é reaproveitado.
+fn nome_imprevisivel() -> String {
+    use std::hash::{BuildHasher as _, Hasher as _};
+    let mut h = std::collections::hash_map::RandomState::new().build_hasher();
+    h.write_u128(SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_nanos()));
+    h.write_u32(std::process::id());
+    format!("{:016x}", h.finish())
+}
+
+/// Cria uma pasta só (não recursiva): o pai tem de existir, e a pasta exclusiva do Grok nunca herda nada.
+fn criar_pasta_privada(dir: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt as _;
+        std::fs::DirBuilder::new().mode(0o700).create(dir)
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::create_dir(dir)
+    }
+}
+
+/// Cria o arquivo novo (`create_new`: nunca segue um caminho que já exista) e grava o texto nele.
+fn escrever_privado(path: &Path, texto: &str) -> std::io::Result<()> {
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
+    opts.open(path)?.write_all(texto.as_bytes())
 }
 
 pub(crate) struct ChildGuard {
@@ -190,13 +324,45 @@ pub fn codex_args(model: &str) -> Vec<String> {
     args
 }
 
-/// Argumentos de linha de comando para o provedor CLI configurado.
+/// Argumentos do `grok` (Grok Build): um turno só, saída em texto puro, o prompt lido de `prompt_file`,
+/// sem busca na web, subagentes, memória nem plano. Essas flags **não** garantem um modo sem ferramentas
+/// (não se sabe se o CLI tem um), por isso o Grok não recebe linhas nem entra na análise do plano. `-m` só
+/// se houver modelo.
+pub fn grok_args(model: &str, prompt_file: &Path) -> Vec<OsString> {
+    let mut args: Vec<OsString> = [
+        "--output-format",
+        "plain",
+        "--verbatim",
+        "--permission-mode",
+        "dontAsk",
+        "--max-turns",
+        "1",
+        "--disable-web-search",
+        "--no-subagents",
+        "--no-memory",
+        "--no-plan",
+        "--prompt-file",
+    ]
+    .into_iter()
+    .map(OsString::from)
+    .collect();
+    args.push(prompt_file.as_os_str().to_owned());
+    let model = model.trim();
+    if !model.is_empty() {
+        args.push("-m".into());
+        args.push(model.into());
+    }
+    args
+}
+
+/// Argumentos de linha de comando para o provedor CLI configurado. O Grok não cabe aqui: o caminho do
+/// arquivo do prompt só existe dentro de [`stream_cli`], que monta [`grok_args`].
 pub fn cli_args(provider: Provider, model: &str) -> Vec<String> {
     match provider {
         Provider::ClaudeCli => claude_args(model),
         Provider::GeminiCli => gemini_args(model),
         Provider::CodexCli => codex_args(model),
-        Provider::Anthropic | Provider::Gemini | Provider::OpenAi | Provider::Ollama => Vec::new(),
+        Provider::GrokCli | Provider::Anthropic | Provider::Gemini | Provider::OpenAi | Provider::Ollama => Vec::new(),
     }
 }
 
@@ -367,8 +533,89 @@ fn parse_cli_line(provider: Provider, line: &str) -> CliEvent {
         Provider::ClaudeCli => parse_stream_json_line(line),
         Provider::GeminiCli => parse_gemini_stream_json_line(line),
         Provider::CodexCli => parse_codex_stream_json_line(line),
-        Provider::Anthropic | Provider::Gemini | Provider::OpenAi | Provider::Ollama => CliEvent::Ignore,
+        // o Grok não tem linhas JSON: a saída `plain` é lida em blocos por `ler_texto_puro`
+        Provider::GrokCli | Provider::Anthropic | Provider::Gemini | Provider::OpenAi | Provider::Ollama => {
+            CliEvent::Ignore
+        }
     }
+}
+
+/// Repassa a saída `plain` do Grok a `on_text` conforme chega, sem cortar caractere UTF-8 nem perder
+/// quebras de linha. Não faz `trim`: o texto volta como o CLI escreveu.
+fn ler_texto_puro(
+    reader: &mut impl std::io::Read,
+    cancel: &Cancel,
+    text: &mut String,
+    on_text: &mut impl FnMut(&str),
+) -> Result<(), AiError> {
+    let mut pendente: Vec<u8> = Vec::new();
+    let mut bloco = [0u8; 4096];
+    loop {
+        if cancel.is_cancelled() {
+            return Err(AiError::Cancelled);
+        }
+        match reader.read(&mut bloco) {
+            Ok(0) => return repassar_utf8(&mut pendente, true, text, on_text),
+            Ok(n) => {
+                pendente.extend_from_slice(&bloco[..n]);
+                repassar_utf8(&mut pendente, false, text, on_text)?;
+            }
+            Err(e) if e.kind() == ErrorKind::Interrupted => {}
+            Err(e) => {
+                return Err(if cancel.is_cancelled() { AiError::Cancelled } else { AiError::Cli(e.to_string()) });
+            }
+        }
+    }
+}
+
+/// Repassa a parte decodificável de `pendente` e guarda o fim UTF-8 incompleto para o próximo bloco
+/// (no fim da saída, `fim`, ele vira U+FFFD). Byte inválido também vira U+FFFD.
+fn repassar_utf8(
+    pendente: &mut Vec<u8>,
+    fim: bool,
+    text: &mut String,
+    on_text: &mut impl FnMut(&str),
+) -> Result<(), AiError> {
+    let mut pos = 0;
+    while pos < pendente.len() {
+        match std::str::from_utf8(&pendente[pos..]) {
+            Ok(s) => {
+                acrescentar(text, on_text, s)?;
+                pos = pendente.len();
+            }
+            Err(e) => {
+                let ok = pos + e.valid_up_to();
+                if ok > pos {
+                    acrescentar(text, on_text, &String::from_utf8_lossy(&pendente[pos..ok]))?;
+                }
+                match e.error_len() {
+                    Some(n) => {
+                        acrescentar(text, on_text, "\u{FFFD}")?;
+                        pos = ok + n;
+                    }
+                    None if fim => {
+                        acrescentar(text, on_text, "\u{FFFD}")?;
+                        pos = pendente.len();
+                    }
+                    None => {
+                        pos = ok;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    pendente.drain(..pos);
+    Ok(())
+}
+
+fn acrescentar(text: &mut String, on_text: &mut impl FnMut(&str), parte: &str) -> Result<(), AiError> {
+    if text.len() + parte.len() > MAX_TEXT {
+        return Err(AiError::TooLarge);
+    }
+    text.push_str(parte);
+    on_text(parte);
+    Ok(())
 }
 
 fn assistant_text(v: &Value) -> String {
@@ -461,18 +708,24 @@ pub(crate) fn stream_cli(
     if cancel.is_cancelled() {
         return Err(AiError::Cancelled);
     }
-    let mut cmd = Command::new(&cfg.cli_path);
-    let args = if plan_analysis {
-        assert_eq!(cfg.provider, Provider::ClaudeCli);
-        claude_plan_args(&cfg.model)
-    } else {
-        cli_args(cfg.provider, &cfg.model)
+    // declarada antes do processo: no fim da função o processo já foi recolhido e só então a pasta some
+    let pasta = match cfg.provider {
+        Provider::GrokCli => Some(PastaGrok::criar(&std::env::temp_dir(), &format_prompt(prompt), cancel)?),
+        _ => None,
     };
-    cmd.args(args)
-        .current_dir(std::env::temp_dir())
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+    let mut cmd = Command::new(&cfg.cli_path);
+    let args: Vec<OsString> = if plan_analysis {
+        assert_eq!(cfg.provider, Provider::ClaudeCli);
+        claude_plan_args(&cfg.model).into_iter().map(OsString::from).collect()
+    } else if let Some(pasta) = &pasta {
+        grok_args(&cfg.model, &pasta.arquivo_prompt())
+    } else {
+        cli_args(cfg.provider, &cfg.model).into_iter().map(OsString::from).collect()
+    };
+    let diretorio = pasta.as_ref().map_or_else(std::env::temp_dir, PastaGrok::pasta_trabalho);
+    // o Grok lê o prompt do arquivo: o `stdin` fica fechado, sem nada para esperar
+    let entrada = if pasta.is_some() { Stdio::null() } else { Stdio::piped() };
+    cmd.args(args).current_dir(diretorio).stdin(entrada).stdout(Stdio::piped()).stderr(Stdio::piped());
     let mut child =
         cmd.spawn().map_err(|e| AiError::Cli(format!("não foi possível iniciar “{}”: {e}", cfg.cli_path)))?;
     let mut stdin = child.stdin.take();
@@ -524,52 +777,40 @@ pub(crate) fn stream_cli(
         }
     });
 
+    if cfg.provider == Provider::GrokCli {
+        outcome = ler_texto_puro(&mut reader, cancel, &mut text, &mut on_text);
+    }
+    // o Grok já foi lido acima, em blocos; as outras CLIs leem linha a linha (NDJSON)
     let mut raw = Vec::new();
-    loop {
-        if cancel.is_cancelled() {
-            outcome = Err(AiError::Cancelled);
-            break;
-        }
-        raw.clear();
-        match reader.read_until(b'\n', &mut raw) {
-            Ok(0) => break,
-            Ok(_) => {}
-            Err(e) => {
-                if cancel.is_cancelled() {
-                    outcome = Err(AiError::Cancelled);
-                } else {
-                    outcome = Err(AiError::Cli(e.to_string()));
-                }
+    if cfg.provider != Provider::GrokCli {
+        loop {
+            if cancel.is_cancelled() {
+                outcome = Err(AiError::Cancelled);
                 break;
             }
-        }
-        if cancel.is_cancelled() {
-            outcome = Err(AiError::Cancelled);
-            break;
-        }
-        let line = String::from_utf8_lossy(&raw);
-        let ev = parse_cli_line(cfg.provider, &line);
-        let is_result = matches!(ev, CliEvent::ResultText(_));
-        match ev {
-            CliEvent::Delta(t) => {
-                saw_delta = true;
-                if text.len() + t.len() > MAX_TEXT {
-                    outcome = Err(AiError::TooLarge);
+            raw.clear();
+            match reader.read_until(b'\n', &mut raw) {
+                Ok(0) => break,
+                Ok(_) => {}
+                Err(e) => {
+                    if cancel.is_cancelled() {
+                        outcome = Err(AiError::Cancelled);
+                    } else {
+                        outcome = Err(AiError::Cli(e.to_string()));
+                    }
                     break;
                 }
-                text.push_str(&t);
-                on_text(&t);
             }
-            CliEvent::AssistantText(t) | CliEvent::ResultText(t) => {
-                let skip = if is_result {
-                    saw_delta || saw_assistant
-                } else {
-                    saw_delta || (cfg.provider == Provider::ClaudeCli && saw_assistant)
-                };
-                if !is_result {
-                    saw_assistant = true;
-                }
-                if !skip {
+            if cancel.is_cancelled() {
+                outcome = Err(AiError::Cancelled);
+                break;
+            }
+            let line = String::from_utf8_lossy(&raw);
+            let ev = parse_cli_line(cfg.provider, &line);
+            let is_result = matches!(ev, CliEvent::ResultText(_));
+            match ev {
+                CliEvent::Delta(t) => {
+                    saw_delta = true;
                     if text.len() + t.len() > MAX_TEXT {
                         outcome = Err(AiError::TooLarge);
                         break;
@@ -577,20 +818,38 @@ pub(crate) fn stream_cli(
                     text.push_str(&t);
                     on_text(&t);
                 }
-                if is_result {
+                CliEvent::AssistantText(t) | CliEvent::ResultText(t) => {
+                    let skip = if is_result {
+                        saw_delta || saw_assistant
+                    } else {
+                        saw_delta || (cfg.provider == Provider::ClaudeCli && saw_assistant)
+                    };
+                    if !is_result {
+                        saw_assistant = true;
+                    }
+                    if !skip {
+                        if text.len() + t.len() > MAX_TEXT {
+                            outcome = Err(AiError::TooLarge);
+                            break;
+                        }
+                        text.push_str(&t);
+                        on_text(&t);
+                    }
+                    if is_result {
+                        break;
+                    }
+                }
+                CliEvent::Done => break,
+                CliEvent::Refusal => {
+                    outcome = Err(AiError::Refused);
                     break;
                 }
+                CliEvent::Error(e) => {
+                    outcome = Err(AiError::Server(e));
+                    break;
+                }
+                CliEvent::Ignore => {}
             }
-            CliEvent::Done => break,
-            CliEvent::Refusal => {
-                outcome = Err(AiError::Refused);
-                break;
-            }
-            CliEvent::Error(e) => {
-                outcome = Err(AiError::Server(e));
-                break;
-            }
-            CliEvent::Ignore => {}
         }
     }
 
@@ -607,6 +866,10 @@ pub(crate) fn stream_cli(
     let stderr_text = stderr_thread.join().unwrap_or_default();
 
     outcome?;
+    // o Grok sem processo por fim (sem `status`) só acontece quando `close_all` o encerrou: é cancelamento
+    if cfg.provider == Provider::GrokCli && status.is_none() {
+        return Err(AiError::Cancelled);
+    }
     if let Some(status) = status
         && !status.success()
     {
@@ -617,6 +880,9 @@ pub(crate) fn stream_cli(
             detail.chars().take(400).collect()
         };
         return Err(AiError::Cli(msg));
+    }
+    if cfg.provider == Provider::GrokCli && text.trim().is_empty() {
+        return Err(AiError::Cli("o Grok CLI respondeu sem texto".into()));
     }
     Ok(text)
 }
@@ -1087,6 +1353,409 @@ mod tests {
             stream_cli(&cdx_err_cfg, &prompt2, &Cancel::new(), false, |_| {}),
             Err(AiError::Server("login expirado".into()))
         );
+    }
+
+    #[test]
+    fn argumentos_do_grok_com_prompt_em_arquivo_e_modelo_opcional() {
+        let arquivo = Path::new("/tmp/mygui-grok-x/prompt.txt");
+        let fixos = [
+            "--output-format",
+            "plain",
+            "--verbatim",
+            "--permission-mode",
+            "dontAsk",
+            "--max-turns",
+            "1",
+            "--disable-web-search",
+            "--no-subagents",
+            "--no-memory",
+            "--no-plan",
+            "--prompt-file",
+            "/tmp/mygui-grok-x/prompt.txt",
+        ];
+        let esperado: Vec<OsString> = fixos.into_iter().map(OsString::from).collect();
+        assert_eq!(grok_args("", arquivo), esperado);
+        assert_eq!(grok_args("   ", arquivo), esperado);
+
+        let mut com_modelo = esperado.clone();
+        com_modelo.extend([OsString::from("-m"), OsString::from("grok-x")]);
+        assert_eq!(grok_args(" grok-x ", arquivo), com_modelo);
+
+        // flags que a ajuda do grok não confirma (ou que mudam o comportamento): nunca
+        for proibida in ["--no-auto-update", "--always-approve", "--tools"] {
+            assert!(!com_modelo.iter().any(|a| a == proibida), "{proibida} não deve sair");
+        }
+        assert!(cli_args(Provider::GrokCli, "grok-x").is_empty(), "o Grok monta os argumentos em stream_cli");
+    }
+
+    #[test]
+    fn repassar_utf8_guarda_fim_incompleto_e_troca_byte_invalido() {
+        let mut text = String::new();
+        let mut partes: Vec<String> = Vec::new();
+        let mut on_text = |s: &str| partes.push(s.to_string());
+        let mut pendente = vec![b'a', 0xFF, b'b', 0xC3];
+        repassar_utf8(&mut pendente, false, &mut text, &mut on_text).unwrap();
+        assert_eq!(pendente, [0xC3], "o byte inicial de um caractere cortado fica para o próximo bloco");
+        pendente.push(0xA1);
+        repassar_utf8(&mut pendente, true, &mut text, &mut on_text).unwrap();
+        assert!(pendente.is_empty());
+        assert_eq!(text, "a\u{FFFD}bá");
+        assert_eq!(partes.concat(), text);
+
+        // no fim da saída, um caractere que ficou pela metade vira U+FFFD (sem perder o resto)
+        let mut fim = vec![b'x', 0xE2, 0x82];
+        let mut texto_fim = String::new();
+        repassar_utf8(&mut fim, true, &mut texto_fim, &mut |_| {}).unwrap();
+        assert_eq!(texto_fim, "x\u{FFFD}");
+        assert!(fim.is_empty());
+    }
+
+    #[test]
+    fn repassar_utf8_respeita_o_limite_de_texto() {
+        let mut pendente = vec![b'a'; MAX_TEXT + 1];
+        let mut text = String::new();
+        let err = repassar_utf8(&mut pendente, true, &mut text, &mut |_| {}).unwrap_err();
+        assert_eq!(err, AiError::TooLarge);
+    }
+
+    #[test]
+    fn escrever_privado_nao_reaproveita_arquivo_existente() {
+        let path = std::env::temp_dir().join(format!("mygui-ai-criar-{}.txt", std::process::id()));
+        _ = std::fs::remove_file(&path);
+        escrever_privado(&path, "um").unwrap();
+        let err = escrever_privado(&path, "dois").unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "um");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        }
+        _ = std::fs::remove_file(&path);
+    }
+
+    /// O arquivo do prompt é o argumento depois de `--prompt-file` (linha própria em `argv`).
+    #[cfg(unix)]
+    fn caminho_do_prompt(argv: &str) -> PathBuf {
+        let mut linhas = argv.lines();
+        assert!(linhas.by_ref().any(|l| l == "--prompt-file"), "sem --prompt-file: {argv}");
+        PathBuf::from(linhas.next().expect("caminho do prompt depois de --prompt-file"))
+    }
+
+    /// Espera o script falso gravar `path` por completo (termina em quebra de linha).
+    #[cfg(unix)]
+    fn esperar_arquivo(path: &Path) -> String {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Ok(s) = std::fs::read_to_string(path)
+                && s.ends_with('\n')
+            {
+                return s;
+            }
+            assert!(Instant::now() < deadline, "cli falso não gravou {}", path.display());
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    #[cfg(unix)]
+    fn pasta_de_teste(nome: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("mygui-ai-grok-{nome}-{}", std::process::id()));
+        _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn grok_recebe_prompt_em_arquivo_privado_e_apaga_tudo() {
+        let _guard = CLI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = pasta_de_teste("ok");
+        let (args, perm, copia, cwd, stdin) = (
+            dir.join("args.txt"),
+            dir.join("perm.txt"),
+            dir.join("copia.txt"),
+            dir.join("cwd.txt"),
+            dir.join("stdin.txt"),
+        );
+        // ${13} é o caminho do prompt: são 12 argumentos fixos antes dele (`$13` seria `$1` + "3")
+        let script = write_fake_script(
+            "grok_ok.sh",
+            &format!(
+                "printf '%s\\n' \"$@\" > '{}'\n\
+                 ls -l \"${{13}}\" > '{}'\n\
+                 cat \"${{13}}\" > '{}'\n\
+                 ls -A . > '{}'\n\
+                 cat > '{}'\n\
+                 printf 'Olá, ação\\n\\nfim'",
+                args.display(),
+                perm.display(),
+                copia.display(),
+                cwd.display(),
+                stdin.display()
+            ),
+        );
+        let prompt = Prompt { system: "SIS_SECRETO".into(), user: "SELECT * FROM segredo_sql".into() };
+        let cfg = cli_cfg_for("grok-cli", &script.to_string_lossy(), "");
+        assert_eq!(cfg.provider, Provider::GrokCli);
+        let text = stream_cli(&cfg, &prompt, &Cancel::new(), false, |_| {}).unwrap();
+        assert_eq!(text, "Olá, ação\n\nfim");
+
+        let argv = std::fs::read_to_string(&args).unwrap();
+        assert!(!argv.contains("SIS_SECRETO") && !argv.contains("segredo_sql"), "prompt vazou em argv: {argv}");
+        assert!(argv.contains("--prompt-file\n") && argv.contains("--output-format\nplain\n"), "{argv}");
+        assert!(!argv.lines().any(|l| l == "-m"), "sem modelo não há -m: {argv}");
+        let caminho = caminho_do_prompt(&argv);
+
+        let perm_txt = std::fs::read_to_string(&perm).unwrap();
+        assert!(perm_txt.starts_with("-rw-------"), "permissão do prompt: {perm_txt}");
+        let copia_txt = std::fs::read_to_string(&copia).unwrap();
+        assert!(copia_txt.contains("SIS_SECRETO") && copia_txt.contains("segredo_sql"), "{copia_txt}");
+        assert!(std::fs::read_to_string(&cwd).unwrap().trim().is_empty(), "a pasta de trabalho não estava vazia");
+        assert!(std::fs::read_to_string(&stdin).unwrap().is_empty(), "o prompt não deve ir ao stdin do Grok");
+        assert!(!caminho.exists() && !caminho.parent().unwrap().exists(), "a pasta do prompt ficou no disco");
+
+        // com modelo: `-m` por último, e o prompt continua fora da linha de comando
+        let cfg_modelo = cli_cfg_for("grok-cli", &script.to_string_lossy(), "grok-x");
+        stream_cli(&cfg_modelo, &prompt, &Cancel::new(), false, |_| {}).unwrap();
+        let argv = std::fs::read_to_string(&args).unwrap();
+        assert!(argv.ends_with("-m\ngrok-x\n"), "{argv}");
+        assert!(!caminho_do_prompt(&argv).exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn grok_erro_stderr_e_resposta_vazia_apagam_o_arquivo() {
+        let _guard = CLI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = pasta_de_teste("erro");
+        let args = dir.join("args.txt");
+        let prompt = Prompt { system: "s".into(), user: "u".into() };
+
+        let falha = write_fake_script(
+            "grok_falha.sh",
+            &format!("printf '%s\\n' \"$@\" > '{}'\necho 'falha de login' >&2\nexit 3", args.display()),
+        );
+        let err =
+            stream_cli(&cli_cfg_for("grok-cli", &falha.to_string_lossy(), ""), &prompt, &Cancel::new(), false, |_| {})
+                .unwrap_err();
+        assert!(matches!(err, AiError::Cli(ref m) if m.contains("falha de login")), "{err:?}");
+        assert!(!caminho_do_prompt(&std::fs::read_to_string(&args).unwrap()).exists());
+
+        // sucesso com só espaço e quebra de linha: erro claro, não texto vazio
+        let vazio = write_fake_script(
+            "grok_vazio.sh",
+            &format!("printf '%s\\n' \"$@\" > '{}'\nprintf ' \\n\\t\\n'", args.display()),
+        );
+        let err =
+            stream_cli(&cli_cfg_for("grok-cli", &vazio.to_string_lossy(), ""), &prompt, &Cancel::new(), false, |_| {})
+                .unwrap_err();
+        assert!(matches!(err, AiError::Cli(ref m) if m.contains("sem texto")), "{err:?}");
+        assert!(!caminho_do_prompt(&std::fs::read_to_string(&args).unwrap()).exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn grok_cancelar_e_close_all_apagam_o_arquivo_antes_do_join() {
+        let _guard = CLI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = pasta_de_teste("travado");
+        let (args, pid_file) = (dir.join("args.txt"), dir.join("pid.txt"));
+        let travado = write_fake_script(
+            "grok_travado.sh",
+            &format!(
+                "printf '%s\\n' \"$@\" > '{}'\necho $$ > '{}'\nprintf 'parcial'\nexec sleep 30",
+                args.display(),
+                pid_file.display()
+            ),
+        );
+        let cfg = cli_cfg_for("grok-cli", &travado.to_string_lossy(), "");
+        let prompt = Prompt { system: "s".into(), user: "u".into() };
+
+        // 1. cancelar: a chamada devolve Cancelled e a pasta some ao sair
+        _ = (std::fs::remove_file(&args), std::fs::remove_file(&pid_file));
+        let cancel = Arc::new(Cancel::new());
+        let (cfg_bg, cancel_bg, prompt_bg) = (cfg.clone(), cancel.clone(), prompt.clone());
+        let handle = thread::spawn(move || stream_cli(&cfg_bg, &prompt_bg, &cancel_bg, false, |_| {}));
+        let caminho = caminho_do_prompt(&esperar_arquivo(&args));
+        esperar_arquivo(&pid_file);
+        cancel.cancel();
+        assert_eq!(handle.join().unwrap(), Err(AiError::Cancelled));
+        assert!(!caminho.exists() && !caminho.parent().unwrap().exists(), "cancelar deixou a pasta do prompt");
+
+        // 2. close_all: a pasta some antes mesmo de a thread da chamada terminar (o app pode sair antes)
+        _ = (std::fs::remove_file(&args), std::fs::remove_file(&pid_file));
+        let handle = thread::spawn(move || stream_cli(&cfg, &prompt, &Cancel::new(), false, |_| {}));
+        let caminho = caminho_do_prompt(&esperar_arquivo(&args));
+        esperar_arquivo(&pid_file);
+        close_all();
+        assert!(
+            !caminho.exists() && !caminho.parent().unwrap().exists(),
+            "close_all deixou a pasta do prompt no disco"
+        );
+        assert_eq!(handle.join().unwrap(), Err(AiError::Cancelled));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn grok_que_nao_inicia_nao_deixa_pasta_registrada() {
+        let _guard = CLI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let cfg = cli_cfg_for("grok-cli", "/caminho/que/nao/existe/grok", "");
+        let prompt = Prompt { system: "s".into(), user: "u".into() };
+        let err = stream_cli(&cfg, &prompt, &Cancel::new(), false, |_| {}).unwrap_err();
+        assert!(matches!(err, AiError::Cli(ref m) if m.contains("não foi possível iniciar")), "{err:?}");
+        assert!(PASTAS_GROK.lock().unwrap_or_else(|e| e.into_inner()).is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn grok_cancelado_antes_do_preparo_nao_cria_pasta_nem_abre_processo() {
+        let _guard = CLI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = pasta_de_teste("antes_do_preparo");
+        let base = dir.join("base");
+        std::fs::create_dir(&base).unwrap();
+        let marca = dir.join("abriu.txt");
+        let script = write_fake_script("grok_antes_do_preparo.sh", &format!("echo abriu > '{}'", marca.display()));
+        let cfg = cli_cfg_for("grok-cli", &script.to_string_lossy(), "");
+        let prompt = Prompt { system: "s".into(), user: "u".into() };
+
+        // 1. cancelado, e o `close_all` roda antes da preparação: nada é criado e o CLI não abre
+        let cancel = Cancel::new();
+        cancel.cancel();
+        close_all();
+        assert!(matches!(PastaGrok::criar(&base, "SELECT 1", &cancel), Err(AiError::Cancelled)));
+        assert_eq!(stream_cli(&cfg, &prompt, &cancel, false, |_| {}), Err(AiError::Cancelled));
+        assert_eq!(std::fs::read_dir(&base).unwrap().count(), 0, "cancelado deixou pasta no disco");
+        assert!(!marca.exists(), "o Grok abriu mesmo cancelado");
+        assert!(PASTAS_GROK.lock().unwrap_or_else(|e| e.into_inner()).is_empty());
+
+        // 2. cancelamento que chega enquanto a chamada espera a trava: a conferência é feita só depois de tomá-la
+        let cancel = Arc::new(Cancel::new());
+        let trava = PASTAS_GROK.lock().unwrap_or_else(|e| e.into_inner());
+        let (cancel_bg, base_bg) = (cancel.clone(), base.clone());
+        let handle = thread::spawn(move || {
+            matches!(PastaGrok::criar(&base_bg, "SELECT 1", &cancel_bg), Err(AiError::Cancelled))
+        });
+        cancel.cancel();
+        drop(trava);
+        assert!(handle.join().unwrap(), "a preparação não viu o cancelamento");
+        assert_eq!(std::fs::read_dir(&base).unwrap().count(), 0, "cancelado deixou pasta no disco");
+        assert!(PASTAS_GROK.lock().unwrap_or_else(|e| e.into_inner()).is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn grok_falha_ao_criar_a_pasta_nao_deixa_registro() {
+        let _guard = CLI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = pasta_de_teste("falha_ao_criar");
+        // a base é um arquivo, não uma pasta: a criação falha antes de registrar qualquer coisa
+        let arquivo = dir.join("nao_e_pasta");
+        std::fs::write(&arquivo, "").unwrap();
+        let err = PastaGrok::criar(&arquivo, "SELECT 1", &Cancel::new()).err();
+        assert!(matches!(err, Some(AiError::Cli(ref m)) if m.contains("não foi possível preparar")), "{err:?}");
+        assert!(PASTAS_GROK.lock().unwrap_or_else(|e| e.into_inner()).is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn grok_preparo_que_falha_no_meio_apaga_a_pasta_e_tira_do_registro() {
+        let dir = pasta_de_teste("preparo_falha");
+        let raiz = dir.join("mygui-grok-teste");
+        std::fs::create_dir(&raiz).unwrap();
+        // `trabalho/` já existe: o preparo falha depois de a pasta estar registrada
+        std::fs::create_dir(raiz.join("trabalho")).unwrap();
+        let mut pastas = vec![raiz.clone()];
+        assert!(preparar_pasta(&mut pastas, &raiz, "SELECT 1").is_err());
+        assert!(!raiz.exists(), "o preparo que falhou deixou a pasta no disco");
+        assert!(pastas.is_empty(), "a pasta apagada continuou registrada");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn grok_close_all_durante_o_preparo_apaga_tudo_e_cancela() {
+        let _guard = CLI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let script = write_fake_script("grok_durante_o_preparo.sh", "exec sleep 30");
+        let cfg = cli_cfg_for("grok-cli", &script.to_string_lossy(), "");
+        let prompt = Prompt { system: "s".into(), user: "u".into() };
+        let cancel = Arc::new(Cancel::new());
+
+        // a chamada roda numa thread própria; o gancho para a preparação logo depois de gravar o prompt
+        let (raiz_tx, raiz_rx) = mpsc::channel::<PathBuf>();
+        let (liberar_tx, liberar_rx) = mpsc::channel::<()>();
+        let (cfg_bg, cancel_bg, prompt_bg) = (cfg.clone(), cancel.clone(), prompt.clone());
+        let chamada = thread::spawn(move || {
+            let gancho: Gancho = Box::new(move |raiz: &Path| {
+                _ = raiz_tx.send(raiz.to_path_buf());
+                // se o teste falhar antes de liberar, o `Sender` cai com a thread e a preparação segue, sem travar
+                _ = liberar_rx.recv();
+            });
+            GANCHO_DEPOIS_DE_GRAVAR.with(|g| *g.borrow_mut() = Some(gancho));
+            stream_cli(&cfg_bg, &prompt_bg, &cancel_bg, false, |_| {})
+        });
+
+        // 1. a preparação entrou na seção com a trava: a pasta existe e o prompt já foi gravado
+        let raiz = raiz_rx.recv().expect("a preparação não chegou ao gancho");
+        assert_eq!(std::fs::read_to_string(raiz.join("prompt.txt")).unwrap(), format_prompt(&prompt));
+
+        // 2. com a trava tomada pela preparação (e só por ela, antes de qualquer outra thread), o cancelamento
+        // é pedido e o close_all roda em outra thread
+        assert!(
+            matches!(PASTAS_GROK.try_lock(), Err(std::sync::TryLockError::WouldBlock)),
+            "a trava não estava tomada pela preparação"
+        );
+        cancel.cancel();
+        let (chamou_tx, chamou_rx) = mpsc::channel::<()>();
+        let fechar = thread::spawn(move || {
+            _ = chamou_tx.send(());
+            close_all();
+        });
+        // o aviso sai logo antes da chamada: a std não permite ver a thread bloqueada no mutex
+        chamou_rx.recv().unwrap();
+        // o close_all só termina depois de pegar a trava: enquanto a preparação a segura, ainda não terminou
+        assert!(!fechar.is_finished(), "close_all terminou com a trava tomada pela preparação");
+
+        // 3. liberada a preparação, o close_all retorna e não sobra pasta nem registro
+        _ = liberar_tx.send(());
+        fechar.join().unwrap();
+        assert!(!raiz.exists(), "close_all deixou a pasta do prompt no disco");
+        assert!(PASTAS_GROK.lock().unwrap_or_else(|e| e.into_inner()).is_empty(), "close_all deixou pasta registrada");
+
+        // 4. a chamada termina cancelada. Se o close_all apaga a pasta antes do `spawn`, o Grok nem chega a
+        // abrir e a chamada falha com o erro de iniciar: o produto não confere o cancelamento entre a
+        // preparação e o `spawn`, então as duas saídas são aceitas.
+        let resultado = chamada.join().unwrap();
+        assert!(
+            matches!(&resultado, Err(AiError::Cancelled))
+                || matches!(&resultado, Err(AiError::Cli(m)) if m.contains("não foi possível iniciar")),
+            "{resultado:?}"
+        );
+        // nenhum processo fica aberto: se o filho chegou a ser criado, ele sai do slot já recolhido
+        let slot = cancel.child.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        if let Some(slot) = slot {
+            let mut filho = slot.lock().unwrap_or_else(|e| e.into_inner());
+            assert!(
+                filho.as_mut().is_none_or(|c| matches!(c.try_wait(), Ok(Some(_)))),
+                "o processo do Grok ficou aberto"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn grok_entrega_utf8_partido_e_quebras_de_linha_sem_cortar() {
+        let _guard = CLI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        // "Olá" parte o "á" (C3 A1) entre dois blocos; a última linha não tem quebra no fim
+        let script = write_fake_script(
+            "grok_utf8.sh",
+            "printf 'Ol\\303'\nsleep 0.2\nprintf '\\241, a\\303\\247\\303\\243o\\n\\nfim sem barra'",
+        );
+        let cfg = cli_cfg_for("grok-cli", &script.to_string_lossy(), "");
+        let mut partes = Vec::new();
+        let text = stream_cli(&cfg, &Prompt { system: "s".into(), user: "u".into() }, &Cancel::new(), false, |t| {
+            partes.push(t.to_string())
+        })
+        .unwrap();
+        assert_eq!(text, "Olá, ação\n\nfim sem barra");
+        assert_eq!(partes.concat(), text);
+        assert_eq!(partes.first().map(String::as_str), Some("Ol"), "o primeiro pedaço não pode cortar o caractere");
+        assert!(partes.len() >= 2, "esperava entrega em mais de um pedaço: {partes:?}");
     }
 
     #[test]

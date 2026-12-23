@@ -3,7 +3,7 @@
 //! só a checagem manual diz que não deu.
 use std::time::Duration;
 
-use gpui_kit::{Context, SharedString, Task};
+use gpui_kit::{App, Context, SharedString, Task};
 use mygui_update::release::PLATFORM;
 use mygui_update::{Checker, Package, Relaunch, Version};
 
@@ -203,8 +203,9 @@ impl Updater {
         Some((pkg, retry, relaunch))
     }
 
-    /// Baixa e instala a versão oferecida. Chamar só depois de confirmar edições pendentes.
-    pub fn install(&mut self, cx: &mut Context<Self>) {
+    /// Baixa e instala a versão oferecida. Chamar só depois de confirmar edições pendentes. `antes_de_sair`
+    /// roda logo antes do `cx.quit()` de sucesso: a saída não passa pelo fechamento da janela.
+    pub fn install(&mut self, cx: &mut Context<Self>, antes_de_sair: impl FnOnce(&mut App) + 'static) {
         let Some((pkg, retry, relaunch)) = self.begin_install() else { return };
         let work = cx.background_executor().spawn(async move {
             let exe = std::env::current_exe().map_err(mygui_update::Error::from)?;
@@ -215,7 +216,11 @@ impl Updater {
             _ = this.update(cx, |u, cx| {
                 match result {
                     // O processo novo já está de pé: esta janela sai.
-                    Ok(()) => cx.quit(),
+                    Ok(()) => {
+                        let app: &mut App = cx;
+                        antes_de_sair(app);
+                        cx.quit();
+                    }
                     Err(e) => {
                         u.phase = Phase::Available(retry);
                         u.note = Some(Note { text: format!("falha ao atualizar: {e}").into(), error: true });
