@@ -5,6 +5,8 @@
 //! conexão ou o banco na aba ativa troca só o destino dela.
 mod commands;
 mod connections;
+mod consultas;
+mod consultas_dialog;
 mod datagrip;
 mod er_map;
 mod goto;
@@ -59,7 +61,8 @@ actions!(
         ReopenTab,
         OpenGoTo,
         OpenCommands,
-        OpenFuzzyHistory
+        OpenFuzzyHistory,
+        SaveQuery
     ]
 );
 actions!(window, [GoTab1, GoTab2, GoTab3, GoTab4, GoTab5, GoTab6, GoTab7, GoTab8, GoTab9]);
@@ -114,6 +117,7 @@ pub(crate) fn bind_keys(cx: &mut App) {
         KeyBinding::new(secondary!("p"), OpenGoTo, None),
         KeyBinding::new(secondary!("shift-p"), OpenCommands, None),
         KeyBinding::new(secondary!("r"), OpenFuzzyHistory, None),
+        KeyBinding::new(secondary!("shift-s"), SaveQuery, None),
     ]);
     goto::bind_keys(cx);
 }
@@ -208,6 +212,8 @@ pub struct MainWindow {
     definitions: HashMap<objects::DefinitionKey, Task<()>>,
     /// Grupos de objetos recolhidos na lateral (procedures, functions...).
     collapsed_groups: HashSet<sidebar::Group>,
+    /// A lateral de consultas salvas (#34): modo, pasta, leitura e filtro.
+    consultas: consultas::Painel,
     _subs: Vec<Subscription>,
 }
 
@@ -239,6 +245,8 @@ impl MainWindow {
         let state_path = state_file::path();
         let session = state_path.as_deref().map(state_file::load_session).unwrap_or_default();
         let doc = state_path.as_deref().map(state_file::load).unwrap_or_default();
+        let pasta_consultas = state_file::pref(&doc, consultas::PREF_PASTA).and_then(|v| v.as_str()).map(PathBuf::from);
+        let consultas = consultas::Painel::novo(pasta_consultas, window, cx);
         let editor_prefs = crate::editor::Preferences::from_doc(&doc);
         cx.set_global(editor_prefs);
         crate::theme::set_editor_contrast(editor_prefs.high_contrast, cx);
@@ -282,8 +290,16 @@ impl MainWindow {
             map: None,
             definitions: HashMap::new(),
             collapsed_groups: HashSet::new(),
+            consultas,
             _subs: subs,
         };
+        // voltar o foco para a janela relê a pasta das consultas (só com a lista aberta): sem vigiar arquivos
+        let ativacao = cx.observe_window_activation(window, |this, window, cx| {
+            if window.is_window_active() && this.consultas.modo == consultas::Modo::Consultas {
+                this.recarregar_consultas(cx);
+            }
+        });
+        this._subs.push(ativacao);
         // a sessão anterior volta: cada aba com o próprio alias e banco, e a aba ativa
         if session.tabs.is_empty() {
             this.new_tab("", window, cx);
@@ -452,7 +468,10 @@ impl MainWindow {
             _ = this.update_in(cx, |this, window, cx| match file {
                 Ok(file) => {
                     let tab = this.open_tab("", conn, window, cx);
-                    tab.update(cx, |t, cx| t.read_query_file(&file, window, cx));
+                    // a linha de escopo (`-- my-gui:`) de uma consulta salva na lista não vai para o editor
+                    tab.update(cx, |t, cx| {
+                        t.read_query_file(mygui_db::saved_queries::corpo_do_arquivo(&file), window, cx)
+                    });
                     this.schedule_save(cx);
                 }
                 Err(error) => origin.update(cx, |tab, cx| {
@@ -1064,8 +1083,9 @@ impl Render for MainWindow {
         let width = f32::from(window.viewport_size().width);
         let header = header::render(self, &p, width, window.is_fullscreen(), cx);
         let active = self.active_connection(cx);
-        // os objetos do banco (#35) só são lidos com a lateral aberta: a leitura é preguiçosa
-        if self.sidebar {
+        // os objetos do banco (#35) só são lidos com a lateral de tabelas aberta: a leitura é preguiçosa
+        let modo = self.consultas.modo;
+        if self.sidebar && modo == consultas::Modo::Tabelas {
             active.update(cx, |c, cx| c.ensure_objects(cx));
         }
         let schema = active.read(cx).schema.clone();
@@ -1075,8 +1095,9 @@ impl Render for MainWindow {
             collapsed: self.collapsed_groups.clone(),
             conn: active.clone(),
         };
-        let sidebar = self.sidebar.then(|| {
-            sidebar::render(
+        let escopo = consultas::escopo_da_lista(active.read(cx), self.consultas.todas);
+        let sidebar = self.sidebar.then(|| match modo {
+            consultas::Modo::Tabelas => sidebar::render(
                 &self.filter.clone(),
                 &schema,
                 &self.open_tables.clone(),
@@ -1084,7 +1105,8 @@ impl Render for MainWindow {
                 self.sidebar_width,
                 &p,
                 cx,
-            )
+            ),
+            consultas::Modo::Consultas => self.render_consultas(self.sidebar_width, &escopo, &p, cx),
         });
         let inset = window.client_inset().map_or(0.0, f32::from);
         let tab_bar = tab_bar::render(self.tabs.itens(), self.tabs.ativa(), &p, cx);
@@ -1109,6 +1131,7 @@ impl Render for MainWindow {
             .on_action(cx.listener(|this, _: &OpenGoTo, window, cx| this.open_goto(window, cx)))
             .on_action(cx.listener(|this, _: &OpenCommands, window, cx| this.open_command_palette(window, cx)))
             .on_action(cx.listener(|this, _: &OpenFuzzyHistory, window, cx| this.open_fuzzy_history(window, cx)))
+            .on_action(cx.listener(|this, _: &SaveQuery, window, cx| this.salvar_aba(window, cx)))
             .on_mouse_move(cx.listener(move |this, e: &MouseMoveEvent, _, cx| {
                 if this.resizing_sidebar {
                     if e.pressed_button == Some(MouseButton::Left) {
@@ -1188,6 +1211,7 @@ impl MainWindow {
             map: None,
             definitions: HashMap::new(),
             collapsed_groups: HashSet::new(),
+            consultas: consultas::Painel::novo(None, window, cx),
             _subs: Vec::new(),
         };
         this.new_tab(initial_sql, window, cx);
