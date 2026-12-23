@@ -37,7 +37,7 @@ fn harness_active() -> bool {
 /// frente e, com alias, abre uma aba nessa conexão. O `open-sql` abre uma aba com o SQL no editor,
 /// sem executá-lo, responde ao socket só depois (ok ou o motivo da recusa) e só traz a janela para
 /// a frente se ela abrir (#41).
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn apply_request(
     delivery: mygui::instance::Delivery,
     main: &gpui_kit::Entity<MainWindow>,
@@ -75,7 +75,7 @@ fn apply_request(
 }
 
 /// Resultado de tentar ser a instância única.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 enum Single {
     /// Outra janela já estava aberta e recebeu o pedido: esta execução pode sair.
     Forwarded,
@@ -85,7 +85,7 @@ enum Single {
     Off,
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn single_instance(args: &cli::Args) -> Single {
     use mygui::instance::{self, Claim, Request};
     let Some(path) = instance::default_socket_path() else { return Single::Off };
@@ -145,9 +145,9 @@ fn run_mcp() {
     logfile::info(&format!("my-gui {} em modo MCP ({count} conexão(ões) salvas)", env!("CARGO_PKG_VERSION")));
     // `open_in_my` entrega o pedido à janela pelo socket da instância única; o servidor só o usa para
     // entregar, nunca o cria nem assume (#41)
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     let socket = mygui::instance::default_socket_path();
-    #[cfg(not(unix))]
+    #[cfg(not(any(unix, windows)))]
     let socket = None;
     let state = mygui_db::state_file::path();
     // a entrada é lida numa thread própria: quando ela acaba, a espera pelo cofre também acaba (#41)
@@ -287,7 +287,7 @@ fn main() {
 
     // Segunda execução: entrega o pedido à janela aberta e sai. Quem veio com URL explícita
     // (a senha não pode trafegar) ou com harness ligado não participa.
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     let (requests, _instance_guard) = if has_explicit_dsn || harness_active() {
         (None, None)
     } else {
@@ -353,7 +353,7 @@ fn main() {
             });
             match opened {
                 Ok((handle, main)) => {
-                    #[cfg(unix)]
+                    #[cfg(any(unix, windows))]
                     if let Some(requests) = requests {
                         cx.spawn(async move |cx| {
                             while let Ok(delivery) = requests.recv().await {
@@ -364,7 +364,7 @@ fn main() {
                         })
                         .detach();
                     }
-                    #[cfg(not(unix))]
+                    #[cfg(not(any(unix, windows)))]
                     let _ = (handle, main);
                 }
                 Err(e) => {

@@ -16,6 +16,7 @@ mod error;
 mod fk;
 mod index;
 mod introspect;
+pub mod mac;
 pub mod migrated;
 pub mod objects;
 pub mod paging;

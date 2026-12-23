@@ -688,13 +688,19 @@ fn redigir_sql(sql: &str) -> String {
     out
 }
 
-/// Entrega o pedido à janela do my-gui pelo socket da instância única. Sem janela ou sem socket, recusa:
-/// o servidor MCP nunca inicia o app nem assume o socket (#41).
+/// O motivo quando o servidor não sabe onde fica o canal da instância única.
 #[cfg(unix)]
+const SEM_CANAL: &str = "não sei onde fica o socket do my-gui (não há HOME nem XDG_RUNTIME_DIR). Nada foi aberto.";
+/// No Windows, o canal é o anúncio em `%LOCALAPPDATA%\my-gui`.
+#[cfg(windows)]
+const SEM_CANAL: &str = "não sei onde fica o anúncio do my-gui (não há LOCALAPPDATA). Nada foi aberto.";
+
+/// Entrega o pedido à janela do my-gui pela instância única (socket no Unix; anúncio com prova no Windows).
+/// Sem janela ou sem canal, recusa: o servidor MCP nunca inicia o app nem assume o canal (#41).
 fn entregar(socket: Option<&Path>, alias: &str, db: Option<&str>, sql: &str) -> Result<(), String> {
     use crate::instance::{self, DeliverError, Request};
     let Some(path) = socket else {
-        return Err("não sei onde fica o socket do my-gui (não há HOME nem XDG_RUNTIME_DIR). Nada foi aberto.".into());
+        return Err(SEM_CANAL.into());
     };
     let request = Request::OpenSql { alias: alias.into(), database: db.map(Into::into), sql: sql.into() };
     instance::deliver(path, &request, instance::OPEN_SQL_TIMEOUT).map_err(|e| match e {
@@ -717,13 +723,6 @@ fn entregar(socket: Option<&Path>, alias: &str, db: Option<&str>, sql: &str) -> 
             "a janela do my-gui não respondeu ({e}). Se ela for de uma versão antiga, atualize ou reabra o app. Confira no my-gui antes de pedir de novo: a aba pode ter sido aberta."
         ),
     })
-}
-
-/// Sem socket da instância única (Windows), `open_in_my` não tem como entregar o pedido.
-#[cfg(not(unix))]
-fn entregar(_socket: Option<&Path>, _alias: &str, _db: Option<&str>, _sql: &str) -> Result<(), String> {
-    Err("open_in_my precisa do socket da instância única, que só existe em Unix: neste sistema a aba não foi aberta."
-        .into())
 }
 
 /// Um resultado em JSON, com as linhas que cabem em `budget` (bytes, descontados conforme entram).
