@@ -1,0 +1,1168 @@
+//! Assistente de IA sobre o editor (#40): "Gerar SQL" (Ctrl+I), "Explicar com IA" e "Documentar
+//! com IA" (✨ na linha da tabela da lateral).
+//!
+//! Cada pedido fixa o que o usuário viu: o texto do editor e o trecho que a resposta troca. O
+//! contexto é só schema (nomes e tipos das tabelas citadas e das vizinhas por FK; nunca linhas,
+//! host, usuário ou senha) e é lido fora da thread da interface. "Ver contexto" e "Enviar" usam
+//! o mesmo `Prompt`, montado por `prepare`. A resposta é só sugestão: "Aplicar" troca o trecho
+//! se o editor não mudou desde o envio, e nada é executado. Fechar o painel, pedir outra coisa ou
+//! fechar a aba cancela o que está em curso (`Drop`).
+use std::ops::Range;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use gpui_kit::component::input::{EditorState, Input, InputEvent, InputState};
+use gpui_kit::component::text::TextView;
+use gpui_kit::{
+    AnyElement, App, AppContext as _, ClipboardItem, Context, Div, Entity, Focusable as _, FontWeight, ImageSource,
+    InteractiveElement as _, IntoElement, ParentElement, SharedString, StatefulInteractiveElement as _, Styled,
+    Subscription, Task, Window, div, px,
+};
+use mygui_ai::{
+    AiError, Cancel, Config, MAX_SCHEMA_BYTES, Prompt, TableSchema, cited_tables, context_preview, document_table,
+    explain_query, extract_sql, schema_text, selected_context, stream, table_comments, text_to_sql,
+};
+use mygui_core::sql::{ColumnSpec, Document, column_specs, comment_alter};
+use mygui_db::objects::ObjectKind;
+use mygui_db::{ConnInfo, Schema, Session};
+
+use super::Tab;
+use super::ai::enabled;
+use super::{ExplainStatement, FecharPedido, FormatSql, RunScript, RunStatement};
+use crate::connection::Status;
+use crate::theme::Palette;
+use crate::widgets::button;
+use crate::window::{AiRuntime, read_ai_secret};
+
+/// Quantas tabelas citadas entram no contexto, e quantas vizinhas por FK.
+const MAX_TABLES: usize = 20;
+const MAX_NEIGHBORS: usize = 10;
+
+const DESLIGADO: &str = "Assistente de IA desligado: configure em ⚙ Configurações → ✨ Assistente de IA";
+
+/// O que o pedido faz.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Kind {
+    Gerar,
+    Explicar,
+    Documentar,
+}
+
+/// Como o pedido começa: envia logo, mostra o contexto, ou só monta e espera "Enviar".
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Start {
+    Send,
+    Preview,
+    Prepare,
+}
+
+/// Estado do pedido em curso.
+enum Stage {
+    /// Lendo o contexto em segundo plano.
+    Montando,
+    /// Contexto pronto, nada enviado: "Ver contexto" e "Enviar".
+    Pronto,
+    /// Streaming em curso.
+    Enviando,
+    /// A resposta chegou inteira (no `text`).
+    Concluido,
+    Falhou(SharedString),
+}
+
+/// Colunas da tabela documentada e a definição do servidor (`SHOW CREATE`), para o ALTER.
+struct DocInfo {
+    db: Option<String>,
+    table: TableSchema,
+    specs: Vec<ColumnSpec>,
+    /// A conexão de onde a definição foi lida: o ALTER só abre se a aba ainda for ela.
+    info: ConnInfo,
+}
+
+/// O campo de pedido de "Gerar SQL". A assinatura do Enter fica com ele.
+pub(super) struct AssistInput {
+    pub entity: Entity<InputState>,
+    _sub: Subscription,
+}
+
+pub(super) struct Assist {
+    kind: Kind,
+    /// Texto do editor e o trecho que a resposta troca, fixados quando o pedido começou.
+    snapshot: String,
+    target: Range<usize>,
+    /// A tabela (Documentar).
+    table: String,
+    cfg: Option<Config>,
+    destination: SharedString,
+    stage: Stage,
+    prompt: Option<Prompt>,
+    doc: Option<DocInfo>,
+    preview: bool,
+    text: Arc<Mutex<String>>,
+    cancel: Arc<Cancel>,
+    _task: Task<()>,
+    _tick: Task<()>,
+}
+
+impl Drop for Assist {
+    /// Fechar o painel, pedir outra coisa ou fechar a aba encerra a chamada (ou o processo do CLI).
+    fn drop(&mut self) {
+        self.cancel.cancel();
+    }
+}
+
+/// O trecho que a resposta troca: a seleção (se não for só espaço), senão a instrução sob o
+/// cursor, senão o cursor (inserção). Função pura.
+pub(super) fn target_range(
+    text: &str,
+    selection: Range<usize>,
+    statement: Option<Range<usize>>,
+    cursor: usize,
+) -> Range<usize> {
+    let has_text = |r: &Range<usize>| text.get(r.clone()).is_some_and(|s| !s.trim().is_empty());
+    if !selection.is_empty() && has_text(&selection) {
+        return selection;
+    }
+    match statement {
+        Some(st) if has_text(&st) => st,
+        _ => cursor..cursor,
+    }
+}
+
+/// O SQL que entra no lugar do trecho: sem `;` repetido quando o texto depois já tem um.
+pub(super) fn fit_replacement(sql: &str, after: &str) -> String {
+    let sql = sql.trim();
+    if sql.ends_with(';') && after.trim_start().starts_with(';') {
+        sql.trim_end_matches(';').trim_end().to_string()
+    } else {
+        sql.to_string()
+    }
+}
+
+/// As vizinhas por FK das tabelas citadas, nos dois sentidos. `ligacoes` são pares (tabela que
+/// aponta, tabela apontada), de FKs declaradas: `compras.cliente_id` entra quando se cita `clientes`.
+/// Sem repetir e sem as próprias citadas. Função pura.
+pub(super) fn vizinhas(citadas: &[String], ligacoes: &[(String, String)]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for (de, para) in ligacoes {
+        for (citada, vizinha) in [(de, para), (para, de)] {
+            if citadas.contains(citada) && !citadas.contains(vizinha) && !out.contains(vizinha) {
+                out.push(vizinha.clone());
+            }
+        }
+    }
+    out
+}
+
+/// "Aplicar" só troca o trecho se o editor ainda tem o texto que foi enviado: senão a posição
+/// guardada não vale mais, e a troca seria às cegas.
+pub(super) fn pode_aplicar(enviado: &str, atual: &str) -> bool {
+    enviado == atual
+}
+
+/// Troca `trecho` por `sql` como uma operação só (um Ctrl+Z desfaz) e deixa o SQL novo selecionado.
+pub(super) fn substituir_trecho(
+    editor: &Entity<EditorState>,
+    trecho: Range<usize>,
+    sql: String,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let (start, len) = (trecho.start, sql.len());
+    editor.update(cx, |state, cx| {
+        state.set_selected_range(trecho, cx);
+        state.replace(sql, window, cx);
+        state.set_selected_range(start..start + len, cx);
+        state.focus(window, cx);
+    });
+}
+
+/// O que um pedido lê antes de enviar. Roda em segundo plano.
+struct Ask {
+    kind: Kind,
+    /// O trecho do editor (com os marcadores `:nome`, nunca os valores digitados).
+    sql: String,
+    request: String,
+    table: String,
+    server: String,
+    info: Arc<ConnInfo>,
+    schema: Arc<Schema>,
+}
+
+/// Monta o `Prompt` e, em Documentar, lê a tabela e a definição dela. Lê só o catálogo, o
+/// `information_schema` e o `SHOW CREATE`; nunca linhas. Em Gerar e Explicar, sem conexão segue
+/// só com o que o catálogo já sabe.
+fn prepare(ask: &Ask) -> Result<(Prompt, Option<DocInfo>), String> {
+    let db = ask.schema.db.clone();
+    if ask.kind == Kind::Documentar {
+        let mut session = Session::connect(&ask.info).map_err(|e| format!("Não deu para ler a tabela: {e}"))?;
+        let table_name = ask.table.clone();
+        let rows = session.columns(&db, std::slice::from_ref(&table_name)).map_err(|e| e.to_string())?;
+        let columns =
+            rows.into_iter().filter(|(name, _)| name == &table_name).map(|(_, c)| (c.name, c.ty)).collect::<Vec<_>>();
+        let table = TableSchema { name: table_name.clone(), columns };
+        let ddl = session.object_definition(&db, ObjectKind::Table, &table_name).map_err(|e| e.to_string())?;
+        let prompt = document_table(&table_name, &schema_text(std::slice::from_ref(&table), MAX_SCHEMA_BYTES));
+        let specs = column_specs(&ddl).unwrap_or_default();
+        let db = (!db.is_empty()).then_some(db);
+        return Ok((prompt, Some(DocInfo { db, table, specs, info: (*ask.info).clone() })));
+    }
+
+    let mut session = Session::connect(&ask.info).ok();
+    // tabelas citadas no pedido ou no trecho, na ordem em que aparecem (até o teto)
+    let mut names =
+        cited_tables(&format!("{} {}", ask.request, ask.sql), ask.schema.tables.iter().map(|t| t.name.as_str()));
+    names.truncate(MAX_TABLES);
+    let known = |name: &str| -> Option<TableSchema> {
+        let table = ask.schema.table(name)?;
+        let columns = table.columns.iter().map(|c| (c.name.clone(), c.ty.clone())).collect();
+        Some(TableSchema { name: name.to_string(), columns })
+    };
+    // colunas que o catálogo ainda não leu
+    let missing = ask.schema.missing_columns(names.iter().map(String::as_str));
+    let fetched = match session.as_mut() {
+        Some(s) if !missing.is_empty() => s.columns(&db, &missing).unwrap_or_default(),
+        _ => Vec::new(),
+    };
+    let mut tables = Vec::new();
+    for name in &names {
+        if let Some(mut table) = known(name.as_str()) {
+            if table.columns.is_empty() {
+                table.columns =
+                    fetched.iter().filter(|(n, _)| n == name).map(|(_, c)| (c.name.clone(), c.ty.clone())).collect();
+            }
+            tables.push(table);
+        }
+    }
+    // vizinhas por FK declarada, nos dois sentidos: as que as citadas apontam e as que apontam para elas
+    let mut ligacoes: Vec<(String, String)> = Vec::new();
+    if let Some(s) = session.as_mut() {
+        for name in &names {
+            for fk in s.foreign_keys(&db, name).unwrap_or_default().into_iter().filter(|fk| fk.ref_db == db) {
+                ligacoes.push((name.clone(), fk.ref_table));
+            }
+            for inc in s.incoming_foreign_keys(&db, name).unwrap_or_default().into_iter().filter(|i| i.db == db) {
+                ligacoes.push((inc.table, name.clone()));
+            }
+        }
+    }
+    let mut targets = vizinhas(&names, &ligacoes);
+    targets.truncate(MAX_NEIGHBORS);
+    let mut neighbors = Vec::new();
+    if !targets.is_empty()
+        && let Some(s) = session.as_mut()
+    {
+        let rows = s.columns(&db, &targets).unwrap_or_default();
+        for name in &targets {
+            let columns = rows.iter().filter(|(n, _)| n == name).map(|(_, c)| (c.name.clone(), c.ty.clone())).collect();
+            neighbors.push(TableSchema { name: name.clone(), columns });
+        }
+    }
+    let context = selected_context(&ask.request, &ask.sql, &tables, &neighbors);
+    let prompt = match ask.kind {
+        Kind::Gerar => text_to_sql(&ask.request, &ask.sql, &context, &db, &ask.server),
+        _ => explain_query(&ask.sql, &context),
+    };
+    Ok((prompt, None))
+}
+
+impl Tab {
+    /// Ctrl+I e "Gerar SQL com IA…": abre o campo de pedido junto do editor. Enter envia.
+    pub(crate) fn open_gerar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !enabled(cx) {
+            self.toast(DESLIGADO, window, cx);
+            return;
+        }
+        let entity = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Descreva a consulta, ex.: clientes que compraram em novembro e não voltaram")
+        });
+        let sub = cx.subscribe_in(&entity, window, |this: &mut Self, _, e: &InputEvent, window, cx| {
+            if let InputEvent::PressEnter { .. } = e {
+                this.pedido_gerar(Start::Send, window, cx);
+            }
+        });
+        window.focus(&entity.read(cx).focus_handle(cx), cx);
+        self.assist_input = Some(AssistInput { entity, _sub: sub });
+        self.assist = None;
+        cx.notify();
+    }
+
+    /// Enter ("Enviar") ou "Ver contexto" no campo de pedido.
+    fn pedido_gerar(&mut self, start: Start, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(input) = self.assist_input.as_ref().map(|i| i.entity.clone()) else { return };
+        let request = input.read(cx).value().trim().to_string();
+        if request.is_empty() {
+            self.toast("Descreva a consulta antes de enviar", window, cx);
+            return;
+        }
+        self.iniciar(Kind::Gerar, request, String::new(), start, window, cx);
+    }
+
+    /// "Explicar com IA" (paleta e botão ao lado de "Mapa da consulta"): usa a seleção ou a
+    /// instrução sob o cursor. Abre o painel já com o contexto pronto; "Enviar" manda.
+    pub(crate) fn explicar_ai(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !enabled(cx) {
+            self.toast(DESLIGADO, window, cx);
+            return;
+        }
+        self.iniciar(Kind::Explicar, String::new(), String::new(), Start::Prepare, window, cx);
+    }
+
+    /// ✨ na linha da tabela (lateral): monta o contexto da tabela. Não executa nada.
+    pub(crate) fn documentar_ai(&mut self, table: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if !enabled(cx) {
+            self.toast(DESLIGADO, window, cx);
+            return;
+        }
+        self.iniciar(Kind::Documentar, String::new(), table.to_string(), Start::Prepare, window, cx);
+    }
+
+    /// Fixa o alvo e o texto do editor, abre o painel e monta o contexto em segundo plano. A
+    /// chave do cofre (se o provedor usa uma) é lida antes, sem travar a interface.
+    fn iniciar(
+        &mut self,
+        kind: Kind,
+        request: String,
+        table: String,
+        start: Start,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let runtime = cx.try_global::<AiRuntime>().cloned().unwrap_or_default();
+        let (snapshot, target, sql) = {
+            let state = self.editor.read(cx);
+            let text = state.value().to_string();
+            let statement =
+                Document::new(&text).statement_at(state.cursor()).ok().flatten().map(|s| s.from..s.body_end);
+            let target = target_range(&text, state.selected_range(), statement, state.cursor());
+            let sql = text.get(target.clone()).unwrap_or("").trim().to_string();
+            (text, target, sql)
+        };
+        if kind == Kind::Explicar && sql.is_empty() {
+            self.toast("Coloque o cursor numa instrução ou selecione o SQL", window, cx);
+            return;
+        }
+        // um pedido novo encerra a correção de erro em curso (o `Drop` cancela a chamada), e só
+        // "Gerar" mantém o campo de pedido; Explicar e Documentar fecham a barra
+        self.ai = None;
+        if kind != Kind::Gerar {
+            self.assist_input = None;
+        }
+        let conn = self.connection.read(cx);
+        let server = match &conn.status {
+            Status::Connected { version, .. } => version.to_string(),
+            _ => String::new(),
+        };
+        let (info, schema) = (conn.info.clone(), conn.schema.clone());
+        let cancel = Arc::new(Cancel::new());
+        let text: Arc<Mutex<String>> = Arc::default();
+        self.assist = Some(Assist {
+            kind,
+            snapshot,
+            target,
+            table: table.clone(),
+            cfg: None,
+            destination: SharedString::default(),
+            stage: Stage::Montando,
+            prompt: None,
+            doc: None,
+            preview: false,
+            text,
+            cancel: cancel.clone(),
+            _task: Task::ready(()),
+            _tick: Task::ready(()),
+        });
+        let vault = runtime.vault_lookup_needed();
+        let read = vault.map(|p| (p, read_ai_secret(p, cx)));
+        let task_cancel = cancel.clone();
+        let task = cx.spawn(async move |this, cx| {
+            let mut runtime = runtime;
+            if let Some((provider, read)) = read {
+                match read.await {
+                    Ok(key) => {
+                        runtime.record_vault_key(provider, key.clone());
+                        _ = this.update(cx, |_, cx| {
+                            let mut rt = cx.try_global::<AiRuntime>().cloned().unwrap_or_default();
+                            rt.record_vault_key(provider, key);
+                            cx.set_global(rt);
+                        });
+                    }
+                    Err(e) => {
+                        // igual à correção de erro: sem a chave do cofre, vale a do ambiente, se houver
+                        runtime.vault_checked.insert(provider);
+                        _ = this.update(cx, |_, cx| {
+                            let mut rt = cx.try_global::<AiRuntime>().cloned().unwrap_or_default();
+                            rt.vault_checked.insert(provider);
+                            cx.set_global(rt);
+                        });
+                        if !matches!(runtime.resolve_config(), Ok(Some(_))) {
+                            let msg = format!("Não deu para ler a chave da IA no cofre do sistema ({e}).");
+                            _ = this.update(cx, |t, cx| t.assist_falhou(&task_cancel, msg, cx));
+                            return;
+                        }
+                    }
+                }
+            }
+            let cfg = match runtime.resolve_config() {
+                Ok(Some(cfg)) => cfg,
+                Ok(None) => {
+                    _ = this.update(cx, |t, cx| t.assist_falhou(&task_cancel, DESLIGADO.into(), cx));
+                    return;
+                }
+                Err(e) => {
+                    _ = this.update(cx, |t, cx| t.assist_falhou(&task_cancel, e.to_string(), cx));
+                    return;
+                }
+            };
+            let ask = Ask { kind, sql, request, table, server, info, schema };
+            let work = cx.background_executor().spawn(async move { prepare(&ask) });
+            let result = work.await;
+            _ = this.update(cx, |t, cx| t.assist_pronto(&task_cancel, cfg, start, result, cx));
+        });
+        if let Some(a) = self.assist.as_mut() {
+            a._task = task;
+        }
+        cx.notify();
+    }
+
+    /// O painel do pedido `cancel` é o atual? Respostas de um pedido já trocado são descartadas.
+    fn e_atual(&self, cancel: &Arc<Cancel>) -> bool {
+        self.assist.as_ref().is_some_and(|a| Arc::ptr_eq(&a.cancel, cancel))
+    }
+
+    fn assist_falhou(&mut self, cancel: &Arc<Cancel>, msg: String, cx: &mut Context<Self>) {
+        if !self.e_atual(cancel) {
+            return;
+        }
+        if let Some(a) = self.assist.as_mut() {
+            a.stage = Stage::Falhou(msg.into());
+        }
+        cx.notify();
+    }
+
+    fn assist_pronto(
+        &mut self,
+        cancel: &Arc<Cancel>,
+        cfg: Config,
+        start: Start,
+        result: Result<(Prompt, Option<DocInfo>), String>,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.e_atual(cancel) {
+            return;
+        }
+        let envio = match result {
+            Ok((prompt, doc)) => {
+                let Some(a) = self.assist.as_mut() else { return };
+                a.destination = format!("{} · {} · {}", cfg.provider.label(), cfg.model_label(), cfg.host()).into();
+                a.cfg = Some(cfg);
+                a.prompt = Some(prompt);
+                a.doc = doc;
+                a.preview = start == Start::Preview;
+                a.stage = Stage::Pronto;
+                start == Start::Send
+            }
+            Err(e) => {
+                self.assist_falhou(cancel, e, cx);
+                return;
+            }
+        };
+        cx.notify();
+        if envio {
+            self.enviar_assist(cx);
+        }
+    }
+
+    /// "Enviar": manda o `Prompt` que o "Ver contexto" mostrou (ou o que acabou de ser montado).
+    pub(crate) fn enviar_assist(&mut self, cx: &mut Context<Self>) {
+        let Some(a) = self.assist.as_mut() else { return };
+        let (Some(cfg), Some(prompt)) = (a.cfg.clone(), a.prompt.take()) else { return };
+        a.stage = Stage::Enviando;
+        a.preview = false;
+        if let Ok(mut s) = a.text.lock() {
+            s.clear();
+        }
+        let (cancel, text) = (a.cancel.clone(), a.text.clone());
+        let token = cancel.clone();
+        let work = cx.background_spawn(async move {
+            stream(&cfg, &prompt, &cancel, |t| {
+                if let Ok(mut s) = text.lock() {
+                    s.push_str(t);
+                }
+            })
+        });
+        let task = cx.spawn(async move |this, cx| {
+            let result = work.await;
+            _ = this.update(cx, |t, cx| t.assist_concluido(&token, result, cx));
+        });
+        // redesenha o texto que chega a cada 0,1 s, enquanto o envio estiver em curso
+        let tick = cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_millis(100)).await;
+                let running = this.update(cx, |t, cx| {
+                    cx.notify();
+                    t.assist.as_ref().is_some_and(|a| matches!(a.stage, Stage::Enviando))
+                });
+                if !matches!(running, Ok(true)) {
+                    break;
+                }
+            }
+        });
+        if let Some(a) = self.assist.as_mut() {
+            a._task = task;
+            a._tick = tick;
+        }
+        cx.notify();
+    }
+
+    fn assist_concluido(&mut self, cancel: &Arc<Cancel>, result: Result<String, AiError>, cx: &mut Context<Self>) {
+        if !self.e_atual(cancel) {
+            return;
+        }
+        match result {
+            Ok(full) => {
+                if let Some(a) = self.assist.as_mut() {
+                    if let Ok(mut s) = a.text.lock() {
+                        *s = full;
+                    }
+                    a.stage = Stage::Concluido;
+                }
+            }
+            Err(AiError::Cancelled) => {}
+            Err(e) => self.assist_falhou(cancel, e.to_string(), cx),
+        }
+        cx.notify();
+    }
+
+    /// "Ver contexto" (botão do painel): liga ou desliga a prévia do `Prompt` pronto.
+    pub(crate) fn alternar_contexto(&mut self, cx: &mut Context<Self>) {
+        if let Some(a) = self.assist.as_mut().filter(|a| a.prompt.is_some()) {
+            a.preview = !a.preview;
+            cx.notify();
+        }
+    }
+
+    /// Fecha o painel e o campo de pedido (Esc, "Fechar", ou nova ação). Cancela o que está em curso.
+    pub(crate) fn fechar_assist(&mut self, cx: &mut Context<Self>) {
+        self.assist = None;
+        self.assist_input = None;
+        cx.notify();
+    }
+
+    /// O texto do campo de pedido aberto, se houver (para provar onde o foco ficou nos testes).
+    #[cfg(test)]
+    pub(crate) fn texto_do_campo(&self, cx: &App) -> Option<String> {
+        self.assist_input.as_ref().map(|i| i.entity.read(cx).value().to_string())
+    }
+
+    /// Fechar pelo próprio painel (Esc, Fechar, Cancelar, Descartar): além de fechar, devolve o foco
+    /// ao editor, senão os atalhos da aba param até o usuário clicar.
+    fn fechar_e_focar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.fechar_assist(cx);
+        let editor = self.editor.clone();
+        editor.update(cx, |state, cx| state.focus(window, cx));
+    }
+
+    /// "Aplicar no editor": troca o trecho pela sugestão (uma operação só: Ctrl+Z desfaz). Se o
+    /// texto mudou desde o envio, não troca às cegas.
+    fn aplicar_assist(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(a) = self.assist.as_ref() else { return };
+        let Some(sql) = extract_sql(&a.full_text()) else { return };
+        let atual = self.editor.read(cx).value().to_string();
+        if !pode_aplicar(&a.snapshot, &atual) {
+            self.toast("O texto do editor mudou desde o envio: copie o SQL em vez de aplicar", window, cx);
+            return;
+        }
+        let range = a.target.clone();
+        let sql = fit_replacement(&sql, a.snapshot.get(range.end..).unwrap_or(""));
+        let editor = self.editor.clone();
+        substituir_trecho(&editor, range, sql, window, cx);
+        self.fechar_assist(cx);
+        self.toast("SQL aplicado no editor (Ctrl+Z desfaz); revise antes de executar", window, cx);
+    }
+
+    /// O painel do pedido, abaixo do editor (com "Ver contexto", "Enviar", a resposta e os botões).
+    pub(super) fn assist_panel(&self, p: &Palette, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let a = self.assist.as_ref()?;
+        let small = |id: &'static str| button(id, p).py(px(3.)).px(px(10.));
+        let title = match a.kind {
+            Kind::Gerar => "✨ Gerar SQL".to_string(),
+            Kind::Explicar => "✨ Explicar consulta".to_string(),
+            Kind::Documentar => format!("✨ Documentar tabela {}", a.table),
+        };
+        let mut actions = div().flex().flex_wrap().gap_2();
+        let mut body: Div = div().flex().flex_col().gap_2();
+        match &a.stage {
+            Stage::Montando => {
+                body = body.child(div().text_color(p.mut_).child("Montando o contexto (só o schema)…"));
+            }
+            Stage::Pronto => {
+                actions = actions
+                    .child(
+                        small("ai-preview")
+                            .on_click(cx.listener(|t, _, _, cx| t.alternar_contexto(cx)))
+                            .child(if a.preview { "Ocultar contexto" } else { "Ver contexto" }),
+                    )
+                    .child(
+                        button("ai-send", p)
+                            .py(px(3.))
+                            .px(px(10.))
+                            .on_click(cx.listener(|t, _, _, cx| t.enviar_assist(cx)))
+                            .child("Enviar"),
+                    );
+                body = body.child(div().text_color(p.mut_).text_size(px(12.)).child("Nada foi enviado ainda."));
+            }
+            Stage::Enviando => {
+                actions = actions.child(
+                    small("ai-cancel")
+                        .on_click(cx.listener(|t, _, window, cx| t.fechar_e_focar(window, cx)))
+                        .child("Cancelar"),
+                );
+                let text = a.full_text();
+                body = body.child(if text.is_empty() {
+                    div().text_color(p.mut_).child("Pensando…")
+                } else {
+                    div().font_family(Palette::mono(cx)).text_size(px(13.)).child(SharedString::from(text))
+                });
+            }
+            Stage::Concluido => {
+                actions = actions.child(
+                    small("ai-close")
+                        .on_click(cx.listener(|t, _, window, cx| t.fechar_e_focar(window, cx)))
+                        .child("Fechar"),
+                );
+                body = self.assist_result(a, body, p, cx);
+            }
+            Stage::Falhou(msg) => {
+                actions = actions.child(
+                    small("ai-close")
+                        .on_click(cx.listener(|t, _, window, cx| t.fechar_e_focar(window, cx)))
+                        .child("Fechar"),
+                );
+                body = body.child(div().text_color(p.err).child(msg.clone()));
+            }
+        }
+        if a.preview
+            && let (Some(cfg), Some(prompt)) = (a.cfg.as_ref(), a.prompt.as_ref())
+        {
+            body = body.child(
+                div()
+                    .p(px(8.))
+                    .rounded(px(6.))
+                    .bg(p.bg)
+                    .border_1()
+                    .border_color(p.line)
+                    .font_family(Palette::mono(cx))
+                    .text_size(px(12.))
+                    .child(SharedString::from(context_preview(cfg, prompt))),
+            );
+        }
+        Some(
+            div()
+                .id("ai-assist")
+                .mx_3()
+                .my_2()
+                .px(px(14.))
+                .py(px(10.))
+                .flex()
+                .flex_col()
+                .gap_2()
+                .border_l_4()
+                .border_color(p.acc)
+                .bg(p.bg2)
+                .max_h(px(360.))
+                .overflow_y_scroll()
+                .child(
+                    div()
+                        .flex()
+                        .justify_between()
+                        .child(div().font_weight(FontWeight::BOLD).text_size(px(13.)).child(title))
+                        .child(div().text_size(px(12.)).text_color(p.mut_).child(a.destination.clone())),
+                )
+                .child(body)
+                .child(actions)
+                .into_any_element(),
+        )
+    }
+
+    /// O resultado pronto, de acordo com o pedido.
+    fn assist_result(&self, a: &Assist, body: Div, p: &Palette, cx: &mut Context<Self>) -> Div {
+        let text = a.full_text();
+        match a.kind {
+            Kind::Gerar => {
+                let current = self.editor.read(cx).value().to_string();
+                let stale = current != a.snapshot;
+                let depois = extract_sql(&text);
+                let antes = a.snapshot.get(a.target.clone()).unwrap_or("").trim().to_string();
+                let antes = if antes.is_empty() { "(nada: o SQL entra no cursor)".to_string() } else { antes };
+                let mut out = body
+                    .child(div().text_size(px(12.)).text_color(p.mut_).child("Antes"))
+                    .child(div().font_family(Palette::mono(cx)).text_size(px(13.)).child(SharedString::from(antes)))
+                    .child(div().text_size(px(12.)).text_color(p.mut_).child("Depois (sugestão)"));
+                match depois {
+                    Some(sql) => {
+                        out = out.child(
+                            div()
+                                .font_family(Palette::mono(cx))
+                                .text_size(px(13.))
+                                .child(SharedString::from(sql.clone())),
+                        );
+                        let copy = sql.clone();
+                        let mut row = div().flex().flex_wrap().gap_2();
+                        if stale {
+                            out = out.child(div().text_color(p.warn).text_size(px(12.5)).child(
+                                "O texto do editor mudou desde o envio: não troco às cegas. Copie o SQL ou descarte.",
+                            ));
+                        } else {
+                            row = row.child(
+                                button("ai-apply", p)
+                                    .py(px(3.))
+                                    .px(px(10.))
+                                    .on_click(cx.listener(|t, _, window, cx| t.aplicar_assist(window, cx)))
+                                    .child("Aplicar no editor"),
+                            );
+                        }
+                        let row = row
+                            .child(
+                                button("ai-copy", p)
+                                    .py(px(3.))
+                                    .px(px(10.))
+                                    .on_click(cx.listener(move |t, _, window, cx| {
+                                        cx.write_to_clipboard(ClipboardItem::new_string(copy.clone()));
+                                        t.toast("SQL copiado", window, cx);
+                                    }))
+                                    .child("Copiar SQL"),
+                            )
+                            .child(
+                                button("ai-discard", p)
+                                    .py(px(3.))
+                                    .px(px(10.))
+                                    .on_click(cx.listener(|t, _, window, cx| t.fechar_e_focar(window, cx)))
+                                    .child("Descartar"),
+                            );
+                        out.child(row)
+                    }
+                    // sem bloco ```sql: o texto recebido fica à vista, para o usuário ver o que veio
+                    None => out
+                        .child(div().text_color(p.warn).child("A resposta não trouxe um bloco de SQL. Veja o texto:"))
+                        .child(div().font_family(Palette::mono(cx)).text_size(px(13.)).child(SharedString::from(text))),
+                }
+            }
+            Kind::Explicar => body.child(
+                TextView::markdown("ai-explain", text)
+                    // a resposta do modelo pode trazer URLs: renderizar não deve abrir nenhuma
+                    .image_source(|_| ImageSource::Custom(Arc::new(|_, _| None)))
+                    .selectable(true)
+                    .scrollable(false)
+                    .w_full()
+                    .min_w_0()
+                    .flex_none(),
+            ),
+            Kind::Documentar => {
+                let Some(doc) = a.doc.as_ref() else { return body };
+                match table_comments(&text, &doc.table) {
+                    Err(e) => body.child(div().text_color(p.err).child(e.to_string())),
+                    Ok(comments) => {
+                        let mut out = body;
+                        for (i, (col, comment)) in comments.iter().enumerate() {
+                            let copy = comment.clone();
+                            out = out.child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .font_family(Palette::mono(cx))
+                                            .text_size(px(12.5))
+                                            .child(format!("{col} → {comment}")),
+                                    )
+                                    .child(
+                                        button(("doc-copy", i), p)
+                                            .py(px(2.))
+                                            .px(px(8.))
+                                            .on_click(cx.listener(move |t, _, window, cx| {
+                                                cx.write_to_clipboard(ClipboardItem::new_string(copy.clone()));
+                                                t.toast("Comentário copiado", window, cx);
+                                            }))
+                                            .child("Copiar"),
+                                    ),
+                            );
+                        }
+                        match comment_alter(doc.db.as_deref(), &doc.table.name, &doc.specs, &comments) {
+                            Some(alter) => {
+                                let lida = doc.info.clone();
+                                out.child(
+                                    button("doc-alter", p)
+                                        .py(px(3.))
+                                        .px(px(10.))
+                                        .on_click(cx.listener(move |t, _, window, cx| {
+                                            // a aba pode ter trocado de servidor ou de banco desde a leitura
+                                            if *t.connection.read(cx).info != lida {
+                                                t.toast("A conexão da aba mudou desde a leitura: documente de novo", window, cx);
+                                                return;
+                                            }
+                                            // sem `report`, a janela só abre uma aba com o texto: não executa nem pede o plano
+                                            cx.emit(super::TabEvent::OpenPlan { sql: alter.clone(), report: None });
+                                        }))
+                                        .child("Abrir ALTER em nova aba (não executa)"),
+                                )
+                            }
+                            None => out.child(div().text_color(p.warn).text_size(px(12.5)).child(
+                                "Sem ALTER: a definição de alguma coluna não pode ser reconstruída com segurança. Copie os comentários.",
+                            )),
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// O campo de pedido de "Gerar SQL", sobre o topo do editor. Enter envia; Esc fecha.
+    pub(super) fn assist_bar(&self, p: &Palette, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let input = self.assist_input.as_ref()?;
+        Some(
+            div()
+                // o contexto faz o Esc fechar o campo (e não "Cancelar execução", da aba), e as
+                // teclas de executar e formatar, que valem para o editor, não fazem nada aqui
+                .key_context("AssistPedido")
+                // o clique na barra não chega ao editor (senão moveria o cursor ou a seleção do trecho)
+                .occlude()
+                .on_action(cx.listener(|t, _: &FecharPedido, window, cx| t.fechar_e_focar(window, cx)))
+                .on_action(|_: &RunStatement, _, cx| cx.stop_propagation())
+                .on_action(|_: &RunScript, _, cx| cx.stop_propagation())
+                .on_action(|_: &ExplainStatement, _, cx| cx.stop_propagation())
+                .on_action(|_: &FormatSql, _, cx| cx.stop_propagation())
+                .absolute()
+                .top_0()
+                .left_0()
+                .right_0()
+                .px(px(10.))
+                .py(px(6.))
+                .flex()
+                .items_center()
+                .gap_2()
+                .bg(p.bg2)
+                .border_b_1()
+                .border_color(p.line)
+                .text_size(px(12.5))
+                .child(div().flex_1().min_w_0().child(Input::new(&input.entity)))
+                .child(
+                    button("ai-gerar-ver", p)
+                        .py(px(3.))
+                        .px(px(10.))
+                        .on_click(cx.listener(|t, _, window, cx| t.pedido_gerar(Start::Preview, window, cx)))
+                        .child("Ver contexto"),
+                )
+                .child(
+                    button("ai-gerar-fechar", p)
+                        .py(px(3.))
+                        .px(px(10.))
+                        .on_click(cx.listener(|t, _, window, cx| t.fechar_e_focar(window, cx)))
+                        .child("Fechar"),
+                )
+                .into_any_element(),
+        )
+    }
+}
+
+impl Assist {
+    /// O texto recebido até agora (ou o completo, quando concluído).
+    fn full_text(&self) -> String {
+        self.text.lock().map(|s| s.clone()).unwrap_or_default()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui_kit::component::input::Editor;
+    use gpui_kit::{AnyWindowHandle, Bounds, Render, TestAppContext, WindowBounds, WindowOptions, point, px, size};
+    use mygui_ai::{AiSettings, ProviderChoice};
+    use mygui_db::TableInfo;
+
+    use crate::connection::Connection;
+
+    use super::*;
+
+    #[test]
+    fn alvo_e_a_selecao_depois_a_instrucao_depois_o_cursor() {
+        let sql = "SELECT 1;\nSELECT 2";
+        // seleção com texto vence
+        assert_eq!(target_range(sql, 0..6, Some(10..18), 12), 0..6);
+        // seleção só de espaço não conta: vale a instrução
+        assert_eq!(target_range("  \nSELECT 2", 0..3, Some(3..11), 5), 3..11);
+        // sem seleção nem instrução: inserção no cursor
+        assert_eq!(target_range("", 0..0, None, 0), 0..0);
+        assert_eq!(target_range(sql, 4..4, None, 4), 4..4);
+    }
+
+    #[test]
+    fn sem_ia_configurada_o_assistente_fica_desligado() {
+        // sem configuração nem variável: nada de botão, nem rede (o comando da paleta só avisa)
+        assert!(!AiRuntime::default().is_enabled_with(|_| None));
+        let ui = AiSettings { provider: ProviderChoice::Ollama, model: "m".into(), ..Default::default() };
+        let ligado = AiRuntime { ui: Some(ui), ui_session_override: true, ..Default::default() };
+        assert!(ligado.is_enabled_with(|_| None));
+    }
+
+    #[test]
+    fn sem_ponto_e_virgula_duplicado_ao_trocar() {
+        assert_eq!(fit_replacement("SELECT 1;\n", ";\nSELECT 2"), "SELECT 1");
+        assert_eq!(fit_replacement("SELECT 1;", " SELECT 2"), "SELECT 1;");
+        assert_eq!(fit_replacement("  SELECT 1  ", ""), "SELECT 1");
+    }
+
+    #[test]
+    fn vizinhas_seguem_fk_declarada_nos_dois_sentidos() {
+        let citadas = vec!["clientes".to_string()];
+        // (tabela que aponta, tabela apontada)
+        let ligacoes = [
+            // entrada: `compras` aponta para `clientes`
+            ("compras".to_string(), "clientes".to_string()),
+            // saída: `clientes` aponta para `cidades`
+            ("clientes".to_string(), "cidades".to_string()),
+            // nenhuma das citadas: fica de fora
+            ("logs".to_string(), "usuarios".to_string()),
+        ];
+        assert_eq!(vizinhas(&citadas, &ligacoes), ["compras", "cidades"]);
+        // uma citada que também é vizinha não entra como vizinha
+        let duas = vec!["clientes".to_string(), "compras".to_string()];
+        assert_eq!(vizinhas(&duas, &ligacoes), ["cidades"]);
+    }
+
+    /// Editor de teste com o texto dado, focado e renderizado (como na aba).
+    struct Holder(Entity<EditorState>);
+
+    impl Render for Holder {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            Editor::new(&self.0).size_full()
+        }
+    }
+
+    fn editor_com(cx: &mut TestAppContext, texto: &str) -> (AnyWindowHandle, Entity<EditorState>) {
+        let (window, view) = cx.update(|cx| {
+            gpui_kit::init(cx);
+            cx.set_global(crate::editor::Preferences::default());
+            gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+                cx.new(|cx| Holder(cx.new(|cx| EditorState::new(window, cx).language("sql"))))
+            })
+            .unwrap()
+        });
+        let editor = cx.read(|cx| view.read(cx).0.clone());
+        cx.update_window(window, |_, window, cx| {
+            window.activate_window();
+            editor.update(cx, |state, cx| {
+                state.set_value(texto.to_string(), window, cx);
+                state.focus(window, cx);
+            });
+        })
+        .unwrap();
+        cx.run_until_parked();
+        (window, editor)
+    }
+
+    #[gpui_kit::test]
+    fn trocar_o_trecho_e_uma_operacao_so_de_ctrl_z(cx: &mut TestAppContext) {
+        let original = "SELECT 1;\nSELECT 2";
+        let (window, editor) = editor_com(cx, original);
+        cx.update_window(window, |_, window, cx| {
+            substituir_trecho(&editor, 0..8, "SELECT 10".into(), window, cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert_eq!(cx.read(|cx| editor.read(cx).value().to_string()), "SELECT 10;\nSELECT 2");
+        cx.simulate_keystrokes(window, "ctrl-z");
+        cx.run_until_parked();
+        assert_eq!(cx.read(|cx| editor.read(cx).value().to_string()), original);
+    }
+
+    #[test]
+    fn aplicar_so_troca_o_texto_que_foi_enviado() {
+        assert!(pode_aplicar("SELECT 1", "SELECT 1"));
+        assert!(!pode_aplicar("SELECT 1", "SELECT 1 -- editado depois do envio"));
+    }
+
+    #[test]
+    fn explicar_envia_o_sql_com_marcadores_e_nao_valores() {
+        // o pedido só carrega o texto do editor: `:id` vai como marcador, e o valor digitado nunca entra
+        let schema = Schema {
+            db: "app".into(),
+            tables: vec![TableInfo { name: "clientes".into(), view: false, loaded: true, columns: vec![] }],
+        };
+        let ask = Ask {
+            kind: Kind::Explicar,
+            sql: "SELECT nome FROM clientes WHERE id = :id".into(),
+            request: String::new(),
+            table: String::new(),
+            server: String::new(),
+            info: Arc::new(ConnInfo::from_url("mysql://test@127.0.0.1:1/app").unwrap()),
+            schema: Arc::new(schema),
+        };
+        let (prompt, doc) = prepare(&ask).unwrap();
+        assert!(doc.is_none());
+        assert!(prompt.user.contains("WHERE id = :id"));
+    }
+
+    /// Um pedido "Gerar" no estado dado, sobre o trecho `target` de `snapshot`, com a resposta `text`.
+    fn pedido(stage: Stage, snapshot: &str, target: Range<usize>, cancel: Arc<Cancel>, text: &str) -> Assist {
+        Assist {
+            kind: Kind::Gerar,
+            snapshot: snapshot.into(),
+            target,
+            table: String::new(),
+            cfg: None,
+            destination: SharedString::default(),
+            stage,
+            prompt: None,
+            doc: None,
+            preview: false,
+            text: Arc::new(Mutex::new(text.into())),
+            cancel,
+            _task: Task::ready(()),
+            _tick: Task::ready(()),
+        }
+    }
+
+    #[test]
+    fn descartar_o_pedido_cancela_a_chamada() {
+        let cancel = Arc::new(Cancel::new());
+        let descartado = pedido(Stage::Enviando, "", 0..0, cancel.clone(), "");
+        assert!(!cancel.is_cancelled());
+        drop(descartado);
+        assert!(cancel.is_cancelled());
+    }
+
+    /// Aba numa janela, com o editor focado. A conexão aponta para a porta 1, que recusa na hora:
+    /// nenhum teste sai da máquina nem usa chave.
+    fn aba(cx: &mut TestAppContext, sql: &str) -> (AnyWindowHandle, Entity<Tab>) {
+        let options = WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(Bounds::new(point(px(0.), px(0.)), size(px(900.), px(650.))))),
+            ..Default::default()
+        };
+        let sql = sql.to_string();
+        let (handle, tab) = cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::init(cx);
+            gpui_kit::open_window(options, cx, |window, cx| {
+                let info = ConnInfo::from_url("mysql://test@127.0.0.1:1/demo").unwrap();
+                let connection = cx.new(|cx| Connection::new(info, None, cx));
+                cx.new(|cx| Tab::new(&sql, &connection, window, cx))
+            })
+            .unwrap()
+        });
+        cx.update_window(handle, |_, window, cx| {
+            tab.update(cx, |t, cx| t.editor.update(cx, |e, cx| e.focus(window, cx)));
+        })
+        .unwrap();
+        cx.run_until_parked();
+        (handle, tab)
+    }
+
+    /// O assistente ligado (sem chamar provedor algum: os testes não enviam nada).
+    fn liga_ia(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            cx.set_global(AiRuntime {
+                ui: Some(AiSettings {
+                    provider: ProviderChoice::Ollama,
+                    model: "modelo-teste".into(),
+                    ..Default::default()
+                }),
+                ui_session_override: true,
+                ..Default::default()
+            })
+        });
+    }
+
+    fn texto(cx: &mut TestAppContext, tab: &Entity<Tab>) -> String {
+        cx.read(|cx| tab.read(cx).editor.read(cx).value().to_string())
+    }
+
+    #[gpui_kit::test]
+    fn aplicar_com_o_editor_mudado_nao_troca_e_mantem_o_painel(cx: &mut TestAppContext) {
+        let original = "SELECT 1;\nSELECT 2";
+        let (handle, tab) = aba(cx, original);
+        cx.update_window(handle, |_, window, cx| {
+            tab.update(cx, |t, cx| {
+                t.editor.update(cx, |e, cx| e.set_value("SELECT 1;\nSELECT 2 -- editado".to_string(), window, cx));
+                t.assist =
+                    Some(pedido(Stage::Concluido, original, 0..8, Arc::new(Cancel::new()), "```sql\nSELECT 10\n```"));
+                t.aplicar_assist(window, cx);
+            });
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert_eq!(texto(cx, &tab), "SELECT 1;\nSELECT 2 -- editado", "o editor não foi trocado às cegas");
+        assert!(cx.read(|cx| tab.read(cx).assist.is_some()), "o painel continua para copiar o SQL");
+    }
+
+    #[gpui_kit::test]
+    fn aplicar_com_o_texto_enviado_troca_o_trecho_e_um_ctrl_z_desfaz(cx: &mut TestAppContext) {
+        let original = "SELECT 1;\nSELECT 2";
+        let (handle, tab) = aba(cx, original);
+        cx.update_window(handle, |_, window, cx| {
+            tab.update(cx, |t, cx| {
+                t.assist =
+                    Some(pedido(Stage::Concluido, original, 0..8, Arc::new(Cancel::new()), "```sql\nSELECT 10\n```"));
+                t.aplicar_assist(window, cx);
+            });
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert_eq!(texto(cx, &tab), "SELECT 10;\nSELECT 2");
+        assert!(cx.read(|cx| tab.read(cx).assist.is_none()), "aplicado: o painel fecha");
+        cx.simulate_keystrokes(handle, "ctrl-z");
+        cx.run_until_parked();
+        assert_eq!(texto(cx, &tab), original, "um Ctrl+Z desfaz a troca inteira");
+    }
+
+    #[gpui_kit::test]
+    fn resposta_de_pedido_trocado_nao_mexe_no_pedido_atual(cx: &mut TestAppContext) {
+        let (handle, tab) = aba(cx, "SELECT 1");
+        let antigo = Arc::new(Cancel::new());
+        cx.update_window(handle, |_, _, cx| {
+            tab.update(cx, |t, cx| {
+                t.assist = Some(pedido(Stage::Enviando, "SELECT 1", 0..0, Arc::new(Cancel::new()), "parcial"));
+                t.assist_concluido(&antigo, Ok("resposta de outro pedido".into()), cx);
+                t.assist_falhou(&antigo, "erro de outro pedido".into(), cx);
+            });
+        })
+        .unwrap();
+        let (enviando, text) = cx.read(|cx| {
+            let a = tab.read(cx).assist.as_ref().expect("o pedido atual continua");
+            (matches!(a.stage, Stage::Enviando), a.full_text())
+        });
+        assert!(enviando, "a etapa do pedido atual não muda");
+        assert_eq!(text, "parcial", "a resposta do pedido antigo não entra no atual");
+    }
+
+    #[gpui_kit::test]
+    fn sem_ia_configurada_os_pedidos_nao_abrem(cx: &mut TestAppContext) {
+        let (handle, tab) = aba(cx, "SELECT 1");
+        cx.update(|cx| cx.set_global(AiRuntime { ui: None, ui_session_override: true, ..Default::default() }));
+        cx.update_window(handle, |_, window, cx| {
+            tab.update(cx, |t, cx| {
+                t.open_gerar(window, cx);
+                assert!(t.assist_input.is_none(), "Gerar: sem campo");
+                t.explicar_ai(window, cx);
+                t.documentar_ai("clientes", window, cx);
+                assert!(t.assist.is_none(), "Explicar e Documentar: sem pedido");
+            });
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn ctrl_i_abre_o_campo_esc_fecha_e_o_foco_volta_ao_editor(cx: &mut TestAppContext) {
+        liga_ia(cx);
+        let (handle, tab) = aba(cx, "SELECT 1");
+        cx.simulate_keystrokes(handle, "ctrl-i");
+        cx.run_until_parked();
+        assert!(cx.read(|cx| tab.read(cx).assist_input.is_some()), "Ctrl+I abre o campo");
+        cx.simulate_keystrokes(handle, "escape");
+        cx.run_until_parked();
+        assert!(cx.read(|cx| tab.read(cx).assist_input.is_none()), "Esc fecha o campo");
+        cx.simulate_keystrokes(handle, "x");
+        cx.run_until_parked();
+        assert!(texto(cx, &tab).contains('x'), "o foco voltou ao editor: o que se digita entra nele");
+    }
+}

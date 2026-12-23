@@ -85,6 +85,8 @@ impl Tab {
         if !runtime.is_enabled() {
             return;
         }
+        // um pedido novo encerra o do campo "Gerar", "Explicar" ou "Documentar" em curso
+        self.fechar_assist(cx);
         if let Some(provider) = runtime.vault_lookup_needed() {
             let text: Arc<Mutex<String>> = Arc::default();
             let cancel = Arc::new(Cancel::new());

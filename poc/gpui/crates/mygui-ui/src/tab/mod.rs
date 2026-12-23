@@ -1,5 +1,6 @@
 //! Uma aba: editor SQL, a sessão própria da aba e o resultado.
 mod ai;
+mod assist;
 mod chart;
 mod confirm;
 mod edit;
@@ -59,7 +60,9 @@ actions!(
         SaveEdits,
         CopyCell,
         DeleteRow,
-        FindInGrid
+        FindInGrid,
+        AskAi,
+        FecharPedido
     ]
 );
 
@@ -121,6 +124,10 @@ fn key_bindings() -> Vec<KeyBinding> {
         KeyBinding::new(secondary!("shift-f"), FormatSql, Some("Input")),
         KeyBinding::new(secondary!("/"), ToggleComment, Some("Input && mode == editor")),
         KeyBinding::new(secondary!("shift-enter"), RunScript, Some("Input")),
+        // Ctrl+I só no editor: no campo de pedido ele não reabriria o campo
+        KeyBinding::new(secondary!("i"), AskAi, Some("Input && mode == editor")),
+        // Esc no campo de pedido fecha o campo, antes do "Cancelar execução" da aba (ver `assist_bar`)
+        KeyBinding::new("escape", FecharPedido, Some("AssistPedido > Input")),
         KeyBinding::new("f5", RunStatement, Some("Tab")),
         KeyBinding::new(secondary!("shift-enter"), RunScript, Some("Tab")),
         KeyBinding::new(secondary!("shift-f"), FormatSql, Some("Tab")),
@@ -211,6 +218,9 @@ pub struct Tab {
     _subs: Vec<Subscription>,
     /// "✨ Corrigir com IA": a resposta do assistente ao erro em `output` (#40).
     ai: Option<ai::AiFix>,
+    /// Gerar SQL, Explicar e Documentar com IA (#40): o pedido em curso, e o campo de pedido.
+    assist: Option<assist::Assist>,
+    assist_input: Option<assist::AssistInput>,
     /// Assinaturas da grade e do filtro do resultado atual: trocadas a cada consulta.
     _grid_subs: Vec<Subscription>,
     /// Estado de filtros/ordenação preservado durante reexecução da grade no servidor (#33).
@@ -298,6 +308,8 @@ impl Tab {
             script: None,
             _subs: subs,
             ai: None,
+            assist: None,
+            assist_input: None,
             _grid_subs: Vec::new(),
             pending_grid_state: None,
             grid_rerun: false,
@@ -581,6 +593,7 @@ impl Tab {
     /// rodando e troca o runner; soltar o antigo fecha o socket. A próxima consulta reabre.
     pub fn drop_session(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.cancel_ai(cx);
+        self.fechar_assist(cx);
         self.stop_grid_paging(cx);
         if self.is_running() {
             self.cancel(window, cx);
@@ -996,6 +1009,7 @@ impl Render for Tab {
             .on_action(cx.listener(|this, _: &GoBack, window, cx| this.go_back(window, cx)))
             .on_action(cx.listener(|this, _: &AddRow, window, cx| this.add_row(window, cx)))
             .on_action(cx.listener(|this, _: &SaveEdits, window, cx| this.save_edits(window, cx)))
+            .on_action(cx.listener(|this, _: &AskAi, window, cx| this.open_gerar(window, cx)))
             // Ctrl+C e Delete só são da grade quando ela tem o foco; no editor valem as teclas dele
             .on_action(cx.listener(|this, _: &CopyCell, window, cx| {
                 if this.grid_focused(window, cx) {
@@ -1063,6 +1077,7 @@ impl Render for Tab {
                                     .line_height(px(19.5))
                                     .relative()
                                     .child(Editor::new(&self.editor).h(relative(1.)).bordered(false))
+                                    .children(self.assist_bar(&p, cx))
                                     .children(self.syntax_error.clone().map(|e| {
                                         div()
                                             .absolute()
@@ -1083,19 +1098,25 @@ impl Render for Tab {
                         )
                         .child(
                             resizable_panel().child(
-                                div().size_full().flex().flex_col().child(map_controls).child(
-                                    div().flex_1().min_h_0().child(match result_tabs {
-                                        None => div().size_full().bg(p.bg).text_color(p.fg).child(body),
-                                        Some(bar) => div()
-                                            .size_full()
-                                            .flex()
-                                            .flex_col()
-                                            .bg(p.bg)
-                                            .text_color(p.fg)
-                                            .child(bar)
-                                            .child(div().flex_1().min_h_0().child(body)),
-                                    }),
-                                ),
+                                div()
+                                    .size_full()
+                                    .flex()
+                                    .flex_col()
+                                    .child(map_controls)
+                                    .children(self.assist_panel(&p, cx))
+                                    .child(
+                                        div().flex_1().min_h_0().child(match result_tabs {
+                                            None => div().size_full().bg(p.bg).text_color(p.fg).child(body),
+                                            Some(bar) => div()
+                                                .size_full()
+                                                .flex()
+                                                .flex_col()
+                                                .bg(p.bg)
+                                                .text_color(p.fg)
+                                                .child(bar)
+                                                .child(div().flex_1().min_h_0().child(body)),
+                                        }),
+                                    ),
                             ),
                         ),
                 ),
@@ -1599,6 +1620,25 @@ mod tests {
         assert!(matched.iter().any(|b| b.action().partial_eq(&ToggleComment)));
         let input = [KeyContext::parse("Input").expect("contexto de input simples")];
         assert!(keymap.bindings_for_input(&stroke, &input).0.is_empty());
+    }
+
+    #[test]
+    fn ctrl_i_gera_sql_so_no_editor_e_esc_fecha_o_campo_de_pedido() {
+        let keymap = Keymap::new(key_bindings());
+        let stroke = [Keystroke::parse("ctrl-i").expect("ctrl-i válido")];
+        let editor = [KeyContext::parse("Input mode=editor").expect("contexto do editor")];
+        let (matched, _) = keymap.bindings_for_input(&stroke, &editor);
+        assert!(matched.iter().any(|b| b.action().partial_eq(&AskAi)));
+        // no campo de pedido, Ctrl+I não reabre o campo
+        let input = [KeyContext::parse("Input").expect("contexto de input simples")];
+        assert!(keymap.bindings_for_input(&stroke, &input).0.is_empty());
+
+        // Esc com o foco no campo de pedido (contexto AssistPedido acima do Input) fecha o campo
+        let esc = [Keystroke::parse("escape").expect("escape válido")];
+        let campo =
+            [KeyContext::parse("AssistPedido").expect("contexto"), KeyContext::parse("Input").expect("contexto")];
+        let (matched, _) = keymap.bindings_for_input(&esc, &campo);
+        assert!(matched.iter().any(|b| b.action().partial_eq(&FecharPedido)));
     }
 
     #[test]

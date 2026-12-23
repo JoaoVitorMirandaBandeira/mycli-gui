@@ -48,7 +48,7 @@ poc/gpui/
     │   └── tests/spec.rs as fixtures de tests/spec/ rodando contra o Rust
     ├── mygui-db/         MySQL/MariaDB: conn_info · session · value · schema · fk · edit · error
     │   └── tests/db.rs   integração (só roda com MYGUI_TEST_DSN)
-    ├── mygui-ai/         assistente de IA (#40): config · contexto só com schema · prompts · HTTPS com streaming
+    ├── mygui-ai/         assistente de IA (#40): config · contexto só com schema · prompts · HTTPS com streaming · prévia do contexto
     ├── mygui-ui/         interface GPUI
     │   ├── theme/        paleta da v1, claro e escuro seguindo o sistema
     │   ├── widgets.rs    botões, kbd, select e grupo segmentado no estilo da v1
@@ -85,6 +85,8 @@ A conexão vem de `MYGUI_DSN`, nunca de um argumento, porque o `ps` mostraria a 
 
 **Assistente de IA (#40, #209).** Desligado até configurar (sem custo de rede, processo nem RAM). Configure pelo botão **⚙** (Configurações → **✨ Assistente de IA** — chaves de API ficam só no cofre do sistema) ou pelas variáveis de ambiente abaixo. Com ele ligado, um erro do servidor (`ERROR 1054 …`) ganha o botão **✨ Corrigir com IA**: vão só o SQL, a mensagem de erro e nomes e tipos das colunas das tabelas citadas, nunca linhas; a resposta chega em streaming e a correção só entra no editor com **Aplicar** (Ctrl+Z desfaz), nada é executado sozinho.
 
+**Gerar, explicar e documentar com IA (#40).** Com o assistente ligado, **Ctrl+I** (ou "Gerar SQL com IA…" na paleta) abre um campo junto do editor: Enter envia o pedido, e a resposta chega em streaming, comparada com o trecho que será trocado (a seleção, a instrução sob o cursor, ou o cursor se o editor estiver vazio). **Aplicar no editor** troca o trecho com um único Ctrl+Z; se o texto mudou desde o envio, o app não troca às cegas e oferece copiar. **✨ Explicar com IA** (paleta ou ao lado de "Mapa da consulta") explica a seleção ou a instrução sob o cursor, no painel abaixo do editor. **✨** na linha de uma tabela da lateral sugere comentários de colunas e mostra um `ALTER TABLE` que abre em aba nova, sem executar; se a definição de alguma coluna não puder ser reconstruída com segurança (coluna gerada, por exemplo), mostra só os comentários, com **Copiar**. Em Explicar e Documentar, o painel abre pronto: **Enviar** manda. Em todos, **Ver contexto** mostra destino, provedor e o texto exato antes do envio. O contexto é só o schema (nomes e tipos) das tabelas citadas e das vizinhas por FK declarada, nos dois sentidos (as que elas apontam e as que apontam para elas): nunca linhas, host, usuário nem senha. Parâmetros (`:nome`) vão como marcadores. Fechar o painel, pedir outra coisa, fechar a aba ou o app, desconectar ou trocar a IA nas Configurações cancela a chamada, e o CLI local não fica órfão. Sem IA configurada, os botões não aparecem, e os comandos da paleta dizem onde configurar.
+
 | Variável | Efeito |
 |---|---|
 | `ANTHROPIC_API_KEY` (ou `MYGUI_AI_KEY`) | liga com a API Messages da Anthropic (modelo padrão `claude-opus-5-5`) |
@@ -120,7 +122,8 @@ Na paleta de comandos, use **Abrir consulta SQL…** e execute a consulta para r
 |---|---|
 | Ctrl+Enter ou F5 | executa a seleção ou a instrução sob o cursor |
 | Ctrl+E | mostra o plano |
-| Esc | cancela (`KILL QUERY` por outra conexão) |
+| Ctrl+I | gera SQL com IA a partir de um pedido (campo junto do editor; só com o assistente ligado) |
+| Esc | cancela (`KILL QUERY` por outra conexão); com o campo de pedido da IA aberto, fecha o campo |
 | Ctrl+T / Ctrl+W | abre / fecha aba (com o mapa aberto, Ctrl+W fecha só o mapa) |
 | Ctrl+Tab | troca de aba |
 | Alt+Insert | inclui linha nova na grade |

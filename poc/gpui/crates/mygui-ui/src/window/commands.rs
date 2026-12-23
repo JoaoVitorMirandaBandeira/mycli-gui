@@ -30,6 +30,8 @@ pub(super) const COMMANDS: &[(&str, &str, CommandFn)] = &[
     ("Cancelar execução", "Esc", |w, win, cx| w.cancel_active(win, cx)),
     ("Formatar SQL", key!("Shift+F"), |w, win, cx| tab(w, win, cx, Tab::format_sql)),
     ("Comentar ou descomentar linha", key!("/"), |w, win, cx| tab(w, win, cx, Tab::toggle_comment)),
+    ("Gerar SQL com IA…", key!("I"), |w, win, cx| tab(w, win, cx, Tab::open_gerar)),
+    ("Explicar com IA", "", |w, win, cx| tab(w, win, cx, Tab::explicar_ai)),
     ("Abrir consulta SQL…", "", MainWindow::open_query_file),
     ("Nova aba", key!("T / Alt+N"), |w, win, cx| {
         w.new_tab("", win, cx);
@@ -79,3 +81,59 @@ pub(super) const COMMANDS: &[(&str, &str, CommandFn)] = &[
     ("Verificar atualizações", "", |w, _, cx| w.check_updates(cx)),
     ("Sobre o my-gui", "", MainWindow::open_about),
 ];
+
+#[cfg(test)]
+mod tests {
+    use gpui_kit::{AppContext as _, TestAppContext, WindowOptions};
+    use mygui_ai::{AiSettings, ProviderChoice};
+    use mygui_db::ConnInfo;
+
+    use super::super::{AiRuntime, Home};
+    use super::*;
+
+    /// "Gerar SQL com IA…" pela paleta: o campo de pedido fica com o foco, e o que se digita não vai
+    /// ao editor. O comando roda como na paleta, depois de o diálogo fechar.
+    #[gpui_kit::test]
+    fn gerar_sql_pela_paleta_deixa_o_foco_no_campo(cx: &mut TestAppContext) {
+        let (handle, view) = cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::init(cx);
+            gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+                // com senha na URL (sintética): sem ela a janela abre o pedido de senha, que toma o foco
+                let info = ConnInfo::from_url("mysql://test:senha-sintetica@127.0.0.1:1/sintetico").unwrap();
+                cx.new(|cx| MainWindow::for_test(Home { alias: None, info }, vec![], false, "SELECT 1", window, cx))
+            })
+            .unwrap()
+        });
+        cx.update(|cx| {
+            cx.set_global(AiRuntime {
+                ui: Some(AiSettings {
+                    provider: ProviderChoice::Ollama,
+                    model: "modelo-teste".into(),
+                    ..Default::default()
+                }),
+                ui_session_override: true,
+                ..Default::default()
+            })
+        });
+        cx.update_window(handle, |_, window, cx| {
+            view.update(cx, |w, cx| {
+                let run = COMMANDS.iter().find(|c| c.0 == "Gerar SQL com IA…").unwrap().2;
+                run(w, window, cx);
+            });
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.simulate_keystrokes(handle, "x");
+        cx.run_until_parked();
+        // o "x" tem de ter chegado ao campo (senão o teste passaria sem provar nada) e não ao editor
+        let (campo, editor) = cx
+            .update_window(handle, |_, _, cx| {
+                let tab = view.read(cx).active_tab().read(cx);
+                (tab.texto_do_campo(cx), tab.editor.read(cx).value().to_string())
+            })
+            .unwrap();
+        assert_eq!(campo.as_deref(), Some("x"), "o foco ficou no campo de pedido");
+        assert!(!editor.contains('x'), "o editor não recebeu o que foi digitado no campo");
+    }
+}

@@ -928,7 +928,10 @@ impl MainWindow {
             let closed = self.tab_state(&tab, cx);
             self.closed.push(closed);
         }
-        tab.update(cx, |t, cx| t.cancel_ai(cx));
+        tab.update(cx, |t, cx| {
+            t.cancel_ai(cx);
+            t.fechar_assist(cx);
+        });
         if tab.read(cx).is_running() {
             tab.update(cx, |t, cx| t.cancel(window, cx));
         }
@@ -959,7 +962,10 @@ impl MainWindow {
             .count();
         if pending == 0 {
             for t in self.tabs.itens().to_vec() {
-                t.update(cx, |t, cx| t.cancel_ai(cx));
+                t.update(cx, |t, cx| {
+                    t.cancel_ai(cx);
+                    t.fechar_assist(cx);
+                });
             }
             mygui_ai::close_all();
             self.kill_running_queries(cx);
@@ -986,7 +992,10 @@ impl MainWindow {
                     _ = this.update(cx, |w, cx| {
                         w.close_prompt = false;
                         for t in w.tabs.itens().to_vec() {
-                            t.update(cx, |t, cx| t.cancel_ai(cx));
+                            t.update(cx, |t, cx| {
+                                t.cancel_ai(cx);
+                                t.fechar_assist(cx);
+                            });
                         }
                         mygui_ai::close_all();
                         w.kill_running_queries(cx);

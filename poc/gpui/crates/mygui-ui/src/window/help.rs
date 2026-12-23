@@ -48,6 +48,7 @@ const SHORTCUTS: [(&str, &[(&str, &str)]); 5] = [
         &[
             ("Formatar SQL", "Ctrl+Shift+F"),
             ("Comentar/descomentar linha", "Ctrl+/"),
+            ("Gerar SQL com IA (campo junto do editor; só com o assistente ligado)", "Ctrl+I"),
             ("Desfazer / refazer", "Ctrl+Z / Ctrl+Shift+Z"),
         ],
     ),
