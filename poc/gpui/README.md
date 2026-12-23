@@ -8,10 +8,25 @@ Esta é a POC da casca nativa do my-gui. Ela traz:
 - diagrama do plano de execução com zoom e arrastar;
 - mapa visual do banco pela paleta **Mapa do banco** ou pelo menu da conexão.
 
-O Mapa lê os metadados somente ao abrir e organiza os cartões em segundo plano. PK e IX
+O Mapa lê os metadados somente ao abrir e organiza os cartões em segundo plano; só lê dados
+quando você pede a conferência de uma ligação deduzida (abaixo). PK e IX
 marcam chaves primárias e colunas indexadas; linhas cheias são FKs declaradas, tracejadas
 são deduções pelo nome. Selecione uma ligação para ver colunas e confiança, gerar JOIN ou
 preparar uma FK (o servidor pode recusá-la por tipos, MyISAM ou valores órfãos).
+
+**Conferir nos dados** aparece só em ligação deduzida e roda só no clique. Lê até 1000 valores
+não nulos da coluna de origem (as primeiras linhas que o servidor devolve, sem `ORDER BY`) e
+conta quantos existem na coluna de destino: "97% dos 1000 valores conferidos existem em
+`clientes.id`" e, abaixo de 100%, "30 não existem". Amostra vazia ou só com nulos diz "não há
+valores para conferir". A consulta é um `SELECT` só, de leitura, numa sessão própria, com limite
+de 5 s no servidor (`max_execution_time` no MySQL, `max_statement_time` no MariaDB). Não roda
+quando o destino não tem índice que começa pela coluna (a conferência leria a tabela inteira),
+quando uma ponta é view, ou quando o `EXPLAIN` do próprio `SELECT` mostra que o servidor não
+usaria o índice do destino e leria mais de 1000 linhas dele a cada valor (pode acontecer com tipos
+diferentes). Se a estimativa for de até 1000 linhas, roda mesmo sem o índice. Em Produção, pede
+confirmação antes. O resultado fica só enquanto o mapa estiver aberto
+e não muda a confiança da ligação; fechar o mapa, trocar de conexão ou de banco, ou conferir
+outra ligação interrompe a consulta no servidor. "Ver SQL" mostra o SQL usado, dentro do mapa.
 
 O cartão mostra o tipo base de cada coluna (`enum(...)` aparece como `enum`) e corta com
 reticências o que não cabe. O tipo completo aparece ao passar o mouse sobre a linha; com uma
@@ -30,6 +45,23 @@ Se a leitura falhar, "Tentar de novo" usa a conexão atual, já com a senha digi
 Com o mapa aberto, Ctrl+Enter, F5, Ctrl+E e Ctrl+Shift+Enter só levam ao editor, sem executar;
 a próxima tecla executa. Ctrl+W fecha só o mapa. Fechar a aba do mapa fecha o mapa; fechar outra
 aba não. Fora do mapa, o filtro da lateral não executa SQL.
+
+**Comparar schemas** (paleta, ou "Comparar schemas…" no menu da conexão) lê dois bancos e lista
+as diferenças de tabelas, views e rotinas, com criado, removido e alterado e o antes e o depois de
+cada atributo. Origem e destino começam na conexão e no banco da aba; cada lado pode ser outra
+conexão salva ou outro banco da mesma, e "⇄ Trocar lados" inverte os dois. O script altera só o
+**destino**, para ficar igual à origem. Blocos que perdem dados vêm comentados em `DESTRUTIVO`, e os
+que dependem deles, em `PENDENTE`; o script nunca é executado pela tela. "Abrir em nova aba" abre
+o script no destino, sem executar, e avisa se a conexão salva mudou depois da leitura. Destino em
+Produção ou somente leitura aparece na tela (e a aba aberta também mostra o aviso). Cada lado é lido
+em segundo plano, numa sessão própria com limite de 2 minutos; cancelar, trocar a escolha ou fechar
+a tela manda `KILL QUERY`. Os destinos que a tela abriu saem junto com ela quando nenhuma aba os usa,
+e o túnel deles fecha depois que as leituras param, sem travar a janela. Trocar de aba ou abrir o
+mapa também fecha a tela. Objeto que a leitura deixou de fora (sem permissão, ou que não deu para
+ler) sai dos dois lados só pelo que o aviso aponta: índice ou FK só ele, view e rotina só o código,
+coluna gerada a tabela inteira. Aviso que não diz o que saiu esconde os removidos. Com a tela aberta,
+F5, Ctrl+Enter, Ctrl+E e Ctrl+Shift+Enter só voltam ao editor, sem executar, inclusive com o foco no
+filtro.
 
 ## Editor de tabela (#35)
 
