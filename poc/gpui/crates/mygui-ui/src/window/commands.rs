@@ -66,6 +66,7 @@ pub(super) const COMMANDS: &[(&str, &str, CommandFn)] = &[
     ("Gerar backup SQL do banco", "", |w, win, cx| tab(w, win, cx, Tab::dump_database)),
     ("Restaurar backup SQL no banco", "", |w, win, cx| tab(w, win, cx, Tab::restore_database)),
     ("Exportar resultados em CSV", "", |w, win, cx| tab(w, win, cx, Tab::export_csv)),
+    ("Comparar resultado com outra aba…", "", |w, win, cx| w.compare_active(win, cx)),
     ("Copiar resultados como JSON", "", |w, win, cx| tab(w, win, cx, |t, win, cx| t.copy_as(Format::Json, win, cx))),
     ("Copiar resultados como Markdown", "", |w, win, cx| {
         tab(w, win, cx, |t, win, cx| t.copy_as(Format::Markdown, win, cx))

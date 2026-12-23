@@ -58,6 +58,7 @@ poc/gpui/
     │   ├── editor/       recolhimento pela especificação · autocomplete
     │   ├── grid/         grade virtualizada · edit (edição na grade, linha nova, exclusão)
     │   ├── plan_view/    transform (zoom/arrastar) · scene (arestas, losangos) · node (cartões)
+    │   ├── result_diff_view/ comparar dois resultados (#37): diálogo · regras (chave, filtro, cortes) · lista virtualizada
     │   ├── server_view/  painel do servidor (#36): regras puras (filtro, alvo do KILL, sparkline, árvore) · tela · leitura de 2 s
     │   ├── tab/          estado da aba · runner (sessão própria) · output · edit (ações, salvar, Vertical, CSV) · inspector (painel lateral da célula)
     │   └── window/       janela · header · sidebar · objects (definição dos objetos) · tab_bar · connections (nova/editar/apagar/testar conexão) · settings_mcp (Claude (MCP) em Configurações, #41)
@@ -168,6 +169,8 @@ o arquivo antes de remover o original.
 | F, + e − (no plano) | ajusta, aproxima e afasta |
 
 **Snippets no autocomplete (#34).** Digite `sel*`, `selc`, `ins`, `upd`, `del`, `join`, `ljoin`, `cte`, `grp` ou `ord` e aceite no menu: Tab/Shift+Tab percorrem os marcadores (`upd` e `del` sempre trazem `WHERE`) e Ctrl+Z desfaz a inserção inteira.
+
+**Comparar resultados (#37).** Na barra da grade, **Comparar…** (ou, na paleta, **Comparar resultado com outra aba…**) compara o resultado desta aba com o de outra aba que já tenha resultado em grade. Nada é executado: a comparação usa o que já está na tela das duas abas, como estava ao abrir, e trocar ou fechar a outra aba depois não muda a comparação aberta (a tela diz de quando ela é). A chave primária vem marcada quando a grade a conhece; senão escolha uma ou mais colunas comuns. Sem chave, não compara. A lista mostra novas, removidas, alteradas e indeterminadas, com a linha dos dois lados e as células que mudaram (fundo forte e `≠`). Colunas que só existem de um lado aparecem à parte. Resultado cortado pelo limite de linhas ou com páginas por buscar é avisado: uma linha "removida" pode ser só uma linha não carregada. Em resultado paginado, a comparação lê as linhas já carregadas. **Copiar diferenças** usa o mesmo texto da exportação. O "antes" é o resultado capturado há mais tempo (no empate, a aba atual é o "depois"); **⇄ Trocar lados** inverte os dois, e as contagens e o texto acompanham. Título repetido entre as abas mostra a posição (`(aba 2)`). Enquanto a comparação estiver aberta, a aba não executa: um salvar que termina nesse meio tempo relê a grade quando a comparação fecha. Esc fecha e devolve o foco ao editor.
 
 ## Exportação, importação e backup
 
