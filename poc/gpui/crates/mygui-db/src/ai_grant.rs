@@ -1,0 +1,247 @@
+//! Permissão para mandar as linhas do resultado à IA ("Perguntar ao resultado", #40). Desligada de
+//! fábrica. Conexão salva: a permissão vai para `state.json`, na seção `ai`, em `result_grants`, presa
+//! ao alias E ao dono `usuário@host:porta` (se o alias passar a apontar para outro servidor ou usuário,
+//! não vale mais). Conexão sem alias: vale só nesta sessão (o chamador guarda o `HashSet` de donos).
+//!
+//! [`decide`] é a trava: lê o `state.json` e o `~/.myclirc` de caminhos recebidos, e recusa quando não
+//! consegue ler, como o MCP faz para as conexões de Produção.
+use std::collections::HashSet;
+use std::io;
+use std::path::Path;
+
+use serde_json::{Value, json};
+
+use crate::state_file::{self, Environment, StateError};
+use crate::{ConnInfo, saved, vault};
+
+/// A conexão de onde veio o resultado: o alias (`None` se não é salva) e o dono `usuário@host:porta`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AskOrigin {
+    pub alias: Option<String>,
+    pub owner: String,
+}
+
+impl AskOrigin {
+    pub fn new(alias: Option<String>, info: &ConnInfo) -> Self {
+        Self { alias, owner: vault::account(info) }
+    }
+}
+
+/// Uma permissão salva para um alias e um dono.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Grant {
+    pub alias: String,
+    pub owner: String,
+}
+
+/// O que vale agora para mandar as linhas: Produção bloqueia sempre; sem permissão, pede; com ela, segue.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Acesso {
+    Producao,
+    Pedir,
+    Permitida,
+}
+
+/// As permissões de `ai.result_grants`; entrada malformada é ignorada.
+pub fn grants(doc: &Value) -> Vec<Grant> {
+    doc.get("ai")
+        .and_then(|ai| ai.get("result_grants"))
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|g| {
+            Some(Grant { alias: g.get("alias")?.as_str()?.to_string(), owner: g.get("owner")?.as_str()?.to_string() })
+        })
+        .collect()
+}
+
+/// Concede a permissão a `alias` + `owner` (sem repetir) e mantém o resto do documento.
+pub fn grant(path: &Path, alias: &str, owner: &str) -> Result<(), StateError> {
+    edit(path, |list| {
+        list.retain(|g| !(g.alias == alias && g.owner == owner));
+        list.push(Grant { alias: alias.into(), owner: owner.into() });
+    })
+}
+
+/// Retira a permissão de `alias` + `owner`; sem ela, nada muda.
+pub fn revoke(path: &Path, alias: &str, owner: &str) -> Result<(), StateError> {
+    edit(path, |list| list.retain(|g| !(g.alias == alias && g.owner == owner)))
+}
+
+fn edit(path: &Path, change: impl FnOnce(&mut Vec<Grant>)) -> Result<(), StateError> {
+    // lê com a checagem estrita: um `state.json` ilegível não pode ser regravado sem as outras seções
+    let mut doc = state_file::load_checked(path)?;
+    let mut list = grants(&doc);
+    change(&mut list);
+    let entries: Vec<Value> = list.iter().map(|g| json!({ "alias": g.alias, "owner": g.owner })).collect();
+    let Some(root) = doc.as_object_mut() else {
+        return Err(StateError::Io(io::Error::other("state.json não é um objeto")));
+    };
+    let ai = root.entry("ai").or_insert_with(|| json!({}));
+    if !ai.is_object() {
+        *ai = json!({});
+    }
+    if let Some(ai) = ai.as_object_mut() {
+        ai.insert("result_grants".into(), Value::Array(entries));
+    }
+    state_file::save(path, &doc)?;
+    Ok(())
+}
+
+/// A decisão de acesso com o que está no disco agora. `Err` é recusa: o `state.json` não lê, ou o alias
+/// da origem não existe mais no `~/.myclirc` com o mesmo dono (renomeado, apagado ou repontado).
+pub fn decide(
+    state: &Path,
+    myclirc: Option<&Path>,
+    origin: &AskOrigin,
+    session: &HashSet<String>,
+) -> Result<Acesso, String> {
+    let doc = state_file::load_checked(state)
+        .map_err(|e| format!("não consegui ler o state.json ({e}), então não envio linhas"))?;
+    let Some(alias) = &origin.alias else {
+        return Ok(if session.contains(&origin.owner) { Acesso::Permitida } else { Acesso::Pedir });
+    };
+    if state_file::environments(&doc).get(alias).copied().unwrap_or_default() == Environment::Production {
+        return Ok(Acesso::Producao);
+    }
+    let saved = myclirc.map(saved::load).unwrap_or_default();
+    if !saved.iter().any(|s| &s.alias == alias && vault::account(&s.info) == origin.owner) {
+        return Err(format!("a conexão “{alias}” mudou ou não está mais no ~/.myclirc: execute a consulta de novo"));
+    }
+    let permitida = grants(&doc).iter().any(|g| &g.alias == alias && g.owner == origin.owner);
+    Ok(if permitida { Acesso::Permitida } else { Acesso::Pedir })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::path::PathBuf;
+
+    use super::*;
+
+    fn dir(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("mygui-grant-{}-{name}", std::process::id()));
+        _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    /// `~/.myclirc` com `local` (porta 3398) e `prod` em outro servidor, só com dados sintéticos.
+    fn myclirc(dir: &Path, local: &str) -> PathBuf {
+        let p = dir.join("myclirc");
+        fs::write(&p, format!("[alias_dsn]\nlocal = mysql://{local}\nprod = mysql://app@db.exemplo:3306/vendas\n"))
+            .unwrap();
+        p
+    }
+
+    fn origem(alias: &str, owner: &str) -> AskOrigin {
+        AskOrigin { alias: Some(alias.into()), owner: owner.into() }
+    }
+
+    #[test]
+    fn sem_permissao_pede_e_com_a_concessao_segue() {
+        let d = dir("pede");
+        let state = d.join("state.json");
+        let rc = myclirc(&d, "root:segredo@127.0.0.1:3398/demo");
+        let dono = "root@127.0.0.1:3398";
+        let none = HashSet::new();
+        assert_eq!(decide(&state, Some(&rc), &origem("local", dono), &none), Ok(Acesso::Pedir));
+        grant(&state, "local", dono).unwrap();
+        assert_eq!(decide(&state, Some(&rc), &origem("local", dono), &none), Ok(Acesso::Permitida));
+        // outro dono no mesmo alias: o ~/.myclirc não tem esse dono, então recusa (não pede)
+        assert!(decide(&state, Some(&rc), &origem("local", "outro@127.0.0.1:3398"), &none).is_err());
+        revoke(&state, "local", dono).unwrap();
+        assert_eq!(decide(&state, Some(&rc), &origem("local", dono), &none), Ok(Acesso::Pedir));
+    }
+
+    #[test]
+    fn alias_repontado_ou_renomeado_perde_a_permissao() {
+        let d = dir("repontado");
+        let state = d.join("state.json");
+        let dono = "root@127.0.0.1:3398";
+        grant(&state, "local", dono).unwrap();
+        // o alias agora aponta para outro usuário: recusa, e não aproveita a permissão antiga
+        let rc = myclirc(&d, "outro:segredo@127.0.0.1:3398/demo");
+        assert!(decide(&state, Some(&rc), &origem("local", dono), &HashSet::new()).is_err());
+        // alias apagado do ~/.myclirc: recusa
+        let rc = myclirc(&d, "root:segredo@127.0.0.1:3398/demo");
+        assert!(decide(&state, Some(&rc), &origem("sumiu", dono), &HashSet::new()).is_err());
+        // sem ~/.myclirc (sem HOME): recusa
+        assert!(decide(&state, None, &origem("local", dono), &HashSet::new()).is_err());
+    }
+
+    #[test]
+    fn producao_bloqueia_mesmo_com_permissao() {
+        let d = dir("producao");
+        let state = d.join("state.json");
+        let rc = myclirc(&d, "root:segredo@127.0.0.1:3398/demo");
+        let dono = "root@127.0.0.1:3398";
+        // a permissão existe e a marca de Produção também: a marca vence
+        let doc = json!({
+            "connections": { "local": { "environment": "production" } },
+            "ai": { "result_grants": [{ "alias": "local", "owner": dono }] }
+        });
+        state_file::save(&state, &doc).unwrap();
+        assert_eq!(decide(&state, Some(&rc), &origem("local", dono), &HashSet::new()), Ok(Acesso::Producao));
+    }
+
+    #[test]
+    fn state_ilegivel_recusa() {
+        let d = dir("ilegivel");
+        let state = d.join("state.json");
+        fs::write(&state, "{ truncado").unwrap();
+        let rc = myclirc(&d, "root:segredo@127.0.0.1:3398/demo");
+        assert!(decide(&state, Some(&rc), &origem("local", "root@127.0.0.1:3398"), &HashSet::new()).is_err());
+    }
+
+    #[test]
+    fn conexao_sem_alias_vale_so_na_sessao() {
+        let d = dir("sessao");
+        let state = d.join("state.json");
+        let mut sessao = HashSet::new();
+        let sem_alias = AskOrigin { alias: None, owner: "ana@10.0.0.9:3306".into() };
+        assert_eq!(decide(&state, None, &sem_alias, &sessao), Ok(Acesso::Pedir));
+        sessao.insert("ana@10.0.0.9:3306".into());
+        assert_eq!(decide(&state, None, &sem_alias, &sessao), Ok(Acesso::Permitida));
+        // nada gravado em disco para conexão sem alias
+        assert!(grants(&state_file::load(&state)).is_empty());
+    }
+
+    #[test]
+    fn gravar_permissao_preserva_a_secao_ai_e_o_resto() {
+        let d = dir("preserva");
+        let state = d.join("state.json");
+        state_file::save(&state, &json!({ "ai": { "provider": "ollama", "model": "m" }, "hist": [1] })).unwrap();
+        grant(&state, "local", "root@127.0.0.1:3398").unwrap();
+        grant(&state, "local", "root@127.0.0.1:3398").unwrap(); // sem repetir
+        let doc = state_file::load(&state);
+        assert_eq!(doc["ai"]["provider"], "ollama");
+        assert_eq!(doc["hist"], json!([1]));
+        assert_eq!(grants(&doc), vec![Grant { alias: "local".into(), owner: "root@127.0.0.1:3398".into() }]);
+        // a tela de configurações grava a IA de novo: a permissão fica, a configuração troca
+        state_file::set_ai_settings(&state, json!({ "provider": "claude-cli" })).unwrap();
+        let doc = state_file::load(&state);
+        assert_eq!(doc["ai"]["provider"], "claude-cli");
+        assert!(doc["ai"].get("model").is_none(), "chave de configuração antiga sai");
+        assert_eq!(grants(&doc).len(), 1);
+    }
+
+    #[test]
+    fn so_permissao_nao_liga_a_ia() {
+        let d = dir("so-permissao");
+        let state = d.join("state.json");
+        grant(&state, "local", "root@127.0.0.1:3398").unwrap();
+        // sem `provider`, a configuração da IA não lê: `AiSettings::from_doc` dá `None` (checado no mygui-ai)
+        let doc = state_file::load(&state);
+        assert!(doc["ai"].get("provider").is_none());
+    }
+
+    #[test]
+    fn gravar_em_state_ilegivel_recusa_sem_apagar() {
+        let d = dir("ilegivel-grava");
+        let state = d.join("state.json");
+        fs::write(&state, "{ truncado").unwrap();
+        assert!(grant(&state, "local", "root@127.0.0.1:3398").is_err());
+        assert_eq!(fs::read_to_string(&state).unwrap(), "{ truncado");
+    }
+}

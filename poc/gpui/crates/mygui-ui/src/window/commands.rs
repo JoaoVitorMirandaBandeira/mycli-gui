@@ -21,6 +21,9 @@ fn tab(
     w.active_tab().clone().update(cx, |t, cx| run(t, window, cx));
 }
 
+/// O comando de "Perguntar ao resultado" (#40): a paleta só o lista com a IA ligada e um resultado em grade.
+pub(super) const PERGUNTAR_RESULTADO: &str = "Perguntar ao resultado com IA…";
+
 pub(super) const COMMANDS: &[(&str, &str, CommandFn)] = &[
     ("Executar consulta", key!("Enter / F5"), |w, win, cx| w.run_active(win, cx)),
     ("Executar script inteiro", key!("Shift+Enter"), |w, win, cx| w.executar_aba(win, cx, Tab::run_script)),
@@ -32,6 +35,7 @@ pub(super) const COMMANDS: &[(&str, &str, CommandFn)] = &[
     ("Comentar ou descomentar linha", key!("/"), |w, win, cx| tab(w, win, cx, Tab::toggle_comment)),
     ("Gerar SQL com IA…", key!("I"), |w, win, cx| tab(w, win, cx, Tab::open_gerar)),
     ("Explicar com IA", "", |w, win, cx| tab(w, win, cx, Tab::explicar_ai)),
+    (PERGUNTAR_RESULTADO, "", |w, win, cx| tab(w, win, cx, Tab::open_perguntar)),
     ("Abrir consulta SQL…", "", MainWindow::open_query_file),
     ("Consultas salvas", "", MainWindow::abrir_consultas_salvas),
     ("Salvar consulta em arquivo", key!("Shift+S"), MainWindow::salvar_aba),

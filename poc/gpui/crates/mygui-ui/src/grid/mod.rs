@@ -22,6 +22,7 @@ use gpui_kit::{
     KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, ParentElement, SharedString, StatefulInteractiveElement,
     Styled, Window, div, px,
 };
+use mygui_ai::ask::{MAX_ASK_CELL_READ, MAX_ASK_ROWS};
 use mygui_core::column_filter::{self, ColumnFilter};
 use mygui_core::grid_find::{self, GridMatch};
 use mygui_core::grid_summary::{self, SelectionRange, SelectionSummary};
@@ -200,6 +201,19 @@ impl ExportSnapshot {
         self.write(&mut bytes, format)?;
         String::from_utf8(bytes).map_err(std::io::Error::other)
     }
+}
+
+/// Uma célula para "Perguntar ao resultado": binário só com o tamanho (`0x` + hex, em bytes); texto lido até
+/// um caractere além do corte, sem copiar o valor inteiro. O corte e o "…" são da regra em `mygui_ai`.
+fn ask_cell(set: &ResultSet, row: usize, col: usize) -> mygui_ai::AskCell {
+    let Some(value) = set.rows.get(row).and_then(|cells| cells.get(col)).and_then(|v| v.as_deref()) else {
+        return mygui_ai::AskCell::Null;
+    };
+    if set.binary.get(col) == Some(&true) {
+        let bytes = value.strip_prefix("0x").map_or(value.len(), |hex| hex.len() / 2);
+        return mygui_ai::AskCell::Binary(bytes);
+    }
+    mygui_ai::AskCell::Text(value.chars().take(MAX_ASK_CELL_READ).collect())
 }
 
 /// Posições no resultado das colunas `wanted` (as de uma FK de `db.table`), uma lista para cada
@@ -764,6 +778,38 @@ impl ResultGrid {
             label.push_str(&format!(" · mostrando {}", self.rows()));
         }
         label
+    }
+
+    /// Por que este resultado não pode ser perguntado (`None`: pode). Vale para abrir o campo e para o envio.
+    pub(crate) fn pergunta_recusada(&self) -> Option<String> {
+        if !matches!(self.source, Source::Result(_)) {
+            return Some("Perguntar ao resultado precisa de um resultado de consulta.".into());
+        }
+        if self.paged.is_some() {
+            return Some("Este resultado é sob demanda: aumente o limite de linhas para perguntar sobre ele.".into());
+        }
+        None
+    }
+
+    /// "Perguntar ao resultado" (#40): as linhas que a grade mostra agora, para a IA. Só o já carregado, na
+    /// ordem e com o filtro da tela, sem colunas ocultas. Lê os valores originais da fonte (sem edições não
+    /// gravadas), sem consulta nova. Sob demanda (paginado) não entra: não se lê página do disco aqui.
+    pub(crate) fn ask_sample(&self) -> Result<mygui_ai::ResultSample, String> {
+        if let Some(motivo) = self.pergunta_recusada() {
+            return Err(motivo);
+        }
+        let Source::Result(set) = &self.source else {
+            return Err("Perguntar ao resultado precisa de um resultado de consulta.".into());
+        };
+        let cols: Vec<usize> = self.visible_cols.iter().copied().filter(|&c| c < self.numeric.len()).collect();
+        let columns = cols.iter().map(|&c| self.names[c].clone()).collect();
+        let rows = (0..self.rows().min(MAX_ASK_ROWS))
+            .map(|i| {
+                let source = self.source_row(i);
+                cols.iter().map(|&c| ask_cell(set, source, c)).collect()
+            })
+            .collect();
+        Ok(mygui_ai::ResultSample { columns, rows, total: self.matching(), truncated: set.truncated })
     }
 
     /// Colunas do resultado.
@@ -2634,5 +2680,96 @@ mod tests {
         assert_eq!(saved.1.get("id").copied(), Some(180.0));
         assert_eq!(grid.reset_column_widths().as_deref(), Some("app.clientes"));
         assert!(!grid.has_custom_widths());
+    }
+
+    /// Grade para "Perguntar": uma coluna oculta (`senha_hash`), uma binária (`anexo`), NULLs e uma
+    /// coluna editável (`nome`). Dados sintéticos.
+    fn ask_grid() -> ResultGrid {
+        let row = |cells: &[Option<&str>]| cells.iter().map(|c| c.map(Into::into)).collect();
+        let set = ResultSet {
+            columns: vec!["id".into(), "nome".into(), "senha_hash".into(), "anexo".into(), "valor".into()],
+            numeric: vec![true, false, false, false, true],
+            binary: vec![false, false, false, true, false],
+            rows: vec![
+                row(&[Some("1"), Some("Ana"), Some("x1"), Some("0x0102"), Some("10.5")]),
+                row(&[Some("2"), Some("Bia"), Some("x2"), None, Some("20")]),
+                row(&[Some("3"), Some("Anabela"), Some("x3"), Some("0xff"), None]),
+                row(&[Some("4"), Some("Carlos"), Some("x4"), Some("0x00"), Some("30.5")]),
+            ],
+            ..Default::default()
+        };
+        let mut grid = ResultGrid::new(Source::Result(set.into()), 800.0);
+        grid.set_editable(Editable {
+            table: Some(TableEdit {
+                db: "app".into(),
+                table: "clientes".into(),
+                keys: vec![(0, KeyKind::Integer)],
+                editable: vec![1],
+                not_null: vec![0],
+            }),
+            insert: None,
+            reason: None,
+        });
+        grid
+    }
+
+    #[test]
+    fn pergunta_leva_so_o_que_a_tela_mostra_sem_oculta_nem_edicao() {
+        use mygui_ai::AskCell;
+        let mut grid = ask_grid();
+        assert!(grid.toggle_hide_column(2), "senha_hash sai da tela");
+        grid.begin_edits();
+        grid.apply_panel_value(Target::Row(0, 1), Some("Editado".into()));
+        let sample = grid.ask_sample().expect("resultado de consulta");
+        assert_eq!(sample.columns, ["id", "nome", "anexo", "valor"], "coluna oculta fica de fora");
+        assert_eq!(sample.total, 4);
+        assert!(!sample.truncated);
+        assert_eq!(sample.rows.len(), 4);
+        // a edição não gravada não sai: vai o valor original do resultado
+        assert_eq!(sample.rows[0][1], AskCell::Text("Ana".into()));
+        assert!(!sample.rows.iter().flatten().any(|c| *c == AskCell::Text("Editado".into())));
+        assert!(!sample.rows.iter().flatten().any(|c| *c == AskCell::Text("x1".into())), "oculta não vai");
+        // binário vira só o tamanho; NULL vira Null
+        assert_eq!(sample.rows[0][2], AskCell::Binary(2));
+        assert_eq!(sample.rows[2][2], AskCell::Binary(1));
+        assert_eq!(sample.rows[1][2], AskCell::Null);
+        assert_eq!(sample.rows[2][3], AskCell::Null);
+    }
+
+    #[test]
+    fn pergunta_segue_o_filtro_e_a_ordem_da_tela() {
+        use mygui_ai::AskCell;
+        use mygui_core::column_filter::FilterOp;
+        let mut grid = ask_grid();
+        grid.set_column_filter(ColumnFilter {
+            col: 1,
+            op: FilterOp::StartsWith,
+            value: "ana".into(),
+            value_end: String::new(),
+        });
+        // duas vezes na coluna `id` dá ordem decrescente: a ordem original (1, 3) não basta para provar a troca
+        grid.toggle_sort(0);
+        grid.toggle_sort(0);
+        let sample = grid.ask_sample().expect("resultado de consulta");
+        assert_eq!(sample.total, 2, "Ana e Anabela");
+        assert_eq!(sample.rows[0][0], AskCell::Text("3".into()), "decrescente: Anabela (id 3) primeiro");
+        assert_eq!(sample.rows[1][0], AskCell::Text("1".into()));
+    }
+
+    #[test]
+    fn pergunta_manda_no_maximo_o_limite_de_linhas_e_diz_o_total() {
+        use mygui_ai::ask::MAX_ASK_ROWS;
+        let total = MAX_ASK_ROWS + 50;
+        let rows = (0..total).map(|i| vec![Some(i.to_string().into()), Some("x".into())].into_boxed_slice()).collect();
+        let set = ResultSet {
+            columns: vec!["id".into(), "nome".into()],
+            numeric: vec![true, false],
+            rows,
+            ..Default::default()
+        };
+        let grid = ResultGrid::new(Source::Result(set.into()), 800.0);
+        let sample = grid.ask_sample().expect("resultado de consulta");
+        assert_eq!(sample.rows.len(), MAX_ASK_ROWS, "no máximo o limite");
+        assert_eq!(sample.total, total, "o total diz quantas existem");
     }
 }

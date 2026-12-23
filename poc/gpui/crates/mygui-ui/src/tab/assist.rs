@@ -1,5 +1,7 @@
 //! Assistente de IA sobre o editor (#40): "Gerar SQL" (Ctrl+I), "Explicar com IA" e "Documentar
-//! com IA" (✨ na linha da tabela da lateral).
+//! com IA" (✨ na linha da tabela da lateral). "Perguntar ao resultado" é o único que manda linhas: as
+//! já carregadas na grade, só com permissão por conexão (`mygui-db::ai_grant`) e fora de Produção; a
+//! trava é relida em segundo plano antes do envio.
 //!
 //! Cada pedido fixa o que o usuário viu: o texto do editor e o trecho que a resposta troca. O
 //! contexto é só schema (nomes e tipos das tabelas citadas e das vizinhas por FK; nunca linhas,
@@ -7,27 +9,32 @@
 //! o mesmo `Prompt`, montado por `prepare`. A resposta é só sugestão: "Aplicar" troca o trecho
 //! se o editor não mudou desde o envio, e nada é executado. Fechar o painel, pedir outra coisa ou
 //! fechar a aba cancela o que está em curso (`Drop`).
+use std::collections::HashSet;
 use std::ops::Range;
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use gpui_kit::component::input::{EditorState, Input, InputEvent, InputState};
 use gpui_kit::component::text::TextView;
 use gpui_kit::{
-    AnyElement, App, AppContext as _, ClipboardItem, Context, Div, Entity, Focusable as _, FontWeight, ImageSource,
-    InteractiveElement as _, IntoElement, ParentElement, SharedString, StatefulInteractiveElement as _, Styled,
-    Subscription, Task, TestSupportExt as _, Window, div, px,
+    AnyElement, App, AppContext as _, ClipboardItem, Context, Div, Entity, Focusable as _, FontWeight, Global,
+    ImageSource, InteractiveElement as _, IntoElement, ParentElement, SharedString, StatefulInteractiveElement as _,
+    Styled, Subscription, Task, TestSupportExt as _, Window, div, px,
 };
 use mygui_ai::{
-    AiError, Cancel, Config, MAX_SCHEMA_BYTES, Prompt, TableSchema, cited_tables, context_preview, document_table,
-    explain_query, extract_sql, schema_text, selected_context, stream, table_comments, text_to_sql,
+    AiError, Cancel, Config, MAX_SCHEMA_BYTES, Prompt, ResultSample, TableSchema, ask_result, cited_tables,
+    context_preview, document_table, explain_query, extract_sql, recusa_linhas, schema_text, selected_context, stream,
+    stream_com_linhas, table_comments, text_to_sql,
 };
 use mygui_core::sql::{ColumnSpec, Document, column_specs, comment_alter};
+use mygui_db::ai_grant::{self, Acesso, AskOrigin};
 use mygui_db::objects::ObjectKind;
-use mygui_db::{ConnInfo, DbError, Schema, Session};
+use mygui_db::{ConnInfo, DbError, Schema, Session, saved, state_file};
 
 use super::Tab;
 use super::ai::{enabled, muda_runtime};
+use super::output::Output;
 use super::{ExplainStatement, FecharPedido, FormatSql, RunScript, RunStatement};
 use crate::connection::Status;
 use crate::theme::Palette;
@@ -46,6 +53,7 @@ pub(super) enum Kind {
     Gerar,
     Explicar,
     Documentar,
+    Perguntar,
 }
 
 /// Como o pedido começa: envia logo, mostra o contexto, ou só monta e espera "Enviar".
@@ -66,7 +74,73 @@ enum Stage {
     Enviando,
     /// A resposta chegou inteira (no `text`).
     Concluido,
+    /// "Perguntar": a conexão não tem permissão para mandar linhas. Nada foi enviado; "Permitir" segue.
+    Permissao,
     Falhou(SharedString),
+}
+
+/// Mensagens da trava de "Perguntar ao resultado": as mesmas na montagem, no pedido de permissão e no envio.
+const MSG_PRODUCAO: &str = "Conexão de Produção: as linhas do resultado não saem do app para a IA, nem com permissão.";
+const MSG_SEM_PERMISSAO: &str = "Sem permissão para esta conexão: nada foi enviado. Pergunte de novo para conceder.";
+
+/// As permissões que `ai_grant::decide` lê: de onde veio o resultado e onde estão o `state.json` e o
+/// `~/.myclirc` (`None` sem pasta pessoal: a trava recusa). A trava de envio relê isso em segundo plano.
+#[derive(Clone)]
+pub(super) struct Gate {
+    origin: AskOrigin,
+    state: Option<PathBuf>,
+    myclirc: Option<PathBuf>,
+}
+
+/// O que um pedido novo pede: o tipo, o texto digitado, a tabela (Documentar), como começa e a
+/// pergunta (só em "Perguntar").
+struct Inicio {
+    kind: Kind,
+    request: String,
+    table: String,
+    start: Start,
+    pergunta: Option<Pergunta>,
+}
+
+/// A pergunta, as linhas da grade e a trava (com as conexões sem alias permitidas nesta sessão).
+pub(super) struct Pergunta {
+    question: String,
+    sample: ResultSample,
+    gate: Gate,
+    session: HashSet<String>,
+}
+
+/// As conexões sem alias permitidas para linhas, nesta sessão (até fechar o app). Os donos `usuário@host:porta`.
+#[derive(Default)]
+pub(crate) struct AskSession(pub(crate) HashSet<String>);
+
+impl Global for AskSession {}
+
+/// A montagem de um pedido: o `Prompt` (o que a prévia mostra e o envio usa), os dados de Documentar, a
+/// trava (só em "Perguntar") e a contagem de linhas que a tela mostra.
+pub(super) struct Montagem {
+    prompt: Prompt,
+    doc: Option<DocInfo>,
+    acesso: Option<Acesso>,
+    nota: SharedString,
+}
+
+impl Montagem {
+    fn simples(prompt: Prompt, doc: Option<DocInfo>) -> Self {
+        Self { prompt, doc, acesso: None, nota: SharedString::default() }
+    }
+}
+
+/// A trava de "Perguntar": lê o `state.json` e o `~/.myclirc` agora. Produção recusa sempre; a
+/// permissão ausente devolve `Pedir`; a leitura que falha recusa com a mensagem.
+fn acesso_liberado(gate: &Gate, session: &HashSet<String>) -> Result<Acesso, String> {
+    let Some(state) = gate.state.as_deref() else {
+        return Err("Não há pasta pessoal (HOME): não sei onde fica o state.json, então nada foi enviado.".into());
+    };
+    match ai_grant::decide(state, gate.myclirc.as_deref(), &gate.origin, session)? {
+        Acesso::Producao => Err(MSG_PRODUCAO.into()),
+        outro => Ok(outro),
+    }
 }
 
 /// Colunas da tabela documentada e a definição do servidor (`SHOW CREATE`), para o ALTER.
@@ -96,6 +170,10 @@ pub(super) struct Assist {
     stage: Stage,
     prompt: Option<Prompt>,
     doc: Option<DocInfo>,
+    /// A trava de "Perguntar" (só nesse pedido), relida antes do envio.
+    gate: Option<Gate>,
+    /// A contagem de linhas que vão ("Linhas enviadas: N de M"), para a tela.
+    nota: SharedString,
     preview: bool,
     text: Arc<Mutex<String>>,
     cancel: Arc<Cancel>,
@@ -186,6 +264,8 @@ struct Ask {
     server: String,
     info: Arc<ConnInfo>,
     schema: Arc<Schema>,
+    /// Só em "Perguntar": a pergunta e as linhas da grade (já na memória; nenhuma consulta nova).
+    pergunta: Option<Pergunta>,
 }
 
 /// Para a montagem se o painel foi fechado (o `Drop` cancela): nenhuma consulta a mais.
@@ -223,8 +303,9 @@ where
 
 /// Monta o `Prompt` e, em Documentar, lê a tabela e a definição dela. Lê só o catálogo, o
 /// `information_schema` e o `SHOW CREATE`; nunca linhas. Em Gerar e Explicar, sem conexão segue
-/// só com o que o catálogo já sabe. Fechar o painel (`cancel`) para a montagem antes de cada consulta.
-fn prepare(ask: &Ask, cancel: &Cancel) -> Result<(Prompt, Option<DocInfo>), String> {
+/// só com o que o catálogo já sabe. Em "Perguntar" não conecta: usa só as linhas já na grade.
+/// Fechar o painel (`cancel`) para a montagem antes de cada consulta.
+fn prepare(ask: &Ask, cancel: &Cancel) -> Result<Montagem, String> {
     prepare_com(ask, cancel, Session::connect)
 }
 
@@ -233,8 +314,12 @@ fn prepare_com(
     ask: &Ask,
     cancel: &Cancel,
     conectar: impl Fn(&ConnInfo) -> Result<Session, DbError>,
-) -> Result<(Prompt, Option<DocInfo>), String> {
+) -> Result<Montagem, String> {
     parar_se_cancelado(cancel)?;
+    if ask.kind == Kind::Perguntar {
+        let pergunta = ask.pergunta.as_ref().ok_or("Pedido de pergunta sem resultado")?;
+        return prepare_pergunta(pergunta, cancel);
+    }
     let db = ask.schema.db.clone();
     if ask.kind == Kind::Documentar {
         let mut session = conectar(&ask.info).map_err(|e| format!("Não deu para ler a tabela: {e}"))?;
@@ -249,7 +334,7 @@ fn prepare_com(
         let prompt = document_table(&table_name, &schema_text(std::slice::from_ref(&table), MAX_SCHEMA_BYTES));
         let specs = column_specs(&ddl).unwrap_or_default();
         let db = (!db.is_empty()).then_some(db);
-        return Ok((prompt, Some(DocInfo { db, table, specs, info: (*ask.info).clone() })));
+        return Ok(Montagem::simples(prompt, Some(DocInfo { db, table, specs, info: (*ask.info).clone() })));
     }
 
     let mut session = conectar(&ask.info).ok();
@@ -317,7 +402,21 @@ fn prepare_com(
         Kind::Gerar => text_to_sql(&ask.request, &ask.sql, &context, &db, &ask.server),
         _ => explain_query(&ask.sql, &context),
     };
-    Ok((prompt, None))
+    Ok(Montagem::simples(prompt, None))
+}
+
+/// "Perguntar ao resultado": a trava (Produção e permissão) e o pedido sobre as linhas da grade. Não
+/// conecta ao banco; a trava lê os arquivos de configuração, em segundo plano.
+fn prepare_pergunta(pergunta: &Pergunta, cancel: &Cancel) -> Result<Montagem, String> {
+    parar_se_cancelado(cancel)?;
+    let acesso = acesso_liberado(&pergunta.gate, &pergunta.session)?;
+    let pedido = ask_result(&pergunta.question, &pergunta.sample).map_err(|e| e.to_string())?;
+    Ok(Montagem {
+        prompt: pedido.prompt,
+        doc: None,
+        acesso: Some(acesso),
+        nota: format!("Linhas enviadas: {} de {}", pedido.sent, pedido.total).into(),
+    })
 }
 
 impl Tab {
@@ -350,7 +449,7 @@ impl Tab {
             self.toast("Descreva a consulta antes de enviar", window, cx);
             return;
         }
-        self.iniciar(Kind::Gerar, request, String::new(), start, window, cx);
+        self.iniciar(Inicio { kind: Kind::Gerar, request, table: String::new(), start, pergunta: None }, window, cx);
     }
 
     /// "Explicar com IA" (paleta e botão ao lado de "Mapa da consulta"): usa a seleção ou a
@@ -360,7 +459,14 @@ impl Tab {
             self.toast(DESLIGADO, window, cx);
             return;
         }
-        self.iniciar(Kind::Explicar, String::new(), String::new(), Start::Prepare, window, cx);
+        let inicio = Inicio {
+            kind: Kind::Explicar,
+            request: String::new(),
+            table: String::new(),
+            start: Start::Prepare,
+            pergunta: None,
+        };
+        self.iniciar(inicio, window, cx);
     }
 
     /// ✨ na linha da tabela (lateral): monta o contexto da tabela. Não executa nada.
@@ -369,20 +475,171 @@ impl Tab {
             self.toast(DESLIGADO, window, cx);
             return;
         }
-        self.iniciar(Kind::Documentar, String::new(), table.to_string(), Start::Prepare, window, cx);
+        let inicio = Inicio {
+            kind: Kind::Documentar,
+            request: String::new(),
+            table: table.to_string(),
+            start: Start::Prepare,
+            pergunta: None,
+        };
+        self.iniciar(inicio, window, cx);
+    }
+
+    /// "Perguntar ao resultado" (paleta e o botão "✨ Perguntar…" da barra do resultado): abre o campo da
+    /// pergunta, com sugestões. Só com a IA ligada e um resultado em grade; Enter envia, Esc fecha.
+    pub(crate) fn open_perguntar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !enabled(cx) {
+            self.toast(DESLIGADO, window, cx);
+            return;
+        }
+        let Output::Grid(g) = &self.output else {
+            self.toast("Perguntar ao resultado precisa de um resultado em grade", window, cx);
+            return;
+        };
+        if let Some(motivo) = g.table.read(cx).delegate().pergunta_recusada() {
+            self.toast(motivo, window, cx);
+            return;
+        }
+        let gate = Gate {
+            origin: AskOrigin::new(g.origin_alias.clone(), &g.origin),
+            state: state_file::path(),
+            myclirc: saved::myclirc_path(),
+        };
+        self.checa_abertura_pergunta(gate, window, cx);
+    }
+
+    /// Produção e permissão são checadas já na abertura, em segundo plano; o envio checa de novo.
+    fn checa_abertura_pergunta(&mut self, gate: Gate, window: &mut Window, cx: &mut Context<Self>) {
+        let session = cx.try_global::<AskSession>().map(|s| s.0.clone()).unwrap_or_default();
+        let work = cx.background_spawn(async move { acesso_liberado(&gate, &session) });
+        self.pergunta_abrir = cx.spawn_in(window, async move |this, cx| {
+            let r = work.await;
+            _ = this.update_in(cx, |t, window, cx| t.abre_pergunta(r, window, cx));
+        });
+    }
+
+    /// A checagem de abertura voltou: com Produção (ou estado ilegível) o campo não abre e o motivo vai
+    /// ao aviso; caso contrário, o campo abre com o foco.
+    fn abre_pergunta(&mut self, r: Result<Acesso, String>, window: &mut Window, cx: &mut Context<Self>) {
+        if let Err(msg) = r {
+            self.toast(msg, window, cx);
+            return;
+        }
+        let entity = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("Pergunte sobre o resultado, ex.: há valores fora do padrão?")
+        });
+        let sub = cx.subscribe_in(&entity, window, |this: &mut Self, _, e: &InputEvent, window, cx| {
+            if let InputEvent::PressEnter { .. } = e {
+                this.pedido_pergunta(Start::Send, window, cx);
+            }
+        });
+        window.focus(&entity.read(cx).focus_handle(cx), cx);
+        self.pergunta_input = Some(AssistInput { entity, _sub: sub });
+        self.assist_input = None;
+        cx.notify();
+    }
+
+    /// Se o botão "✨ Perguntar…" e o comando da paleta aparecem: a IA ligada e um resultado em grade.
+    pub(crate) fn can_perguntar(&self, cx: &App) -> bool {
+        enabled(cx) && matches!(self.output, Output::Grid(_))
+    }
+
+    /// Enter (ou "Ver contexto") no campo da pergunta: monta a amostra da grade e a trava, e segue como
+    /// os outros pedidos. Sem linhas na tela, ou com resultado sob demanda, recusa com a mensagem.
+    fn pedido_pergunta(&mut self, start: Start, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(input) = self.pergunta_input.as_ref().map(|i| i.entity.clone()) else { return };
+        let question = input.read(cx).value().trim().to_string();
+        if question.is_empty() {
+            self.toast("Escreva a pergunta antes de enviar", window, cx);
+            return;
+        }
+        let Output::Grid(g) = &self.output else {
+            self.toast("O resultado saiu da grade: rode a consulta de novo", window, cx);
+            return;
+        };
+        let amostra = g.table.read(cx).delegate().ask_sample();
+        let gate = Gate {
+            origin: AskOrigin::new(g.origin_alias.clone(), &g.origin),
+            state: state_file::path(),
+            myclirc: saved::myclirc_path(),
+        };
+        let sample = match amostra {
+            Ok(sample) => sample,
+            Err(msg) => {
+                self.toast(msg, window, cx);
+                return;
+            }
+        };
+        let session = cx.try_global::<AskSession>().map(|s| s.0.clone()).unwrap_or_default();
+        let pergunta = Pergunta { question, sample, gate, session };
+        let inicio = Inicio {
+            kind: Kind::Perguntar,
+            request: String::new(),
+            table: String::new(),
+            start,
+            pergunta: Some(pergunta),
+        };
+        self.iniciar(inicio, window, cx);
+    }
+
+    /// "Permitir nesta conexão": grava a permissão de uma conexão salva (em segundo plano) ou a guarda
+    /// nesta sessão, se a conexão não tem alias. Não envia: a prévia e o "Enviar" ficam para o usuário.
+    pub(crate) fn permitir_pergunta(&mut self, cx: &mut Context<Self>) {
+        let Some(a) = self.assist.as_mut() else { return };
+        let Some(gate) = a.gate.clone() else { return };
+        let token = a.cancel.clone();
+        match gate.origin.alias.clone() {
+            None => {
+                cx.default_global::<AskSession>().0.insert(gate.origin.owner.clone());
+                self.permissao_concedida(&token, Ok(()), cx);
+            }
+            Some(alias) => {
+                let Some(state) = gate.state.clone() else {
+                    self.permissao_concedida(
+                        &token,
+                        Err("Sem pasta pessoal: não sei onde gravar a permissão.".into()),
+                        cx,
+                    );
+                    return;
+                };
+                let owner = gate.origin.owner.clone();
+                let work =
+                    cx.background_spawn(
+                        async move { ai_grant::grant(&state, &alias, &owner).map_err(|e| e.to_string()) },
+                    );
+                let task = cx.spawn(async move |this, cx| {
+                    let r = work.await;
+                    _ = this.update(cx, |t, cx| t.permissao_concedida(&token, r, cx));
+                });
+                if let Some(a) = self.assist.as_mut() {
+                    a._task = task;
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    /// A permissão foi gravada (ou falhou): o pedido vai à prévia, com "Enviar".
+    fn permissao_concedida(&mut self, cancel: &Arc<Cancel>, r: Result<(), String>, cx: &mut Context<Self>) {
+        if !self.e_atual(cancel) {
+            return;
+        }
+        if let Some(a) = self.assist.as_mut() {
+            match r {
+                Ok(()) => {
+                    a.stage = Stage::Pronto;
+                    a.preview = true;
+                }
+                Err(e) => a.stage = Stage::Falhou(e.into()),
+            }
+        }
+        cx.notify();
     }
 
     /// Fixa o alvo e o texto do editor, abre o painel e monta o contexto em segundo plano. A
     /// chave do cofre (se o provedor usa uma) é lida antes, sem travar a interface.
-    fn iniciar(
-        &mut self,
-        kind: Kind,
-        request: String,
-        table: String,
-        start: Start,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    fn iniciar(&mut self, inicio: Inicio, window: &mut Window, cx: &mut Context<Self>) {
+        let Inicio { kind, request, table, start, pergunta } = inicio;
         let runtime = cx.try_global::<AiRuntime>().cloned().unwrap_or_default();
         let (snapshot, target, sql) = {
             let state = self.editor.read(cx);
@@ -403,6 +660,7 @@ impl Tab {
         if kind != Kind::Gerar {
             self.assist_input = None;
         }
+        self.pergunta_input = None;
         let conn = self.connection.read(cx);
         let server = match &conn.status {
             Status::Connected { version, .. } => version.to_string(),
@@ -421,6 +679,8 @@ impl Tab {
             stage: Stage::Montando,
             prompt: None,
             doc: None,
+            gate: pergunta.as_ref().map(|p| p.gate.clone()),
+            nota: SharedString::default(),
             preview: false,
             text,
             cancel: cancel.clone(),
@@ -467,7 +727,7 @@ impl Tab {
                     return;
                 }
             };
-            let ask = Ask { kind, sql, request, table, server, info, schema };
+            let ask = Ask { kind, sql, request, table, server, info, schema, pergunta };
             let montagem = task_cancel.clone();
             let work = cx.background_executor().spawn(async move { prepare(&ask, &montagem) });
             let result = work.await;
@@ -499,22 +759,32 @@ impl Tab {
         cancel: &Arc<Cancel>,
         cfg: Config,
         start: Start,
-        result: Result<(Prompt, Option<DocInfo>), String>,
+        result: Result<Montagem, String>,
         cx: &mut Context<Self>,
     ) {
         if !self.e_atual(cancel) {
             return;
         }
+        // "Perguntar" só vai a provedores com o modo sem ferramentas: os outros recusam antes de qualquer envio
+        if let Some(motivo) =
+            recusa_linhas(cfg.provider).filter(|_| self.assist.as_ref().is_some_and(|a| a.kind == Kind::Perguntar))
+        {
+            self.assist_falhou(cancel, motivo, cx);
+            return;
+        }
         let envio = match result {
-            Ok((prompt, doc)) => {
+            Ok(m) => {
                 let Some(a) = self.assist.as_mut() else { return };
                 a.destination = format!("{} · {} · {}", cfg.provider.label(), cfg.model_label(), cfg.host()).into();
                 a.cfg = Some(cfg);
-                a.prompt = Some(prompt);
-                a.doc = doc;
+                a.prompt = Some(m.prompt);
+                a.doc = m.doc;
+                a.nota = m.nota;
                 a.preview = start == Start::Preview;
-                a.stage = Stage::Pronto;
-                start == Start::Send
+                // sem permissão, a tela pede a concessão: nada sai até "Permitir"
+                let pede = m.acesso == Some(Acesso::Pedir);
+                a.stage = if pede { Stage::Permissao } else { Stage::Pronto };
+                start == Start::Send && !pede
             }
             Err(e) => {
                 self.assist_falhou(cancel, e, cx);
@@ -538,12 +808,28 @@ impl Tab {
         }
         let (cancel, text) = (a.cancel.clone(), a.text.clone());
         let token = cancel.clone();
+        let linhas = if a.kind == Kind::Perguntar { a.gate.clone() } else { None };
+        let session = cx.try_global::<AskSession>().map(|s| s.0.clone()).unwrap_or_default();
+        let perguntando = a.kind == Kind::Perguntar;
         let work = cx.background_spawn(async move {
-            stream(&cfg, &prompt, &cancel, |t| {
+            let on_text = |t: &str| {
                 if let Ok(mut s) = text.lock() {
                     s.push_str(t);
                 }
-            })
+            };
+            if !perguntando {
+                return stream(&cfg, &prompt, &cancel, on_text);
+            }
+            // a trava relê o state.json e o ~/.myclirc agora: Produção marcada ou permissão removida valem
+            // até o último instante, antes de qualquer byte sair
+            let Some(gate) = linhas else {
+                return Err(AiError::Recusado("Pedido sem a trava de envio: nada foi enviado.".into()));
+            };
+            match acesso_liberado(&gate, &session) {
+                Ok(Acesso::Permitida) => stream_com_linhas(&cfg, &prompt, &cancel, on_text),
+                Ok(_) => Err(AiError::Recusado(MSG_SEM_PERMISSAO.into())),
+                Err(e) => Err(AiError::Recusado(e)),
+            }
         });
         let task = cx.spawn(async move |this, cx| {
             let result = work.await;
@@ -596,10 +882,13 @@ impl Tab {
         }
     }
 
-    /// Fecha o painel e o campo de pedido (Esc, "Fechar", ou nova ação). Cancela o que está em curso.
+    /// Fecha o painel e o campo de pedido (Esc, "Fechar", ou nova ação). Cancela o que está em curso,
+    /// inclusive a checagem de abertura da pergunta que ainda não voltou (ela não abre o campo depois).
     pub(crate) fn fechar_assist(&mut self, cx: &mut Context<Self>) {
         self.assist = None;
         self.assist_input = None;
+        self.pergunta_input = None;
+        self.pergunta_abrir = Task::ready(());
         cx.notify();
     }
 
@@ -643,14 +932,23 @@ impl Tab {
             Kind::Gerar => "✨ Gerar SQL".to_string(),
             Kind::Explicar => "✨ Explicar consulta".to_string(),
             Kind::Documentar => format!("✨ Documentar tabela {}", a.table),
+            Kind::Perguntar => "✨ Perguntar ao resultado".to_string(),
         };
         let mut actions = div().flex().flex_wrap().gap_2();
         // sem botão nenhum na linha de ações (resultado de "Gerar" com SQL), ela não entra no painel
         let sem_acoes = matches!(a.stage, Stage::Concluido) && descarta_com_sql(a);
         let mut body: Div = div().flex().flex_col().gap_2();
+        if !a.nota.is_empty() {
+            body = body.child(div().text_color(p.mut_).text_size(px(12.)).child(a.nota.clone()));
+        }
         match &a.stage {
             Stage::Montando => {
-                body = body.child(div().text_color(p.mut_).child("Montando o contexto (só o schema)…"));
+                let quadro = if a.kind == Kind::Perguntar {
+                    "Montando as linhas da grade (nenhuma consulta nova)…"
+                } else {
+                    "Montando o contexto (só o schema)…"
+                };
+                body = body.child(div().text_color(p.mut_).child(quadro));
                 actions = actions.child(
                     small("ai-cancel")
                         .on_click(cx.listener(|t, _, window, cx| t.fechar_e_focar(window, cx)))
@@ -668,10 +966,32 @@ impl Tab {
                         button("ai-send", p)
                             .py(px(3.))
                             .px(px(10.))
+                            .test_support()
                             .on_click(cx.listener(|t, _, _, cx| t.enviar_assist(cx)))
                             .child("Enviar"),
                     );
                 body = body.child(div().text_color(p.mut_).text_size(px(12.)).child("Nada foi enviado ainda."));
+            }
+            Stage::Permissao => {
+                let destino =
+                    a.cfg.as_ref().map(|c| format!("{} · {}", c.provider.label(), c.host())).unwrap_or_default();
+                body = body.child(div().text_color(p.warn).text_size(px(12.5)).child(format!(
+                    "As linhas do resultado sairão do app para {destino}. A permissão vale só para esta conexão."
+                )));
+                actions = actions
+                    .child(
+                        button("ai-permit", p)
+                            .py(px(3.))
+                            .px(px(10.))
+                            .test_support()
+                            .on_click(cx.listener(|t, _, _, cx| t.permitir_pergunta(cx)))
+                            .child("Permitir nesta conexão"),
+                    )
+                    .child(
+                        small("ai-cancel")
+                            .on_click(cx.listener(|t, _, window, cx| t.fechar_e_focar(window, cx)))
+                            .child("Cancelar"),
+                    );
             }
             Stage::Enviando => {
                 actions = actions.child(
@@ -823,6 +1143,31 @@ impl Tab {
                     .min_w_0()
                     .flex_none(),
             ),
+            // a resposta é texto: sem "Aplicar" nem execução; SQL que aparecer nela é só texto para copiar
+            Kind::Perguntar => {
+                let copia = text.clone();
+                body.child(
+                    TextView::markdown("ai-pergunta", text)
+                        .image_source(|_| ImageSource::Custom(Arc::new(|_, _| None)))
+                        .selectable(true)
+                        .scrollable(false)
+                        .w_full()
+                        .min_w_0()
+                        .flex_none(),
+                )
+                .child(
+                    div().flex().flex_wrap().gap_2().child(
+                        button("ai-copy", p)
+                            .py(px(3.))
+                            .px(px(10.))
+                            .on_click(cx.listener(move |t, _, window, cx| {
+                                cx.write_to_clipboard(ClipboardItem::new_string(copia.clone()));
+                                t.toast("Resposta copiada", window, cx);
+                            }))
+                            .child("Copiar"),
+                    ),
+                )
+            }
             Kind::Documentar => {
                 let Some(doc) = a.doc.as_ref() else { return body };
                 match table_comments(&text, &doc.table) {
@@ -946,6 +1291,81 @@ impl Tab {
                 .into_any_element(),
         )
     }
+}
+
+impl Tab {
+    /// O campo da pergunta sobre o resultado, em linha própria no topo do editor, com as sugestões
+    /// clicáveis. Enter envia; Esc fecha (o contexto é o mesmo do campo de "Gerar SQL").
+    pub(super) fn pergunta_bar(&self, p: &Palette, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let input = self.pergunta_input.as_ref()?;
+        Some(
+            div()
+                .key_context("AssistPedido")
+                .occlude()
+                .on_action(cx.listener(|t, _: &FecharPedido, window, cx| t.fechar_e_focar(window, cx)))
+                .on_action(|_: &RunStatement, _, cx| cx.stop_propagation())
+                .on_action(|_: &RunScript, _, cx| cx.stop_propagation())
+                .on_action(|_: &ExplainStatement, _, cx| cx.stop_propagation())
+                .on_action(|_: &FormatSql, _, cx| cx.stop_propagation())
+                .id("pergunta-barra")
+                .test_support()
+                .w_full()
+                .flex_none()
+                .px(px(10.))
+                .py(px(6.))
+                .flex()
+                .flex_col()
+                .gap_2()
+                .bg(p.bg2)
+                .border_b_1()
+                .border_color(p.line)
+                .text_size(px(12.5))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(div().flex_1().min_w_0().child(Input::new(&input.entity)))
+                        .child(
+                            button("pergunta-ver", p)
+                                .py(px(3.))
+                                .px(px(10.))
+                                .on_click(cx.listener(|t, _, window, cx| t.pedido_pergunta(Start::Preview, window, cx)))
+                                .child("Ver contexto"),
+                        )
+                        .child(
+                            button("pergunta-fechar", p)
+                                .py(px(3.))
+                                .px(px(10.))
+                                .on_click(cx.listener(|t, _, window, cx| t.fechar_e_focar(window, cx)))
+                                .child("Fechar"),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .gap_2()
+                        .child(sugestao("pergunta-resuma", "Resuma", p, cx))
+                        .child(sugestao("pergunta-fora", "Há valores fora do padrão?", p, cx)),
+                )
+                .into_any_element(),
+        )
+    }
+}
+
+/// Uma sugestão da pergunta: clicar preenche o campo, sem enviar (o usuário confirma com Enter).
+fn sugestao(id: &'static str, texto: &'static str, p: &Palette, cx: &mut Context<Tab>) -> impl IntoElement {
+    button(id, p)
+        .py(px(2.))
+        .px(px(8.))
+        .text_size(px(12.))
+        .on_click(cx.listener(move |t, _, window, cx| {
+            if let Some(campo) = t.pergunta_input.as_ref().map(|i| i.entity.clone()) {
+                campo.update(cx, |s, cx| s.set_value(texto, window, cx));
+            }
+        }))
+        .child(texto)
 }
 
 impl Assist {
@@ -1090,10 +1510,11 @@ mod tests {
             server: String::new(),
             info: Arc::new(ConnInfo::from_url("mysql://test@127.0.0.1:1/app").unwrap()),
             schema: Arc::new(schema),
+            pergunta: None,
         };
-        let (prompt, doc) = prepare(&ask, &Cancel::new()).unwrap();
-        assert!(doc.is_none());
-        assert!(prompt.user.contains("WHERE id = :id"));
+        let m = prepare(&ask, &Cancel::new()).unwrap();
+        assert!(m.doc.is_none());
+        assert!(m.prompt.user.contains("WHERE id = :id"));
     }
 
     /// Um pedido "Gerar" no estado dado, sobre o trecho `target` de `snapshot`, com a resposta `text`.
@@ -1108,6 +1529,8 @@ mod tests {
             stage,
             prompt: None,
             doc: None,
+            gate: None,
+            nota: SharedString::default(),
             preview: false,
             text: Arc::new(Mutex::new(text.into())),
             cancel,
@@ -1273,6 +1696,7 @@ mod tests {
             server: String::new(),
             info: Arc::new(ConnInfo::from_url("mysql://test@127.0.0.1:1/app").unwrap()),
             schema: Arc::new(schema),
+            pergunta: None,
         }
     }
 
@@ -1450,5 +1874,330 @@ mod tests {
         });
         assert!(user.contains("WHERE id = :id"), "o prompt leva o marcador");
         assert!(!user.contains("987654") && !system.contains("987654"), "o valor não vai à IA");
+    }
+
+    /// Servidor HTTP falso que só conta conexões que chegam: zero quando nada sai.
+    fn servidor_contador() -> (std::net::TcpListener, String) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let url = format!("http://{}/v1/chat/completions", listener.local_addr().unwrap());
+        (listener, url)
+    }
+
+    fn conexoes(listener: &std::net::TcpListener) -> usize {
+        let mut n = 0;
+        while listener.accept().is_ok() {
+            n += 1;
+        }
+        n
+    }
+
+    /// Um `state.json` (com `conteudo`) e um `~/.myclirc` temporários, só com dados sintéticos.
+    fn arquivos(nome: &str, conteudo: &str) -> (PathBuf, PathBuf) {
+        let d = std::env::temp_dir().join(format!("mygui-ui-pergunta-{}-{nome}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let state = d.join("state.json");
+        std::fs::write(&state, conteudo).unwrap();
+        let rc = d.join("myclirc");
+        std::fs::write(&rc, "[alias_dsn]\nlocal = mysql://root:segredo@127.0.0.1:3398/demo\n").unwrap();
+        (state, rc)
+    }
+
+    fn ollama(url: &str) -> Config {
+        Config::from_vars(|k| match k {
+            "MYGUI_AI_PROVIDER" => Some("ollama".into()),
+            "MYGUI_AI_MODEL" => Some("modelo-teste".into()),
+            "MYGUI_AI_URL" => Some(url.into()),
+            _ => None,
+        })
+        .unwrap()
+        .unwrap()
+    }
+
+    fn montagem(acesso: Acesso) -> Montagem {
+        Montagem {
+            prompt: Prompt { system: "instruções".into(), user: "Pergunta:\n<DADOS>\nResuma\n</DADOS>".into() },
+            doc: None,
+            acesso: Some(acesso),
+            nota: "Linhas enviadas: 1 de 1".into(),
+        }
+    }
+
+    /// Um pedido de "Perguntar" com a trava `gate`, já montado (no estágio `stage`).
+    fn perguntar(stage: Stage, gate: Gate) -> Assist {
+        let mut a = pedido(stage, "", 0..0, Arc::new(Cancel::new()), "");
+        a.kind = Kind::Perguntar;
+        a.gate = Some(gate);
+        a
+    }
+
+    #[gpui_kit::test]
+    fn sem_permissao_pede_a_concessao_e_nada_sai(cx: &mut TestAppContext) {
+        let (listener, url) = servidor_contador();
+        let (handle, tab) = aba(cx, "SELECT 1");
+        // conexão sem alias: a permissão ainda não existe nesta sessão, então a trava pede
+        let gate = Gate {
+            origin: AskOrigin { alias: None, owner: "ana@127.0.0.1:3398".into() },
+            state: Some(std::env::temp_dir().join("mygui-ui-nao-existe").join("state.json")),
+            myclirc: None,
+        };
+        cx.update_window(handle, |_, window, cx| {
+            tab.update(cx, |t, cx| {
+                let a = perguntar(Stage::Montando, gate);
+                let cancel = a.cancel.clone();
+                t.assist = Some(a);
+                t.assist_pronto(&cancel, ollama(&url), Start::Send, Ok(montagem(Acesso::Pedir)), cx);
+                assert!(matches!(t.assist.as_ref().map(|a| &a.stage), Some(Stage::Permissao)), "pede a concessão");
+            });
+            window.render_frame(cx);
+            assert!(window.try_find("ai-permit").is_some(), "o botão Permitir nesta conexão aparece");
+        })
+        .unwrap();
+        // mesmo que o envio seja pedido à força, a trava recusa e nenhuma conexão sai
+        cx.update_window(handle, |_, _, cx| tab.update(cx, |t, cx| t.enviar_assist(cx))).unwrap();
+        cx.run_until_parked();
+        let falhou = cx.read(|cx| match &tab.read(cx).assist.as_ref().map(|a| &a.stage) {
+            Some(Stage::Falhou(msg)) => msg.to_string(),
+            _ => String::new(),
+        });
+        assert_eq!(falhou, MSG_SEM_PERMISSAO);
+        assert_eq!(conexoes(&listener), 0, "sem permissão, o servidor não recebeu nada");
+        // controle: o servidor falso conta quando alguém conecta de verdade
+        let _ = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        assert_eq!(conexoes(&listener), 1);
+    }
+
+    #[gpui_kit::test]
+    fn conceder_nesta_sessao_mostra_a_previa_e_nao_envia(cx: &mut TestAppContext) {
+        let (listener, url) = servidor_contador();
+        let (handle, tab) = aba(cx, "SELECT 1");
+        let owner = "ana@127.0.0.1:3398";
+        let gate = Gate { origin: AskOrigin { alias: None, owner: owner.into() }, state: None, myclirc: None };
+        cx.update_window(handle, |_, window, cx| {
+            tab.update(cx, |t, cx| {
+                let a = perguntar(Stage::Permissao, gate);
+                t.assist = Some(a);
+                t.assist.as_mut().unwrap().cfg = Some(ollama(&url));
+                t.assist.as_mut().unwrap().prompt = Some(montagem(Acesso::Pedir).prompt);
+                t.permitir_pergunta(cx);
+                assert!(matches!(t.assist.as_ref().map(|a| &a.stage), Some(Stage::Pronto)), "concedida: vai à prévia");
+                assert!(t.assist.as_ref().is_some_and(|a| a.preview), "a prévia aparece");
+            });
+            window.render_frame(cx);
+            assert!(window.try_find("ai-send").is_some(), "o botão Enviar aparece");
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert!(cx.update(|cx| cx.try_global::<AskSession>().is_some_and(|s| s.0.contains(owner))));
+        assert_eq!(conexoes(&listener), 0, "conceder não envia");
+    }
+
+    #[gpui_kit::test]
+    fn producao_marcada_entre_a_previa_e_o_envio_bloqueia(cx: &mut TestAppContext) {
+        let (listener, url) = servidor_contador();
+        let dono = "root@127.0.0.1:3398";
+        // a prévia foi feita com a conexão permitida e fora de Produção
+        let (state, rc) =
+            arquivos("producao", r#"{"ai":{"result_grants":[{"alias":"local","owner":"root@127.0.0.1:3398"}]}}"#);
+        let gate = Gate {
+            origin: AskOrigin { alias: Some("local".into()), owner: dono.into() },
+            state: Some(state.clone()),
+            myclirc: Some(rc),
+        };
+        let (handle, tab) = aba(cx, "SELECT 1");
+        cx.update_window(handle, |_, _, cx| {
+            tab.update(cx, |t, cx| {
+                let a = perguntar(Stage::Pronto, gate);
+                let cancel = a.cancel.clone();
+                t.assist = Some(a);
+                t.assist_pronto(&cancel, ollama(&url), Start::Preview, Ok(montagem(Acesso::Permitida)), cx);
+            });
+        })
+        .unwrap();
+        // depois da prévia, alguém marca a conexão como Produção: o envio relê e recusa
+        std::fs::write(
+            &state,
+            r#"{"connections":{"local":{"environment":"production"}},"ai":{"result_grants":[{"alias":"local","owner":"root@127.0.0.1:3398"}]}}"#,
+        )
+        .unwrap();
+        cx.update_window(handle, |_, _, cx| tab.update(cx, |t, cx| t.enviar_assist(cx))).unwrap();
+        cx.run_until_parked();
+        let falhou = cx.read(|cx| match &tab.read(cx).assist.as_ref().map(|a| &a.stage) {
+            Some(Stage::Falhou(msg)) => msg.to_string(),
+            _ => String::new(),
+        });
+        assert_eq!(falhou, MSG_PRODUCAO);
+        assert_eq!(conexoes(&listener), 0, "Produção: o servidor não recebeu nada");
+    }
+
+    /// Servidor HTTP falso: guarda o corpo da primeira requisição e responde vazio. Dados sintéticos.
+    fn servidor_que_grava() -> (String, std::sync::mpsc::Receiver<Vec<u8>>) {
+        use std::io::{BufRead, BufReader, Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/v1/chat", listener.local_addr().unwrap());
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let Ok((mut s, _)) = listener.accept() else { return };
+            let mut reader = BufReader::new(s.try_clone().unwrap());
+            let mut len = 0usize;
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                    break;
+                }
+                if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                    len = v.trim().parse().unwrap_or(0);
+                }
+                if line == "\r\n" {
+                    break;
+                }
+            }
+            let mut corpo = vec![0; len];
+            if reader.read_exact(&mut corpo).is_ok() {
+                let _ = tx.send(corpo);
+            }
+            let _ = s.write_all(
+                b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+            );
+        });
+        (url, rx)
+    }
+
+    #[gpui_kit::test]
+    fn a_previa_e_exatamente_o_que_sai_para_a_ia(cx: &mut TestAppContext) {
+        use mygui_ai::request_body;
+        let (state, rc) =
+            arquivos("previa-igual", r#"{"ai":{"result_grants":[{"alias":"local","owner":"root@127.0.0.1:3398"}]}}"#);
+        let (url, recebido) = servidor_que_grava();
+        let cfg = ollama(&url);
+        let gate = Gate {
+            origin: AskOrigin { alias: Some("local".into()), owner: "root@127.0.0.1:3398".into() },
+            state: Some(state),
+            myclirc: Some(rc),
+        };
+        let (handle, tab) = aba(cx, "SELECT 1");
+        let previsto = cx
+            .update_window(handle, |_, _, cx| {
+                tab.update(cx, |t, cx| {
+                    let a = perguntar(Stage::Montando, gate);
+                    let cancel = a.cancel.clone();
+                    t.assist = Some(a);
+                    t.assist_pronto(&cancel, cfg.clone(), Start::Preview, Ok(montagem(Acesso::Permitida)), cx);
+                    // a prévia guarda o Prompt; o corpo que a IA recebe tem de ser o mesmo
+                    let previsto = t
+                        .assist
+                        .as_ref()
+                        .and_then(|a| a.prompt.as_ref())
+                        .map(|p| request_body(&cfg, p))
+                        .expect("a prévia tem o Prompt");
+                    t.enviar_assist(cx);
+                    previsto
+                })
+            })
+            .unwrap();
+        cx.run_until_parked();
+        let corpo = recebido.recv_timeout(Duration::from_secs(5)).expect("o servidor recebe o envio");
+        let enviado: serde_json::Value = serde_json::from_slice(&corpo).expect("corpo JSON");
+        assert_eq!(enviado, previsto, "o que sai é o Prompt da prévia, byte a byte no JSON");
+    }
+
+    #[gpui_kit::test]
+    fn producao_nao_abre_o_campo_da_pergunta(cx: &mut TestAppContext) {
+        let (state, rc) = arquivos(
+            "abre-producao",
+            r#"{"connections":{"local":{"environment":"production"}},"ai":{"result_grants":[{"alias":"local","owner":"root@127.0.0.1:3398"}]}}"#,
+        );
+        let gate = Gate {
+            origin: AskOrigin { alias: Some("local".into()), owner: "root@127.0.0.1:3398".into() },
+            state: Some(state),
+            myclirc: Some(rc),
+        };
+        let (handle, tab) = aba(cx, "SELECT 1");
+        cx.update_window(handle, |_, window, cx| {
+            tab.update(cx, |t, cx| t.checa_abertura_pergunta(gate, window, cx));
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert!(cx.read(|cx| tab.read(cx).pergunta_input.is_none()), "Produção: o campo não abre");
+    }
+
+    #[gpui_kit::test]
+    fn com_permissao_o_campo_da_pergunta_abre(cx: &mut TestAppContext) {
+        let (state, rc) =
+            arquivos("abre-permitida", r#"{"ai":{"result_grants":[{"alias":"local","owner":"root@127.0.0.1:3398"}]}}"#);
+        let gate = Gate {
+            origin: AskOrigin { alias: Some("local".into()), owner: "root@127.0.0.1:3398".into() },
+            state: Some(state),
+            myclirc: Some(rc),
+        };
+        let (handle, tab) = aba(cx, "SELECT 1");
+        cx.update_window(handle, |_, window, cx| {
+            tab.update(cx, |t, cx| t.checa_abertura_pergunta(gate, window, cx));
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert!(cx.read(|cx| tab.read(cx).pergunta_input.is_some()), "fora de Produção o campo abre");
+    }
+
+    #[gpui_kit::test]
+    fn a_pergunta_usa_a_origem_do_resultado_nao_a_conexao_atual(cx: &mut TestAppContext) {
+        liga_ia(cx);
+        // a aba aponta para test@127.0.0.1:1; o resultado veio de root@127.0.0.1:3398, salvo como "local"
+        let (handle, tab) = aba(cx, "SELECT 1");
+        let origem = cx
+            .update_window(handle, |_, window, cx| {
+                tab.update(cx, |t, cx| {
+                    t.begin_execution(&crate::tab::params::Prepared::plain("SELECT 1".into()), cx);
+                    let set = mygui_db::ResultSet {
+                        columns: vec!["id".into()],
+                        numeric: vec![true],
+                        rows: vec![vec![Some("1".into())].into_boxed_slice()],
+                        ..Default::default()
+                    };
+                    t.show_result_for_test(set, window, cx);
+                    if let Output::Grid(g) = &mut t.output {
+                        let info = ConnInfo::from_url("mysql://root:senha-sintetica@127.0.0.1:3398/demo")
+                            .expect("URL sintética");
+                        g.origin = Arc::new(info);
+                        g.origin_alias = Some("local".into());
+                    }
+                    let entity = cx.new(|cx| InputState::new(window, cx));
+                    let sub = cx.subscribe_in(&entity, window, |_: &mut Tab, _, _: &InputEvent, _, _| {});
+                    entity.update(cx, |s, cx| s.set_value("Resuma", window, cx));
+                    t.pergunta_input = Some(AssistInput { entity, _sub: sub });
+                    t.pedido_pergunta(Start::Preview, window, cx);
+                    let origem = t
+                        .assist
+                        .as_ref()
+                        .and_then(|a| a.gate.as_ref())
+                        .map(|g| (g.origin.alias.clone(), g.origin.owner.clone()));
+                    // nada de leitura de estado real: o pedido some aqui, sem rodar a trava
+                    t.assist = None;
+                    origem
+                })
+            })
+            .unwrap();
+        assert_eq!(origem, Some((Some("local".to_string()), "root@127.0.0.1:3398".to_string())));
+    }
+
+    #[gpui_kit::test]
+    fn trocar_a_ia_interrompe_o_pedido_em_curso(cx: &mut TestAppContext) {
+        let (handle, tab) = aba(cx, "SELECT 1");
+        let gate =
+            Gate { origin: AskOrigin { alias: None, owner: "ana@127.0.0.1:3398".into() }, state: None, myclirc: None };
+        let cancel = cx
+            .update_window(handle, |_, _, cx| {
+                tab.update(cx, |t, cx| {
+                    let a = perguntar(Stage::Enviando, gate);
+                    let cancel = a.cancel.clone();
+                    t.assist = Some(a);
+                    // a troca de IA nas Configurações fecha o painel de todas as abas (`refresh_ai_tabs`)
+                    t.fechar_assist(cx);
+                    cancel
+                })
+            })
+            .unwrap();
+        assert!(cancel.is_cancelled(), "o envio em curso é cancelado");
+        assert!(cx.read(|cx| tab.read(cx).assist.is_none()));
     }
 }

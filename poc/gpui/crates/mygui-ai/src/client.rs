@@ -32,6 +32,9 @@ pub enum AiError {
     Cancelled,
     #[error("{0}")]
     Server(String),
+    /// Recusa antes de enviar (provedor sem garantia, ou permissão que não vale): a mensagem vai à tela.
+    #[error("{0}")]
+    Recusado(String),
     #[error("a resposta passou do tamanho máximo")]
     TooLarge,
 }
@@ -98,6 +101,37 @@ pub fn stream_plan(
         }
         _ => stream(cfg, prompt, cancel, on_text),
     }
+}
+
+/// Se "Perguntar ao resultado" pode mandar linhas a este provedor. Codex e Gemini CLI não garantem o modo
+/// sem ferramentas nem sessão não gravada (só o Claude local tem o modo de `stream_plan`): recusam.
+pub fn permite_linhas(provider: Provider) -> bool {
+    recusa_linhas(provider).is_none()
+}
+
+/// A mensagem de recusa de "Perguntar ao resultado" para este provedor, se ele não recebe linhas.
+pub fn recusa_linhas(provider: Provider) -> Option<String> {
+    if matches!(provider, Provider::GeminiCli | Provider::CodexCli) {
+        return Some(format!(
+            "Perguntar ao resultado não usa {}: esse CLI não garante o modo sem ferramentas. Use Claude local, um provedor por API ou Ollama.",
+            provider.label()
+        ));
+    }
+    None
+}
+
+/// O envio de "Perguntar ao resultado": com o modo de `stream_plan` (Claude local sem ferramentas nem MCP).
+/// Provedor que `permite_linhas` recusa não abre processo nem conexão.
+pub fn stream_com_linhas(
+    cfg: &Config,
+    prompt: &Prompt,
+    cancel: &Cancel,
+    on_text: impl FnMut(&str),
+) -> Result<String, AiError> {
+    if let Some(motivo) = recusa_linhas(cfg.provider) {
+        return Err(AiError::Recusado(motivo));
+    }
+    stream_plan(cfg, prompt, cancel, on_text)
 }
 
 /// Envia `prompt` e chama `on_text` a cada pedaço da resposta. Devolve o texto inteiro.

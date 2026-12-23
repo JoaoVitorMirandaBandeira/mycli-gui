@@ -22,7 +22,7 @@ use mygui_ai::{
     ANTHROPIC_MODEL, ANTHROPIC_URL, AiError, AiSettings, Cancel, Config, ConfigError, GEMINI_MODEL, GEMINI_URL,
     OLLAMA_URL, Prompt, Provider, ProviderChoice, allowed_url, detect_cli, stream,
 };
-use mygui_db::state_file;
+use mygui_db::{ai_grant, state_file};
 use serde_json::Value;
 
 use super::MainWindow;
@@ -30,6 +30,7 @@ use super::settings_mcp::McpPart;
 use super::vault::{delete_ai_secret, read_ai_secret, write_ai_secret};
 use crate::connection::{LIMITS, limit_label};
 use crate::editor::{ACCEPT_WITH_TAB, AUTO_ALIAS, AliasStyle, HIGH_CONTRAST, Preferences};
+use crate::tab::AskSession;
 use crate::theme::{Palette, set_editor_contrast};
 use crate::widgets::{MenuTrigger, button, primary, segmented, select_box};
 
@@ -209,12 +210,33 @@ fn cli_spec(provider: Provider) -> Option<&'static CliSpec> {
     CLI_SPECS.iter().find(|s| s.provider == provider)
 }
 
-const AI_PRIVACY_BULLETS: [&str; 4] = [
+const AI_PRIVACY_BULLETS: [&str; 5] = [
     "• Corrigir com IA envia o SQL, o erro do servidor e os nomes e tipos das colunas das tabelas citadas.",
     "• Analisar com IA (Ctrl+E) usa Claude local sem ferramentas, provedores por API ou Ollama. Envia o SQL original, estimativas e diagnósticos do plano aberto, códigos de aviso, colunas, tipos e índices.",
     "• A análise lê apenas metadados do catálogo. Nenhum resultado de tabela ou credencial da conexão é enviado.",
+    "• Perguntar ao resultado envia até 200 linhas já carregadas na grade (32 KB), só com permissão desta conexão e nunca de Produção.",
     "• Você pode revisar as sugestões no editor antes de executá-las.",
 ];
+
+/// Uma conexão com permissão para "Perguntar ao resultado": `alias` se é salva (no `state.json`), ou
+/// `None` se vale só nesta sessão. O dono é `usuário@host:porta`.
+#[derive(Clone)]
+struct PermissaoLinha {
+    alias: Option<String>,
+    owner: String,
+}
+
+/// As permissões listadas: as salvas no `state.json` (`ai.result_grants`) e as desta sessão.
+fn permissoes_salvas(cx: &App) -> Vec<PermissaoLinha> {
+    let salvas = state_file::path().map(|p| ai_grant::grants(&state_file::load(&p))).unwrap_or_default();
+    let mut linhas: Vec<PermissaoLinha> =
+        salvas.into_iter().map(|g| PermissaoLinha { alias: Some(g.alias), owner: g.owner }).collect();
+    let mut sessao: Vec<String> =
+        cx.try_global::<AskSession>().map(|s| s.0.iter().cloned().collect()).unwrap_or_default();
+    sessao.sort();
+    linhas.extend(sessao.into_iter().map(|owner| PermissaoLinha { alias: None, owner }));
+    linhas
+}
 
 pub struct SettingsDialog {
     win: WeakEntity<MainWindow>,
@@ -231,6 +253,8 @@ pub struct SettingsDialog {
     editor_error: Option<SharedString>,
     /// Parte "Claude (MCP)" (#41), em `settings_mcp.rs`.
     pub(super) mcp: McpPart,
+    /// "Perguntar ao resultado" (#40): as conexões com permissão, com "Remover".
+    permissoes: Vec<PermissaoLinha>,
     saving: bool,
     save_queued: bool,
     _probe: Task<()>,
@@ -377,6 +401,7 @@ impl SettingsDialog {
             connection_error: None,
             editor_error: None,
             mcp: McpPart::new(),
+            permissoes: permissoes_salvas(cx),
             saving: false,
             save_queued: false,
             _probe: Task::ready(()),
@@ -674,7 +699,8 @@ impl SettingsDialog {
             cx.notify();
             return;
         }
-        if let Err(e) = state_file::set_section(&state_path, "ai", settings.to_json()) {
+        // mantém as permissões de "Perguntar ao resultado" (`result_grants`): salvar a configuração não as apaga
+        if let Err(e) = state_file::set_ai_settings(&state_path, settings.to_json()) {
             self.error = Some(format!("Não deu para gravar {}: {e}", state_path.display()).into());
             cx.notify();
             return;
@@ -1191,9 +1217,78 @@ impl Render for SettingsDialog {
                             ),
                     ),
             )
+            .child(self.render_permissoes(&p, cx))
             .child(div().h(px(1.)).bg(p.line))
             .child(self.render_mcp(&p, cx))
             .children(self.error.clone().map(|e| div().text_size(px(13.)).text_color(p.err).child(e)))
+    }
+}
+
+impl SettingsDialog {
+    /// "Remover": tira a permissão (salva ou desta sessão). A próxima pergunta dessa conexão pede de novo.
+    fn remover_permissao(&mut self, indice: usize, cx: &mut Context<Self>) {
+        let Some(linha) = self.permissoes.get(indice).cloned() else { return };
+        match (&linha.alias, state_file::path()) {
+            (Some(alias), Some(path)) => {
+                if let Err(e) = ai_grant::revoke(&path, alias, &linha.owner) {
+                    self.error = Some(format!("Não deu para tirar a permissão: {e}").into());
+                }
+            }
+            (Some(_), None) => self.error = Some("Sem pasta pessoal: não sei onde fica a permissão.".into()),
+            (None, _) => {
+                cx.default_global::<AskSession>().0.remove(&linha.owner);
+            }
+        }
+        self.permissoes = permissoes_salvas(cx);
+        cx.notify();
+    }
+
+    /// A lista de "Perguntar ao resultado" na seção da IA: quem pode receber linhas, com "Remover".
+    fn render_permissoes(&self, p: &Palette, cx: &mut Context<Self>) -> impl IntoElement {
+        let mut bloco = div()
+            .px(px(10.))
+            .py(px(8.))
+            .flex()
+            .flex_col()
+            .gap(px(6.))
+            .bg(p.bg2)
+            .border_l_4()
+            .border_color(p.acc)
+            .child(
+                div()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_size(px(12.))
+                    .text_color(p.fg)
+                    .child("Conexões que podem receber linhas do resultado"),
+            );
+        if self.permissoes.is_empty() {
+            bloco =
+                bloco.child(div().text_size(px(12.)).text_color(p.mut_).child(
+                    "Nenhuma. Sem permissão, nenhuma linha sai do app; cada conexão pede a sua na primeira vez.",
+                ));
+        }
+        for (i, linha) in self.permissoes.iter().enumerate() {
+            let quem = match &linha.alias {
+                Some(alias) => format!("{alias} · {}", linha.owner),
+                None => format!("{} (só nesta sessão)", linha.owner),
+            };
+            bloco = bloco.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(div().text_size(px(12.5)).text_color(p.fg).child(quem))
+                    .child(
+                        button(("perm-remover", i), p)
+                            .py(px(2.))
+                            .px(px(8.))
+                            .on_click(cx.listener(move |d, _, _, cx| d.remover_permissao(i, cx)))
+                            .child("Remover"),
+                    ),
+            );
+        }
+        bloco
     }
 }
 

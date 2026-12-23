@@ -1,6 +1,7 @@
 //! Uma aba: editor SQL, a sessão própria da aba e o resultado.
 mod ai;
 mod assist;
+pub(crate) use assist::AskSession;
 mod chart;
 mod compare;
 mod confirm;
@@ -225,6 +226,12 @@ pub struct Tab {
     /// Gerar SQL, Explicar e Documentar com IA (#40): o pedido em curso, e o campo de pedido.
     assist: Option<assist::Assist>,
     assist_input: Option<assist::AssistInput>,
+    /// O campo da pergunta de "Perguntar ao resultado" (#40), com as sugestões.
+    pergunta_input: Option<assist::AssistInput>,
+    /// A checagem de Produção e permissão ao abrir o campo da pergunta (em segundo plano).
+    pergunta_abrir: Task<()>,
+    /// O alias salvo da conexão da última execução, capturado ao começar (ver `execute_prepared`).
+    run_alias: Option<String>,
     /// Assinaturas da grade e do filtro do resultado atual: trocadas a cada consulta.
     _grid_subs: Vec<Subscription>,
     /// Estado de filtros/ordenação preservado durante reexecução da grade no servidor (#33).
@@ -322,6 +329,9 @@ impl Tab {
             ai: None,
             assist: None,
             assist_input: None,
+            pergunta_input: None,
+            pergunta_abrir: Task::ready(()),
+            run_alias: None,
             _grid_subs: Vec::new(),
             pending_grid_state: None,
             grid_rerun: false,
@@ -605,6 +615,9 @@ impl Tab {
         self.last_sql = prepared.sql.split_whitespace().collect::<Vec<_>>().join(" ").into();
         self.last_raw = prepared.sql.clone();
         self.last_source = prepared.source.clone();
+        // o alias de quem roda agora: o resultado guarda este, mesmo que a aba troque de conexão depois.
+        // Toda execução que chega ao servidor passa aqui (também a paginada e cada passo de script).
+        self.run_alias = self.connection.read(cx).alias.clone();
         self.inspector = None;
         self.results.clear();
         self.active = 0;
@@ -886,6 +899,7 @@ impl Tab {
         let col_filter_end = cx.new(|cx| InputState::new(window, cx).placeholder("até…"));
         self.output = Output::Grid(Box::new(GridOutput {
             origin: self.connection.read(cx).info.clone(),
+            origin_alias: None,
             raw: String::new(),
             table: table.clone(),
             h_scrollbar,
@@ -1110,6 +1124,7 @@ impl Render for Tab {
                                     .relative()
                                     // a barra do pedido (Ctrl+I) tem a própria linha; o editor fica com o resto
                                     .children(self.assist_bar(&p, cx))
+                                    .children(self.pergunta_bar(&p, cx))
                                     .child(
                                         div()
                                             .relative()

@@ -189,6 +189,22 @@ pub fn set_section(path: &Path, key: &str, value: Value) -> io::Result<()> {
     save(path, &doc)
 }
 
+/// Grava a configuração da IA na seção `ai`: troca as chaves de configuração e mantém
+/// `result_grants` (as permissões de "Perguntar ao resultado"), que a tela de configurações não edita.
+pub fn set_ai_settings(path: &Path, settings: Value) -> io::Result<()> {
+    let mut doc = load(path);
+    let root = doc.as_object_mut().expect("load devolve objeto");
+    let mut section = match settings {
+        Value::Object(map) => map,
+        _ => Default::default(),
+    };
+    if let Some(grants) = root.get("ai").and_then(|ai| ai.get("result_grants")) {
+        section.insert("result_grants".into(), grants.clone());
+    }
+    root.insert("ai".into(), Value::Object(section));
+    save(path, &doc)
+}
+
 const MIN_COL_WIDTH: f32 = 36.0;
 const MAX_COL_WIDTH: f32 = 1200.0;
 const MAX_GRID_TABLES: usize = 200;

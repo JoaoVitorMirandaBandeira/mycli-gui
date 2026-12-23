@@ -886,4 +886,23 @@ mod tests {
         assert_eq!(AiSettings::from_doc(&doc), Some(s));
         assert_eq!(AiSettings::from_doc(&json!({ "ai": { "provider": "invalido" } })), None);
     }
+
+    /// A lista de permissões (`ai.result_grants`) convive com a configuração: só com ela ausente a IA
+    /// fica desligada, e a permissão não cria configuração nenhuma.
+    #[test]
+    fn result_grants_nao_liga_a_ia_e_nao_some_com_a_configuracao() {
+        let so_permissoes = json!({ "ai": { "result_grants": [{ "alias": "local", "owner": "ana@127.0.0.1:3398" }] } });
+        assert_eq!(AiSettings::from_doc(&so_permissoes), None);
+        let com_config = json!({
+            "ai": {
+                "provider": "ollama",
+                "model": "qwen2.5-coder",
+                "url": "http://127.0.0.1:11434/api/chat",
+                "result_grants": [{ "alias": "local", "owner": "ana@127.0.0.1:3398" }]
+            }
+        });
+        let s = AiSettings::from_doc(&com_config).expect("configuração presente");
+        assert_eq!(s.provider, ProviderChoice::Ollama);
+        assert_eq!(s.model, "qwen2.5-coder");
+    }
 }

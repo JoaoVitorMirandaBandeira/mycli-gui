@@ -371,15 +371,19 @@ impl MainWindow {
         let items = match mode {
             Mode::Objects | Mode::Databases => vec![],
             Mode::Connections => self.connection_items(cx),
-            Mode::Commands => super::commands::COMMANDS
-                .iter()
-                .map(|&(name, keys, run)| Item {
-                    name: name.into(),
-                    detail: keys.into(),
-                    search: format!("{name} {keys}"),
-                    target: Target::Command(run),
-                })
-                .collect(),
+            Mode::Commands => {
+                let perguntar = self.active_tab().read(cx).can_perguntar(cx);
+                super::commands::COMMANDS
+                    .iter()
+                    .filter(|c| c.0 != super::commands::PERGUNTAR_RESULTADO || perguntar)
+                    .map(|&(name, keys, run)| Item {
+                        name: name.into(),
+                        detail: keys.into(),
+                        search: format!("{name} {keys}"),
+                        target: Target::Command(run),
+                    })
+                    .collect()
+            }
             Mode::History => self
                 .hist
                 .iter()

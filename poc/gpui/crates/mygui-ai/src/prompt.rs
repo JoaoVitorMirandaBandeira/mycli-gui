@@ -36,6 +36,11 @@ prometa executá-lo.";
 
 /// Delimitador ausente de todos os valores; o conteúdo permanece exato para a prévia.
 fn data_prompt(instruction: &str, fields: &[(&str, &str)]) -> Prompt {
+    data_prompt_com(instruction, DADOS, fields)
+}
+
+/// `data_prompt` com a regra de dados do pedido (o "Perguntar ao resultado" lê linhas, os outros não).
+pub(crate) fn data_prompt_com(instruction: &str, regra: &str, fields: &[(&str, &str)]) -> Prompt {
     let mut marker = "DADOS".to_string();
     while fields.iter().any(|(_, value)| value.contains(&marker)) {
         marker.push('_');
@@ -45,7 +50,7 @@ fn data_prompt(instruction: &str, fields: &[(&str, &str)]) -> Prompt {
         .map(|(name, value)| format!("{name}:\n<{marker}>\n{value}\n</{marker}>\n"))
         .collect::<Vec<_>>()
         .join("\n");
-    Prompt { system: format!("{instruction}\n{DADOS}"), user }
+    Prompt { system: format!("{instruction}\n{regra}"), user }
 }
 
 /// Texto → SQL. `banco` é apenas o nome e `servidor` apenas produto/versão, nunca endereço
