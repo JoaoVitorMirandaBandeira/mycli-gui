@@ -1434,6 +1434,20 @@ mod tests {
     }
 
     #[test]
+    fn comentario_de_coluna_binaria_com_padrao_hex_mantem_o_literal() {
+        // `0x0A` lido do servidor é o literal: trocar só o comentário não pode regravá-lo como texto.
+        let mut t = tabela("t", vec![coluna("id", "int"), coluna("bin", "varbinary(4)")]);
+        t.colunas[1].padrao = Some(Padrao::Expressao("0x0A".into()));
+        let mut r = Rascunho::de(&t);
+        coluna_do(&mut r, "bin").coluna.comentario = "novo".into();
+        let sql = sql_de(&t, &r);
+        assert_eq!(
+            sql, "ALTER TABLE `t`\n  MODIFY COLUMN `bin` varbinary(4) NULL DEFAULT 0x0A COMMENT 'novo';",
+            "{sql}"
+        );
+    }
+
+    #[test]
     fn virtual_para_comum_e_comum_para_stored_perdem_dados() {
         // VIRTUAL→comum: DROP + ADD. Comum→STORED: MODIFY que recalcula e sobrescreve os valores.
         let mut t = base();

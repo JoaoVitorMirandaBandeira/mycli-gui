@@ -446,6 +446,16 @@ mod tests {
     }
 
     #[test]
+    fn padrao_binario_do_show_create_nao_e_sobra() {
+        // formas que o MySQL mostra para `DEFAULT` de coluna binária, inclusive `_binary` e coluna `default`
+        let c = create(
+            "  `a` varbinary(4) DEFAULT 0xFF00FE,\n  `b` varbinary(8) NOT NULL DEFAULT 0xFF00FE,\n  `c` binary(2) NOT NULL DEFAULT 'ab',\n  `d` varbinary(20) NOT NULL DEFAULT 'a\\\\''\\r\\n\\0\u{1A}\t\"z',\n  `e` binary(2) NOT NULL DEFAULT '\\0\\0',\n  `f` varbinary(4) NOT NULL DEFAULT '',\n  `g` varbinary(4) DEFAULT '\\n\\0',\n  `default` binary(2) NOT NULL DEFAULT _binary'ab',\n  `h` binary(2) NOT NULL COMMENT 'DEFAULT ''x''',\n  `i` varbinary(4) NULL",
+        );
+        let s = sobras(&c).expect("legível");
+        assert!(s.is_empty(), "{s:?}");
+    }
+
+    #[test]
     fn fk_com_acoes_e_sem_sobra() {
         let c = create(
             "  `cli` int NULL,\n  CONSTRAINT `fk_cli` FOREIGN KEY (`cli`) REFERENCES `clientes` (`id`) ON DELETE SET NULL ON UPDATE CASCADE",

@@ -2334,6 +2334,178 @@ fn table_edit_criar_com_tudo_no_servidor() {
 }
 
 #[test]
+fn ler_tabela_le_padrao_binario_como_o_servidor_mostra() {
+    let Some(mut s) = session() else { return };
+    let banco = "_mygui_editor_35_binario_padrao";
+    let _limpeza = LimpezaDeBancos::nova(&s, &[banco]);
+    s.query(&format!("DROP DATABASE IF EXISTS {banco}"), 0).unwrap();
+    s.query(&format!("CREATE DATABASE {banco}"), 0).unwrap();
+    s.query(
+        &format!(
+            "CREATE TABLE {banco}.t (id INT NOT NULL PRIMARY KEY, a VARBINARY(4) NULL DEFAULT 0x0A41, \
+             b VARBINARY(4) NULL DEFAULT 0xFF00FE, c BINARY(2) NOT NULL DEFAULT 'ab', \
+             d BINARY(2) NOT NULL DEFAULT '', e VARBINARY(4) NOT NULL DEFAULT '', \
+             f VARBINARY(4) NULL DEFAULT 0x0A00, g VARBINARY(8) NULL DEFAULT '0x0A', \
+             h VARBINARY(20) NOT NULL DEFAULT 'a\\\\''\\r\\n\\0\\Z\\t\"z', i VARBINARY(4) NULL) ENGINE=InnoDB"
+        ),
+        0,
+    )
+    .unwrap();
+    let lida = s.ler_tabela(banco, "t").unwrap().expect("tabela existe");
+    let padrao = |nome: &str| lida.tabela.colunas.iter().find(|c| c.nome == nome).expect("coluna").padrao.clone();
+    // O editor recebe o padrão como o HEX dos bytes: literal `0x…` (expressão), ou texto vazio para `''`.
+    // `'ab'` em binary são os bytes 6162, não o texto; e `'0x0A'` em varbinary é o texto, não o literal.
+    assert_eq!(padrao("a"), Some(Padrao::Expressao("0x0A41".into())));
+    assert_eq!(padrao("b"), Some(Padrao::Expressao("0xFF00FE".into())));
+    assert_eq!(padrao("c"), Some(Padrao::Expressao("0x6162".into())));
+    assert_eq!(padrao("d"), Some(Padrao::Expressao("0x0000".into())));
+    assert_eq!(padrao("e"), Some(Padrao::Texto(String::new())));
+    assert_eq!(padrao("f"), Some(Padrao::Expressao("0x0A00".into())));
+    assert_eq!(padrao("g"), Some(Padrao::Expressao("0x30783041".into())));
+    // texto com escapes (`\\`, `''`, `\r`, `\n`, `\0`, `\Z`, `\t`): os bytes, não o texto cortado
+    assert_eq!(padrao("h"), Some(Padrao::Expressao("0x615C270D0A001A09227A".into())));
+    // coluna binária anulável sem padrão: `DEFAULT NULL` no SHOW CREATE, não é literal e não bloqueia
+    assert_eq!(padrao("i"), None);
+    let sobras = lida.sobras.clone().expect("SHOW CREATE lido");
+    assert!(!sobras.iter().any(|x| x.item == mygui_core::table_edit::Item::Coluna("i".into())), "{sobras:?}");
+}
+
+#[test]
+fn table_edit_binario_com_padrao_hex_mantem_o_valor_contra_o_servidor() {
+    // Padrão binário lido do servidor (`0x0A41`, `''`): trocar só o comentário regrava o mesmo valor.
+    let Some(mut s) = session() else { return };
+    let versao = versao_do_servidor(&mut s);
+    let banco = "_mygui_edit_35_binario";
+    let _limpeza = LimpezaDeBancos::nova(&s, &[banco]);
+    let tabela = "CREATE TABLE t (id INT NOT NULL PRIMARY KEY, a VARBINARY(4) NULL DEFAULT 0x0A41, \
+                  b VARBINARY(4) NULL DEFAULT 0xFF00FE, c BINARY(2) NOT NULL DEFAULT 'ab', \
+                  d BINARY(2) NOT NULL DEFAULT '', e VARBINARY(4) NOT NULL DEFAULT '', \
+                  f VARBINARY(4) NULL DEFAULT 0x0A00, g VARBINARY(8) NULL DEFAULT '0x0A', \
+                  h VARBINARY(20) NOT NULL DEFAULT 'a\\\\''\\r\\n\\0\\Z\\t\"z') \
+                  ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci";
+    let inserts = ["INSERT INTO t (id) VALUES (1)"];
+    let hex = "SELECT id, HEX(a), HEX(b), HEX(c), HEX(d), HEX(e), HEX(f), HEX(g), HEX(h) FROM t ORDER BY id";
+    let esperado = |id: &str| {
+        vec![
+            dado(id),
+            dado("0A41"),
+            dado("FF00FE"),
+            dado("6162"),
+            dado("0000"),
+            dado(""),
+            dado("0A00"),
+            dado("30783041"),
+            dado("615C270D0A001A09227A"),
+        ]
+    };
+
+    executar_ida_volta(
+        &mut s,
+        banco,
+        versao,
+        Cenario::novo("comentário de colunas binárias com padrão", "t", &[tabela], &inserts),
+        |r| {
+            for coluna in ["a", "b", "c", "d", "e", "f", "g", "h"] {
+                coluna_do_rascunho(r, coluna).coluna.comentario = format!("novo {coluna}");
+            }
+        },
+        |s| {
+            // Linha inserida depois do ALTER: os DEFAULTs têm de dar o mesmo HEX de antes.
+            s.query("INSERT INTO t (id) VALUES (2)", 0).unwrap();
+            assert_eq!(linhas(s, hex), vec![esperado("1"), esperado("2")]);
+            assert_eq!(
+                linhas(
+                    s,
+                    &format!(
+                        "SELECT COLUMN_NAME, COLUMN_COMMENT FROM information_schema.COLUMNS \
+                         WHERE TABLE_SCHEMA = '{banco}' AND TABLE_NAME = 't' ORDER BY ORDINAL_POSITION"
+                    )
+                ),
+                vec![
+                    vec![dado("id"), dado("")],
+                    vec![dado("a"), dado("novo a")],
+                    vec![dado("b"), dado("novo b")],
+                    vec![dado("c"), dado("novo c")],
+                    vec![dado("d"), dado("novo d")],
+                    vec![dado("e"), dado("novo e")],
+                    vec![dado("f"), dado("novo f")],
+                    vec![dado("g"), dado("novo g")],
+                    vec![dado("h"), dado("novo h")],
+                ]
+            );
+        },
+    );
+}
+
+#[test]
+fn schema_read_padrao_binario_ida_e_volta() {
+    // Padrão binário literal da origem (`0x0A41`, `'ab'`, `''`, `'0x0A'`) vai para um destino vazio:
+    // o script tem de gravar o mesmo valor, e o HEX das linhas novas tem de ser igual nos dois bancos.
+    let Some(mut s) = session() else { return };
+    let src = "_mygui_diff_35_binario_src";
+    let dest = "_mygui_diff_35_binario_dest";
+    let _limpeza = LimpezaDeBancos::nova(&s, &[src, dest]);
+    for db in [src, dest] {
+        s.query(&format!("DROP DATABASE IF EXISTS {db}"), 0).unwrap();
+        s.query(&format!("CREATE DATABASE {db}"), 0).unwrap();
+    }
+    s.query(
+        &format!(
+            "CREATE TABLE {src}.t (id INT NOT NULL PRIMARY KEY, a VARBINARY(4) NULL DEFAULT 0x0A41, \
+             b VARBINARY(4) NOT NULL DEFAULT 0xFF00FE, c BINARY(2) NULL DEFAULT 'ab', \
+             d BINARY(2) NOT NULL DEFAULT '', e VARBINARY(4) NOT NULL DEFAULT '', \
+             f VARBINARY(4) NULL DEFAULT 0x0A00, g VARBINARY(8) NULL DEFAULT '0x0A', \
+             h VARBINARY(20) NOT NULL DEFAULT 'a\\\\''\\r\\n\\0\\Z\\t\"z', i VARBINARY(4) NULL) \
+             ENGINE=InnoDB DEFAULT CHARSET=utf8mb4"
+        ),
+        0,
+    )
+    .unwrap();
+    let origem = s.ler_banco(src).unwrap();
+    // nenhum padrão binário fica sem leitura: sem aviso, e a coluna sem padrão (`i`) segue sem padrão
+    assert!(origem.avisos.is_empty(), "{:?}", origem.avisos);
+    let t = origem.banco.tabelas.iter().find(|t| t.nome == "t").expect("tabela t");
+    let padrao = |nome: &str| t.colunas.iter().find(|c| c.nome == nome).expect("coluna").padrao.clone();
+    assert_eq!(padrao("a"), Some(Padrao::Expressao("0x0A41".into())));
+    assert_eq!(padrao("b"), Some(Padrao::Expressao("0xFF00FE".into())));
+    assert_eq!(padrao("c"), Some(Padrao::Expressao("0x6162".into())));
+    assert_eq!(padrao("d"), Some(Padrao::Expressao("0x0000".into())));
+    assert_eq!(padrao("e"), Some(Padrao::Texto(String::new())));
+    assert_eq!(padrao("f"), Some(Padrao::Expressao("0x0A00".into())));
+    assert_eq!(padrao("g"), Some(Padrao::Expressao("0x30783041".into())));
+    assert_eq!(padrao("h"), Some(Padrao::Expressao("0x615C270D0A001A09227A".into())));
+    assert_eq!(padrao("i"), None);
+
+    let antes = s.ler_banco(dest).unwrap();
+    let dif = mygui_core::schema_diff::diff(&origem.banco, &antes.banco);
+    let roteiro = mygui_core::schema_diff::script(&dif);
+    aplicar_script(&s, dest, &roteiro).unwrap();
+    let depois = s.ler_banco(dest).unwrap();
+    let novo = mygui_core::schema_diff::diff(&origem.banco, &depois.banco);
+    assert!(novo.vazia(), "{}", mygui_core::schema_diff::script(&novo));
+
+    // a linha nova em cada banco: o DEFAULT tem de dar o mesmo HEX nos dois
+    let hex =
+        |db: &str| format!("SELECT id, HEX(a), HEX(b), HEX(c), HEX(d), HEX(e), HEX(f), HEX(g), HEX(h) FROM {db}.t");
+    let esperado = vec![
+        dado("1"),
+        dado("0A41"),
+        dado("FF00FE"),
+        dado("6162"),
+        dado("0000"),
+        dado(""),
+        dado("0A00"),
+        dado("30783041"),
+        dado("615C270D0A001A09227A"),
+    ];
+    for db in [src, dest] {
+        s.query(&format!("INSERT INTO {db}.t (id) VALUES (1)"), 0).unwrap();
+    }
+    assert_eq!(linhas(&mut s, &hex(src)), vec![esperado.clone()]);
+    assert_eq!(linhas(&mut s, &hex(dest)), vec![esperado]);
+}
+
+#[test]
 fn table_edit_algoritmo_no_servidor() {
     let Some(mut s) = session() else { return };
     let versao = versao_do_servidor(&mut s);

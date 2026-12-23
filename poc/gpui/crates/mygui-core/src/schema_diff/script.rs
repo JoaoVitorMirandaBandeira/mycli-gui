@@ -1321,6 +1321,21 @@ mod tests {
     }
 
     #[test]
+    fn default_binario_sai_como_hex_sem_aspas_e_vazio_como_texto_vazio() {
+        // o padrão binário lido do servidor já vem como `Expressao("0x…")` ou `Texto("")` (ver `schema_read`)
+        let mut t =
+            tabela("itens", vec![coluna("a", "varbinary(4)"), coluna("b", "binary(2)"), coluna("c", "binary(2)")]);
+        t.colunas[0].padrao = Some(Padrao::Expressao("0x0A".into()));
+        t.colunas[1].padrao = Some(Padrao::Texto(String::new()));
+        t.colunas[2].padrao = Some(Padrao::Expressao("0x6162".into()));
+        let sql = gera(&banco(vec![t]), &banco(vec![]));
+        assert!(ativo(&sql).contains("`a` varbinary(4) NULL DEFAULT 0x0A"), "{sql}");
+        assert!(ativo(&sql).contains("`b` binary(2) NULL DEFAULT ''"), "{sql}");
+        assert!(ativo(&sql).contains("`c` binary(2) NULL DEFAULT 0x6162"), "{sql}");
+        assert!(!sql.contains("'0x"), "{sql}");
+    }
+
+    #[test]
     fn recriacao_de_gerada_solta_fk_no_mesmo_bloco_e_restaura_depois() {
         let mut destino = tabela("itens", vec![coluna("a", "int"), coluna("g", "int")]);
         destino.colunas[1].gerada = Some(ColunaGerada { expressao: "a + 1".into(), armazenada: true });
