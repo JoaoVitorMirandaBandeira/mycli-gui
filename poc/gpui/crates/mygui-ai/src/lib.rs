@@ -23,7 +23,10 @@ pub use config::{
     ANTHROPIC_MODEL, ANTHROPIC_URL, AiSettings, Config, ConfigError, GEMINI_MODEL, GEMINI_URL, OLLAMA_URL, Provider,
     ProviderChoice, allowed_url, detect_claude_cli, detect_claude_cli_with, detect_cli, detect_cli_with,
 };
-pub use context::{MAX_SCHEMA_BYTES, TableSchema, cited_tables, schema_text};
+pub use context::{MAX_SCHEMA_BYTES, TableSchema, cited_tables, schema_text, selected_context};
 pub use plan::{MAX_PLAN_SQL_BYTES, PlanAdvice, analyze_plan, plan_advice, plan_tables};
-pub use prompt::{Prompt, extract_sql, fix_error, server_error_code};
+pub use prompt::{
+    DocumentationError, Prompt, document_table, explain_query, extract_sql, fix_error, server_error_code,
+    table_comments, text_to_sql,
+};
 pub use sse::{Event, parse_data};
