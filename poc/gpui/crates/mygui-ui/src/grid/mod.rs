@@ -2103,6 +2103,10 @@ impl TableDelegate for ResultGrid {
 mod tests {
     use super::*;
 
+    use gpui_kit::component::table::DataTable;
+    use gpui_kit::test::TestWindowExt as _;
+    use gpui_kit::{AppContext as _, Context, Entity, IntoElement, Render, TestAppContext, Window, WindowOptions};
+
     #[test]
     fn column_in_edit_never_narrower_than_the_minimum() {
         assert_eq!(column_width(48., 1., true), MIN_EDIT_WIDTH);
@@ -2249,6 +2253,43 @@ mod tests {
         assert_eq!(snapshot.render(export::Format::Ndjson).unwrap().lines().count(), 143);
         assert_eq!(snapshot.render(export::Format::Tsv).unwrap().lines().count(), 144);
         assert!(snapshot.render(export::Format::Insert).unwrap().starts_with("INSERT INTO `app`.`t` ("));
+    }
+
+    /// A grade desenhada numa janela, como no app.
+    struct GridWindow(Entity<TableState<ResultGrid>>);
+
+    impl Render for GridWindow {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            DataTable::new(&self.0)
+        }
+    }
+
+    /// Rolar até o fim da grade tem que mostrar as linhas que faltam (o gpui-kit chama `load_more`).
+    #[gpui_kit::test]
+    fn rolar_ate_o_fim_mostra_as_linhas_que_faltam(cx: &mut TestAppContext) {
+        let (window, view) = cx.update(|cx| {
+            gpui_kit::init(cx);
+            cx.set_global(crate::editor::Preferences::default());
+            gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+                cx.new(|cx| GridWindow(cx.new(|cx| TableState::new(big_grid(1000), window, cx))))
+            })
+            .unwrap()
+        });
+        let table = cx.read(|cx| view.read(cx).0.clone());
+        cx.update_window(window, |_, window, cx| window.render_frame(cx)).unwrap();
+        cx.run_until_parked();
+        assert_eq!(cx.read(|cx| table.read(cx).delegate().rows()), FIRST_ROWS);
+
+        cx.update_window(window, |_, window, cx| {
+            // a última linha carregada: rolar até ela tem que pedir mais linhas
+            table.update(cx, |t, cx| t.scroll_to_row(FIRST_ROWS - 1, cx));
+            window.render_frame(cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(window, |_, window, cx| window.render_frame(cx)).unwrap();
+        cx.run_until_parked();
+        assert_eq!(cx.read(|cx| table.read(cx).delegate().rows()), FIRST_ROWS + MORE_ROWS);
     }
 
     #[test]

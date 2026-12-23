@@ -745,6 +745,51 @@ fn edit_update_delete_insert() {
 }
 
 #[test]
+fn edit_conferencia_antes_do_corte_libera_insercao() {
+    use db::edit;
+    let Some(mut s) = session() else { return };
+    let Some(dbname) = s.current_db().unwrap() else { return };
+    let info = s.info().clone();
+    s.query("DROP TABLE IF EXISTS _mygui_inc", 0).unwrap();
+    s.query("CREATE TABLE _mygui_inc (id INT PRIMARY KEY, nome VARCHAR(20) NOT NULL) ENGINE=InnoDB", 0).unwrap();
+    s.query("INSERT INTO _mygui_inc VALUES (1, 'a'), (2, 'b')", 0).unwrap();
+
+    // a tabela é conferida antes da consulta: o corte fecha o socket e a sessão não confere depois
+    s.check_permanent_table(None, "_mygui_inc").unwrap();
+    let r = s.query("SELECT * FROM _mygui_inc ORDER BY id", 1).unwrap().pop().unwrap();
+    assert!(r.truncated && !s.is_connected());
+    assert_eq!((r.origins[0].db.as_str(), r.origins[0].org_table.as_str()), (dbname.as_str(), "_mygui_inc"));
+    // a inclusão vai para o banco e a tabela da origem, numa conexão própria
+    let values = [("id".into(), Some("3".into())), ("nome".into(), Some("c".into()))];
+    edit::insert_row(&info, &dbname, "_mygui_inc", &values).unwrap();
+
+    // tabela temporária com o mesmo nome encobre a permanente: a conferência recusa
+    let mut t = session().expect("conectar");
+    t.query("CREATE TEMPORARY TABLE _mygui_inc (id INT PRIMARY KEY) ENGINE=InnoDB", 0).unwrap();
+    assert_eq!(
+        t.check_permanent_table(None, "_mygui_inc").unwrap_err().to_string(),
+        "A edição está disponível para tabelas permanentes."
+    );
+    drop(t);
+
+    // BEGIN seguido de SELECT: a transação só aparece no innodb_trx depois da leitura
+    let mut u = session().expect("conectar");
+    u.query("START TRANSACTION", 0).unwrap();
+    u.query("SELECT * FROM _mygui_inc", 10).unwrap();
+    // `innodb_trx` pode vir de um cache recente do servidor: espera antes de conferir
+    std::thread::sleep(std::time::Duration::from_millis(150));
+    assert_eq!(
+        u.check_no_open_transaction().unwrap_err().to_string(),
+        "Finalize a transação do editor antes de editar pela tabela."
+    );
+    u.query("ROLLBACK", 0).unwrap();
+    drop(u);
+
+    let mut c = session().expect("conectar");
+    c.query("DROP TABLE _mygui_inc", 0).unwrap();
+}
+
+#[test]
 fn value_conversion_preserves_text_and_formats_binary_as_hex() {
     let Some(mut s) = session() else { return };
     if s.current_db().unwrap().is_none() {
