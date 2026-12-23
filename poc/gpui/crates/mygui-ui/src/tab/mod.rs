@@ -1,6 +1,7 @@
 //! Uma aba: editor SQL, a sessão própria da aba e o resultado.
 mod ai;
 mod chart;
+mod compare;
 mod confirm;
 mod edit;
 mod grid_controls;
@@ -74,6 +75,8 @@ pub enum TabEvent {
     Finished { sql: String, outcome: mygui_core::history::Outcome },
     /// "Abrir em nova aba" no plano: a aba nova leva o SQL e, com `report`, já mostra o plano.
     OpenPlan { sql: String, report: Option<std::sync::Arc<mygui_db::PlanReport>> },
+    /// "Comparar resultado com outra aba…": a janela junta as outras abas com resultado em grade.
+    Compare,
 }
 
 /// Onde a grade estava ao seguir uma FK: a primeira linha à vista e a célula ativa, como linhas da
@@ -209,6 +212,8 @@ pub struct Tab {
     pending_grid_state: Option<grid_controls::PendingGridState>,
     grid_rerun: bool,
     _width_save_task: Task<()>,
+    /// A comparação de resultados aberta a partir desta aba (#37), enquanto estiver na tela.
+    compare: Option<gpui_kit::WeakEntity<crate::result_diff_view::ResultDiffView>>,
 }
 
 impl Tab {
@@ -293,6 +298,7 @@ impl Tab {
             pending_grid_state: None,
             grid_rerun: false,
             _width_save_task: Task::ready(()),
+            compare: None,
         };
         tab.apply_folds(cx);
         tab
@@ -419,7 +425,8 @@ impl Tab {
     }
 
     pub fn run(&mut self, explain: bool, window: &mut Window, cx: &mut Context<Self>) {
-        if self.is_running() {
+        // com a comparação na tela, o editor escondido não executa (Executar, F5, paleta, atalhos)
+        if self.is_running() || self.comparing() {
             return;
         }
         // Seleção com várias instruções (ou com `DELIMITER`, que o servidor não entende): é script.
@@ -444,7 +451,7 @@ impl Tab {
 
     /// Executa `sql` na sessão da aba. Com alterações pendentes na grade, pergunta antes.
     pub fn execute(&mut self, sql: String, explain: bool, window: &mut Window, cx: &mut Context<Self>) {
-        if self.is_running() {
+        if self.is_running() || self.comparing() {
             return;
         }
         if !explain && self.is_production(cx) && script::is_script(&sql) {

@@ -50,6 +50,9 @@ pub(super) fn has_delimiter_line(sql: &str) -> bool {
 impl Tab {
     /// Ctrl+Shift+Enter: a seleção ou, sem seleção, o documento inteiro.
     pub fn run_script(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.comparing() {
+            return;
+        }
         if self.is_running() {
             return;
         }

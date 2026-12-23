@@ -480,6 +480,11 @@ impl Tab {
                 )
             },
         )
+        .child(
+            compact(button("compare", p))
+                .on_click(cx.listener(|_, _, _, cx| cx.emit(super::TabEvent::Compare)))
+                .child("Comparar…"),
+        )
         .child(self.format_menu(compact(button("export-as", p)).child("Exportar ▾"), true, cx))
         .child(self.format_menu(compact(button("copy-as", p)).child("Copiar como ▾"), false, cx))
         .into_any_element()

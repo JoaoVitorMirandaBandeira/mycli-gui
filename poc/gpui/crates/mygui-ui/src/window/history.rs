@@ -18,7 +18,7 @@ use crate::theme::Palette;
 const PREVIEW_CHARS: usize = 400;
 
 /// Milissegundos desde 1970, como o campo `t` do histórico.
-pub(super) fn now_ms() -> u64 {
+pub(crate) fn now_ms() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64)
 }
 
