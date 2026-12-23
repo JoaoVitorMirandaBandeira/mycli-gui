@@ -9,6 +9,9 @@ use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
+pub use mygui_core::redact::redact;
+pub use mygui_db::applog::rotated_path;
+
 pub const MAX_BYTES: u64 = 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -62,12 +65,6 @@ impl FileLog {
     }
 }
 
-pub fn rotated_path(path: &Path) -> PathBuf {
-    let mut name = path.as_os_str().to_owned();
-    name.push(".1");
-    PathBuf::from(name)
-}
-
 fn create_private_dir(dir: &Path) -> io::Result<()> {
     #[cfg(unix)]
     {
@@ -91,17 +88,11 @@ fn open_append(path: &Path) -> io::Result<File> {
     options.open(path)
 }
 
-/// `~/.cache/my-gui/v2.log`.
-pub fn default_path() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).filter(|h| !h.is_empty())?;
-    Some(Path::new(&home).join(".cache").join("my-gui").join("v2.log"))
-}
-
 static LOG: OnceLock<Mutex<FileLog>> = OnceLock::new();
 
 /// Liga o log do processo. Sem pasta de cache gravável, o app segue sem log em arquivo.
 pub fn init() {
-    let Some(path) = default_path() else { return };
+    let Some(path) = mygui_db::applog::path() else { return };
     match FileLog::open(path, MAX_BYTES) {
         Ok(log) => _ = LOG.set(Mutex::new(log)),
         Err(e) => eprintln!("my-gui: sem log em arquivo: {e}"),
@@ -164,50 +155,6 @@ pub fn utc_stamp(secs: u64) -> String {
     format!("{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}Z", rem / 3600, rem % 3600 / 60, rem % 60)
 }
 
-/// Troca a senha de `scheme://usuário:senha@host` e o valor de `password=` por `***`.
-pub fn redact(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut rest = text;
-    while let Some(i) = rest.find("://") {
-        let (head, tail) = rest.split_at(i + 3);
-        out.push_str(head);
-        let end = tail.find(|c: char| c.is_whitespace() || "/?#\"'".contains(c)).unwrap_or(tail.len());
-        let authority = &tail[..end];
-        match authority.rfind('@') {
-            Some(at) => match authority[..at].find(':') {
-                Some(colon) => {
-                    out.push_str(&authority[..=colon]);
-                    out.push_str("***");
-                    out.push_str(&authority[at..]);
-                }
-                None => out.push_str(authority),
-            },
-            None => out.push_str(authority),
-        }
-        rest = &tail[end..];
-    }
-    out.push_str(rest);
-    redact_password_keys(&out)
-}
-
-fn redact_password_keys(text: &str) -> String {
-    const KEY: &str = "password=";
-    let lower = text.to_ascii_lowercase();
-    let mut out = String::with_capacity(text.len());
-    let mut pos = 0;
-    while let Some(found) = lower[pos..].find(KEY) {
-        let value_start = pos + found + KEY.len();
-        out.push_str(&text[pos..value_start]);
-        let value_end = text[value_start..]
-            .find(|c: char| c.is_whitespace() || c == '&' || c == ';')
-            .map_or(text.len(), |n| value_start + n);
-        out.push_str("***");
-        pos = value_end;
-    }
-    out.push_str(&text[pos..]);
-    out
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -224,23 +171,6 @@ mod tests {
         assert_eq!(utc_stamp(951_782_400), "2000-02-29T00:00:00Z");
         assert_eq!(utc_stamp(1_700_000_000), "2023-11-14T22:13:20Z");
         assert_eq!(utc_stamp(1_796_472_000), "2026-12-05T12:00:00Z");
-    }
-
-    #[test]
-    fn redact_url_passwords() {
-        assert_eq!(
-            redact("abrindo mysql://root:s3nh@a@127.0.0.1:3306/db ok"),
-            "abrindo mysql://root:***@127.0.0.1:3306/db ok"
-        );
-        assert_eq!(redact("mysql://root@host/db"), "mysql://root@host/db");
-        assert_eq!(redact("sem url"), "sem url");
-        assert_eq!(redact("a mysql://u:p@h b mysql://v:q@i/"), "a mysql://u:***@h b mysql://v:***@i/");
-    }
-
-    #[test]
-    fn redact_password_keys() {
-        assert_eq!(redact("host=h Password=segredo user=u"), "host=h Password=*** user=u");
-        assert_eq!(redact("x?password=abc&ssl=1"), "x?password=***&ssl=1");
     }
 
     #[test]
