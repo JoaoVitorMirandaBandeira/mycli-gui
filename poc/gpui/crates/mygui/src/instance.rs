@@ -4,15 +4,20 @@
 //! um arquivo de socket sem ninguém escutando (processo que morreu) o apaga e assume.
 //!
 //! O protocolo é uma linha: `focus`, `open <alias>` ou `open-sql <json>`, respondida com `ok` (ou
-//! `erro`, quando não entende o pedido). O `open-sql` leva alias, banco e SQL num JSON de uma linha
-//! só, para o SQL poder ter quebras de linha e aspas (#41); a janela abre uma aba com o texto, sem
-//! executar. A senha salva da conexão não passa por aqui, e o socket é privado (`0600`). Quem só
-//! entrega um pedido (o servidor MCP) usa [`deliver`], que não cria, não apaga nem assume o socket.
+//! `erro`, quando não entende o pedido; no `open-sql`, `erro <motivo>` se a janela recusar). O
+//! `open-sql` leva alias, banco e SQL num JSON de uma linha só, para o SQL poder ter quebras de
+//! linha e aspas (#41); a janela abre uma aba com o texto, sem executar. O socket só confirma o
+//! `open-sql` depois de a janela dizer o resultado real, com teto de espera; pedido que estourou o
+//! teto não abre a aba depois. A senha salva da conexão não passa por aqui, e o socket é privado
+//! (`0600`). Quem só entrega um pedido (o servidor MCP) usa [`deliver`], que não cria, não apaga nem
+//! assume o socket.
 use std::io::{self, BufRead as _, BufReader, Read as _, Write as _};
 use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::sync::mpsc::{self, RecvTimeoutError, SyncSender};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
@@ -20,6 +25,10 @@ use crate::mcp::MAX_OPEN_SQL;
 
 /// Quanto o cliente espera o `ok` da janela existente antes de desistir e abrir a sua.
 pub const REPLY_TIMEOUT: Duration = Duration::from_secs(1);
+/// Quanto o servidor MCP espera a confirmação do `open-sql` (maior que [`OPEN_SQL_WAIT`]).
+pub const OPEN_SQL_TIMEOUT: Duration = Duration::from_secs(5);
+/// Teto para a janela abrir a aba do `open-sql` antes de o socket desistir e responder `erro`.
+pub const OPEN_SQL_WAIT: Duration = Duration::from_secs(2);
 /// Teto de um alias ou de um banco no protocolo, em bytes (o mesmo de `Request::open`).
 const MAX_NAME: usize = 256;
 /// A maior linha aceita. No pior caso o JSON escapa cada byte do SQL como `\u00XX` (6 bytes), e
@@ -143,9 +152,108 @@ pub enum DeliverError {
     /// A janela respondeu `erro`: não entende o pedido (versão antiga, ou um campo recusado).
     #[error("a janela aberta não entendeu o pedido")]
     Refused,
+    /// A janela respondeu `erro <motivo>`: recusou abrir a aba, ou desistiu por tempo.
+    #[error("a janela recusou o pedido: {0}")]
+    Denied(String),
+    /// A janela fechou a conexão antes de responder.
+    #[error("a janela fechou antes de responder")]
+    Closed,
     /// Falha de E/S depois de conectar (timeout, ou a conexão caiu sem resposta).
     #[error("a janela aberta não respondeu: {0}")]
     Io(#[source] io::Error),
+}
+
+/// O estado de um `open-sql` na fila da janela: o socket só confirma depois que ela diz o
+/// resultado, e um pedido já estourado no teto não pode virar aba depois.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Gate {
+    Waiting,
+    Applying,
+    Abandoned,
+}
+
+/// Um pedido que a thread do socket entrega à janela. Nos verbos antigos (`focus`, `open`), a
+/// janela não responde: o socket já devolve `ok`. No `open-sql`, ela chama [`Delivery::begin`]
+/// antes de aplicar e depois [`Delivery::accept`] ou [`Delivery::reject`].
+pub struct Delivery {
+    request: Request,
+    reply: Option<SyncSender<Result<(), String>>>,
+    gate: Arc<Mutex<Gate>>,
+    deadline: Instant,
+}
+
+impl Delivery {
+    fn new(request: Request, reply: Option<SyncSender<Result<(), String>>>, deadline: Instant) -> Self {
+        Delivery { request, reply, gate: Arc::new(Mutex::new(Gate::Waiting)), deadline }
+    }
+
+    pub fn request(&self) -> &Request {
+        &self.request
+    }
+
+    /// Reserva o pedido para abrir a aba; `false` se o cliente desistiu no teto ou a janela já o
+    /// abandonou. Nesse caso a janela não pode aplicar o pedido.
+    pub fn begin(&self) -> bool {
+        let mut gate = lock_gate(&self.gate);
+        if *gate == Gate::Waiting && Instant::now() <= self.deadline {
+            *gate = Gate::Applying;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Confirma que a aba foi aberta.
+    pub fn accept(self) {
+        self.finish(Ok(()));
+    }
+
+    /// Recusa o pedido, com o motivo que volta ao MCP.
+    pub fn reject(self, motivo: impl Into<String>) {
+        self.finish(Err(motivo.into()));
+    }
+
+    fn finish(self, result: Result<(), String>) {
+        if let Some(reply) = self.reply {
+            _ = reply.send(result);
+        }
+    }
+}
+
+fn lock_gate(gate: &Mutex<Gate>) -> MutexGuard<'_, Gate> {
+    gate.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Quanto esperar o resultado do `open-sql` (parametrizado para testes).
+fn wait_result(rx: &mpsc::Receiver<Result<(), String>>, gate: &Mutex<Gate>, wait: Duration) -> Result<(), String> {
+    match rx.recv_timeout(wait) {
+        Ok(result) => result,
+        Err(RecvTimeoutError::Disconnected) => {
+            Err("a janela do my-gui fechou antes de abrir a aba. Nada foi aberto nem executado.".into())
+        }
+        Err(RecvTimeoutError::Timeout) => {
+            let mut state = lock_gate(gate);
+            if *state == Gate::Waiting {
+                *state = Gate::Abandoned;
+                return Err(format!(
+                    "a janela do my-gui não abriu a aba em {} s (pedido cancelado). Nada foi aberto nem executado.",
+                    wait.as_secs()
+                ));
+            }
+            drop(state);
+            // a janela já tinha começado a aplicar antes do teto: espera o resultado real, ainda com
+            // limite para nenhuma thread ficar presa a uma janela travada
+            match rx.recv_timeout(Duration::from_secs(1)) {
+                Ok(result) => result,
+                Err(RecvTimeoutError::Disconnected) => {
+                    Err("a janela do my-gui fechou antes de abrir a aba. Nada foi aberto nem executado.".into())
+                }
+                Err(RecvTimeoutError::Timeout) => {
+                    Err("a janela do my-gui não respondeu depois de começar a abrir a aba.".into())
+                }
+            }
+        }
+    }
 }
 
 /// Tenta entregar `request` à janela que já escuta em `path`; senão passa a ser a principal.
@@ -192,9 +300,19 @@ pub fn deliver(path: &Path, request: &Request, timeout: Duration) -> Result<(), 
         }
         Err(e) => return Err(DeliverError::Io(e)),
     };
-    match exchange(stream, request, timeout).map_err(DeliverError::Io)?.as_str() {
+    let reply = match exchange(stream, request, timeout) {
+        Ok(reply) => reply,
+        Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Err(DeliverError::Closed),
+        Err(e) => return Err(DeliverError::Io(e)),
+    };
+    match reply.as_str() {
         "ok" => Ok(()),
-        _ => Err(DeliverError::Refused),
+        "erro" => Err(DeliverError::Refused),
+        // a janela escreve uma linha só: qualquer resto depois de `erro ` é o motivo
+        other => match other.strip_prefix("erro ") {
+            Some(motivo) => Err(DeliverError::Denied(motivo.to_string())),
+            None => Err(DeliverError::Refused),
+        },
     }
 }
 
@@ -225,13 +343,34 @@ fn send(stream: UnixStream, request: &Request, timeout: Duration) -> io::Result<
 
 impl Primary {
     /// Atende os pedidos numa thread própria e os entrega em `tx`. Segure o [`Guard`] até sair.
+    /// Só para os verbos antigos (`focus`, `open`); o app usa [`Primary::serve_deliveries`] para
+    /// confirmar o `open-sql` só depois de a aba existir.
     pub fn serve(self, tx: async_channel::Sender<Request>) -> Guard {
+        let closed_tx = tx.clone();
+        self.serve_loop(move |stream| handle_legacy(stream, &tx), move || closed_tx.is_closed())
+    }
+
+    /// Como [`Primary::serve`], mas entrega [`Delivery`] para a janela responder o `open-sql`.
+    pub fn serve_deliveries(self, tx: async_channel::Sender<Delivery>) -> Guard {
+        self.serve_deliveries_with_wait(tx, OPEN_SQL_WAIT)
+    }
+
+    fn serve_deliveries_with_wait(self, tx: async_channel::Sender<Delivery>, wait: Duration) -> Guard {
+        let closed_tx = tx.clone();
+        self.serve_loop(move |stream| handle(stream, &tx, wait), move || closed_tx.is_closed())
+    }
+
+    fn serve_loop<F, C>(self, mut handle_stream: F, mut closed: C) -> Guard
+    where
+        F: FnMut(UnixStream) -> io::Result<()> + Send + 'static,
+        C: FnMut() -> bool + Send + 'static,
+    {
         let guard = Guard { path: self.path, ino: self.ino };
         let listener = self.listener;
         let spawned = std::thread::Builder::new().name("my-gui-instancia".into()).spawn(move || {
             for stream in listener.incoming() {
                 let Ok(stream) = stream else { continue };
-                if handle(stream, &tx).is_err() && tx.is_closed() {
+                if handle_stream(stream).is_err() && closed() {
                     break;
                 }
             }
@@ -243,19 +382,59 @@ impl Primary {
     }
 }
 
-fn handle(mut stream: UnixStream, tx: &async_channel::Sender<Request>) -> io::Result<()> {
+/// Lê uma linha do cliente e devolve o pedido decodificado (ou `None`, se inválida/truncada).
+fn read_request(stream: &mut UnixStream) -> io::Result<Option<Request>> {
     stream.set_read_timeout(Some(Duration::from_millis(500)))?;
     stream.set_write_timeout(Some(Duration::from_millis(500)))?;
     // bytes e não `String`: um corte no meio de um caractere não pode impedir a resposta `erro`
     let mut line = Vec::new();
-    let read = BufReader::new((&stream).take(MAX_LINE)).read_until(b'\n', &mut line);
-    let request = read.ok().and_then(|_| std::str::from_utf8(&line).ok()).and_then(Request::decode);
-    match request {
+    let read = BufReader::new((&*stream).take(MAX_LINE)).read_until(b'\n', &mut line);
+    Ok(read.ok().and_then(|_| std::str::from_utf8(&line).ok()).and_then(Request::decode))
+}
+
+fn handle_legacy(mut stream: UnixStream, tx: &async_channel::Sender<Request>) -> io::Result<()> {
+    match read_request(&mut stream)? {
         Some(request) => {
             tx.send_blocking(request).map_err(|_| io::Error::from(io::ErrorKind::BrokenPipe))?;
             stream.write_all(b"ok\n")
         }
         None => stream.write_all(b"erro\n"),
+    }
+}
+
+fn handle(mut stream: UnixStream, tx: &async_channel::Sender<Delivery>, wait: Duration) -> io::Result<()> {
+    let Some(request) = read_request(&mut stream)? else {
+        return stream.write_all(b"erro\n");
+    };
+    if !matches!(request, Request::OpenSql { .. }) {
+        let delivery = Delivery::new(request, None, Instant::now() + wait);
+        tx.send_blocking(delivery).map_err(|_| io::Error::from(io::ErrorKind::BrokenPipe))?;
+        return stream.write_all(b"ok\n");
+    }
+    let (reply, rx) = mpsc::sync_channel(1);
+    let deadline = Instant::now() + wait;
+    let delivery = Delivery::new(request, Some(reply), deadline);
+    let gate = Arc::clone(&delivery.gate);
+    if let Err(e) = tx.send_blocking(delivery) {
+        // janela fechou entre a leitura e a entrega: devolve o motivo real em vez de `ok`
+        drop(e.0);
+        return write_reply(
+            &mut stream,
+            Err("a janela do my-gui fechou antes de abrir a aba. Nada foi aberto nem executado.".into()),
+        );
+    }
+    let result = wait_result(&rx, &gate, wait);
+    write_reply(&mut stream, result)
+}
+
+fn write_reply(stream: &mut UnixStream, result: Result<(), String>) -> io::Result<()> {
+    match result {
+        Ok(()) => stream.write_all(b"ok\n"),
+        Err(motivo) => {
+            // uma linha só no protocolo: motivo com quebra de linha viraria lixo para o cliente
+            let motivo: String = motivo.chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
+            writeln!(stream, "erro {}", motivo.trim())
+        }
     }
 }
 
@@ -398,7 +577,7 @@ mod tests {
     fn unresponsive_primary_times_out_instead_of_hanging() {
         let (dir, path) = temp_socket("hang");
         let _listener = UnixListener::bind(&path).unwrap(); // escuta mas nunca atende
-        let started = std::time::Instant::now();
+        let started = Instant::now();
         let result = claim(&path, &Request::Focus, false, Duration::from_millis(100));
         assert!(result.is_err());
         assert!(started.elapsed() < Duration::from_secs(2));
@@ -471,6 +650,78 @@ mod tests {
         let result = deliver(&path, &pedido, T_LONG);
         antiga.join().unwrap();
         assert!(matches!(result, Err(DeliverError::Refused | DeliverError::Io(_))), "{result:?}");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn open_sql_so_responde_ok_depois_de_a_janela_aceitar() {
+        let (dir, path) = temp_socket("aceita");
+        let (tx, rx) = async_channel::unbounded();
+        let _guard = primary(&path).serve_deliveries(tx);
+        let pedido = sql_request("SELECT 1");
+        let path2 = path.clone();
+        let worker = std::thread::spawn(move || deliver(&path2, &pedido, T_LONG));
+        let delivery = rx.recv_blocking().unwrap();
+        assert!(matches!(delivery.request(), Request::OpenSql { .. }));
+        std::thread::sleep(Duration::from_millis(80));
+        assert!(!worker.is_finished(), "não pode responder ok antes de a aba existir");
+        assert!(delivery.begin());
+        delivery.accept();
+        assert!(worker.join().unwrap().is_ok(), "a janela aceitou");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn janela_que_recusa_devolve_o_motivo() {
+        let (dir, path) = temp_socket("recusa");
+        let (tx, rx) = async_channel::unbounded();
+        let _guard = primary(&path).serve_deliveries(tx);
+        let path2 = path.clone();
+        let worker = std::thread::spawn(move || deliver(&path2, &sql_request("SELECT 1"), T_LONG));
+        let delivery = rx.recv_blocking().unwrap();
+        assert!(delivery.begin());
+        delivery.reject("'local': a conexão é de Produção");
+        match worker.join().unwrap() {
+            Err(DeliverError::Denied(motivo)) => assert!(motivo.contains("Produção"), "{motivo}"),
+            outro => panic!("esperava recusa com motivo, veio {outro:?}"),
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn janela_que_fecha_antes_devolve_erro_e_nao_ok() {
+        let (dir, path) = temp_socket("fecha");
+        let (tx, rx) = async_channel::unbounded();
+        let _guard = primary(&path).serve_deliveries(tx);
+        let path2 = path.clone();
+        let worker = std::thread::spawn(move || deliver(&path2, &sql_request("SELECT 1"), T_LONG));
+        let delivery = rx.recv_blocking().unwrap();
+        assert!(delivery.begin());
+        drop(delivery); // a janela fechou entre pegar o pedido e abrir a aba
+        match worker.join().unwrap() {
+            Err(DeliverError::Denied(motivo)) => assert!(motivo.contains("fechou antes"), "{motivo}"),
+            outro => panic!("esperava janela fechada, veio {outro:?}"),
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn teto_estourado_cancela_e_pedido_nao_abre_depois() {
+        let (dir, path) = temp_socket("teto");
+        let (tx, rx) = async_channel::unbounded();
+        let _guard = primary(&path).serve_deliveries_with_wait(tx, Duration::from_millis(80));
+        let path2 = path.clone();
+        let worker = std::thread::spawn(move || deliver(&path2, &sql_request("SELECT 1"), T_LONG));
+        // a janela está ocupada e só pega o pedido depois do teto
+        let result = worker.join().unwrap();
+        match result {
+            Err(DeliverError::Denied(motivo)) => {
+                assert!(motivo.contains("cancelado") && motivo.contains("Nada foi aberto"), "{motivo}");
+            }
+            outro => panic!("esperava erro de teto, veio {outro:?}"),
+        }
+        let delivery = rx.recv_blocking().unwrap();
+        assert!(!delivery.begin(), "pedido que estourou o teto não pode abrir a aba depois");
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

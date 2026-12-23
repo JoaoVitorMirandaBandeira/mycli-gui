@@ -33,16 +33,17 @@ fn harness_active() -> bool {
 
 /// Pedido de uma segunda execução, aplicado na janela que já está aberta: traz a janela para a
 /// frente e, com alias, abre uma aba nessa conexão. O `open-sql` abre uma aba com o SQL no editor,
-/// sem executá-lo, e só traz a janela para a frente se ela abrir (#41).
+/// sem executá-lo, responde ao socket só depois (ok ou o motivo da recusa) e só traz a janela para
+/// a frente se ela abrir (#41).
 #[cfg(unix)]
 fn apply_request(
-    request: mygui::instance::Request,
+    delivery: mygui::instance::Delivery,
     main: &gpui_kit::Entity<MainWindow>,
     window: &mut gpui_kit::Window,
     cx: &mut gpui_kit::App,
 ) {
     use mygui::instance::Request;
-    match request {
+    match delivery.request().clone() {
         Request::Focus => window.activate_window(),
         Request::Open(alias) => {
             window.activate_window();
@@ -53,11 +54,20 @@ fn apply_request(
             }
         }
         Request::OpenSql { alias, database, sql } => {
-            // o MCP já filtrou; a janela confere de novo (alias não salvo, Produção) antes de abrir
+            // o teto pode ter estourado enquanto o pedido esperava: aí não abre a aba depois
+            if !delivery.begin() {
+                return;
+            }
             let opened = main.update(cx, |main, cx| main.open_sql_tab(&alias, database.as_deref(), &sql, window, cx));
             match opened {
-                Ok(()) => window.activate_window(),
-                Err(e) => logfile::warn(&format!("pedido para abrir SQL em '{alias}' recusado: {e}")),
+                Ok(()) => {
+                    delivery.accept();
+                    window.activate_window();
+                }
+                Err(e) => {
+                    logfile::warn(&format!("pedido para abrir SQL em '{alias}' recusado: {e}"));
+                    delivery.reject(e);
+                }
             }
         }
     }
@@ -69,7 +79,7 @@ enum Single {
     /// Outra janela já estava aberta e recebeu o pedido: esta execução pode sair.
     Forwarded,
     /// Esta é a janela principal; os pedidos das próximas execuções chegam pelo canal.
-    Primary(async_channel::Receiver<mygui::instance::Request>, mygui::instance::Guard),
+    Primary(async_channel::Receiver<mygui::instance::Delivery>, mygui::instance::Guard),
     /// Sem instância única (erro no socket): abre a janela normalmente.
     Off,
 }
@@ -83,7 +93,7 @@ fn single_instance(args: &cli::Args) -> Single {
         Ok(Claim::Forwarded) => Single::Forwarded,
         Ok(Claim::Primary(primary)) => {
             let (tx, rx) = async_channel::unbounded();
-            Single::Primary(rx, primary.serve(tx))
+            Single::Primary(rx, primary.serve_deliveries(tx))
         }
         Err(e) => {
             logfile::warn(&format!("instância única desligada: {e}"));
@@ -284,9 +294,9 @@ fn main() {
                     #[cfg(unix)]
                     if let Some(requests) = requests {
                         cx.spawn(async move |cx| {
-                            while let Ok(request) = requests.recv().await {
+                            while let Ok(delivery) = requests.recv().await {
                                 cx.update(|cx| {
-                                    _ = handle.update(cx, |_, window, cx| apply_request(request, &main, window, cx));
+                                    _ = handle.update(cx, |_, window, cx| apply_request(delivery, &main, window, cx));
                                 });
                             }
                         })
