@@ -53,7 +53,7 @@ pub enum Operacao {
     },
     AlterarColuna {
         tipo: Tipo,
-        nulo: bool,
+        nulidade: Nulidade,
         padrao: bool,
         gerada: bool,
         collation: bool,
@@ -96,6 +96,17 @@ pub enum Tipo {
         in_place: bool,
     },
     Trocado,
+}
+
+/// Sentido da mudança de nulidade da coluna.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Nulidade {
+    /// A nulidade não muda.
+    Igual,
+    /// `NULL` → `NOT NULL`: recusa valores nulos e reconstrói a tabela.
+    ParaNaoNulo,
+    /// `NOT NULL` → `NULL`: passa a aceitar nulos e reconstrói a tabela sem cópia completa.
+    ParaNulo,
 }
 
 /// SQL gerado e as mudanças que ele faz. `sql` vazio quando o rascunho não muda nada.
@@ -282,6 +293,16 @@ fn especial(tipo: &str) -> bool {
     matches!(tipo.to_ascii_uppercase().as_str(), "FULLTEXT" | "SPATIAL")
 }
 
+/// Tipo de índice que vale na comparação: vazio é `BTREE`.
+fn tipo_indice_efetivo(tipo: &str) -> &str {
+    if tipo.is_empty() { "BTREE" } else { tipo }
+}
+
+/// Índice com o tipo efetivo, para comparar com o original.
+fn indice_efetivo(ix: &Indice) -> Indice {
+    Indice { tipo: tipo_indice_efetivo(&ix.tipo).into(), ..ix.clone() }
+}
+
 fn em_indice_ou_chave(orig: &Tabela, nome: &str) -> bool {
     let chave = chave_nome(nome);
     orig.indices.iter().any(|ix| ix.colunas.iter().any(|c| chave_nome(&c.nome) == chave))
@@ -439,9 +460,16 @@ impl<'a> Gerador<'a> {
             } else {
                 Tipo::Igual
             };
+            let nulidade = if !tem("nulo") {
+                Nulidade::Igual
+            } else if c.coluna.nulo {
+                Nulidade::ParaNulo
+            } else {
+                Nulidade::ParaNaoNulo
+            };
             let operacao = Operacao::AlterarColuna {
                 tipo,
-                nulo: tem("nulo"),
+                nulidade,
                 padrao: tem("padrão"),
                 gerada: tem("expressão gerada"),
                 collation: tem("collation"),
@@ -531,7 +559,10 @@ impl<'a> Gerador<'a> {
                         .iter()
                         .find(|x| x.nome == o)
                         .ok_or_else(|| EdicaoError::OrigemDesconhecida(o.to_string()))?;
-                    let attrs = mudanca_indice(antigo, &indice_com(d, |id| chave_origem(r, id)));
+                    let attrs = mudanca_indice(
+                        &indice_efetivo(antigo),
+                        &indice_efetivo(&indice_com(d, |id| chave_origem(r, id))),
+                    );
                     let renomeado = d.nome != antigo.nome;
                     let primario = antigo.nome == "PRIMARY" || d.nome == "PRIMARY";
                     let toca = toca || antigo.colunas.iter().any(|c| self.recriadas.contains(&chave_nome(&c.nome)));
@@ -869,6 +900,21 @@ mod tests {
     }
 
     #[test]
+    fn tipo_de_indice_vazio_equivale_a_btree() {
+        let mut t = base();
+        t.colunas.push(coluna("x", "int"));
+        t.indices.push(indice("ix_x", false, &["x"]));
+        let mut r = Rascunho::de(&t);
+        r.indices.iter_mut().find(|ix| ix.nome == "ix_x").unwrap().tipo.clear();
+        assert_eq!(sql_de(&t, &r), "");
+
+        t.indices.iter_mut().find(|ix| ix.nome == "ix_x").unwrap().tipo.clear();
+        let mut r = Rascunho::de(&t);
+        r.indices.iter_mut().find(|ix| ix.nome == "ix_x").unwrap().tipo = "BTREE".into();
+        assert_eq!(sql_de(&t, &r), "");
+    }
+
+    #[test]
     fn renomear_coluna_de_fk_com_mudanca_de_tipo_recria_a_fk_em_duas_instrucoes() {
         let mut t = base();
         t.colunas.push(coluna("cli", "int"));
@@ -1111,8 +1157,15 @@ mod tests {
         t.chaves_estrangeiras = vec![chave("fk_cli", &["cli"], "clientes", &["id"])];
         let mut r = Rascunho::de(&t);
         coluna_do(&mut r, "cli").coluna.nulo = true;
-        let sql = sql_de(&t, &r);
-        assert_eq!(sql, "ALTER TABLE `t`\n  MODIFY COLUMN `cli` int NULL;", "{sql}");
+        let a = alterar(&t, &r, Versao::mysql(8, 4, 0)).unwrap();
+        assert_eq!(a.sql, "ALTER TABLE `t`\n  MODIFY COLUMN `cli` int NULL;", "{}", a.sql);
+        assert!(
+            a.mudancas
+                .iter()
+                .any(|m| matches!(m.operacao, Operacao::AlterarColuna { nulidade: Nulidade::ParaNulo, .. })),
+            "{:?}",
+            a.mudancas
+        );
     }
 
     #[test]
@@ -1163,6 +1216,11 @@ mod tests {
         assert!(m.perde_dados, "{m:?}");
         assert!(m.descricao.contains("tipo"), "{}", m.descricao);
         assert!(m.descricao.contains("nulo"), "{}", m.descricao);
+        assert!(
+            matches!(m.operacao, Operacao::AlterarColuna { nulidade: Nulidade::ParaNaoNulo, .. }),
+            "{:?}",
+            m.operacao
+        );
     }
 
     #[test]

@@ -2073,6 +2073,16 @@ fn table_edit_algoritmo_no_servidor() {
         |r| coluna_do_rascunho(r, "x").coluna.nulo = false,
     );
 
+    let nao_nulo = "CREATE TABLE t (id INT NOT NULL PRIMARY KEY, x INT NOT NULL) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci";
+    let inserts_nao_nulo = ["INSERT INTO t VALUES (1, 10)", "INSERT INTO t VALUES (2, 20)"];
+    executar_caso_algoritmo(
+        &mut s,
+        banco,
+        versao,
+        Cenario::novo("mudar coluna para NULL", "t", &[nao_nulo], &inserts_nao_nulo),
+        |r| coluna_do_rascunho(r, "x").coluna.nulo = true,
+    );
+
     let posicao = "CREATE TABLE t (id INT NOT NULL PRIMARY KEY, a INT NULL, b INT NULL) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci";
     let inserts_posicao = ["INSERT INTO t VALUES (1, 10, 20)", "INSERT INTO t VALUES (2, 30, 40)"];
     executar_caso_algoritmo(

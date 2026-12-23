@@ -7,7 +7,7 @@ mod rascunho;
 mod validar;
 
 pub use algoritmo::{Algoritmo, Nivel, Servidor, Versao, algoritmo};
-pub use alterar::{Alteracao, Mudanca, Operacao, Tipo, alterar, criar};
+pub use alterar::{Alteracao, Mudanca, Nulidade, Operacao, Tipo, alterar, criar};
 pub use rascunho::{Alvo, ChaveRascunho, ColunaIndiceRascunho, ColunaRascunho, IndiceRascunho, Rascunho};
 pub use validar::{Problema, validar};
 

@@ -7,7 +7,7 @@
 //! "Online DDL" do MariaDB, ainda sem conferência contra esses servidores: onde o nível difere do
 //! MySQL 8.4 verificado, a resposta conservadora é `CopiaTabela`. Versões anteriores ao MySQL 5.7
 //! e ao MariaDB 10.3 também são `CopiaTabela`: não há regra conhecida para elas.
-use super::alterar::{Mudanca, Operacao, Tipo};
+use super::alterar::{Mudanca, Nulidade, Operacao, Tipo};
 
 /// Do mais barato para o mais caro: a ordem derivada é a ordem de comparação.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -189,7 +189,7 @@ fn avalia(m: &Mudanca, v: Versao) -> Algoritmo {
                 copia(v, "\"Renaming a column\": versão fora da regra instantânea verificada; cópia")
             }
         }
-        Operacao::AlterarColuna { tipo, nulo, padrao, gerada, collation, auto_incremento, outro, posicao } => {
+        Operacao::AlterarColuna { tipo, nulidade, padrao, gerada, collation, auto_incremento, outro, posicao } => {
             // "Changing the column data type": troca de tipo reescreve cada valor.
             if let Tipo::Trocado = tipo {
                 return copia(v, "\"Changing the column data type\": troca de tipo reescreve a tabela");
@@ -210,15 +210,28 @@ fn avalia(m: &Mudanca, v: Versao) -> Algoritmo {
             if *auto_incremento {
                 return copia(v, "AUTO_INCREMENT ligado ou desligado: tratado como cópia por cautela");
             }
-            if *nulo {
-                if m.tabela_fulltext {
-                    return copia(
-                        v,
-                        "\"Making a column NOT NULL\": com índice FULLTEXT, reconstrói a tabela por cópia",
-                    );
+            match nulidade {
+                Nulidade::Igual => {}
+                Nulidade::ParaNaoNulo => {
+                    if m.tabela_fulltext {
+                        return copia(
+                            v,
+                            "\"Making a column NOT NULL\": com índice FULLTEXT, reconstrói a tabela por cópia",
+                        );
+                    }
+                    // "Making a column NOT NULL": reconstrói a tabela, sem copiar por completo.
+                    return no_lugar(v, "\"Making a column NOT NULL\": reconstrói a tabela, sem cópia completa");
                 }
-                // "Making a column NOT NULL": reconstrói a tabela, sem copiar por completo.
-                return no_lugar(v, "\"Making a column NOT NULL\": reconstrói a tabela, sem cópia completa");
+                Nulidade::ParaNulo => {
+                    if m.tabela_fulltext {
+                        return copia(
+                            v,
+                            "\"Making a column NULL\": com índice FULLTEXT, reconstrói a tabela por cópia",
+                        );
+                    }
+                    // "Making a column NULL": também reconstrói a tabela sem cópia completa no MySQL 8.4.
+                    return no_lugar(v, "\"Making a column NULL\": reconstrói a tabela, sem cópia completa");
+                }
             }
             if *posicao {
                 if m.tabela_fulltext {
@@ -312,7 +325,7 @@ mod tests {
     fn altera(tipo: Tipo) -> Op {
         Op::AlterarColuna {
             tipo,
-            nulo: false,
+            nulidade: Nulidade::Igual,
             padrao: false,
             gerada: false,
             collation: false,
@@ -418,7 +431,7 @@ mod tests {
         assert_eq!(nivel(muda(altera(Tipo::VarcharAmpliado { in_place: true })), v), Nivel::NoLugar);
         let collation = Op::AlterarColuna {
             tipo: Tipo::Igual,
-            nulo: false,
+            nulidade: Nulidade::Igual,
             padrao: false,
             gerada: false,
             collation: true,
@@ -429,7 +442,7 @@ mod tests {
         assert_eq!(nivel(muda(collation), v), Nivel::CopiaTabela);
         let ligar_ai = Op::AlterarColuna {
             tipo: Tipo::Igual,
-            nulo: false,
+            nulidade: Nulidade::Igual,
             padrao: false,
             gerada: false,
             collation: false,
@@ -443,9 +456,9 @@ mod tests {
     #[test]
     fn nulo_posicao_e_comentario_reconstroem_sem_copia_e_mensagem_diz_isso() {
         let v = Versao::mysql(8, 4, 0);
-        let nulo = Op::AlterarColuna {
+        let com_nulidade = |nulidade| Op::AlterarColuna {
             tipo: Tipo::Igual,
-            nulo: true,
+            nulidade,
             padrao: false,
             gerada: false,
             collation: false,
@@ -453,18 +466,27 @@ mod tests {
             outro: false,
             posicao: false,
         };
-        let a = algoritmo(&[muda(nulo)], v);
-        assert_eq!(a.nivel, Nivel::NoLugar);
-        assert!(a.motivo.contains("reconstrói"), "{}", a.motivo);
+        let para_nao_nulo = algoritmo(&[muda(com_nulidade(Nulidade::ParaNaoNulo))], v);
+        assert_eq!(para_nao_nulo.nivel, Nivel::NoLugar);
+        assert!(para_nao_nulo.motivo.contains("NOT NULL"), "{}", para_nao_nulo.motivo);
+        assert!(para_nao_nulo.motivo.contains("reconstrói"), "{}", para_nao_nulo.motivo);
+
+        let para_nulo = algoritmo(&[muda(com_nulidade(Nulidade::ParaNulo))], v);
+        assert_eq!(para_nulo.nivel, Nivel::NoLugar);
+        assert!(para_nulo.motivo.contains("column NULL"), "{}", para_nulo.motivo);
+        assert!(!para_nulo.motivo.contains("NOT NULL"), "{}", para_nulo.motivo);
+        assert!(para_nulo.motivo.contains("reconstrói"), "{}", para_nulo.motivo);
     }
 
     #[test]
     fn fulltext_exige_copia_para_alterar_nulidade_ou_posicao() {
         let v = Versao::mysql(8, 4, 0);
-        for (nulo, posicao) in [(true, false), (false, true)] {
+        for (nulidade, posicao) in
+            [(Nulidade::ParaNaoNulo, false), (Nulidade::ParaNulo, false), (Nulidade::Igual, true)]
+        {
             let op = Op::AlterarColuna {
                 tipo: Tipo::Igual,
-                nulo,
+                nulidade,
                 padrao: false,
                 gerada: false,
                 collation: false,
@@ -498,7 +520,7 @@ mod tests {
         assert_eq!(nivel(rename, v), Nivel::NoLugar);
         let mut comment = muda(Op::AlterarColuna {
             tipo: Tipo::Igual,
-            nulo: false,
+            nulidade: Nulidade::Igual,
             padrao: false,
             gerada: false,
             collation: false,
