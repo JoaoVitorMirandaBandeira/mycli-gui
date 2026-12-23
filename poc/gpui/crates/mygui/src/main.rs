@@ -144,17 +144,24 @@ fn run_mcp() {
                 cli::EXIT_FAILURE
             }
         };
-        // as sessões saem antes do processo; `exit` não roda os destrutores do resto
+        // as sessões e os túneis `ssh` saem antes do processo; `exit` não roda os destrutores do resto
         drop(server);
+        mygui_db::tunnel::close_all();
         std::process::exit(code);
     });
     mygui::mcp_cofre::atender_no_gpui(recebidos);
     // o GPUI só volta se o servidor já caiu: a thread tem de ter terminado com pânico
     let code = if servidor.join().is_ok() { 0 } else { cli::EXIT_FAILURE };
+    mygui_db::tunnel::close_all();
     std::process::exit(code);
 }
 
 fn main() {
+    // o `ssh` chama este executável como askpass para a frase da chave (#29): antes de qualquer outra
+    // coisa, porque o pedido chega como argumento e não é uma linha de comando
+    if let Some(code) = mygui_db::tunnel::askpass_se_chamado() {
+        std::process::exit(code);
+    }
     let started = Instant::now();
     // Argumentos antes de tudo: --help/--version não precisam de display, banco nem ambiente.
     let mut raw = Vec::new();

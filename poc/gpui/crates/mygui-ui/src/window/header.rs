@@ -60,6 +60,12 @@ pub(super) fn render(
         Status::Failed(e) => (p.err, e.clone(), p.err),
         Status::NeedsPassword => (p.err, "senha necessária: clique para informar".into(), p.err),
         Status::Denied(_) => (p.err, "acesso negado: clique para informar a senha".into(), p.err),
+        Status::NeedsPassphrase { recusada: false, .. } => {
+            (p.err, "frase da chave SSH necessária: clique para informar".into(), p.err)
+        }
+        Status::NeedsPassphrase { recusada: true, .. } => {
+            (p.err, "frase da chave SSH recusada: clique para informar de novo".into(), p.err)
+        }
         Status::Disconnected => (p.mut_, "desconectado: clique para conectar".into(), p.mut_),
     };
     let server = match &connection.status {
@@ -78,6 +84,8 @@ pub(super) fn render(
     let failed = matches!(connection.status, Status::Failed(_) | Status::Disconnected);
     let disconnected = connection.is_disconnected();
     let ask_password = connection.status.needs_password();
+    let ask_passphrase = connection.status.needs_passphrase();
+    let via = connection.info.ssh_host.clone();
     let denied_detail = match &connection.status {
         Status::Denied(e) => Some(e.clone()),
         _ => None,
@@ -98,6 +106,8 @@ pub(super) fn render(
         Some(format!("{detail}\n\nClique para informar a senha de novo (ela fica só na memória).").into())
     } else if ask_password {
         Some("Esta conexão não guarda a senha. Clique para informar (ela fica só na memória).".into())
+    } else if ask_passphrase {
+        Some("A chave SSH deste túnel pede frase. Clique para informar (ela pode ir para o cofre do sistema).".into())
     } else {
         warning.map(|w| format!("Conectado, mas faltou ler {w}").into())
     };
@@ -122,6 +132,14 @@ pub(super) fn render(
                 d.cursor_pointer().on_click(move |_, _: &mut Window, cx: &mut App| {
                     let conn = ask_conn.clone();
                     ask_win.update(cx, |w, cx| w.ask_password(conn, true, cx));
+                })
+            })
+            .when(ask_passphrase, |d| {
+                let conn = conn_entity.clone();
+                let win = win.clone();
+                d.cursor_pointer().on_click(move |_, _: &mut Window, cx: &mut App| {
+                    let conn = conn.clone();
+                    win.update(cx, |w, cx| w.ask_passphrase(conn, true, cx));
                 })
             })
             .when_some(hint, |d, hint| d.tooltip(move |window, cx| Tooltip::new(hint.clone()).build(window, cx)))
@@ -153,6 +171,7 @@ pub(super) fn render(
                 )
                 .child(div().text_size(px(15.)).font_weight(FontWeight::BOLD).mr_1().child("my"))
                 .child(connection_menu(&win, label, p))
+                .children(via.map(|dest| via_chip(dest, p)))
                 .child(database_menu(&win, &this.db_filter, db, database_hint, p))
                 .children(one_row.then(|| status_chip("status").child(div().truncate().child(status.clone()))))
                 .children((!one_row).then(|| status_chip("status")))
@@ -210,6 +229,31 @@ pub(super) fn render(
         .into_any_element()
 }
 
+/// "via <destino>" quando a conexão passa por túnel SSH (#29). Curto e com largura máxima, para não
+/// empurrar os controles do topo; o nome inteiro aparece no tooltip.
+fn via_chip(destino: String, p: &Palette) -> impl IntoElement {
+    let texto = via_texto(&destino);
+    let inteiro = texto.clone();
+    div()
+        .id("via-tunel")
+        .min_w_0()
+        .flex_shrink(1.)
+        .max_w(px(VIA_MAX_WIDTH))
+        .truncate()
+        .text_size(px(12.5))
+        .text_color(p.mut_)
+        .child(texto)
+        .tooltip(move |window, cx| Tooltip::new(inteiro.clone()).build(window, cx))
+}
+
+/// Largura máxima do "via" no cabeçalho, em px.
+const VIA_MAX_WIDTH: f32 = 150.;
+
+/// O texto do "via" (o destino SSH inteiro; o corte é feito pela largura máxima).
+pub fn via_texto(destino: &str) -> String {
+    format!("via {destino}")
+}
+
 /// "▶ Executar" (vira "■ Cancelar" durante a execução) na aba ativa, de qualquer foco; a dica
 /// "Ctrl+↵" só quando a linha tem espaço.
 fn run_button(p: &Palette, hint: bool, running: bool, cx: &mut Context<MainWindow>) -> impl IntoElement {
@@ -235,6 +279,9 @@ fn database_hint(c: &crate::connection::Connection) -> SharedString {
         (Status::Disconnected, _) => "desconectado: clique no estado para conectar".into(),
         (Status::NeedsPassword | Status::Denied(_), _) => {
             "informe a senha (clique no estado) para listar os bancos".into()
+        }
+        (Status::NeedsPassphrase { .. }, _) => {
+            "informe a frase da chave SSH (clique no estado) para listar os bancos".into()
         }
         (_, Some(w)) => format!("não foi possível ler: {w}").into(),
         _ => "nenhum banco visível para este usuário".into(),

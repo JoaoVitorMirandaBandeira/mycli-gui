@@ -410,6 +410,8 @@ impl Server {
         let key = (alias.to_string(), db.map(str::to_string));
         if !self.sessions.contains_key(&key) {
             let mut info: ConnInfo = self.connection(alias)?.info.clone();
+            // como está no `~/.myclirc`: a conferência depois de ler o cofre compara com ela
+            let salva = info.clone();
             if info.password.is_none() {
                 let senha = self.senha_guardada(alias, &info)?;
                 // o cofre pode ter demorado: antes de conectar, a conexão ainda tem de ser a mesma e não de Produção
@@ -419,7 +421,16 @@ impl Server {
             if let Some(db) = db {
                 info.db = Some(db.to_string());
             }
-            let session = Session::connect(&info).map_err(|e| format!("não conectou em '{alias}': {e}"))?;
+            let session = match Session::connect(&info) {
+                Ok(session) => session,
+                // a chave SSH do túnel pede frase (ou a que o app tem não serviu): a do cofre, se houver (#29),
+                // uma tentativa. A recusada também é relida do cofre: a frase pode ter sido trocada pela janela
+                Err(DbError::TunnelFrasePedida(destino, detalhe) | DbError::TunnelFraseRecusada(destino, detalhe)) => {
+                    self.frase_guardada(alias, &salva, &destino, &detalhe)?;
+                    Session::connect(&info).map_err(|e| format!("não conectou em '{alias}': {e}"))?
+                }
+                Err(e) => return Err(format!("não conectou em '{alias}': {e}")),
+            };
             self.sessions.insert(key.clone(), session);
         }
         let session = self.sessions.get_mut(&key).expect("sessão recém-inserida");
@@ -445,6 +456,34 @@ impl Server {
             ));
         }
         Ok(())
+    }
+
+    /// A frase da chave SSH de `destino` no cofre do sistema, para o túnel de `alias` (#29). Só lê, como
+    /// a senha: sem frase guardada, o MCP recusa e manda guardá-la pela janela. A frase vale só para o
+    /// destino dela (o dono guardado é o próprio destino), e a conexão tem de ser a mesma de antes.
+    fn frase_guardada(&mut self, alias: &str, antes: &ConnInfo, destino: &str, detalhe: &str) -> Result<(), String> {
+        let sem_frase = || {
+            format!(
+                "a chave SSH de '{destino}' não autenticou ({detalhe}) e a frase dela não está guardada no cofre do sistema: guarde-a pelo my-gui (ao conectar) e peça de novo"
+            )
+        };
+        let Some(cofre) = self.cofre.as_mut() else {
+            return Err(sem_frase());
+        };
+        match cofre.ler_chave(&vault::frase_key(destino)) {
+            Ok(Some(guardada)) => {
+                let frase = vault::frase_accept(destino, &guardada.dono, guardada.senha).ok_or_else(sem_frase)?;
+                self.confirmar(alias, antes)?;
+                mygui_db::tunnel::definir_frase(destino, &frase).map_err(|e| e.to_string())
+            }
+            Ok(None) => Err(sem_frase()),
+            Err(falha) => {
+                (self.log)(&format!("mcp: cofre do sistema não respondeu para a frase de '{destino}': {falha}"));
+                Err(format!(
+                    "não consegui ler a frase de '{destino}' no cofre do sistema ({falha}). Abra o my-gui, desbloqueie o cofre do sistema e peça de novo."
+                ))
+            }
+        }
     }
 
     /// A senha de `alias` no cofre do sistema, para conectar quando o `~/.myclirc` não tem (#41). Vale
@@ -907,6 +946,7 @@ mod tests {
 
     use crate::mcp_cofre::Canal;
     use crate::mcp_cofre::falso::{Falso, Resposta};
+    use crate::mcp_cofre::{Cofre, FalhaCofre, Guardada};
 
     use super::*;
 
@@ -1697,6 +1737,109 @@ mod tests {
         assert_eq!(r["result"]["isError"], true);
         assert!(resposta_texto(&r).contains("tem '/' no nome"), "{r}");
         assert_eq!(lidas(&leituras), 0, "leu o cofre para um nome com '/'");
+    }
+
+    /// Cofre de teste para a frase (#29): anota a chave pedida e responde `resposta` (dono e frase), ou falha.
+    struct CofreDeFrase {
+        chave: Arc<Mutex<Option<String>>>,
+        resposta: Option<(&'static str, &'static str)>,
+        falha: bool,
+    }
+
+    impl Cofre for CofreDeFrase {
+        fn ler_chave(&mut self, chave: &str) -> Result<Option<Guardada>, FalhaCofre> {
+            *self.chave.lock().unwrap_or_else(|e| e.into_inner()) = Some(chave.to_string());
+            if self.falha {
+                return Err(FalhaCofre::Indisponivel("cofre trancado".into()));
+            }
+            Ok(self.resposta.map(|(dono, frase)| Guardada { dono: dono.into(), senha: frase.as_bytes().to_vec() }))
+        }
+    }
+
+    /// Um servidor com o `~/.myclirc` de `RC` e, se houver, o cofre de frase de teste.
+    fn servidor_de_frase(cofre: Option<CofreDeFrase>) -> Server {
+        let (myclirc, state) = files(RC);
+        let s = Server::new(Some(myclirc), Some(state), |_| {});
+        match cofre {
+            Some(cofre) => s.with_vault(Box::new(cofre)),
+            None => s,
+        }
+    }
+
+    /// A conexão `sem_senha` como o servidor a vê depois de reler o `~/.myclirc` (como numa chamada).
+    fn info_sem_senha(s: &mut Server) -> ConnInfo {
+        s.refresh().unwrap();
+        s.connection("sem_senha").unwrap().info.clone()
+    }
+
+    #[test]
+    fn frase_sem_cofre_informa_o_que_o_ssh_disse() {
+        let mut s = servidor_de_frase(None);
+        let antes = info_sem_senha(&mut s);
+        let err = s
+            .frase_guardada("sem_senha", &antes, "bastion-mcp-sem-cofre", "bastion: Permission denied (publickey).")
+            .unwrap_err();
+        assert!(err.contains("Permission denied (publickey)") && err.contains("bastion-mcp-sem-cofre"), "{err}");
+        assert!(err.contains("não está guardada no cofre"), "{err}");
+    }
+
+    #[test]
+    fn frase_do_cofre_do_mesmo_destino_e_lida_pela_chave_da_frase() {
+        let chave = Arc::new(Mutex::new(None));
+        let cofre = CofreDeFrase {
+            chave: chave.clone(),
+            resposta: Some(("bastion-mcp-cofre", "frase-sintetica-mcp")),
+            falha: false,
+        };
+        let mut s = servidor_de_frase(Some(cofre));
+        let antes = info_sem_senha(&mut s);
+        let ok = s.frase_guardada("sem_senha", &antes, "bastion-mcp-cofre", "Permission denied (publickey).");
+        mygui_db::tunnel::esquecer_frase("bastion-mcp-cofre");
+        assert!(ok.is_ok(), "{ok:?}");
+        // a leitura é a da frase de SSH (`my-gui-ssh://…`), nunca a da senha do banco (`my-gui://…`)
+        assert_eq!(chave.lock().unwrap().clone(), Some(vault::frase_key("bastion-mcp-cofre")));
+    }
+
+    #[test]
+    fn frase_guardada_para_outro_destino_nao_vale() {
+        let cofre = CofreDeFrase {
+            chave: Arc::new(Mutex::new(None)),
+            resposta: Some(("outro-bastion", "frase-sintetica-mcp")),
+            falha: false,
+        };
+        let mut s = servidor_de_frase(Some(cofre));
+        let antes = info_sem_senha(&mut s);
+        let err =
+            s.frase_guardada("sem_senha", &antes, "bastion-mcp-dono", "Permission denied (publickey).").unwrap_err();
+        assert!(err.contains("não está guardada no cofre"), "{err}");
+        assert!(!err.contains("frase-sintetica-mcp"), "{err}");
+    }
+
+    #[test]
+    fn falha_do_cofre_na_frase_tem_mensagem_propria() {
+        let cofre = CofreDeFrase { chave: Arc::new(Mutex::new(None)), resposta: None, falha: true };
+        let mut s = servidor_de_frase(Some(cofre));
+        let antes = info_sem_senha(&mut s);
+        let err =
+            s.frase_guardada("sem_senha", &antes, "bastion-mcp-falha", "Permission denied (publickey).").unwrap_err();
+        assert!(err.contains("não consegui ler a frase de 'bastion-mcp-falha'"), "{err}");
+    }
+
+    #[test]
+    fn conexao_que_muda_durante_a_leitura_da_frase_nao_usa_a_frase() {
+        let cofre = CofreDeFrase {
+            chave: Arc::new(Mutex::new(None)),
+            resposta: Some(("bastion-mcp-troca", "frase-sintetica-mcp")),
+            falha: false,
+        };
+        let mut s = servidor_de_frase(Some(cofre));
+        // a conexão salva (porta 1) não é mais a que estava antes do cofre (porta 3307)
+        let mut antes = info_sem_senha(&mut s);
+        antes.port = 3307;
+        let err =
+            s.frase_guardada("sem_senha", &antes, "bastion-mcp-troca", "Permission denied (publickey).").unwrap_err();
+        mygui_db::tunnel::esquecer_frase("bastion-mcp-troca");
+        assert!(err.contains("mudou enquanto o cofre respondia"), "{err}");
     }
 
     /// Um servidor com `sem_senha` sem senha no arquivo e um cofre que, antes de responder, roda `mudar`

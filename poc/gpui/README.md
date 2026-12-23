@@ -132,6 +132,8 @@ Linha de comando (`my-gui --help`): `my-gui [ALIAS]` abre a conexão salva no `~
 
 **Atividade do MCP (#41).** Em **Claude (MCP) → Ver atividade do MCP**, o app lê o fim do log (até 1 MiB somando o `v2.log.1`), uma vez por clique (**Reler** repete), e lista cada chamada, mais novas primeiro: hora local, ferramenta, conexão, SQL cortado e se foi **aceita** (passou nas travas do MCP; não diz se a consulta deu certo) ou **recusada**, com o motivo. O texto do log é só mostrado: cada item pode ser copiado (o SQL, quando há; senão a linha), nunca executado. Chamadas recusadas por Produção ou conexão inexistente registram a ferramenta que as pediu.
 
+**Túnel SSH (#29).** O túnel usa o `ssh` do sistema (ProxyJump, porta e chave vêm do `~/.ssh/config`). Se a chave tem frase e não está no agente SSH, o app pede a frase quando a autenticação falha, e pode guardá-la no cofre do sistema para esse destino (o botão **Esquecer** da conexão a tira). A frase chega ao `ssh` por um socket privado, nunca por argumento nem por ambiente; isso pede OpenSSH 8.4 ou mais novo. No Windows é preciso o agente SSH.
+
 **Log.** `~/.cache/my-gui/v2.log` (rotaciona em 1 MiB para `v2.log.1`), sem senhas: toda linha passa por `mygui_core::redact::redact`.
 
 A conexão vem de `MYGUI_DSN`, nunca de um argumento, porque o `ps` mostraria a senha (#21).

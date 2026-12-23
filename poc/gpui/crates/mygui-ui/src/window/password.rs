@@ -66,12 +66,23 @@ impl MainWindow {
         let conn = self.active_connection(cx);
         if conn.read(cx).status.needs_password() {
             self.ask_password(conn, false, cx);
+        } else {
+            self.prompt_passphrase_if_needed(cx);
         }
     }
 
-    /// A conexão mudou de estado: `1045` descarta a senha em memória e pede de novo.
+    /// A conexão mudou de estado: `1045` descarta a senha em memória e pede de novo. A frase da chave
+    /// SSH (#29) segue o mesmo caminho, sem tocar na senha do banco.
     pub(super) fn on_connection_changed(&mut self, conn: &Entity<Connection>, cx: &mut Context<Self>) {
+        self.frase_em_uso(conn, cx);
         let c = conn.read(cx);
+        if c.status.needs_passphrase() {
+            // só a conexão da aba ativa pergunta, como a senha
+            if self.active_connection(cx).entity_id() == conn.entity_id() {
+                self.ask_passphrase(conn.clone(), false, cx);
+            }
+            return;
+        }
         if !c.status.needs_password() {
             return;
         }

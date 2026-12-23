@@ -53,7 +53,13 @@ impl fmt::Debug for Guardada {
 pub trait Cofre {
     /// A senha guardada da conexão `alias`. `Ok(None)` quando não há nenhuma; `Err` quando o cofre
     /// não respondeu (trancado, desbloqueio cancelado, sem serviço de cofre, espera encerrada).
-    fn ler(&mut self, alias: &str) -> Result<Option<Guardada>, FalhaCofre>;
+    fn ler(&mut self, alias: &str) -> Result<Option<Guardada>, FalhaCofre> {
+        self.ler_chave(&vault::key(alias))
+    }
+
+    /// O que está guardado sob `chave` no cofre: a senha de uma conexão ou a frase de um destino SSH
+    /// (#29). Quem chama confere o dono antes de usar.
+    fn ler_chave(&mut self, chave: &str) -> Result<Option<Guardada>, FalhaCofre>;
 }
 
 /// Um pedido de leitura ao GPUI: a chave do cofre, até quando a resposta vale e onde ela vai.
@@ -65,24 +71,24 @@ pub struct Pedido {
     marca: Marca,
 }
 
-/// As conexões com leitura em curso. A marca sai no `Drop`, então a conexão volta a pedir quando o
-/// GPUI termina (ou quando o pedido é descartado sem ser atendido).
+/// As leituras em curso, por chave do cofre. A marca sai no `Drop`, então a leitura volta a pedir
+/// quando o GPUI termina (ou quando o pedido é descartado sem ser atendido).
 struct Marca {
     em_curso: Arc<Mutex<HashSet<String>>>,
-    alias: String,
+    chave: String,
 }
 
 impl Marca {
-    /// A marca da conexão, ou `None` se já há uma leitura dela em curso.
-    fn pedir(em_curso: &Arc<Mutex<HashSet<String>>>, alias: &str) -> Option<Marca> {
-        let nova = travar(em_curso).insert(alias.to_string());
-        nova.then(|| Marca { em_curso: em_curso.clone(), alias: alias.to_string() })
+    /// A marca da chave, ou `None` se já há uma leitura dela em curso.
+    fn pedir(em_curso: &Arc<Mutex<HashSet<String>>>, chave: &str) -> Option<Marca> {
+        let nova = travar(em_curso).insert(chave.to_string());
+        nova.then(|| Marca { em_curso: em_curso.clone(), chave: chave.to_string() })
     }
 }
 
 impl Drop for Marca {
     fn drop(&mut self) {
-        travar(&self.em_curso).remove(&self.alias);
+        travar(&self.em_curso).remove(&self.chave);
     }
 }
 
@@ -117,17 +123,17 @@ impl Canal {
 }
 
 impl Cofre for Canal {
-    fn ler(&mut self, alias: &str) -> Result<Option<Guardada>, FalhaCofre> {
+    fn ler_chave(&mut self, chave: &str) -> Result<Option<Guardada>, FalhaCofre> {
         if self.entrada_fechada.load(Ordering::SeqCst) {
             return Err(entrada_fechada());
         }
-        // uma leitura por conexão: com uma em curso, recusa sem abrir outro pedido de desbloqueio
-        let Some(marca) = Marca::pedir(&self.em_curso, alias) else {
+        // uma leitura por chave: com uma em curso, recusa sem abrir outro pedido de desbloqueio
+        let Some(marca) = Marca::pedir(&self.em_curso, chave) else {
             return Err(FalhaCofre::Demorou);
         };
         let prazo = Instant::now() + self.limite;
         let (resposta, espera) = mpsc::channel();
-        let pedido = Pedido { chave: vault::key(alias), prazo, resposta, marca };
+        let pedido = Pedido { chave: chave.to_string(), prazo, resposta, marca };
         if self.pedidos.send_blocking(pedido).is_err() {
             return Err(FalhaCofre::Indisponivel("o cofre do sistema não está disponível neste processo".into()));
         }
@@ -175,6 +181,7 @@ pub fn atender_no_gpui(pedidos: async_channel::Receiver<Pedido>) {
                 cx.update(|cx| lancar(cx, pedido));
             }
             // o servidor caiu sem sair: sem ele não há o que atender, e o processo não pode ficar de pé
+            mygui_db::tunnel::close_all();
             std::process::exit(EXIT_FAILURE);
         })
         .detach();
@@ -369,7 +376,7 @@ pub(crate) mod falso {
     }
 
     impl Cofre for Falso {
-        fn ler(&mut self, _alias: &str) -> Result<Option<Guardada>, FalhaCofre> {
+        fn ler_chave(&mut self, _chave: &str) -> Result<Option<Guardada>, FalhaCofre> {
             self.leituras.fetch_add(1, Ordering::SeqCst);
             if let Some(antes) = &self.antes {
                 antes();
