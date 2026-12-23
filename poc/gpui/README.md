@@ -5,7 +5,31 @@ Esta é a POC da casca nativa do my-gui. Ela traz:
 - editor SQL com destaque, autocomplete e recolhimento;
 - grade virtualizada;
 - consulta real com cancelamento;
-- diagrama do plano de execução com zoom e arrastar.
+- diagrama do plano de execução com zoom e arrastar;
+- mapa visual do banco pela paleta **Mapa do banco** ou pelo menu da conexão.
+
+O Mapa lê os metadados somente ao abrir e organiza os cartões em segundo plano. PK e IX
+marcam chaves primárias e colunas indexadas; linhas cheias são FKs declaradas, tracejadas
+são deduções pelo nome. Selecione uma ligação para ver colunas e confiança, gerar JOIN ou
+preparar uma FK (o servidor pode recusá-la por tipos, MyISAM ou valores órfãos).
+
+O cartão mostra o tipo base de cada coluna (`enum(...)` aparece como `enum`) e corta com
+reticências o que não cabe. O tipo completo aparece ao passar o mouse sobre a linha; com uma
+tabela selecionada, a faixa de detalhes lista todos os tipos completos.
+
+Busque tabelas pelo nome e clique num resultado para centralizá-lo. Ctrl+clique combina tabelas
+para gerar SELECT pelo caminho mais curto. Foco de 1 ou 2 saltos recorta os vizinhos; Esc
+volta ao mapa inteiro e depois fecha. Arraste para navegar, use a roda ou +/− para zoom,
+F para ajustar e o minimapa para saltar. SVG e PNG exportam o recorte inteiro; o PNG reduz
+mapas acima de 16 milhões de pixels ou 8192 px por lado. Também é possível copiar Mermaid.
+
+Todo SQL gerado abre em **nova aba, sem executar**, no destino do mapa. Mudar de aba,
+conexão ou banco fecha o mapa e descarta resultados atrasados, preservando o editor original.
+Trocar o servidor, o túnel SSH ou o banco da conexão também fecha o mapa; digitar a senha não.
+Se a leitura falhar, "Tentar de novo" usa a conexão atual, já com a senha digitada.
+Com o mapa aberto, Ctrl+Enter, F5, Ctrl+E e Ctrl+Shift+Enter só levam ao editor, sem executar;
+a próxima tecla executa. Ctrl+W fecha só o mapa. Fechar a aba do mapa fecha o mapa; fechar outra
+aba não. Fora do mapa, o filtro da lateral não executa SQL.
 
 A organização já é a da v2: as regras ficam separadas da interface e são verificadas pelas mesmas fixtures da v1 (`tests/spec/`).
 
@@ -28,12 +52,12 @@ poc/gpui/
     ├── mygui-ui/         interface GPUI
     │   ├── theme/        paleta da v1, claro e escuro seguindo o sistema
     │   ├── widgets.rs    botões, kbd, select e grupo segmentado no estilo da v1
-    │   ├── connection.rs servidor da janela: estado e schema, carregados em segundo plano
+    │   ├── connection.rs servidor da janela: estado, schema e objetos do banco, carregados em segundo plano
     │   ├── editor/       recolhimento pela especificação · autocomplete
     │   ├── grid/         grade virtualizada · edit (edição na grade, linha nova, exclusão)
     │   ├── plan_view/    transform (zoom/arrastar) · scene (arestas, losangos) · node (cartões)
     │   ├── tab/          estado da aba · runner (sessão própria) · output · edit (ações, salvar, Vertical, CSV) · inspector (painel lateral da célula)
-    │   └── window/       janela · header · sidebar · tab_bar · connections (nova/editar/apagar/testar conexão)
+    │   └── window/       janela · header · sidebar · objects (definição dos objetos) · tab_bar · connections (nova/editar/apagar/testar conexão)
     └── mygui/            o binário `my-gui`: main.rs, medições (measure.rs) e roteiro de cenas (script.rs)
 tools/ui-compare/         capturas lado a lado da v1 e da v2
 ```
@@ -49,9 +73,11 @@ MYGUI_DSN='mysql://root:demo@127.0.0.1:3398/demo' ./target/release/my-gui
 
 Linha de comando (`my-gui --help`): `my-gui [ALIAS]` abre a conexão salva no `~/.myclirc`; `--version`; `--dsn-stdin` lê a URL da entrada padrão. Saída: 0 ok, 1 a janela não abriu, 2 argumento ou conexão inválidos. `my -g ALIAS` (o `bin/my` da v1) repassa o alias à v2.
 
-**Instância única.** Rodar de novo com a janela aberta traz a janela para frente e, com ALIAS, abre uma aba nessa conexão (socket Unix em `$XDG_RUNTIME_DIR/my-gui.sock`, ou `~/.cache/my-gui/v2.sock`; sem dependências). Quem abriu com `MYGUI_DSN`/`--dsn-stdin` não participa (a senha não trafega); `--new-instance` assume o lugar em vez de entregar (é o que o atualizador usa ao reabrir). No Wayland o compositor pode só piscar o ícone em vez de focar.
+**Instância única.** Rodar de novo com a janela aberta traz a janela para frente e, com ALIAS, abre uma aba nessa conexão (socket Unix em `$XDG_RUNTIME_DIR/my-gui.sock`, ou `~/.cache/my-gui/v2.sock`; sem dependências). O `open_in_my` do MCP (#41) usa o mesmo socket: a janela abre uma aba com o SQL no editor, sem executá-lo, e só se o alias estiver salvo e não for de Produção. Quem abriu com `MYGUI_DSN`/`--dsn-stdin` não participa (a senha não trafega); `--new-instance` assume o lugar em vez de entregar (é o que o atualizador usa ao reabrir). No Wayland o compositor pode só piscar o ícone em vez de focar.
 
-**Modo MCP (#41).** `my-gui --mcp` não abre janela: é um servidor MCP pela entrada/saída padrão para o Claude Code ou Claude Desktop consultar as conexões salvas no `~/.myclirc`, sem copiar a senha para outro lugar. No Claude Code: `claude mcp add my-gui -- my-gui --mcp`. Ferramentas: `list_connections`, `list_databases`, `list_tables`, `describe_table` (colunas, índices, FKs que saem e `referenced_by`, as que chegam) e `query`. Tudo é somente leitura: `query` aceita uma única instrução de leitura e recusa o resto antes de conectar (`mygui_core::sql::is_single_read_only`, validado nos dois modos de barra invertida: sem lote com `;`, `USE`, `DELIMITER`, comentário executável `/*! */`, `SET_VAR`, `SLEEP`/`BENCHMARK`, locks, `LOAD_FILE`, `INTO OUTFILE`, `:=` nem `EXPLAIN ANALYZE`). A sessão tira `NO_BACKSLASH_ESCAPES`/`ANSI_QUOTES` (e combinações como `ANSI`) do `sql_mode`, roda com `SET SESSION TRANSACTION READ ONLY` e tem teto de 30 s por instrução. No máximo 100 linhas por resultado (`max_rows` até 1000) e 200 KB por resposta. Toda chamada vai para o log (uma linha, senha mascarada). O processo sai quando o cliente fecha a entrada.
+**Modo MCP (#41).** `my-gui --mcp` não abre janela: é um servidor MCP pela entrada/saída padrão para o Claude Code ou Claude Desktop consultar as conexões salvas no `~/.myclirc`, sem copiar a senha para outro lugar. No Claude Code: `claude mcp add my-gui -- my-gui --mcp`. Ferramentas: `list_connections`, `list_databases`, `list_tables`, `describe_table` (colunas, índices, FKs que saem e `referenced_by`, as que chegam), `query` e `explain` (o plano de execução de uma leitura, em texto: passos e diagnósticos com sugestão; não roda a consulta, e `EXPLAIN ANALYZE` é recusado) e `open_in_my` (abre uma **aba nova** no my-gui, na conexão, com o SQL no editor, e traz a janela para frente; **não executa** o SQL e não mexe em abas que já existem. Quem revisa e roda é o usuário, com as travas normais do app, inclusive para escrita. Aceita até 256 KB de SQL e precisa do my-gui aberto: sem janela, a ferramenta só pede que o app seja aberto, não o inicia. Uma janela de versão antiga, que não conhece o pedido, responde com erro pedindo para atualizar ou reabrir o app). `query` e `explain` são somente leitura: aceitam uma única instrução de leitura e recusam o resto antes de conectar (`mygui_core::sql::is_single_read_only`, validado nos dois modos de barra invertida: sem lote com `;`, `USE`, `DELIMITER`, comentário executável `/*! */`, `SET_VAR`, `SLEEP`/`BENCHMARK`, locks, `LOAD_FILE`, `INTO OUTFILE`, `:=` nem `EXPLAIN ANALYZE`). A sessão tira `NO_BACKSLASH_ESCAPES`/`ANSI_QUOTES` (e combinações como `ANSI`) do `sql_mode`, roda com `SET SESSION TRANSACTION READ ONLY` e tem teto de 30 s por instrução. No máximo 100 linhas por resultado (`max_rows` até 1000) e 200 KB por resposta. Conexões marcadas como **Produção** no my-gui ficam fora do MCP: não aparecem em `list_connections`, e as ferramentas que as citam são recusadas (o ambiente se muda só no my-gui). A marca é relida a cada chamada, então vale na hora; se o `state.json` existe e não lê, as ferramentas são recusadas até ele voltar. Toda chamada vai para o log (uma linha, senha mascarada). O processo sai quando o cliente fecha a entrada.
+
+**Objetos do banco na lateral (#35).** Abaixo das tabelas, grupos recolhíveis **Procedures**, **Functions**, **Triggers** (com a tabela, o momento e o evento) e **Events** (com o estado), com a contagem; grupo vazio não aparece, e um tipo sem permissão mostra o motivo. A lista é lida em segundo plano, numa conexão própria, só quando a lateral mostra a conexão da aba ativa, e não atrasa a lista de tabelas; **⟳** relê também os objetos. O filtro da lateral vale para eles. Clique num objeto, ou **DDL** numa tabela ou view, abre a definição (`SHOW CREATE`; rotina, trigger e event vêm entre `DELIMITER`, para o corpo com `;` rodar inteiro) numa aba nova da mesma conexão e banco. A aba só recebe o texto: nada é executado.
 
 **Log.** `~/.cache/my-gui/v2.log` (rotaciona em 1 MiB para `v2.log.1`), sem senhas: toda linha passa por `logfile::redact`.
 
@@ -95,7 +121,7 @@ Na paleta de comandos, use **Abrir consulta SQL…** e execute a consulta para r
 | Ctrl+Enter ou F5 | executa a seleção ou a instrução sob o cursor |
 | Ctrl+E | mostra o plano |
 | Esc | cancela (`KILL QUERY` por outra conexão) |
-| Ctrl+T / Ctrl+W | abre / fecha aba |
+| Ctrl+T / Ctrl+W | abre / fecha aba (com o mapa aberto, Ctrl+W fecha só o mapa) |
 | Ctrl+Tab | troca de aba |
 | Alt+Insert | inclui linha nova na grade |
 | Ctrl+S | grava alterações da grade ou a linha nova |
@@ -105,6 +131,8 @@ Na paleta de comandos, use **Abrir consulta SQL…** e execute a consulta para r
 | Ctrl+clique (na célula) | copia o valor da célula |
 | Espaço (na grade) | abre ou fecha o painel lateral da célula (JSON / texto grande) |
 | F, + e − (no plano) | ajusta, aproxima e afasta |
+
+**Snippets no autocomplete (#34).** Digite `sel*`, `selc`, `ins`, `upd`, `del`, `join`, `ljoin`, `cte`, `grp` ou `ord` e aceite no menu: Tab/Shift+Tab percorrem os marcadores (`upd` e `del` sempre trazem `WHERE`) e Ctrl+Z desfaz a inserção inteira.
 
 ## Exportação, importação e backup
 

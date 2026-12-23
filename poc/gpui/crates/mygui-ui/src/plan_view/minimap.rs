@@ -9,39 +9,39 @@ use mygui_core::plan::Kind;
 use super::{PlanView, transform::Transform};
 use crate::theme::Palette;
 
-pub(super) const W: f32 = 190.0;
-pub(super) const H: f32 = 120.0;
+pub(crate) const W: f32 = 190.0;
+pub(crate) const H: f32 = 120.0;
 /// O diagrama só ganha minimapa numa área com pelo menos esta largura (a v1 usa 560).
 const MIN_CANVAS_W: f32 = 560.0;
 /// Margem do `viewBox` da v1 em volta do plano.
 const PAD: f32 = 20.0;
 
 /// Escala e deslocamento que encaixam o plano (com a margem) no minimapa, centralizado.
-pub(super) fn fit(plan_w: f32, plan_h: f32) -> (f32, f32, f32) {
+pub(crate) fn fit(plan_w: f32, plan_h: f32) -> (f32, f32, f32) {
     let (vw, vh) = (plan_w + PAD * 2.0, plan_h + PAD * 2.0);
     let s = (W / vw).min(H / vh);
     (s, (W - vw * s) / 2.0, (H - vh * s) / 2.0)
 }
 
 /// O plano cabe inteiro na área? Então não há o que navegar.
-pub(super) fn plan_fits(t: Transform, plan_w: f32, plan_h: f32, area: (f32, f32)) -> bool {
+pub(crate) fn plan_fits(t: Transform, plan_w: f32, plan_h: f32, area: (f32, f32)) -> bool {
     let (x, y) = (f32::from(t.offset.x), f32::from(t.offset.y));
     x >= 0.0 && y >= 0.0 && x + plan_w * t.zoom <= area.0 && y + plan_h * t.zoom <= area.1
 }
 
 /// Mostra o minimapa nesta área e vista?
-pub(super) fn visible(t: Transform, plan_w: f32, plan_h: f32, area: (f32, f32)) -> bool {
+pub(crate) fn visible(t: Transform, plan_w: f32, plan_h: f32, area: (f32, f32)) -> bool {
     area.0 >= MIN_CANVAS_W && !plan_fits(t, plan_w, plan_h, area)
 }
 
 /// Ponto do plano sob o ponto `local` do minimapa.
-pub(super) fn to_plan(local: (f32, f32), plan_w: f32, plan_h: f32) -> (f32, f32) {
+pub(crate) fn to_plan(local: (f32, f32), plan_w: f32, plan_h: f32) -> (f32, f32) {
     let (s, ox, oy) = fit(plan_w, plan_h);
     ((local.0 - ox) / s - PAD, (local.1 - oy) / s - PAD)
 }
 
 /// A vista que põe o ponto do plano no centro da área.
-pub(super) fn center_on(plan_pt: (f32, f32), zoom: f32, area: (f32, f32)) -> Point<Pixels> {
+pub(crate) fn center_on(plan_pt: (f32, f32), zoom: f32, area: (f32, f32)) -> Point<Pixels> {
     point(px(area.0 / 2.0 - plan_pt.0 * zoom), px(area.1 / 2.0 - plan_pt.1 * zoom))
 }
 

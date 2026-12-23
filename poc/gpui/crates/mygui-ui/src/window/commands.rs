@@ -12,26 +12,29 @@ macro_rules! key {
 }
 
 fn tab(
-    w: &MainWindow,
+    w: &mut MainWindow,
     window: &mut Window,
     cx: &mut Context<MainWindow>,
     run: impl FnOnce(&mut Tab, &mut Window, &mut Context<Tab>),
 ) {
+    w.revelar_aba(window, cx);
     w.active_tab().clone().update(cx, |t, cx| run(t, window, cx));
 }
 
 pub(super) const COMMANDS: &[(&str, &str, CommandFn)] = &[
-    ("Executar consulta", key!("Enter / F5"), |w, win, cx| tab(w, win, cx, |t, win, cx| t.run(false, win, cx))),
-    ("Executar script inteiro", key!("Shift+Enter"), |w, win, cx| tab(w, win, cx, Tab::run_script)),
-    ("Explicar plano de execução", key!("E"), |w, win, cx| tab(w, win, cx, |t, win, cx| t.run(true, win, cx))),
-    ("Cancelar execução", "Esc", |w, win, cx| tab(w, win, cx, Tab::cancel)),
+    ("Executar consulta", key!("Enter / F5"), |w, win, cx| w.run_active(win, cx)),
+    ("Executar script inteiro", key!("Shift+Enter"), |w, win, cx| w.executar_aba(win, cx, Tab::run_script)),
+    ("Explicar plano de execução", key!("E"), |w, win, cx| {
+        w.executar_aba(win, cx, |t, win, cx| t.run(true, win, cx))
+    }),
+    ("Cancelar execução", "Esc", |w, win, cx| w.cancel_active(win, cx)),
     ("Formatar SQL", key!("Shift+F"), |w, win, cx| tab(w, win, cx, Tab::format_sql)),
     ("Comentar ou descomentar linha", key!("/"), |w, win, cx| tab(w, win, cx, Tab::toggle_comment)),
     ("Abrir consulta SQL…", "", MainWindow::open_query_file),
     ("Nova aba", key!("T / Alt+N"), |w, win, cx| {
         w.new_tab("", win, cx);
     }),
-    ("Fechar aba", key!("W / Alt+W"), |w, win, cx| w.close(w.tabs.ativa(), win, cx)),
+    ("Fechar aba", key!("W / Alt+W"), |w, win, cx| w.close_ativa(win, cx)),
     ("Reabrir aba fechada", key!("Shift+T"), MainWindow::reopen_tab),
     ("Próxima aba", "Ctrl+Tab", |w, win, cx| w.cycle(1, win, cx)),
     ("Aba anterior", "Ctrl+Shift+Tab", |w, win, cx| w.cycle(-1, win, cx)),
@@ -50,9 +53,11 @@ pub(super) const COMMANDS: &[(&str, &str, CommandFn)] = &[
     ("Desconectar", "", MainWindow::disconnect),
     ("Importar conexões do DBeaver", "", |w, _, cx| w.import_dbeaver(cx)),
     ("Importar conexões do Beekeeper Studio", "", |w, _, cx| w.import_beekeeper(cx)),
+    ("Importar conexões do DataGrip", "", |w, win, cx| w.import_datagrip(win, cx)),
     ("Mover senhas para o cofre", "", |w, _, cx| w.move_passwords_to_vault(cx)),
     ("Atualizar catálogo de tabelas", "", |w, _, cx| w.reload_schema(cx)),
     ("Mostrar ou ocultar barra lateral", "", |w, _, cx| w.toggle_sidebar(cx)),
+    ("Mapa do banco", "", MainWindow::open_er_map),
     ("Copiar mapa ER do banco", "", MainWindow::copy_er_map),
     ("Importar CSV para tabela", "", |w, win, cx| tab(w, win, cx, Tab::import_csv)),
     ("Gerar backup SQL do banco", "", |w, win, cx| tab(w, win, cx, Tab::dump_database)),
