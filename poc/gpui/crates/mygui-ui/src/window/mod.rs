@@ -224,6 +224,9 @@ pub struct MainWindow {
     prompting_frase: HashSet<String>,
     /// Conexões (por alias) com o diálogo de troca de senha expirada aberto (#288): não abrir dois.
     prompting_troca: HashSet<String>,
+    /// Trocas de senha enviadas e sem resposta (#288), por destino (conta e túnel). Não some quando o diálogo
+    /// fecha: só a resposta do servidor tira a chave, e enquanto ela está aqui nenhuma outra troca sai.
+    troca_em_voo: HashSet<String>,
     /// Frases (#29) que o usuário marcou para guardar no cofre, por `ssh_host`, com as conexões que as
     /// esperavam: a frase só vai ao cofre quando uma dessas conexões abrir com ela.
     frases_a_guardar: HashMap<String, (String, Vec<EntityId>)>,
@@ -343,6 +346,7 @@ impl MainWindow {
             prompting: HashSet::new(),
             prompting_frase: HashSet::new(),
             prompting_troca: HashSet::new(),
+            troca_em_voo: HashSet::new(),
             frases_a_guardar: HashMap::new(),
             read_only,
             environments: state_file::environments(&doc),
@@ -1585,6 +1589,7 @@ impl MainWindow {
             prompting: HashSet::new(),
             prompting_frase: HashSet::new(),
             prompting_troca: HashSet::new(),
+            troca_em_voo: HashSet::new(),
             frases_a_guardar: HashMap::new(),
             read_only: HashSet::new(),
             environments: HashMap::new(),
@@ -1719,7 +1724,7 @@ mod tests {
     }
 
     /// Abre a janela de teste com a conexão `local` (sem servidor), como as telas de estado usam.
-    fn janela_de_estado(cx: &mut TestAppContext) -> (gpui_kit::AnyWindowHandle, Entity<MainWindow>) {
+    pub(super) fn janela_de_estado(cx: &mut TestAppContext) -> (gpui_kit::AnyWindowHandle, Entity<MainWindow>) {
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(Bounds::new(point(px(0.), px(0.)), size(px(900.), px(650.))))),
             ..Default::default()
@@ -1744,7 +1749,7 @@ mod tests {
     }
 
     /// Há um diálogo aberto na janela de teste? (Pinta antes: o diálogo que foi fechado só sai no frame seguinte.)
-    fn alerta_aberto(cx: &mut TestAppContext, handle: gpui_kit::AnyWindowHandle) -> bool {
+    pub(super) fn alerta_aberto(cx: &mut TestAppContext, handle: gpui_kit::AnyWindowHandle) -> bool {
         cx.update_window(handle, |_, window, cx| {
             window.render_frame(cx);
             window.has_active_dialog(cx)
@@ -1754,7 +1759,7 @@ mod tests {
 
     /// Fecha o diálogo da janela de teste, como o botão de fechar faria: a saída do diálogo tem animação, então o
     /// relógio do teste anda antes de conferir.
-    fn fecha_alerta(cx: &mut TestAppContext, handle: gpui_kit::AnyWindowHandle) {
+    pub(super) fn fecha_alerta(cx: &mut TestAppContext, handle: gpui_kit::AnyWindowHandle) {
         cx.update_window(handle, |_, window, cx| window.close_dialog(cx)).unwrap();
         cx.executor().advance_clock(Duration::from_secs(1));
         cx.run_until_parked();

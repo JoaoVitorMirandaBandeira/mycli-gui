@@ -96,29 +96,65 @@ enum NoArquivo {
     Outra,
 }
 
-/// Troca a senha no `~/.myclirc` só se a linha do alias é desta conexão (mesmo dono) e ainda tem a senha
-/// antiga. A escrita é a atômica do `saved::save`; sem senha no arquivo, nada é gravado.
-fn troca_no_arquivo(caminho: &Path, alias: &str, antiga: &ConnInfo, nova: &str) -> io::Result<NoArquivo> {
+/// Mesmo destino: mesmo usuário, servidor, porta, túnel SSH e TLS. Não contam o banco (muda com `USE`) nem a
+/// senha (é a que está sendo trocada). Na dúvida, não é o mesmo.
+fn mesmo_destino(a: &ConnInfo, b: &ConnInfo) -> bool {
+    ConnInfo { db: None, password: None, ..a.clone() } == ConnInfo { db: None, password: None, ..b.clone() }
+}
+
+/// O destino da troca em voo: a conta e o túnel, que é o que a senha identifica. Dois bancos do mesmo alias
+/// são o mesmo destino, e não se trocam duas vezes.
+fn chave_da_troca(info: &ConnInfo) -> String {
+    format!("{}|{}", vault::account(info), info.ssh_host.as_deref().unwrap_or_default())
+}
+
+/// O destino ainda é o da troca: mesmo destino e a senha ainda é a antiga (a que o servidor recusou).
+fn eh_a_da_troca(info: &ConnInfo, antiga: &ConnInfo) -> bool {
+    mesmo_destino(info, antiga) && info.password == antiga.password
+}
+
+/// A conexão salva com este alias no `~/.myclirc`, lida agora. Sem arquivo, ou sem o alias: `None`.
+fn salva(caminho: &Path, alias: &str) -> io::Result<Option<ConnInfo>> {
     let texto = match std::fs::read_to_string(caminho) {
         Ok(texto) => texto,
         Err(e) if e.kind() == io::ErrorKind::NotFound => String::new(),
         Err(e) => return Err(e),
     };
-    let Some(entrada) = saved::parse(&texto).into_iter().find(|s| s.alias == alias) else {
+    Ok(saved::parse(&texto).into_iter().find(|s| s.alias == alias).map(|s| s.info))
+}
+
+/// Troca a senha no `~/.myclirc` só se a linha do alias é deste destino e ainda tem a senha antiga. A escrita é
+/// a atômica do `saved::save`; sem senha no arquivo, nada é gravado.
+fn troca_no_arquivo(caminho: &Path, alias: &str, antiga: &ConnInfo, nova: &str) -> io::Result<NoArquivo> {
+    let Some(entrada) = salva(caminho, alias)? else {
         return Ok(NoArquivo::NaoGuardada);
     };
-    if vault::account(&entrada.info) != vault::account(antiga) {
+    if !mesmo_destino(&entrada, antiga) {
         return Ok(NoArquivo::Outra);
     }
     let antiga_senha = antiga.password.as_deref().unwrap_or_default();
-    match entrada.info.password.as_deref() {
+    match entrada.password.as_deref() {
         Some(senha) if senha == antiga_senha => {
-            let info = ConnInfo { password: Some(nova.into()), ..entrada.info };
+            let info = ConnInfo { password: Some(nova.into()), ..entrada };
             saved::save(caminho, Some(alias), alias, &info)?;
             Ok(NoArquivo::Trocada)
         }
         Some(senha) if !senha.is_empty() => Ok(NoArquivo::Outra),
         _ => Ok(NoArquivo::NaoGuardada),
+    }
+}
+
+/// Na hora de gravar no cofre: o alias ainda está no `~/.myclirc`, é o mesmo destino e não tem senha nele (a
+/// senha fica no cofre). Relido agora, porque a conexão pode ter sido editada enquanto o cofre respondia.
+fn cofre_ainda_e_da_troca(caminho: Option<&Path>, alias: &str, antiga: &ConnInfo) -> bool {
+    let Some(caminho) = caminho else {
+        return false;
+    };
+    match salva(caminho, alias) {
+        Ok(Some(entrada)) => {
+            mesmo_destino(&entrada, antiga) && entrada.password.as_deref().unwrap_or_default().is_empty()
+        }
+        _ => false,
     }
 }
 
@@ -141,9 +177,11 @@ fn aviso_leitura_cofre(erro: &str) -> String {
     )
 }
 
-/// Uma troca em voo: de qual conexão e alias é, o diálogo que espera o resultado e as senhas antes e depois.
+/// Uma troca em voo: o alias e o destino (`chave_da_troca`), o diálogo que espera o resultado e as senhas antes
+/// e depois. Os destinos abertos do alias são os que recebem a senha nova, e só os que ainda são o da troca.
 struct Pedido {
     key: String,
+    chave: String,
     conn: Entity<Connection>,
     prompt: Entity<TrocaSenhaPrompt>,
     antiga: ConnInfo,
@@ -156,6 +194,12 @@ const AVISO_OUTRA: &str =
 const AVISO_SENHA_ATUAL_RECUSADA: &str =
     "A senha atual já não entrou: ela pode ter sido trocada antes. Informe a senha de novo.";
 
+const AVISO_EDITADA: &str = "A senha já mudou no servidor, mas a conexão foi editada enquanto a troca esperava o \
+     resultado: a senha guardada não foi alterada. Confira a conexão e a senha que ela usa.";
+
+const AVISO_EM_ANDAMENTO: &str = "A troca de senha desta conexão ainda está em andamento. Espere o resultado antes de \
+     tentar de novo.";
+
 impl MainWindow {
     /// Abre o diálogo de troca para `conn`, se ela espera a troca. `force` refaz um pedido que foi fechado.
     pub(crate) fn ask_troca_senha(&mut self, conn: Entity<Connection>, force: bool, cx: &mut Context<Self>) {
@@ -164,6 +208,22 @@ impl MainWindow {
             return;
         }
         let key = c.alias.clone().unwrap_or_default();
+        // a troca deste destino ainda não respondeu: outra não sai. Reabrir (`force`) só avisa; o automático cala,
+        // porque roda a cada notificação da conexão
+        if self.troca_em_voo.contains(&chave_da_troca(&c.info)) {
+            if force {
+                let handle = self.handle;
+                let texto = AVISO_EM_ANDAMENTO.to_string();
+                cx.defer(move |cx| {
+                    _ = handle.update(cx, |_, window, cx| {
+                        window.open_alert_dialog(cx, move |alert, _, _| {
+                            alert.title("Trocar senha").description(texto.clone())
+                        });
+                    });
+                });
+            }
+            return;
+        }
         if force {
             self.prompting_troca.remove(&key);
         }
@@ -270,6 +330,16 @@ impl MainWindow {
         if prompt.read(cx).enviando {
             return;
         }
+        let antiga = (*conn.read(cx).info).clone();
+        let chave = chave_da_troca(&antiga);
+        // o diálogo de uma troca anterior fechou com ela ainda em voo: esta não sai outra vez
+        if self.troca_em_voo.contains(&chave) {
+            prompt.update(cx, |p, cx| {
+                p.erro = Some(AVISO_EM_ANDAMENTO.into());
+                cx.notify();
+            });
+            return;
+        }
         let (nova, confirma) = prompt.read(cx).valor(cx);
         if let Err(motivo) = validar(&nova, &confirma) {
             prompt.update(cx, |p, cx| {
@@ -283,12 +353,12 @@ impl MainWindow {
             p.erro = None;
             cx.notify();
         });
-        let antiga = (*conn.read(cx).info).clone();
         let troca = {
             let (antiga, nova) = (antiga.clone(), nova.clone());
             cx.background_spawn(async move { troca_senha::trocar_senha(&antiga, &nova) })
         };
-        let pedido = Pedido { key: key.to_string(), conn: conn.clone(), prompt: prompt.clone(), antiga, nova };
+        self.troca_em_voo.insert(chave.clone());
+        let pedido = Pedido { key: key.to_string(), chave, conn: conn.clone(), prompt: prompt.clone(), antiga, nova };
         cx.spawn(async move |this, cx| {
             let resultado: DbResult<()> = troca.await;
             _ = this.update(cx, |w, cx| w.troca_terminou(pedido, resultado, cx));
@@ -300,22 +370,24 @@ impl MainWindow {
     /// de novo. Quando não dá para saber o que valeu (queda depois do envio) ou a senha atual já não entra,
     /// o diálogo sai, a conexão relê e o próprio estado conduz: `1045` pede a senha, `1862` reabre a troca.
     fn troca_terminou(&mut self, pedido: Pedido, resultado: DbResult<()>, cx: &mut Context<Self>) {
+        // a resposta tira a troca em voo em qualquer desfecho, antes de qualquer reconexão ou aviso
+        self.troca_em_voo.remove(&pedido.chave);
         let fechado = pedido.prompt.read(cx).fechado;
         match resultado {
             Ok(()) => {
                 self.fecha_dialogo_troca(&pedido.key, fechado, cx);
-                self.senha_trocada(&pedido.key, &pedido.conn, &pedido.antiga, &pedido.nova, cx);
+                self.senha_trocada(&pedido, cx);
             }
             Err(e) if e.is_access_denied() => {
                 self.fecha_dialogo_troca(&pedido.key, fechado, cx);
                 self.avisar_troca(AVISO_SENHA_ATUAL_RECUSADA, cx);
-                pedido.conn.update(cx, |c, cx| c.reload(cx));
+                self.reconecta_da_troca(&pedido, cx);
             }
             Err(e @ DbError::TrocaSenhaIncerta) => {
                 self.fecha_dialogo_troca(&pedido.key, fechado, cx);
                 let aviso = format!("{e}\n\nA senha guardada não foi alterada: se a nova valer, atualize-a.");
                 self.avisar_troca(&aviso, cx);
-                pedido.conn.update(cx, |c, cx| c.reload(cx));
+                self.reconecta_da_troca(&pedido, cx);
             }
             Err(e) if fechado => self.avisar_troca(&e.to_string(), cx),
             Err(e) => pedido.prompt.update(cx, |p, cx| {
@@ -328,9 +400,36 @@ impl MainWindow {
 
     /// O diálogo de troca sai: a chave deixa de estar aberta e, se ele ainda está na tela, fecha.
     fn fecha_dialogo_troca(&mut self, key: &str, fechado: bool, cx: &mut Context<Self>) {
-        self.prompting_troca.remove(key);
+        // fechado, o próprio fechamento já tirou a chave (e ela pode ser de outro diálogo agora)
         if !fechado {
+            self.prompting_troca.remove(key);
             _ = self.handle.update(cx, |_, window, cx| window.close_dialog(cx));
+        }
+    }
+
+    /// Os destinos que ainda são o da troca (`eh_a_da_troca`): os abertos do alias e a conexão do próprio diálogo,
+    /// que pode ter saído dos abertos (a comparação tira os seus destinos ao fechar) sem ter sido editada.
+    /// Um destino editado não entra.
+    fn destinos_da_troca(&self, pedido: &Pedido, cx: &mut Context<Self>) -> Vec<Entity<Connection>> {
+        let mut candidatos: Vec<Entity<Connection>> =
+            self.targets.iter().filter(|(k, _)| k.0 == pedido.key).map(|(_, t)| t.conn.clone()).collect();
+        if !candidatos.iter().any(|c| c.entity_id() == pedido.conn.entity_id()) {
+            candidatos.push(pedido.conn.clone());
+        }
+        let mut destinos = vec![];
+        for c in candidatos {
+            if eh_a_da_troca(&c.read(cx).info, &pedido.antiga) {
+                destinos.push(c);
+            }
+        }
+        destinos
+    }
+
+    /// A troca não aplicou nada (recusa ou resultado incerto): a conexão do diálogo relê o estado, se ainda é o
+    /// da troca. Os outros destinos do alias seguem como estão: a senha atual não é a deles para decidir.
+    fn reconecta_da_troca(&self, pedido: &Pedido, cx: &mut Context<Self>) {
+        if eh_a_da_troca(&pedido.conn.read(cx).info, &pedido.antiga) {
+            pedido.conn.update(cx, |c, cx| c.reload(cx));
         }
     }
 
@@ -343,24 +442,29 @@ impl MainWindow {
         });
     }
 
-    /// Depois do OK do servidor: a senha nova vale na sessão e reconecta os destinos da conexão; depois, a
-    /// senha guardada (cofre ou `~/.myclirc`) é trocada, se ela estava guardada. Sem alias (DSN), só a sessão.
-    fn senha_trocada(
-        &mut self,
-        key: &str,
-        conn: &Entity<Connection>,
-        antiga: &ConnInfo,
-        nova: &str,
-        cx: &mut Context<Self>,
-    ) {
-        let nova_info = ConnInfo { password: Some(nova.into()), ..antiga.clone() };
-        self.session_passwords.insert(key.to_string(), (identity(&nova_info), nova.to_string()));
-        let mut conexoes: Vec<Entity<Connection>> =
-            self.targets.iter().filter(|(k, _)| k.0 == key).map(|(_, t)| t.conn.clone()).collect();
-        if !conexoes.iter().any(|c| c.entity_id() == conn.entity_id()) {
-            conexoes.push(conn.clone());
+    /// Depois do OK do servidor: a senha nova vai aos destinos que ainda são o da troca. Se a conexão salva do alias
+    /// ainda é esse destino (lida agora), a senha nova também vale na sessão e vai à senha guardada (cofre ou
+    /// `~/.myclirc`), se ela estava guardada. Sem alias (DSN), só a sessão. Sem destino nenhum, nada muda.
+    fn senha_trocada(&mut self, pedido: &Pedido, cx: &mut Context<Self>) {
+        let (key, antiga, nova) = (pedido.key.as_str(), &pedido.antiga, pedido.nova.as_str());
+        let alvos = self.destinos_da_troca(pedido, cx);
+        if alvos.is_empty() {
+            self.avisar_troca(AVISO_EDITADA, cx);
+            return;
         }
-        for c in conexoes {
+        // a salva é lida agora, porque a cópia em memória pode estar velha. Sem alias não há arquivo a conferir.
+        let caminho = saved::myclirc_path();
+        let salva_ok: io::Result<bool> = match (&caminho, key.is_empty()) {
+            (_, true) => Ok(true),
+            (None, false) => Ok(false),
+            (Some(c), false) => salva(c, key).map(|guardada| guardada.is_some_and(|i| mesmo_destino(&i, antiga))),
+        };
+        let nova_info = ConnInfo { password: Some(nova.into()), ..antiga.clone() };
+        // a senha só entra na memória desta janela se o alias ainda é este destino
+        if matches!(salva_ok, Ok(true)) {
+            self.session_passwords.insert(key.to_string(), (identity(&nova_info), nova.to_string()));
+        }
+        for c in alvos {
             c.update(cx, |c, cx| {
                 let info = ConnInfo { password: Some(nova.into()), ..(*c.info).clone() };
                 // `set_info` não faz nada se os dados não mudaram: a conexão então reconecta direto
@@ -374,16 +478,22 @@ impl MainWindow {
         if key.is_empty() {
             return;
         }
-        let alias = key.to_string();
-        let no_arquivo = match saved::myclirc_path() {
-            Some(caminho) => troca_no_arquivo(&caminho, &alias, antiga, nova),
-            None => Ok(NoArquivo::NaoGuardada),
-        };
-        match no_arquivo {
-            Ok(NoArquivo::Trocada) => self.saved_changed(cx),
-            Ok(NoArquivo::NaoGuardada) => self.trocar_no_cofre(alias, antiga.password.clone(), nova_info, cx),
-            Ok(NoArquivo::Outra) => self.avisar_troca(AVISO_OUTRA, cx),
+        match salva_ok {
             Err(e) => self.avisar_troca(&aviso_arquivo(&e), cx),
+            Ok(false) => self.avisar_troca(AVISO_EDITADA, cx),
+            Ok(true) => {
+                let alias = key.to_string();
+                let no_arquivo = match &caminho {
+                    Some(caminho) => troca_no_arquivo(caminho, &alias, antiga, nova),
+                    None => Ok(NoArquivo::NaoGuardada),
+                };
+                match no_arquivo {
+                    Ok(NoArquivo::Trocada) => self.saved_changed(cx),
+                    Ok(NoArquivo::NaoGuardada) => self.trocar_no_cofre(alias, antiga.password.clone(), nova_info, cx),
+                    Ok(NoArquivo::Outra) => self.avisar_troca(AVISO_OUTRA, cx),
+                    Err(e) => self.avisar_troca(&aviso_arquivo(&e), cx),
+                }
+            }
         }
     }
 
@@ -393,6 +503,12 @@ impl MainWindow {
         let lida = read_secret(&alias, nova_info.clone(), cx);
         cx.spawn(async move |this, cx| match lida.await {
             Ok(Some(guardada)) if guardada == antiga => {
+                // a conexão salva pode ter sido editada enquanto o cofre respondia: confere de novo antes de gravar
+                // (`nova_info` tem o mesmo destino que a antiga; a senha não entra na comparação)
+                if !cofre_ainda_e_da_troca(saved::myclirc_path().as_deref(), &alias, &nova_info) {
+                    _ = this.update(cx, |w, cx| w.avisar_troca(AVISO_EDITADA, cx));
+                    return;
+                }
                 let gravada = cx.update(|cx| write_secret(&alias, &nova_info, cx)).await;
                 if let Err(e) = gravada {
                     _ = this.update(cx, |w, cx| w.avisar_troca(&aviso_cofre(&e), cx));
@@ -407,7 +523,13 @@ impl MainWindow {
 
 #[cfg(test)]
 mod tests {
+    use gpui_kit::TestAppContext;
+    use mygui_db::SavedConnection;
+
+    use super::super::Target;
+    use super::super::tests::{alerta_aberto, fecha_alerta, janela_de_estado};
     use super::*;
+    use crate::connection::Status;
 
     fn info(url: &str) -> ConnInfo {
         ConnInfo::from_url(url).unwrap()
@@ -501,9 +623,366 @@ mod tests {
 
     #[test]
     fn avisos_nao_citam_a_senha() {
-        for aviso in [aviso_cofre("cofre trancado"), aviso_leitura_cofre("sem Secret Service"), AVISO_OUTRA.into()] {
+        for aviso in [
+            aviso_cofre("cofre trancado"),
+            aviso_leitura_cofre("sem Secret Service"),
+            AVISO_OUTRA.into(),
+            AVISO_EDITADA.into(),
+        ] {
             assert!(aviso.contains("já mudou no servidor"), "{aviso}");
             assert!(!aviso.contains("antiga-288") && !aviso.contains("nova-288"), "{aviso}");
+        }
+        assert!(!AVISO_EM_ANDAMENTO.contains("288"));
+    }
+
+    #[test]
+    fn mesmo_destino_ignora_banco_e_senha_mas_nao_servidor_porta_tunel_ou_tls() {
+        let a = info("mysql://app:antiga-288@db:3306/vendas");
+        assert!(mesmo_destino(&a, &info("mysql://app:nova-288@db:3306/outro")));
+        assert!(!mesmo_destino(&a, &info("mysql://app:antiga-288@outro:3306/")));
+        assert!(!mesmo_destino(&a, &info("mysql://app:antiga-288@db:3307/")));
+        assert!(!mesmo_destino(&a, &info("mysql://outro:antiga-288@db:3306/")));
+        assert!(!mesmo_destino(&a, &info("mysql://app:antiga-288@db:3306/?ssh_host=bastion")));
+        assert!(!mesmo_destino(&a, &info("mysql://app:antiga-288@db:3306/?ssl_mode=required")));
+        // a chave da troca em voo é a conta e o túnel: o mesmo destino com outro banco é a mesma chave
+        assert_eq!(chave_da_troca(&a), chave_da_troca(&info("mysql://app:x@db:3306/outro")));
+        assert_ne!(chave_da_troca(&a), chave_da_troca(&info("mysql://app:x@db:3306/?ssh_host=bastion")));
+    }
+
+    #[test]
+    fn troca_no_arquivo_nao_troca_se_o_tunel_mudou() {
+        let pasta = tempfile::tempdir().unwrap();
+        let caminho = pasta.path().join("myclirc");
+        let antiga = info("mysql://app:antiga-288@db:3306/");
+        // a linha agora passa por outro túnel: a senha antiga é de outro destino
+        let tunel = "[alias_dsn]\nprod = mysql://app:antiga-288@db:3306/?ssh_host=bastion\n";
+        std::fs::write(&caminho, tunel).unwrap();
+        assert_eq!(troca_no_arquivo(&caminho, "prod", &antiga, "nova-288").unwrap(), NoArquivo::Outra);
+        assert_eq!(std::fs::read_to_string(&caminho).unwrap(), tunel);
+    }
+
+    #[test]
+    fn cofre_so_grava_se_o_alias_ainda_e_o_mesmo_e_sem_senha_no_arquivo() {
+        let pasta = tempfile::tempdir().unwrap();
+        let caminho = pasta.path().join("myclirc");
+        let antiga = info("mysql://app:antiga-288@db:3306/");
+        // o alias sem senha no arquivo, no mesmo destino: a senha está no cofre e ele pode gravar
+        std::fs::write(&caminho, "[alias_dsn]\nprod = mysql://app@db:3306/\n").unwrap();
+        assert!(cofre_ainda_e_da_troca(Some(&caminho), "prod", &antiga));
+        // editado para outro servidor enquanto o cofre respondia
+        std::fs::write(&caminho, "[alias_dsn]\nprod = mysql://app@outro:3306/\n").unwrap();
+        assert!(!cofre_ainda_e_da_troca(Some(&caminho), "prod", &antiga));
+        // com senha no arquivo, a senha é a do arquivo e não a do cofre
+        std::fs::write(&caminho, "[alias_dsn]\nprod = mysql://app:outra-288@db:3306/\n").unwrap();
+        assert!(!cofre_ainda_e_da_troca(Some(&caminho), "prod", &antiga));
+        // alias apagado
+        std::fs::write(&caminho, "[alias_dsn]\noutro = mysql://app@db:3306/\n").unwrap();
+        assert!(!cofre_ainda_e_da_troca(Some(&caminho), "prod", &antiga));
+        // sem arquivo
+        assert!(!cofre_ainda_e_da_troca(None, "prod", &antiga));
+        assert!(!cofre_ainda_e_da_troca(Some(&pasta.path().join("nao-existe")), "prod", &antiga));
+    }
+
+    /// Um diálogo de troca com a mesma senha nova nos dois campos (sintética), como o usuário o preencheria.
+    fn prompt_com(
+        cx: &mut TestAppContext,
+        handle: gpui_kit::AnyWindowHandle,
+        nova: &str,
+        fechado: bool,
+    ) -> Entity<TrocaSenhaPrompt> {
+        cx.update_window(handle, |_, window, cx| {
+            let campo_nova = cx.new(|cx| InputState::new(window, cx).default_value(nova.to_string()));
+            let campo_confirma = cx.new(|cx| InputState::new(window, cx).default_value(nova.to_string()));
+            cx.new(|_| TrocaSenhaPrompt {
+                usuario: "test".into(),
+                nova: campo_nova,
+                confirma: campo_confirma,
+                aviso: "".into(),
+                erro: None,
+                criptografia: None,
+                enviando: false,
+                fechado,
+            })
+        })
+        .unwrap()
+    }
+
+    fn conexao_ativa(cx: &mut TestAppContext, view: &Entity<MainWindow>) -> Entity<Connection> {
+        cx.update(|cx| view.read(cx).active_connection(cx))
+    }
+
+    /// Alias editado durante a espera: a senha nova não vai à conexão editada, ela não reconecta e o aviso sai.
+    #[gpui_kit::test]
+    fn alias_editado_durante_a_espera_nao_recebe_a_senha_nova(cx: &mut TestAppContext) {
+        let (handle, view) = janela_de_estado(cx);
+        let conn = conexao_ativa(cx, &view);
+        let antiga = cx.update(|cx| (*conn.read(cx).info).clone());
+        let prompt = prompt_com(cx, handle, "nova-288", true);
+        // a conexão é editada para outra porta enquanto a troca espera o servidor
+        cx.update(|cx| conn.update(cx, |c, cx| c.set_info(ConnInfo { port: 2, ..antiga.clone() }, cx)));
+        cx.run_until_parked();
+        let geracao = cx.update(|cx| conn.read(cx).generation());
+        let pedido = Pedido {
+            key: "local".into(),
+            chave: chave_da_troca(&antiga),
+            conn: conn.clone(),
+            prompt,
+            antiga,
+            nova: "nova-288".into(),
+        };
+        cx.update(|cx| view.update(cx, |w, cx| w.troca_terminou(pedido, Ok(()), cx)));
+        cx.run_until_parked();
+        cx.update(|cx| {
+            let c = conn.read(cx);
+            assert_eq!(c.info.password.as_deref(), Some("segredo-de-teste"), "a senha nova foi para a conexão editada");
+            assert_eq!(c.info.port, 2);
+            assert_eq!(c.generation(), geracao, "a conexão editada foi reconectada pela troca");
+            assert!(view.read(cx).session_passwords.get("local").is_none_or(|(_, p)| p != "nova-288"));
+        });
+        assert!(alerta_aberto(cx, handle), "o aviso de conexão editada devia sair");
+        fecha_alerta(cx, handle);
+    }
+
+    /// Alias editado e resultado incerto: a conexão editada não reconecta pela troca, e o aviso de incerteza sai.
+    #[gpui_kit::test]
+    fn alias_editado_com_resultado_incerto_nao_reconecta(cx: &mut TestAppContext) {
+        let (handle, view) = janela_de_estado(cx);
+        let conn = conexao_ativa(cx, &view);
+        let antiga = cx.update(|cx| (*conn.read(cx).info).clone());
+        let prompt = prompt_com(cx, handle, "nova-288", true);
+        cx.update(|cx| conn.update(cx, |c, cx| c.set_info(ConnInfo { port: 2, ..antiga.clone() }, cx)));
+        cx.run_until_parked();
+        let geracao = cx.update(|cx| conn.read(cx).generation());
+        let pedido = Pedido {
+            key: "local".into(),
+            chave: chave_da_troca(&antiga),
+            conn: conn.clone(),
+            prompt,
+            antiga,
+            nova: "nova-288".into(),
+        };
+        cx.update(|cx| view.update(cx, |w, cx| w.troca_terminou(pedido, Err(DbError::TrocaSenhaIncerta), cx)));
+        cx.run_until_parked();
+        assert_eq!(cx.update(|cx| conn.read(cx).generation()), geracao, "a conexão editada reconectou");
+        assert!(alerta_aberto(cx, handle), "o aviso de resultado incerto devia sair");
+        fecha_alerta(cx, handle);
+    }
+
+    /// O `~/.myclirc` já aponta para outro destino (editado por fora) e um destino novo do alias abriu com ele. A
+    /// senha nova vai só ao destino que ainda é o da troca: a sessão e o arquivo não mudam, e o aviso sai.
+    #[gpui_kit::test]
+    fn arquivo_em_outro_destino_aplica_so_ao_destino_da_troca(cx: &mut TestAppContext) {
+        let Some(casa) = crate::tab::teste_casa::em_casa_temporaria(
+            "window::troca_senha::tests::arquivo_em_outro_destino_aplica_so_ao_destino_da_troca",
+        ) else {
+            return;
+        };
+        let (handle, view) = janela_de_estado(cx);
+        let conn = conexao_ativa(cx, &view);
+        let antiga = cx.update(|cx| (*conn.read(cx).info).clone());
+        let outra_porta = "[alias_dsn]\nlocal = mysql://test:segredo-de-teste@127.0.0.1:2/demo\n";
+        std::fs::write(casa.join(".myclirc"), outra_porta).unwrap();
+        let porta_nova = ConnInfo { port: 2, ..antiga.clone() };
+        let novo = cx.update(|cx| cx.new(|cx| Connection::new(porta_nova.clone(), Some("local".into()), cx)));
+        cx.update(|cx| {
+            view.update(cx, |w, cx| {
+                w.saved = vec![SavedConnection { alias: "local".into(), info: porta_nova.clone() }];
+                let sub = cx.observe(&novo, |_, _, _| {});
+                w.targets.insert(("local".into(), "novo".into()), Target { conn: novo.clone(), _sub: sub });
+            })
+        });
+        cx.run_until_parked();
+        let geracao_novo = cx.update(|cx| novo.read(cx).generation());
+        let prompt = prompt_com(cx, handle, "nova-288", true);
+        let pedido = Pedido {
+            key: "local".into(),
+            chave: chave_da_troca(&antiga),
+            conn: conn.clone(),
+            prompt,
+            antiga,
+            nova: "nova-288".into(),
+        };
+        cx.update(|cx| view.update(cx, |w, cx| w.troca_terminou(pedido, Ok(()), cx)));
+        cx.run_until_parked();
+        cx.update(|cx| {
+            assert_eq!(
+                conn.read(cx).info.password.as_deref(),
+                Some("nova-288"),
+                "o destino da troca não recebeu a senha"
+            );
+            assert_eq!(
+                novo.read(cx).info.password.as_deref(),
+                Some("segredo-de-teste"),
+                "o destino novo recebeu a senha"
+            );
+            assert_eq!(novo.read(cx).generation(), geracao_novo, "o destino novo reconectou");
+            let sessao = view.read(cx).session_passwords.get("local").map(|(_, p)| p.clone());
+            assert_ne!(sessao.as_deref(), Some("nova-288"), "a sessão recebeu a senha nova");
+        });
+        assert_eq!(std::fs::read_to_string(casa.join(".myclirc")).unwrap(), outra_porta, "o arquivo mudou");
+        assert!(alerta_aberto(cx, handle), "o aviso devia sair");
+        fecha_alerta(cx, handle);
+    }
+
+    /// Sucesso com alias: o destino recebe a senha nova, a sessão a guarda e o `~/.myclirc` (que tinha a senha
+    /// antiga desta conexão) passa a ter a nova. Sem aviso.
+    #[gpui_kit::test]
+    fn sucesso_com_alias_troca_destino_sessao_e_arquivo(cx: &mut TestAppContext) {
+        let Some(casa) = crate::tab::teste_casa::em_casa_temporaria(
+            "window::troca_senha::tests::sucesso_com_alias_troca_destino_sessao_e_arquivo",
+        ) else {
+            return;
+        };
+        let (handle, view) = janela_de_estado(cx);
+        let conn = conexao_ativa(cx, &view);
+        let antiga = cx.update(|cx| (*conn.read(cx).info).clone());
+        std::fs::write(casa.join(".myclirc"), "[alias_dsn]\nlocal = mysql://test:segredo-de-teste@127.0.0.1:1/demo\n")
+            .unwrap();
+        let prompt = prompt_com(cx, handle, "nova-288", true);
+        let pedido = Pedido {
+            key: "local".into(),
+            chave: chave_da_troca(&antiga),
+            conn: conn.clone(),
+            prompt,
+            antiga,
+            nova: "nova-288".into(),
+        };
+        cx.update(|cx| view.update(cx, |w, cx| w.troca_terminou(pedido, Ok(()), cx)));
+        cx.run_until_parked();
+        cx.update(|cx| {
+            assert_eq!(conn.read(cx).info.password.as_deref(), Some("nova-288"), "o destino não recebeu a senha nova");
+            let sessao = view.read(cx).session_passwords.get("local").map(|(_, p)| p.clone());
+            assert_eq!(sessao.as_deref(), Some("nova-288"), "a sessão não guardou a senha nova");
+        });
+        let texto = std::fs::read_to_string(casa.join(".myclirc")).unwrap();
+        assert!(texto.contains("nova-288") && !texto.contains("segredo-de-teste"), "o arquivo não trocou a senha");
+        assert!(!alerta_aberto(cx, handle), "a troca certa não devia avisar");
+    }
+
+    /// Dois destinos do mesmo alias, só um ainda o da troca: só ele recebe a senha nova e reconecta.
+    #[gpui_kit::test]
+    fn so_o_destino_que_ainda_e_o_da_troca_recebe_a_senha_nova(cx: &mut TestAppContext) {
+        let (handle, view) = janela_de_estado(cx);
+        let antiga = ConnInfo::from_url("mysql://test:segredo-de-teste@127.0.0.1:1/demo").unwrap();
+        let outra_porta = ConnInfo { port: 2, ..antiga.clone() };
+        let (a, b) = cx.update(|cx| {
+            (
+                cx.new(|cx| Connection::new(antiga.clone(), None, cx)),
+                cx.new(|cx| Connection::new(outra_porta, None, cx)),
+            )
+        });
+        cx.update(|cx| {
+            view.update(cx, |w, cx| {
+                for (banco, conn) in [("a", &a), ("b", &b)] {
+                    let sub = cx.observe(conn, |_, _, _| {});
+                    w.targets.insert((String::new(), banco.into()), Target { conn: conn.clone(), _sub: sub });
+                }
+            })
+        });
+        cx.run_until_parked();
+        let geracao_b = cx.update(|cx| b.read(cx).generation());
+        let prompt = prompt_com(cx, handle, "nova-288", true);
+        let pedido = Pedido {
+            key: String::new(),
+            chave: chave_da_troca(&antiga),
+            conn: a.clone(),
+            prompt,
+            antiga: antiga.clone(),
+            nova: "nova-288".into(),
+        };
+        cx.update(|cx| view.update(cx, |w, cx| w.troca_terminou(pedido, Ok(()), cx)));
+        cx.run_until_parked();
+        cx.update(|cx| {
+            assert_eq!(a.read(cx).info.password.as_deref(), Some("nova-288"), "o destino da troca não recebeu a senha");
+            assert_eq!(
+                b.read(cx).info.password.as_deref(),
+                Some("segredo-de-teste"),
+                "o destino editado recebeu a senha"
+            );
+            assert_eq!(b.read(cx).generation(), geracao_b, "o destino editado reconectou");
+            let senha = view.read(cx).session_passwords.get("").map(|(_, p)| p.clone());
+            assert_eq!(senha.as_deref(), Some("nova-288"));
+            assert!(view.read(cx).troca_em_voo.is_empty(), "a pendência não saiu com a resposta");
+        });
+    }
+
+    /// Cancelar com a troca em voo: reabrir avisa que ela está em andamento, a troca automática cala, e uma
+    /// confirmação nova não envia outra. A resposta (aqui, a porta sem servidor) tira a pendência.
+    #[gpui_kit::test]
+    fn cancelar_reabrir_e_confirmar_durante_a_espera_manda_uma_so_troca(cx: &mut TestAppContext) {
+        let (handle, view) = janela_de_estado(cx);
+        let conn = conexao_ativa(cx, &view);
+        // sem notificar: a notificação abriria o diálogo automático, e o cancelamento de abaixo viraria um teste
+        // de outra coisa. O envio aqui é o do OK do diálogo.
+        cx.update(|cx| {
+            conn.update(cx, |c, _| c.status = Status::SenhaExpirada("A senha do usuário expirou.".into()));
+        });
+        let chave = chave_da_troca(&cx.update(|cx| (*conn.read(cx).info).clone()));
+        let primeiro = prompt_com(cx, handle, "nova-288", false);
+        cx.update(|cx| view.update(cx, |w, cx| w.enviar_troca_senha("local", &conn, &primeiro, cx)));
+        assert!(cx.update(|cx| primeiro.read(cx).enviando), "a troca devia ter saído");
+        assert!(cx.update(|cx| view.read(cx).troca_em_voo.contains(&chave)));
+        // o usuário cancela: o diálogo sai, a troca segue em voo. Não se roda o executor até a resposta: ele
+        // a entregaria e a pendência sairia antes da checagem
+        cx.update(|cx| primeiro.update(cx, |p, _| p.fechado = true));
+        // a troca automática (a cada notificação da conexão) não abre diálogo nem aviso
+        cx.update(|cx| view.update(cx, |w, cx| w.ask_troca_senha(conn.clone(), false, cx)));
+        assert!(!alerta_aberto(cx, handle), "a troca automática reabriu durante a espera");
+        // reabrir pelo botão avisa, e não abre diálogo nem manda outra troca
+        cx.update(|cx| view.update(cx, |w, cx| w.ask_troca_senha(conn.clone(), true, cx)));
+        assert!(alerta_aberto(cx, handle), "reabrir devia avisar que a troca está em andamento");
+        assert!(!cx.update(|cx| view.read(cx).prompting_troca.contains("local")), "reabrir abriu outro diálogo");
+        cx.update_window(handle, |_, window, cx| window.close_dialog(cx)).unwrap();
+        // confirmar com outro diálogo: o envio sai pela pendência, e o diálogo mostra o motivo
+        let segundo = prompt_com(cx, handle, "nova-288", false);
+        cx.update(|cx| view.update(cx, |w, cx| w.enviar_troca_senha("local", &conn, &segundo, cx)));
+        assert!(!cx.update(|cx| segundo.read(cx).enviando), "a segunda troca saiu com a primeira em voo");
+        assert!(cx.update(|cx| segundo.read(cx).erro.is_some()), "a recusa da segunda troca não aparece");
+        // a resposta chega (porta sem servidor, então erro): a pendência sai, e o fechado vira aviso
+        cx.run_until_parked();
+        assert!(!cx.update(|cx| view.read(cx).troca_em_voo.contains(&chave)), "a pendência não saiu com a resposta");
+        assert!(alerta_aberto(cx, handle), "o erro de uma troca fechada devia avisar");
+        fecha_alerta(cx, handle);
+    }
+
+    /// A pendência sai com qualquer resposta: sucesso, queda incerta, recusa e erro (com o diálogo aberto, o erro
+    /// volta para ele e a troca pode ser refeita).
+    #[gpui_kit::test]
+    fn a_pendencia_sai_com_qualquer_resposta(cx: &mut TestAppContext) {
+        let (handle, view) = janela_de_estado(cx);
+        let antiga = ConnInfo::from_url("mysql://test:segredo-de-teste@127.0.0.1:1/demo").unwrap();
+        let chave = chave_da_troca(&antiga);
+        let conn = cx.update(|cx| cx.new(|cx| Connection::new(antiga.clone(), None, cx)));
+        let respostas: [DbResult<()>; 3] = [
+            Ok(()),
+            Err(DbError::TrocaSenhaIncerta),
+            Err(DbError::TrocaSenha("A senha nova não atende à política.".into())),
+        ];
+        for (i, resposta) in respostas.into_iter().enumerate() {
+            cx.update(|cx| view.update(cx, |w, _| w.troca_em_voo.insert(chave.clone())));
+            // o diálogo fica aberto só no último caso: o erro volta para ele
+            let aberto = i == 2;
+            let prompt = prompt_com(cx, handle, "nova-288", !aberto);
+            let pedido = Pedido {
+                key: String::new(),
+                chave: chave.clone(),
+                conn: conn.clone(),
+                prompt: prompt.clone(),
+                antiga: antiga.clone(),
+                nova: "nova-288".into(),
+            };
+            cx.update(|cx| view.update(cx, |w, cx| w.troca_terminou(pedido, resposta, cx)));
+            cx.run_until_parked();
+            assert!(!cx.update(|cx| view.read(cx).troca_em_voo.contains(&chave)), "resposta {i}: pendência ficou");
+            if aberto {
+                cx.update(|cx| {
+                    let p = prompt.read(cx);
+                    assert!(p.erro.is_some() && !p.enviando, "o erro não voltou para o diálogo aberto");
+                });
+            }
+            if alerta_aberto(cx, handle) {
+                fecha_alerta(cx, handle);
+            }
         }
     }
 }
