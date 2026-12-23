@@ -83,12 +83,158 @@ pub fn on_save(info: &ConnInfo, lookup: Lookup, typed: bool, ask_chosen: bool) -
     }
 }
 
+/// Gravação do formulário: ocupa o nome antes de qualquer alteração no cofre.
+/// A senha que já estava no arquivo fica nele até o cofre aceitar a substituta.
+pub struct Gravacao {
+    pub nome: String,
+    pub info: ConnInfo,
+    pub acao: OnSave,
+    caminho: std::path::PathBuf,
+    arquivo: ConnInfo,
+}
+
+impl Gravacao {
+    pub fn iniciar(
+        caminho: &std::path::Path,
+        antigo: Option<&str>,
+        nome: String,
+        info: ConnInfo,
+        acao: OnSave,
+    ) -> std::io::Result<Self> {
+        let mut arquivo = without_secret(&info);
+        if acao == OnSave::Write {
+            // Não confundir a senha lida do cofre pelo formulário com uma senha no arquivo.
+            let texto = match std::fs::read_to_string(caminho) {
+                Ok(texto) => texto,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+                Err(e) => return Err(e),
+            };
+            arquivo.password = crate::saved::parse(&texto)
+                .into_iter()
+                .find(|s| Some(s.alias.as_str()) == antigo)
+                .and_then(|s| s.info.password);
+        }
+        crate::saved::save(caminho, antigo, &nome, &arquivo)?;
+        Ok(Self { nome, info, acao, caminho: caminho.into(), arquivo })
+    }
+
+    /// Sem cofre, guarda a senha no arquivo. Falhar mantém a reserva para tentar de novo.
+    pub fn concluir(&self, no_cofre: bool) -> std::io::Result<()> {
+        let final_ = if no_cofre { without_secret(&self.info) } else { self.info.clone() };
+        if final_ != self.arquivo {
+            crate::saved::save(&self.caminho, Some(&self.nome), &self.nome, &final_)?;
+        }
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn info(url: &str) -> ConnInfo {
         ConnInfo::from_url(url).unwrap()
+    }
+
+    #[test]
+    fn sem_senha_no_arquivo_nao_precisa_regravar_apos_cofre() {
+        for acao in [OnSave::Write, OnSave::Keep, OnSave::Forget] {
+            let pasta = tempfile::tempdir().unwrap();
+            let caminho = pasta.path().join("myclirc");
+            let dados = if acao == OnSave::Write { info("mysql://u:nova@h/") } else { info("mysql://u@h/") };
+            let g = Gravacao::iniciar(&caminho, None, "nova".into(), dados, acao).unwrap();
+            std::fs::create_dir(pasta.path().join("myclirc.tmp")).unwrap();
+            g.concluir(acao == OnSave::Write).unwrap();
+            assert_eq!(crate::saved::load(&caminho)[0].info.password, None);
+        }
+    }
+
+    #[test]
+    fn nome_ocupado_depois_da_checagem_nao_toca_no_cofre() {
+        let pasta = tempfile::tempdir().unwrap();
+        let caminho = pasta.path().join("myclirc");
+        assert!(crate::saved::read_taken_aliases(&caminho).unwrap().is_empty());
+        std::fs::write(&caminho, "[alias_dsn]\nnovo = http://sintetico\n").unwrap();
+        let mut cofre = "original".to_string();
+        let resultado = Gravacao::iniciar(&caminho, None, "novo".into(), info("mysql://u:nova@h/"), OnSave::Write)
+            .and_then(|g| {
+                cofre = g.info.password.clone().unwrap();
+                g.concluir(true)
+            });
+        assert_eq!(resultado.unwrap_err().kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(cofre, "original");
+        assert_eq!(std::fs::read_to_string(&caminho).unwrap(), "[alias_dsn]\nnovo = http://sintetico\n");
+    }
+
+    #[test]
+    fn falha_inicial_do_arquivo_nao_toca_no_cofre() {
+        for (antigo, nome) in [(None, "nova"), (Some("antiga"), "antiga"), (Some("antiga"), "nova")] {
+            let pasta = tempfile::tempdir().unwrap();
+            let caminho = pasta.path().join("myclirc");
+            let original = "[alias_dsn]\nantiga = mysql://u:anterior@h/\n";
+            std::fs::write(&caminho, original).unwrap();
+            std::fs::create_dir(pasta.path().join("myclirc.tmp")).unwrap();
+            let mut cofre = "original".to_string();
+            let resultado = Gravacao::iniciar(&caminho, antigo, nome.into(), info("mysql://u:nova@h/"), OnSave::Write)
+                .and_then(|g| {
+                    cofre = g.info.password.clone().unwrap();
+                    g.concluir(true)
+                });
+            assert!(resultado.is_err());
+            assert_eq!(cofre, "original");
+            assert_eq!(std::fs::read_to_string(&caminho).unwrap(), original);
+        }
+    }
+
+    #[test]
+    fn falha_do_cofre_guarda_senha_no_arquivo() {
+        for (antigo, nome) in [(None, "nova"), (Some("antiga"), "antiga"), (Some("antiga"), "nova")] {
+            let pasta = tempfile::tempdir().unwrap();
+            let caminho = pasta.path().join("myclirc");
+            std::fs::write(&caminho, "[alias_dsn]\nantiga = mysql://u:anterior@h/\n").unwrap();
+            let nova = info("mysql://u:nova@h/");
+            let g = Gravacao::iniciar(&caminho, antigo, nome.into(), nova.clone(), OnSave::Write).unwrap();
+            g.concluir(false).unwrap();
+            assert!(crate::saved::load(&caminho).contains(&SavedConnection { alias: nome.into(), info: nova }));
+        }
+    }
+
+    #[test]
+    fn falha_do_fallback_preserva_senha_e_permite_repetir() {
+        for (antigo, nome) in [(None, "nova"), (Some("antiga"), "antiga"), (Some("antiga"), "nova")] {
+            let pasta = tempfile::tempdir().unwrap();
+            let caminho = pasta.path().join("myclirc");
+            std::fs::write(&caminho, "[alias_dsn]\nantiga = mysql://u:anterior@h/\n").unwrap();
+            let nova = info("mysql://u:nova@h/");
+            let g = Gravacao::iniciar(&caminho, antigo, nome.into(), nova.clone(), OnSave::Write).unwrap();
+            let bloqueio = pasta.path().join("myclirc.tmp");
+            std::fs::create_dir(&bloqueio).unwrap();
+            assert!(g.concluir(false).is_err());
+            assert_eq!(g.info, nova);
+            let reserva = crate::saved::load(&caminho).into_iter().find(|s| s.alias == nome).unwrap();
+            assert_eq!(reserva.info.password.as_deref(), antigo.map(|_| "anterior"));
+            std::fs::remove_dir(&bloqueio).unwrap();
+            let repetida =
+                Gravacao::iniciar(&caminho, Some(&g.nome), nome.into(), nova.clone(), OnSave::Write).unwrap();
+            repetida.concluir(false).unwrap();
+            assert!(crate::saved::load(&caminho).contains(&SavedConnection { alias: nome.into(), info: nova }));
+        }
+    }
+
+    #[test]
+    fn cofre_aceitou_tira_senha_antiga_do_arquivo() {
+        let pasta = tempfile::tempdir().unwrap();
+        let caminho = pasta.path().join("myclirc");
+        std::fs::write(&caminho, "[alias_dsn]\nantiga = mysql://u:anterior@h/\n").unwrap();
+        let g = Gravacao::iniciar(&caminho, Some("antiga"), "nova".into(), info("mysql://u:nova@h/"), OnSave::Write)
+            .unwrap();
+        let bloqueio = pasta.path().join("myclirc.tmp");
+        std::fs::create_dir(&bloqueio).unwrap();
+        assert!(g.concluir(true).is_err());
+        assert_eq!(crate::saved::load(&caminho)[0].info.password.as_deref(), Some("anterior"));
+        std::fs::remove_dir(&bloqueio).unwrap();
+        g.concluir(true).unwrap();
+        assert_eq!(crate::saved::load(&caminho)[0].info.password, None);
     }
 
     #[test]
