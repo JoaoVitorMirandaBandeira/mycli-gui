@@ -801,6 +801,114 @@ fn medir_de_verdade_devolve_tempo_do_servidor() {
     assert!(matches!(s.measure_query("UPDATE _mygui_nao_existe SET a = 1", &|| false), Err(db::DbError::Explain(_))));
 }
 
+/// Painel do servidor (#36) contra um servidor de verdade: uma espera de bloqueio real entre duas
+/// sessões de teste, o processo da própria sessão, a réplica, o ranking, a pulsação e o `KILL` só
+/// numa conexão criada aqui.
+#[test]
+fn painel_do_servidor_contra_servidor_real() {
+    use db::server_panel::{self as painel, PainelError};
+    use std::time::{Duration, Instant};
+    let Some(mut a) = session() else { return };
+    let Some(_dbname) = a.current_db().unwrap() else { return };
+    let info = a.info().clone();
+    let ver = a.server_info().unwrap();
+    a.query("DROP TABLE IF EXISTS _mygui_painel_lock", 0).unwrap();
+    a.query("CREATE TABLE _mygui_painel_lock (id INT PRIMARY KEY, v INT) ENGINE=InnoDB", 0).unwrap();
+    let id_a = u64::from(a.connection_id());
+    // A insere uma chave nova sem commit (lock implícito); B insere a mesma chave e espera por A.
+    // É o caso em que o thread que materializa o lock não é o dono da transação.
+    a.query("START TRANSACTION", 0).unwrap();
+    a.query("INSERT INTO _mygui_painel_lock VALUES (2, 0)", 0).unwrap();
+    let mut b = db::Session::connect(&info).unwrap();
+    let id_b = u64::from(b.connection_id());
+    let espera = std::thread::spawn(move || {
+        b.query("SET SESSION innodb_lock_wait_timeout = 10", 0).unwrap();
+        b.query("INSERT INTO _mygui_painel_lock VALUES (2, 0)", 0).is_ok()
+    });
+
+    // observador: consulta a cada 200 ms (o cache do information_schema do InnoDB demora a renovar)
+    let mut c = db::Session::connect(&info).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut visto: Option<Result<Vec<painel::Bloqueio>, PainelError>> = None;
+    while Instant::now() < deadline {
+        match c.bloqueios(&ver) {
+            Ok(lista) if lista.iter().any(|x| x.bloqueado == id_b && x.bloqueador == id_a) => {
+                visto = Some(Ok(lista));
+                break;
+            }
+            Ok(_) => {}
+            Err(e) => {
+                visto = Some(Err(e));
+                break;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    let processos = c.processos(&ver);
+    let top = c.top_consultas(10);
+    // desfaz antes de qualquer assert: uma falha não pode deixar a linha travada
+    a.query("ROLLBACK", 0).unwrap();
+    espera.join().unwrap();
+    a.query("DROP TABLE _mygui_painel_lock", 0).unwrap();
+
+    let bloqueios = visto.unwrap_or_else(|| Ok(vec![])).expect("bloqueios()");
+    let espera_achada = bloqueios.iter().find(|x| x.bloqueado == id_b && x.bloqueador == id_a).cloned();
+    let e = espera_achada.unwrap_or_else(|| panic!("espera de {id_b} por {id_a} não apareceu: {bloqueios:?}"));
+    assert!(e.tabela.as_deref().is_some_and(|t| t.contains("_mygui_painel_lock")), "{e:?}");
+    assert!(e.sql.as_deref().is_some_and(|s| s.starts_with("INSERT INTO _mygui_painel_lock")), "{e:?}");
+    let cad = painel::cadeias(&bloqueios);
+    assert!(cad.cadeias.contains(&vec![id_a, id_b]), "{cad:?}");
+
+    let processos = processos.expect("processos()");
+    assert!(processos.iter().any(|p| p.id == id_a) && processos.iter().any(|p| p.id == id_b), "{processos:?}");
+
+    // o Performance Schema decide o que é esperado no ranking, não o sabor do servidor
+    let ps_ligado = c.query("SELECT @@performance_schema", 1).unwrap()[0].rows[0][0].as_deref() == Some("1");
+    match (ps_ligado, top) {
+        (false, Err(PainelError::Indisponivel(m))) => assert!(m.contains("Performance Schema"), "{m}"),
+        (true, Ok(_)) => {}
+        (true, Err(PainelError::Indisponivel(m))) => assert!(m.contains("statements_digest"), "{m}"),
+        (ps, outro) => panic!("performance_schema ligado = {ps}: {outro:?}"),
+    }
+
+    // versão falsa: o item dá erro e o seguinte, na mesma sessão, continua dando resultado
+    let ruim = if ver.is_mariadb() {
+        db::ServerInfo { flavor: "MySQL".into(), version: "8.0.36".into() }
+    } else {
+        db::ServerInfo { flavor: "MySQL".into(), version: "5.7.44".into() }
+    };
+    assert!(c.bloqueios(&ruim).is_err());
+    assert!(c.status_global().unwrap().contains_key("Threads_connected"));
+
+    // servidor de teste sem réplica: nenhum dado, sem erro
+    assert!(c.replicacao(&ver).unwrap().is_empty());
+    assert!(c.variaveis().unwrap().contains_key("version"));
+    assert!(c.ultimo_deadlock().is_ok());
+
+    let antes = c.amostra_status().unwrap();
+    std::thread::sleep(Duration::from_millis(200));
+    let depois = c.amostra_status().unwrap();
+    let pulso = painel::pulso(&antes, &depois);
+    assert!(!pulso.reiniciou, "{pulso:?}");
+    assert!(pulso.threads_conectadas.is_some(), "{pulso:?}");
+    assert!(pulso.qps.is_some_and(|q| q >= 0.0), "{pulso:?}");
+
+    // KILL só numa conexão criada aqui; id zero é recusado antes de qualquer conexão
+    assert!(matches!(painel::kill_processo(&info, 0, false), Err(PainelError::IdInvalido)));
+    let mut vitima = db::Session::connect(&info).unwrap();
+    let id_v = u64::from(vitima.connection_id());
+    painel::kill_processo(&info, id_v, false).unwrap();
+    let mut morreu = false;
+    for _ in 0..50 {
+        if vitima.query("SELECT 1", 1).is_err() {
+            morreu = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert!(morreu, "KILL {id_v} não derrubou a conexão de teste");
+}
+
 /// O cadeado do cabeçalho (#23): sem TLS não há cifra; com TLS exigido, a cifra da sessão aparece.
 #[test]
 fn ssl_cipher_reflects_the_session() {
