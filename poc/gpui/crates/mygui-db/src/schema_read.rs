@@ -3,13 +3,16 @@
 //!
 //! As consultas ao `information_schema` são uma por tipo para o banco inteiro; só as definições
 //! de view e rotina pedem um `SHOW CREATE` por objeto. Nada é escrito no servidor.
+use std::collections::HashMap;
+
 use mygui_core::schema_diff::{
     Banco, ChaveEstrangeira, Codigo, Coluna, ColunaGerada, ColunaIndice, Indice, Padrao, Tabela, TipoCodigo,
 };
+use mygui_core::sql::{Token, TokenKind, lex};
 use mysql::Conn;
 use mysql::prelude::Queryable;
 
-use crate::edit::ident;
+use crate::edit::{ident, show_create_table_sql};
 use crate::objects::{ObjectKind, show_create_sql};
 use crate::{DbError, DbResult, ServerInfo, Session};
 
@@ -39,14 +42,25 @@ struct Capacidades {
     generation_expression: bool,
     expression: bool,
     is_visible: bool,
+    ignored: bool,
 }
 
 fn capacidades(server: &ServerInfo) -> Capacidades {
     let n = server.numbers();
     if server.is_mariadb() {
-        Capacidades { generation_expression: n >= [10, 2, 0], expression: false, is_visible: false }
+        Capacidades {
+            generation_expression: n >= [10, 2, 0],
+            expression: false,
+            is_visible: false,
+            ignored: n >= [10, 6, 0],
+        }
     } else {
-        Capacidades { generation_expression: n >= [5, 7, 6], expression: n >= [8, 0, 13], is_visible: n >= [8, 0, 0] }
+        Capacidades {
+            generation_expression: n >= [5, 7, 6],
+            expression: n >= [8, 0, 13],
+            is_visible: n >= [8, 0, 0],
+            ignored: false,
+        }
     }
 }
 
@@ -99,6 +113,7 @@ struct IndiceBruto {
     tipo: String,
     expressao: Option<String>,
     invisivel: bool,
+    ignorado: bool,
 }
 
 /// Linha de `information_schema.key_column_usage` com as regras de `referential_constraints`.
@@ -158,6 +173,15 @@ struct DefinicaoBruta {
     resultado: Result<String, MotivoFalha>,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct ExpressoesColuna {
+    gerada: Option<String>,
+    padrao: Option<String>,
+}
+
+/// Expressões extraídas do `SHOW CREATE TABLE`, por coluna em minúsculas.
+type ExpressoesTabela = HashMap<String, ExpressoesColuna>;
+
 #[derive(Debug, Clone, Default)]
 struct DadosDoBanco {
     tabelas: Vec<TabelaBruta>,
@@ -169,6 +193,8 @@ struct DadosDoBanco {
     triggers: Vec<TriggerBruto>,
     eventos: Vec<EventoBruto>,
     definicoes: Vec<DefinicaoBruta>,
+    /// `SHOW CREATE TABLE` das tabelas com expressão; `None` quando não deu para ler/interpretar.
+    expressoes: HashMap<String, Option<ExpressoesTabela>>,
 }
 
 type TabelaRow = (Option<String>, Option<String>, Option<String>, Option<String>, Option<String>, Option<String>);
@@ -218,6 +244,9 @@ impl Session {
     pub fn ler_banco(&mut self, db: &str) -> DbResult<Leitura> {
         if db.is_empty() || db.contains('\0') {
             return Err(DbError::Edit("Nome de banco inválido.".into()));
+        }
+        if banco_de_sistema(db) {
+            return Err(erro_banco_de_sistema(db));
         }
         let server = self.server_info()?;
         let mariadb = server.is_mariadb();
@@ -290,11 +319,47 @@ impl Session {
             })
             .collect();
 
+        // MySQL 8.4 mostra a expressão com escape e charset errados no information_schema:
+        // a definição do `SHOW CREATE TABLE` é a fonte confiável. Só lê tabelas que precisam.
+        let tabelas_com_expressao: Vec<String> = if mariadb {
+            Vec::new()
+        } else {
+            let mut nomes: Vec<String> = colunas
+                .iter()
+                .filter(|c| {
+                    c.schema == db
+                        && !banco_de_sistema(&c.schema)
+                        && tabelas
+                            .iter()
+                            .any(|t| t.schema == db && t.nome == c.tabela && t.tipo.eq_ignore_ascii_case("BASE TABLE"))
+                        && (eh_gerada(&c.extra) || eh_default_gerado(&c.extra))
+                })
+                .map(|c| c.tabela.clone())
+                .collect();
+            nomes.sort();
+            nomes.dedup();
+            nomes
+        };
+        let mut expressoes = HashMap::new();
+        for tabela in tabelas_com_expressao {
+            let texto = match show_create_table_sql(Some(db), &tabela) {
+                Some(sql) => ler_show_create_tabela(conn, &sql)?,
+                None => None,
+            };
+            expressoes.insert(tabela, texto.as_deref().and_then(extrair_expressoes_show_create));
+        }
+
         let expressao = if caps.expression { "`EXPRESSION`" } else { "NULL" };
-        let visivel = if caps.is_visible { "`IS_VISIBLE`" } else { "NULL" };
+        let estado_indice = if caps.is_visible {
+            "`IS_VISIBLE`"
+        } else if caps.ignored {
+            "`IGNORED`"
+        } else {
+            "NULL"
+        };
         let sql = format!(
             "SELECT table_schema, table_name, index_name, non_unique, seq_in_index, column_name, \
-                    collation, sub_part, index_type, {expressao}, {visivel} \
+                    collation, sub_part, index_type, {expressao}, {estado_indice} \
              FROM information_schema.statistics \
              WHERE table_schema = ? AND BINARY table_schema = ? \
              ORDER BY table_name, BINARY table_name, index_name, BINARY index_name, seq_in_index"
@@ -314,8 +379,14 @@ impl Session {
                     sub_part,
                     index_type,
                     expressao,
-                    is_visible,
+                    estado,
                 )| {
+                    let tipo = index_type.unwrap_or_default();
+                    let prefixo = if normalizar_tipo_indice(&tipo) == "SPATIAL" {
+                        None
+                    } else {
+                        sub_part.and_then(|p| u32::try_from(p).ok()).filter(|p| *p > 0)
+                    };
                     Some(IndiceBruto {
                         schema: schema?,
                         tabela: tabela?,
@@ -324,10 +395,11 @@ impl Session {
                         seq: seq.unwrap_or(0).max(0) as u64,
                         coluna,
                         collation,
-                        prefixo: sub_part.and_then(|p| u32::try_from(p).ok()).filter(|p| *p > 0),
-                        tipo: index_type.unwrap_or_default(),
+                        prefixo,
+                        tipo,
                         expressao,
-                        invisivel: is_visible.is_some_and(|v| v.eq_ignore_ascii_case("NO")),
+                        invisivel: caps.is_visible && estado.as_deref().is_some_and(|v| v.eq_ignore_ascii_case("NO")),
+                        ignorado: caps.ignored && estado.as_deref().is_some_and(|v| v.eq_ignore_ascii_case("YES")),
                     })
                 },
             )
@@ -437,14 +509,239 @@ impl Session {
             definicoes.push(DefinicaoBruta { tipo, nome, resultado });
         }
 
-        let dados =
-            DadosDoBanco { tabelas, colunas, indices, chaves, particoes, checks, triggers, eventos, definicoes };
+        let dados = DadosDoBanco {
+            tabelas,
+            colunas,
+            indices,
+            chaves,
+            particoes,
+            checks,
+            triggers,
+            eventos,
+            definicoes,
+            expressoes,
+        };
         Ok(montar_banco(db, mariadb, dados))
     }
 }
 
 fn erro_banco_indisponivel(db: &str) -> DbError {
     DbError::Edit(format!("Banco `{db}` não existe ou o usuário não tem permissão para lê-lo."))
+}
+
+fn erro_banco_de_sistema(db: &str) -> DbError {
+    DbError::Edit(format!("O banco `{db}` é do sistema e não é lido para comparar schemas."))
+}
+
+fn ler_show_create_tabela(conn: &mut Conn, sql: &str) -> DbResult<Option<String>> {
+    match conn.query_first::<mysql::Row, _>(sql) {
+        Ok(Some(row)) => {
+            Ok(row.get_opt::<Option<String>, _>(1).and_then(Result::ok).flatten().filter(|t| !t.trim().is_empty()))
+        }
+        Ok(None) => Ok(None),
+        Err(e) => {
+            let err = DbError::from(e);
+            if matches!(err, DbError::Cancelled) || err.is_connectivity_error() { Err(err) } else { Ok(None) }
+        }
+    }
+}
+
+fn eh_op(token: &Token<'_>, texto: &str) -> bool {
+    token.kind == TokenKind::Op && token.text == texto
+}
+
+fn eh_palavra_token(token: &Token<'_>, palavra: &str) -> bool {
+    token.kind == TokenKind::Word && token.text.eq_ignore_ascii_case(palavra)
+}
+
+fn valor_identificador(token: &Token<'_>) -> Option<String> {
+    match token.kind {
+        TokenKind::Id => {
+            let dentro = token.text.strip_prefix('`')?.strip_suffix('`')?;
+            Some(dentro.replace("``", "`"))
+        }
+        TokenKind::Word if !token.text.starts_with('@') => Some(token.text.to_string()),
+        _ => None,
+    }
+}
+
+fn proximo_token(tokens: &[Token<'_>], mut i: usize, fim: usize) -> Option<usize> {
+    while i < fim {
+        if tokens[i].kind != TokenKind::Comment {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+fn conteudo_parenteses(src: &str, tokens: &[Token<'_>], abre: usize, fim: usize) -> Option<(String, usize)> {
+    let mut nivel = 0usize;
+    for i in abre..fim {
+        let token = &tokens[i];
+        if eh_op(token, "(") {
+            nivel += 1;
+        } else if eh_op(token, ")") {
+            nivel = nivel.checked_sub(1)?;
+            if nivel == 0 {
+                let inicio = tokens[abre].pos + tokens[abre].text.len();
+                return Some((src.get(inicio..token.pos)?.to_string(), i));
+            }
+        }
+    }
+    None
+}
+
+fn expressao_current_timestamp(src: &str, tokens: &[Token<'_>], i: usize, fim: usize) -> Option<(String, usize)> {
+    let mut ultimo = i;
+    if let Some(abre) = proximo_token(tokens, i + 1, fim)
+        && eh_op(&tokens[abre], "(")
+    {
+        let (_, fecha) = conteudo_parenteses(src, tokens, abre, fim)?;
+        ultimo = fecha;
+    }
+    let inicio = tokens[i].pos;
+    let final_ = tokens[ultimo].pos + tokens[ultimo].text.len();
+    Some((src.get(inicio..final_)?.to_string(), ultimo))
+}
+
+fn ler_segmento_coluna_show_create(
+    src: &str,
+    tokens: &[Token<'_>],
+    inicio: usize,
+    fim: usize,
+    out: &mut ExpressoesTabela,
+) -> Option<()> {
+    let Some(primeiro) = proximo_token(tokens, inicio, fim) else { return Some(()) };
+    // Só definições de coluna começam com identificador entre crases; o resto é chave/índice.
+    if tokens[primeiro].kind != TokenKind::Id {
+        return Some(());
+    }
+    let nome = valor_identificador(&tokens[primeiro])?;
+    let mut coluna = ExpressoesColuna::default();
+    let mut j = primeiro + 1;
+    let mut profundidade = 0usize;
+    while j < fim {
+        let token = &tokens[j];
+        if token.kind == TokenKind::Comment {
+            j += 1;
+            continue;
+        }
+        if eh_op(token, "(") {
+            profundidade += 1;
+            j += 1;
+            continue;
+        }
+        if eh_op(token, ")") {
+            profundidade = profundidade.saturating_sub(1);
+            j += 1;
+            continue;
+        }
+        if profundidade > 0 {
+            j += 1;
+            continue;
+        }
+        if eh_palavra_token(token, "DEFAULT") {
+            if let Some(prox) = proximo_token(tokens, j + 1, fim) {
+                if eh_op(&tokens[prox], "(") {
+                    let (conteudo, fecha) = conteudo_parenteses(src, tokens, prox, fim)?;
+                    coluna.padrao = Some(conteudo.trim().to_string());
+                    j = fecha + 1;
+                    continue;
+                }
+                if eh_palavra_token(&tokens[prox], "CURRENT_TIMESTAMP") {
+                    let (texto, ultimo) = expressao_current_timestamp(src, tokens, prox, fim)?;
+                    coluna.padrao = Some(texto);
+                    j = ultimo + 1;
+                    continue;
+                }
+            }
+        } else if eh_palavra_token(token, "GENERATED") {
+            let mut k = j + 1;
+            let mut as_idx = None;
+            while k < fim {
+                if tokens[k].kind == TokenKind::Comment {
+                    k += 1;
+                    continue;
+                }
+                if eh_palavra_token(&tokens[k], "AS") {
+                    as_idx = Some(k);
+                    break;
+                }
+                k += 1;
+            }
+            let as_idx = as_idx?;
+            let abre = proximo_token(tokens, as_idx + 1, fim)?;
+            if !eh_op(&tokens[abre], "(") {
+                return None;
+            }
+            let (conteudo, fecha) = conteudo_parenteses(src, tokens, abre, fim)?;
+            coluna.gerada = Some(conteudo.trim().to_string());
+            j = fecha + 1;
+            continue;
+        }
+        j += 1;
+    }
+    out.insert(nome.to_ascii_lowercase(), coluna);
+    Some(())
+}
+
+/// Extrai as expressões de coluna (gerada e `DEFAULT (...)`) do `SHOW CREATE TABLE`.
+/// `None` quando a estrutura não é um `CREATE TABLE` que dê para interpretar com segurança.
+fn extrair_expressoes_show_create(create: &str) -> Option<ExpressoesTabela> {
+    let tokens = lex(create);
+    let table = tokens.iter().position(|t| eh_palavra_token(t, "TABLE"))?;
+    let abre = (table + 1..tokens.len()).find(|&i| eh_op(&tokens[i], "("))?;
+    let (_, fecha) = conteudo_parenteses(create, &tokens, abre, tokens.len())?;
+    let mut out = ExpressoesTabela::new();
+    let mut inicio = abre + 1;
+    let mut nivel = 0usize;
+    let mut i = abre + 1;
+    while i < fecha {
+        let token = &tokens[i];
+        if eh_op(token, "(") {
+            nivel += 1;
+        } else if eh_op(token, ")") {
+            nivel = nivel.saturating_sub(1);
+        } else if nivel == 0 && eh_op(token, ",") {
+            ler_segmento_coluna_show_create(create, &tokens, inicio, i, &mut out)?;
+            inicio = i + 1;
+        }
+        i += 1;
+    }
+    if inicio < fecha {
+        ler_segmento_coluna_show_create(create, &tokens, inicio, fecha, &mut out)?;
+    }
+    Some(out)
+}
+
+/// Desfaz uma camada de escape de texto do MySQL (a que o `information_schema` 8.4 acrescenta).
+fn desfazer_escape_mysql(texto: &str) -> String {
+    let mut out = String::with_capacity(texto.len());
+    let mut chars = texto.chars();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            out.push(c);
+            continue;
+        }
+        let Some(esc) = chars.next() else {
+            out.push('\\');
+            break;
+        };
+        match esc {
+            '0' => out.push('\0'),
+            'b' => out.push('\u{0008}'),
+            'n' => out.push('\n'),
+            'r' => out.push('\r'),
+            't' => out.push('\t'),
+            'Z' => out.push('\u{001A}'),
+            '\\' => out.push('\\'),
+            '\'' => out.push('\''),
+            '"' => out.push('"'),
+            outro => out.push(outro),
+        }
+    }
+    out
 }
 
 /// Um banco sem linhas em `information_schema.tables` pode estar vazio ou fora do alcance do
@@ -520,7 +817,18 @@ fn nome_tipo(tipo: TipoCodigo) -> &'static str {
 
 /// Montagem pura do modelo a partir das linhas lidas do servidor.
 fn montar_banco(db: &str, mariadb: bool, dados: DadosDoBanco) -> Leitura {
-    let DadosDoBanco { tabelas, colunas, indices, chaves, particoes, checks, triggers, eventos, definicoes } = dados;
+    let DadosDoBanco {
+        tabelas,
+        colunas,
+        indices,
+        chaves,
+        particoes,
+        checks,
+        triggers,
+        eventos,
+        definicoes,
+        expressoes,
+    } = dados;
     let mut banco = Banco::default();
     let mut avisos = Vec::new();
 
@@ -538,6 +846,7 @@ fn montar_banco(db: &str, mariadb: bool, dados: DadosDoBanco) -> Leitura {
                 comentario: row.comentario,
                 colunas: Vec::new(),
                 indices: Vec::new(),
+                indices_nao_comparados: Vec::new(),
                 chaves_estrangeiras: Vec::new(),
             });
         } else if row.tipo.eq_ignore_ascii_case("VIEW")
@@ -554,15 +863,50 @@ fn montar_banco(db: &str, mariadb: bool, dados: DadosDoBanco) -> Leitura {
         if row.schema != db || banco_de_sistema(&row.schema) {
             continue;
         }
-        let (gerada, faltou_gerada) = gerada_da_linha(&row.extra, row.geracao.as_deref());
-        if faltou_gerada {
+        let gerada_esperada = eh_gerada(&row.extra);
+        let default_gerado = !mariadb && eh_default_gerado(&row.extra);
+        let expressoes_coluna = if gerada_esperada || default_gerado {
+            expressoes.get(&row.tabela).and_then(|t| t.as_ref()).and_then(|m| m.get(&row.nome.to_ascii_lowercase()))
+        } else {
+            None
+        };
+        let armazenada = eh_armazenada(&row.extra);
+        let (mut gerada, faltou_gerada) = gerada_da_linha(&row.extra, row.geracao.as_deref());
+        if gerada_esperada && !mariadb {
+            let do_show = expressoes_coluna.and_then(|c| c.gerada.as_deref()).map(str::trim).filter(|e| !e.is_empty());
+            if let Some(expressao) = do_show {
+                gerada = Some(ColunaGerada { expressao: expressao.to_string(), armazenada });
+            } else if let Some(bruto) = row.geracao.as_deref().map(str::trim).filter(|e| !e.is_empty()) {
+                avisos.push(format!(
+                    "Não foi possível extrair a expressão gerada da coluna `{}`.`{}` do SHOW CREATE TABLE; o escape do information_schema foi desfeito.",
+                    row.tabela, row.nome
+                ));
+                gerada = Some(ColunaGerada { expressao: desfazer_escape_mysql(bruto), armazenada });
+            }
+        }
+        if faltou_gerada && gerada.is_none() {
             avisos.push(format!(
                 "A expressão da coluna gerada `{}`.`{}` não pôde ser lida: atributo gerado ignorado.",
                 row.tabela, row.nome
             ));
         }
+        let padrao = if default_gerado {
+            let do_show = expressoes_coluna.and_then(|c| c.padrao.as_deref()).map(str::trim).filter(|e| !e.is_empty());
+            if let Some(expressao) = do_show {
+                Some(Padrao::Expressao(expressao.to_string()))
+            } else if let Some(bruto) = row.padrao.as_deref() {
+                avisos.push(format!(
+                    "Não foi possível extrair a expressão padrão da coluna `{}`.`{}` do SHOW CREATE TABLE; o escape do information_schema foi desfeito.",
+                    row.tabela, row.nome
+                ));
+                Some(Padrao::Expressao(desfazer_escape_mysql(bruto)))
+            } else {
+                None
+            }
+        } else {
+            Padrao::do_servidor(row.padrao.as_deref(), &row.extra, &row.tipo, mariadb)
+        };
         let Some(tabela) = banco.tabelas.iter_mut().find(|t| t.nome == row.tabela) else { continue };
-        let padrao = Padrao::do_servidor(row.padrao.as_deref(), &row.extra, &row.tipo, mariadb);
         tabela.colunas.push(Coluna {
             nome: row.nome,
             tipo: row.tipo,
@@ -582,15 +926,25 @@ fn montar_banco(db: &str, mariadb: bool, dados: DadosDoBanco) -> Leitura {
     Leitura { banco, avisos }
 }
 
-fn gerada_da_linha(extra: &str, expressao: Option<&str>) -> (Option<ColunaGerada>, bool) {
-    let tokens: Vec<&str> = extra.split_whitespace().collect();
-    let eh_gerada = tokens.iter().any(|t| {
+fn eh_gerada(extra: &str) -> bool {
+    extra.split_whitespace().any(|t| {
         t.eq_ignore_ascii_case("VIRTUAL") || t.eq_ignore_ascii_case("STORED") || t.eq_ignore_ascii_case("PERSISTENT")
-    });
-    if !eh_gerada {
+    })
+}
+
+fn eh_armazenada(extra: &str) -> bool {
+    extra.split_whitespace().any(|t| t.eq_ignore_ascii_case("STORED") || t.eq_ignore_ascii_case("PERSISTENT"))
+}
+
+fn eh_default_gerado(extra: &str) -> bool {
+    extra.split_whitespace().any(|t| t.eq_ignore_ascii_case("DEFAULT_GENERATED"))
+}
+
+fn gerada_da_linha(extra: &str, expressao: Option<&str>) -> (Option<ColunaGerada>, bool) {
+    if !eh_gerada(extra) {
         return (None, false);
     }
-    let armazenada = tokens.iter().any(|t| t.eq_ignore_ascii_case("STORED") || t.eq_ignore_ascii_case("PERSISTENT"));
+    let armazenada = eh_armazenada(extra);
     match expressao.map(str::trim).filter(|e| !e.is_empty()) {
         Some(expressao) => (Some(ColunaGerada { expressao: expressao.to_string(), armazenada }), false),
         None => (None, true),
@@ -624,6 +978,7 @@ fn montar_indices(db: &str, banco: &mut Banco, indices: Vec<IndiceBruto>, avisos
                 || r.coluna.as_deref().is_none_or(|c| c.is_empty())
         });
         let invisivel = grupo.linhas.iter().any(|r| r.invisivel);
+        let ignorado = grupo.linhas.iter().any(|r| r.ignorado);
         if expressao {
             avisos.push(format!(
                 "O índice `{}` da tabela `{}` usa expressão, que não é representada no modelo: índice ignorado.",
@@ -636,7 +991,18 @@ fn montar_indices(db: &str, banco: &mut Banco, indices: Vec<IndiceBruto>, avisos
                 grupo.nome, grupo.tabela
             ));
         }
-        if expressao || invisivel {
+        if ignorado {
+            avisos.push(format!(
+                "O índice `{}` da tabela `{}` é IGNORED (ignorado), que não é representado no modelo: índice ignorado.",
+                grupo.nome, grupo.tabela
+            ));
+        }
+        if expressao || invisivel || ignorado {
+            if let Some(tabela) = banco.tabelas.iter_mut().find(|t| t.nome == grupo.tabela)
+                && !tabela.indices_nao_comparados.contains(&grupo.nome)
+            {
+                tabela.indices_nao_comparados.push(grupo.nome);
+            }
             continue;
         }
         let Some(primeira) = grupo.linhas.first() else { continue };
@@ -648,7 +1014,8 @@ fn montar_indices(db: &str, banco: &mut Banco, indices: Vec<IndiceBruto>, avisos
             .filter_map(|r| {
                 let nome = r.coluna.clone()?;
                 let desc = r.collation.as_deref().is_some_and(|c| c.eq_ignore_ascii_case("D"));
-                Some(ColunaIndice { nome, prefixo: r.prefixo, desc })
+                let prefixo = if tipo == "SPATIAL" { None } else { r.prefixo };
+                Some(ColunaIndice { nome, prefixo, desc })
             })
             .collect();
         if colunas.is_empty() {
@@ -785,7 +1152,8 @@ fn montar_definicoes(db: &str, banco: &mut Banco, definicoes: Vec<DefinicaoBruta
     for definicao in definicoes {
         match definicao.resultado {
             Ok(texto) => {
-                let (limpo, tirou_definer) = limpar_definicao(db, &texto);
+                let (limpo, tirou_definer, avisos_definicao) =
+                    limpar_definicao(db, definicao.tipo, &definicao.nome, &texto);
                 if tirou_definer {
                     avisos.push(format!(
                         "A definição da {} `{}` usava DEFINER; o DEFINER foi removido.",
@@ -793,6 +1161,7 @@ fn montar_definicoes(db: &str, banco: &mut Banco, definicoes: Vec<DefinicaoBruta
                         definicao.nome
                     ));
                 }
+                avisos.extend(avisos_definicao);
                 banco.codigo.push(Codigo { tipo: definicao.tipo, nome: definicao.nome, definicao: limpo });
             }
             Err(MotivoFalha::SemPermissao) => avisos.push(format!(
@@ -814,321 +1183,338 @@ fn montar_definicoes(db: &str, banco: &mut Banco, definicoes: Vec<DefinicaoBruta
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum TipoPeca {
-    Espaco,
-    Comentario,
-    Texto,
-    Identificador { valor: String, citado: bool },
-    Pontuacao(char),
-    Outro,
+type TrechoRemovido = (usize, usize);
+
+fn eh_conta_token(token: &Token<'_>) -> bool {
+    matches!(token.kind, TokenKind::Str | TokenKind::Id)
+        || (token.kind == TokenKind::Word && !token.text.starts_with('@'))
 }
 
-#[derive(Debug, Clone)]
-struct Peca {
-    tipo: TipoPeca,
-    texto: String,
-    apagada: bool,
+fn eh_arroba(token: &Token<'_>) -> bool {
+    token.text == "@" && matches!(token.kind, TokenKind::Word | TokenKind::Op)
 }
 
-fn pecas_sql(s: &str) -> Vec<Peca> {
-    let mut out = Vec::new();
-    let mut i = 0usize;
-    while i < s.len() {
-        let Some(c) = s[i..].chars().next() else { break };
-        let len = c.len_utf8();
-
-        if c.is_whitespace() {
-            let start = i;
-            i += len;
-            while i < s.len() {
-                let Some(n) = s[i..].chars().next() else { break };
-                if n.is_whitespace() {
-                    i += n.len_utf8();
-                } else {
-                    break;
-                }
-            }
-            out.push(Peca { tipo: TipoPeca::Espaco, texto: s[start..i].into(), apagada: false });
-            continue;
-        }
-
-        if c == '-' && s[i..].starts_with("--") {
-            let depois = i + 2;
-            let branco = s[depois..].chars().next().is_none_or(|n| n.is_whitespace() || n.is_control());
-            if branco {
-                let start = i;
-                i = depois;
-                while i < s.len() {
-                    let Some(n) = s[i..].chars().next() else { break };
-                    if n == '\n' || n == '\r' {
-                        break;
-                    }
-                    i += n.len_utf8();
-                }
-                out.push(Peca { tipo: TipoPeca::Comentario, texto: s[start..i].into(), apagada: false });
-                continue;
-            }
-        }
-
-        if c == '#' {
-            let start = i;
-            i += len;
-            while i < s.len() {
-                let Some(n) = s[i..].chars().next() else { break };
-                if n == '\n' || n == '\r' {
-                    break;
-                }
-                i += n.len_utf8();
-            }
-            out.push(Peca { tipo: TipoPeca::Comentario, texto: s[start..i].into(), apagada: false });
-            continue;
-        }
-
-        if c == '/' && s[i..].starts_with("/*") {
-            let start = i;
-            i += 2;
-            match s[i..].find("*/") {
-                Some(rel) => i += rel + 2,
-                None => i = s.len(),
-            }
-            out.push(Peca { tipo: TipoPeca::Comentario, texto: s[start..i].into(), apagada: false });
-            continue;
-        }
-
-        if c == '\'' || c == '"' {
-            let aspas = c;
-            let start = i;
-            i += len;
-            while i < s.len() {
-                let Some(n) = s[i..].chars().next() else { break };
-                if n == '\\' {
-                    i += n.len_utf8();
-                    if let Some(esc) = s[i..].chars().next() {
-                        i += esc.len_utf8();
-                    }
-                    continue;
-                }
-                if n == aspas {
-                    i += n.len_utf8();
-                    if s[i..].starts_with(aspas) {
-                        i += aspas.len_utf8();
-                        continue;
-                    }
-                    break;
-                }
-                i += n.len_utf8();
-            }
-            out.push(Peca { tipo: TipoPeca::Texto, texto: s[start..i].into(), apagada: false });
-            continue;
-        }
-
-        if c == '`' {
-            let start = i;
-            i += len;
-            let mut valor = String::new();
-            while i < s.len() {
-                let Some(n) = s[i..].chars().next() else { break };
-                if n == '`' {
-                    i += 1;
-                    if s[i..].starts_with('`') {
-                        valor.push('`');
-                        i += 1;
-                        continue;
-                    }
-                    break;
-                }
-                valor.push(n);
-                i += n.len_utf8();
-            }
-            out.push(Peca {
-                tipo: TipoPeca::Identificador { valor, citado: true },
-                texto: s[start..i].into(),
-                apagada: false,
-            });
-            continue;
-        }
-
-        if c.is_alphanumeric() || c == '_' || c == '$' {
-            let start = i;
-            i += len;
-            while i < s.len() {
-                let Some(n) = s[i..].chars().next() else { break };
-                if n.is_alphanumeric() || n == '_' || n == '$' {
-                    i += n.len_utf8();
-                } else {
-                    break;
-                }
-            }
-            let texto = &s[start..i];
-            out.push(Peca {
-                tipo: TipoPeca::Identificador { valor: texto.into(), citado: false },
-                texto: texto.into(),
-                apagada: false,
-            });
-            continue;
-        }
-
-        let tipo = match c {
-            '.' | '=' | '@' | '(' | ')' | ',' | ';' => TipoPeca::Pontuacao(c),
-            _ => TipoPeca::Outro,
-        };
-        out.push(Peca { tipo, texto: s[i..i + len].into(), apagada: false });
-        i += len;
-    }
-    out
+fn anterior_token(tokens: &[Token<'_>], i: usize) -> Option<usize> {
+    (0..i).rev().find(|&j| tokens[j].kind != TokenKind::Comment)
 }
 
-fn significativa(pecas: &[Peca], indice: usize) -> bool {
-    !pecas[indice].apagada && !matches!(pecas[indice].tipo, TipoPeca::Espaco | TipoPeca::Comentario)
-}
-
-fn proxima_significativa(pecas: &[Peca], mut i: usize) -> Option<usize> {
-    while i < pecas.len() {
-        if significativa(pecas, i) {
-            return Some(i);
-        }
-        i += 1;
-    }
-    None
-}
-
-fn anterior_significativa(pecas: &[Peca], mut i: usize) -> Option<usize> {
-    while i > 0 {
-        i -= 1;
-        if significativa(pecas, i) {
-            return Some(i);
+/// Remove o trecho de `tokens[inicio..=fim]` preservando comentários dentro dele, e os espaços
+/// logo depois do fim (como o `DEFINER` antigo fazia).
+fn intervalo_sem_comentarios(src: &str, tokens: &[Token<'_>], inicio: usize, fim: usize) -> Vec<TrechoRemovido> {
+    let comeco = tokens[inicio].pos;
+    let termino = tokens[fim].pos + tokens[fim].text.len();
+    let mut ranges = Vec::new();
+    let mut cursor = comeco;
+    for token in &tokens[inicio..=fim] {
+        if token.kind == TokenKind::Comment {
+            if cursor < token.pos {
+                ranges.push((cursor, token.pos));
+            }
+            cursor = token.pos + token.text.len();
         }
     }
-    None
-}
-
-fn eh_palavra(pecas: &[Peca], i: usize, palavra: &str) -> bool {
-    matches!(
-        &pecas[i].tipo,
-        TipoPeca::Identificador { valor, citado: false } if valor.eq_ignore_ascii_case(palavra)
-    )
-}
-
-fn eh_conta(pecas: &[Peca], i: usize) -> bool {
-    matches!(pecas[i].tipo, TipoPeca::Texto | TipoPeca::Identificador { .. })
+    if cursor < termino {
+        ranges.push((cursor, termino));
+    }
+    let mut depois = termino;
+    while let Some(c) = src[depois..].chars().next().filter(|c| c.is_whitespace()) {
+        depois += c.len_utf8();
+    }
+    if depois > termino {
+        ranges.push((termino, depois));
+    }
+    ranges
 }
 
 /// Tira o `DEFINER = usuario@host` do cabeçalho (`CREATE ... VIEW`/`PROCEDURE`/`FUNCTION`), sem
 /// tocar em `SQL SECURITY DEFINER` nem no corpo.
-fn remover_definer(pecas: &mut [Peca]) -> bool {
-    let limite = (0..pecas.len())
-        .find(|&i| {
-            !pecas[i].apagada
-                && (eh_palavra(pecas, i, "VIEW")
-                    || eh_palavra(pecas, i, "PROCEDURE")
-                    || eh_palavra(pecas, i, "FUNCTION"))
-        })
-        .unwrap_or(pecas.len());
+fn remover_definer(src: &str, tokens: &[Token<'_>]) -> (Vec<TrechoRemovido>, bool) {
+    let Some(limite) = tokens.iter().position(|t| {
+        eh_palavra_token(t, "VIEW") || eh_palavra_token(t, "PROCEDURE") || eh_palavra_token(t, "FUNCTION")
+    }) else {
+        return (Vec::new(), false);
+    };
+    let mut ranges = Vec::new();
     let mut removeu = false;
     let mut i = 0usize;
-    while i < limite && i < pecas.len() {
-        if !eh_palavra(pecas, i, "DEFINER") {
+    while i < limite {
+        if !eh_palavra_token(&tokens[i], "DEFINER") {
             i += 1;
             continue;
         }
-        let Some(igual) = proxima_significativa(pecas, i + 1) else { break };
-        if !matches!(pecas[igual].tipo, TipoPeca::Pontuacao('=')) {
+        let Some(igual) = proximo_token(tokens, i + 1, limite) else { break };
+        if !eh_op(&tokens[igual], "=") {
             i += 1;
             continue;
         }
-        pecas[i].apagada = true;
-        pecas[igual].apagada = true;
         let mut ultimo = igual;
-        if let Some(conta) = proxima_significativa(pecas, igual + 1) {
-            if eh_palavra(pecas, conta, "CURRENT_USER") {
-                pecas[conta].apagada = true;
+        if let Some(conta) = proximo_token(tokens, igual + 1, limite) {
+            if eh_palavra_token(&tokens[conta], "CURRENT_USER") {
                 ultimo = conta;
-                if let Some(abre) = proxima_significativa(pecas, conta + 1)
-                    && matches!(pecas[abre].tipo, TipoPeca::Pontuacao('('))
+                if let Some(abre) = proximo_token(tokens, conta + 1, limite)
+                    && eh_op(&tokens[abre], "(")
                 {
-                    pecas[abre].apagada = true;
                     ultimo = abre;
-                    if let Some(fecha) = proxima_significativa(pecas, abre + 1)
-                        && matches!(pecas[fecha].tipo, TipoPeca::Pontuacao(')'))
+                    if let Some(fecha) = proximo_token(tokens, abre + 1, limite)
+                        && eh_op(&tokens[fecha], ")")
                     {
-                        pecas[fecha].apagada = true;
                         ultimo = fecha;
                     }
                 }
-            } else if eh_conta(pecas, conta) {
-                pecas[conta].apagada = true;
+            } else if eh_conta_token(&tokens[conta]) {
                 ultimo = conta;
-                if let Some(arroba) = proxima_significativa(pecas, conta + 1)
-                    && matches!(pecas[arroba].tipo, TipoPeca::Pontuacao('@'))
+                if let Some(arroba) = proximo_token(tokens, conta + 1, limite)
+                    && eh_arroba(&tokens[arroba])
                 {
-                    pecas[arroba].apagada = true;
                     ultimo = arroba;
-                    if let Some(host) = proxima_significativa(pecas, arroba + 1)
-                        && eh_conta(pecas, host)
+                    if let Some(host) = proximo_token(tokens, arroba + 1, limite)
+                        && eh_conta_token(&tokens[host])
                     {
-                        pecas[host].apagada = true;
                         ultimo = host;
                     }
                 }
             }
         }
         // Espaços dentro do trecho e o logo depois do fim não precisam ficar; comentários ficam.
-        for peca in &mut pecas[i..=ultimo] {
-            if matches!(peca.tipo, TipoPeca::Espaco) {
-                peca.apagada = true;
-            }
-        }
-        if let Some(seguinte) = pecas.get_mut(ultimo + 1)
-            && matches!(seguinte.tipo, TipoPeca::Espaco)
-        {
-            seguinte.apagada = true;
-        }
+        ranges.extend(intervalo_sem_comentarios(src, tokens, i, ultimo));
         removeu = true;
         i = ultimo + 1;
     }
-    removeu
+    (ranges, removeu)
 }
 
-/// Tira o qualificador do próprio banco (`db`.`objeto`) fora de textos e comentários.
-fn remover_qualificador(pecas: &mut [Peca], db: &str) {
-    let mut i = 0usize;
-    while i < pecas.len() {
-        if pecas[i].apagada {
+fn aplicar_remocoes(src: &str, mut ranges: Vec<TrechoRemovido>) -> String {
+    ranges.sort_unstable();
+    let mut out = String::with_capacity(src.len());
+    let mut pos = 0usize;
+    for (a, b) in ranges {
+        if b <= pos || a >= b {
+            continue;
+        }
+        let a = a.max(pos);
+        if a > pos {
+            out.push_str(&src[pos..a]);
+        }
+        pos = b;
+    }
+    if pos < src.len() {
+        out.push_str(&src[pos..]);
+    }
+    out
+}
+
+/// Marca os tokens que abrem uma referência de tabela: depois de `FROM`, `JOIN` ou vírgula da
+/// lista de `FROM`, rastreando parênteses para subconsultas e ignorando `FROM` de expressões
+/// (`EXTRACT(... FROM ...)`), onde ainda não há `SELECT` no parêntese.
+fn posicoes_de_tabela(tokens: &[Token<'_>]) -> Vec<bool> {
+    struct Contexto {
+        tem_select: bool,
+        em_from: bool,
+    }
+    let mut out = vec![false; tokens.len()];
+    let mut pilha = vec![Contexto { tem_select: false, em_from: false }];
+    let mut anterior: Option<usize> = None;
+    for (i, token) in tokens.iter().enumerate() {
+        if token.kind == TokenKind::Comment {
+            continue;
+        }
+        let (tem_select, em_from) = {
+            let ctx = pilha.last().expect("pilha sempre tem o nível de cima");
+            (ctx.tem_select, ctx.em_from)
+        };
+        out[i] = match anterior {
+            Some(p) => {
+                let prev = &tokens[p];
+                if eh_palavra_token(prev, "FROM") {
+                    tem_select && em_from
+                } else if eh_palavra_token(prev, "JOIN") || eh_palavra_token(prev, "STRAIGHT_JOIN") {
+                    true
+                } else if eh_op(prev, ",") {
+                    em_from
+                } else {
+                    false
+                }
+            }
+            None => false,
+        };
+        match token.kind {
+            TokenKind::Op if token.text == "(" => {
+                pilha.push(Contexto { tem_select: false, em_from: false });
+            }
+            TokenKind::Op if token.text == ")" => {
+                if pilha.len() > 1 {
+                    pilha.pop();
+                }
+            }
+            TokenKind::Op if token.text == ";" => {
+                if let Some(ctx) = pilha.last_mut() {
+                    ctx.em_from = false;
+                }
+            }
+            TokenKind::Word => {
+                let ctx = pilha.last_mut().expect("pilha sempre tem o nível de cima");
+                if token.text.eq_ignore_ascii_case("SELECT") {
+                    ctx.tem_select = true;
+                } else if token.text.eq_ignore_ascii_case("FROM") && ctx.tem_select {
+                    ctx.em_from = true;
+                } else if [
+                    "WHERE",
+                    "GROUP",
+                    "HAVING",
+                    "ORDER",
+                    "LIMIT",
+                    "UNION",
+                    "EXCEPT",
+                    "INTERSECT",
+                    "WINDOW",
+                    "QUALIFY",
+                    "INTO",
+                    "RETURNING",
+                    "FOR",
+                    "LOCK",
+                ]
+                .iter()
+                .any(|p| token.text.eq_ignore_ascii_case(p))
+                {
+                    ctx.em_from = false;
+                }
+            }
+            _ => {}
+        }
+        anterior = Some(i);
+    }
+    out
+}
+
+fn aviso_qualificador_view(nome: &str, db: &str) -> String {
+    format!("Na definição da view `{nome}`, o qualificador `{db}.` estava em posição ambígua e foi mantido como está.")
+}
+
+/// Em view, só tira `banco.` quando é o banco com certeza: três partes (`banco`.`tabela`.`coluna`)
+/// ou duas em posição de tabela (`FROM`/`JOIN`/vírgula do `FROM`). O resto fica e avisa.
+fn remover_qualificador_da_view(
+    db: &str,
+    nome: &str,
+    tokens: &[Token<'_>],
+    inicio: usize,
+    posicoes: &[bool],
+    ranges: &mut Vec<TrechoRemovido>,
+    avisos: &mut Vec<String>,
+) {
+    let mut i = inicio;
+    while i < tokens.len() {
+        let token = &tokens[i];
+        if token.kind == TokenKind::Comment || valor_identificador(token).as_deref() != Some(db) {
             i += 1;
             continue;
         }
-        let eh_banco = matches!(
-            &pecas[i].tipo,
-            TipoPeca::Identificador { valor, .. } if valor == db
-        );
-        if eh_banco {
-            let anterior_ponto =
-                anterior_significativa(pecas, i).is_some_and(|a| matches!(pecas[a].tipo, TipoPeca::Pontuacao('.')));
-            if !anterior_ponto
-                && let Some(ponto) = proxima_significativa(pecas, i + 1)
-                && matches!(pecas[ponto].tipo, TipoPeca::Pontuacao('.'))
+        if anterior_token(tokens, i).is_some_and(|a| eh_op(&tokens[a], ".")) {
+            i += 1;
+            continue;
+        }
+        let Some(dot) = proximo_token(tokens, i + 1, tokens.len()) else {
+            i += 1;
+            continue;
+        };
+        if !eh_op(&tokens[dot], ".") {
+            i += 1;
+            continue;
+        }
+        let Some(segundo) = proximo_token(tokens, dot + 1, tokens.len()) else {
+            avisos.push(aviso_qualificador_view(nome, db));
+            i += 1;
+            continue;
+        };
+        if valor_identificador(&tokens[segundo]).is_none() {
+            avisos.push(aviso_qualificador_view(nome, db));
+            i += 1;
+            continue;
+        }
+        if let Some(dot2) = proximo_token(tokens, segundo + 1, tokens.len()).filter(|&j| eh_op(&tokens[j], ".")) {
+            let Some(terceiro) = proximo_token(tokens, dot2 + 1, tokens.len()) else {
+                avisos.push(aviso_qualificador_view(nome, db));
+                i += 1;
+                continue;
+            };
+            if valor_identificador(&tokens[terceiro]).is_none()
+                || proximo_token(tokens, terceiro + 1, tokens.len()).is_some_and(|j| eh_op(&tokens[j], "."))
             {
-                pecas[i].apagada = true;
-                pecas[ponto].apagada = true;
-                i = ponto;
+                avisos.push(aviso_qualificador_view(nome, db));
+                i += 1;
+                continue;
             }
+            ranges.push((tokens[i].pos, tokens[dot].pos + tokens[dot].text.len()));
+            i = dot + 1;
+            continue;
+        }
+        if posicoes.get(i).copied().unwrap_or(false) {
+            ranges.push((tokens[i].pos, tokens[dot].pos + tokens[dot].text.len()));
+        } else {
+            avisos.push(aviso_qualificador_view(nome, db));
         }
         i += 1;
     }
 }
 
-fn limpar_definicao(db: &str, definicao: &str) -> (String, bool) {
-    let mut pecas = pecas_sql(definicao);
-    let removeu_definer = remover_definer(&mut pecas);
-    remover_qualificador(&mut pecas, db);
-    let mut texto = String::with_capacity(definicao.len());
-    for peca in &pecas {
-        if !peca.apagada {
-            texto.push_str(&peca.texto);
+fn limpar_definicao(db: &str, tipo: TipoCodigo, nome: &str, definicao: &str) -> (String, bool, Vec<String>) {
+    let tokens = lex(definicao);
+    let (mut ranges, removeu_definer) = remover_definer(definicao, &tokens);
+    let mut avisos = Vec::new();
+    let palavra = match tipo {
+        TipoCodigo::View => "VIEW",
+        TipoCodigo::Procedure => "PROCEDURE",
+        TipoCodigo::Function => "FUNCTION",
+    };
+    let Some(kw) = tokens.iter().position(|t| eh_palavra_token(t, palavra)) else {
+        avisos.push(format!(
+            "Não foi possível identificar o cabeçalho da {} `{nome}`: definição mantida como está.",
+            nome_tipo(tipo)
+        ));
+        return (aplicar_remocoes(definicao, ranges), removeu_definer, avisos);
+    };
+    let Some(primeiro) = proximo_token(&tokens, kw + 1, tokens.len()) else {
+        avisos.push(format!(
+            "Não foi possível identificar o nome da {} `{nome}`: definição mantida como está.",
+            nome_tipo(tipo)
+        ));
+        return (aplicar_remocoes(definicao, ranges), removeu_definer, avisos);
+    };
+    let mut nome_idx = primeiro;
+    if let Some(valor) = valor_identificador(&tokens[primeiro])
+        && let Some(dot) = proximo_token(&tokens, primeiro + 1, tokens.len())
+        && eh_op(&tokens[dot], ".")
+    {
+        if let Some(segundo) = proximo_token(&tokens, dot + 1, tokens.len())
+            && valor_identificador(&tokens[segundo]).is_some()
+        {
+            if valor == db {
+                ranges.push((tokens[primeiro].pos, tokens[dot].pos + tokens[dot].text.len()));
+            }
+            nome_idx = segundo;
+        } else if valor == db {
+            avisos.push(format!(
+                "Na definição da {} `{nome}`, o qualificador `{db}.` do cabeçalho estava ambíguo e foi mantido.",
+                nome_tipo(tipo)
+            ));
         }
     }
-    (texto, removeu_definer)
+    if tipo == TipoCodigo::View {
+        let posicoes = posicoes_de_tabela(&tokens);
+        remover_qualificador_da_view(db, nome, &tokens, nome_idx + 1, &posicoes, &mut ranges, &mut avisos);
+    } else {
+        let cita = (nome_idx + 1..tokens.len()).any(|i| {
+            tokens[i].kind != TokenKind::Comment
+                && valor_identificador(&tokens[i]).as_deref() == Some(db)
+                && proximo_token(&tokens, i + 1, tokens.len()).is_some_and(|j| eh_op(&tokens[j], "."))
+        });
+        if cita {
+            avisos.push(format!(
+                "A definição da {} `{nome}` cita o banco `{db}` no corpo; o corpo foi mantido como está.",
+                nome_tipo(tipo)
+            ));
+        }
+    }
+    (aplicar_remocoes(definicao, ranges), removeu_definer, avisos)
 }
 
 #[cfg(test)]
@@ -1174,6 +1560,7 @@ mod tests {
             tipo: "BTREE".into(),
             expressao: None,
             invisivel: false,
+            ignorado: false,
         }
     }
 
@@ -1198,27 +1585,31 @@ mod tests {
             |flavor: &str, version: &str| capacidades(&ServerInfo { flavor: flavor.into(), version: version.into() });
         assert_eq!(
             c("MySQL", "5.7.44"),
-            Capacidades { generation_expression: true, expression: false, is_visible: false }
+            Capacidades { generation_expression: true, expression: false, is_visible: false, ignored: false }
         );
         assert_eq!(
             c("MySQL", "8.0.12"),
-            Capacidades { generation_expression: true, expression: false, is_visible: true }
+            Capacidades { generation_expression: true, expression: false, is_visible: true, ignored: false }
         );
         assert_eq!(
             c("MySQL", "8.0.13"),
-            Capacidades { generation_expression: true, expression: true, is_visible: true }
+            Capacidades { generation_expression: true, expression: true, is_visible: true, ignored: false }
         );
         assert_eq!(
             c("MySQL", "8.4.0"),
-            Capacidades { generation_expression: true, expression: true, is_visible: true }
+            Capacidades { generation_expression: true, expression: true, is_visible: true, ignored: false }
         );
         assert_eq!(
             c("MariaDB", "10.11.6"),
-            Capacidades { generation_expression: true, expression: false, is_visible: false }
+            Capacidades { generation_expression: true, expression: false, is_visible: false, ignored: true }
         );
         assert_eq!(
             c("MariaDB", "11.4.2"),
-            Capacidades { generation_expression: true, expression: false, is_visible: false }
+            Capacidades { generation_expression: true, expression: false, is_visible: false, ignored: true }
+        );
+        assert_eq!(
+            c("MariaDB", "10.5.9"),
+            Capacidades { generation_expression: true, expression: false, is_visible: false, ignored: false }
         );
         assert!(!c("MariaDB", "10.1.0").generation_expression);
     }
@@ -1271,9 +1662,12 @@ mod tests {
         ix_expr.expressao = Some("(lower(`nome`))".into());
         let mut ix_inv = indice("app", "clientes", "ix_inv", "id", 1);
         ix_inv.invisivel = true;
+        let mut ix_ig = indice("app", "clientes", "ix_ig", "id", 1);
+        ix_ig.ignorado = true;
         let mut ix_spatial = indice("app", "clientes", "ix_sp", "id", 1);
         ix_spatial.tipo = "RTREE".into();
-        let indices = vec![ix_comp1, ix_comp, ix_primary, ix_expr, ix_inv, ix_spatial];
+        ix_spatial.prefixo = Some(32);
+        let indices = vec![ix_comp1, ix_comp, ix_primary, ix_expr, ix_inv, ix_ig, ix_spatial];
 
         let mut fk1 = chave("app", "clientes", "fk_pai", "pai_id", 1);
         fk1.ref_tabela = Some("pai".into());
@@ -1300,8 +1694,18 @@ mod tests {
             DefinicaoBruta { tipo: TipoCodigo::Procedure, nome: "p".into(), resultado: Err(MotivoFalha::SemPermissao) },
             DefinicaoBruta { tipo: TipoCodigo::Function, nome: "f".into(), resultado: Err(MotivoFalha::Sumiu) },
         ];
-        let dados =
-            DadosDoBanco { tabelas, colunas, indices, chaves, particoes, checks, triggers, eventos, definicoes };
+        let dados = DadosDoBanco {
+            tabelas,
+            colunas,
+            indices,
+            chaves,
+            particoes,
+            checks,
+            triggers,
+            eventos,
+            definicoes,
+            expressoes: HashMap::new(),
+        };
 
         let leitura = montar_banco("app", true, dados);
         assert_eq!(leitura.banco.tabelas.len(), 1);
@@ -1330,6 +1734,10 @@ mod tests {
         assert!(t.indices[1].unico);
         assert_eq!(t.indices[1].nome, "PRIMARY");
         assert_eq!(t.indices[2].tipo, "SPATIAL");
+        assert_eq!(t.indices[2].colunas[0].prefixo, None);
+        for nome in ["ix_expr", "ix_inv", "ix_ig"] {
+            assert!(t.indices_nao_comparados.iter().any(|n| n == nome), "{nome} em {:?}", t.indices_nao_comparados);
+        }
 
         assert_eq!(t.chaves_estrangeiras.len(), 1);
         let fk = &t.chaves_estrangeiras[0];
@@ -1354,6 +1762,8 @@ mod tests {
             "falta",
             "ix_expr",
             "ix_inv",
+            "ix_ig",
+            "IGNORED",
             "fk_outro",
             "partição",
             "ck_id",
@@ -1376,7 +1786,8 @@ mod tests {
         let def = "CREATE ALGORITHM=UNDEFINED DEFINER=`root`@`localhost` SQL SECURITY DEFINER \
                    VIEW `app`.`v` AS select `app`.`t`.`id` AS `id`, 'app.t' AS `texto` \
                    /* `app`.`t` */ from `app`.`t` join `outro`.`u` on `outro`.`u`.`id` = `app`.`t`.`id`";
-        let (limpa, removeu) = limpar_definicao("app", def);
+        let (limpa, removeu, avisos) = limpar_definicao("app", TipoCodigo::View, "v", def);
+        assert!(avisos.is_empty(), "{avisos:?}");
         assert!(removeu);
         assert!(!limpa.contains("DEFINER=`root`"), "{limpa}");
         assert!(limpa.contains("SQL SECURITY DEFINER"), "{limpa}");
@@ -1393,21 +1804,150 @@ mod tests {
     fn definicao_nao_mexe_no_corpo_nem_em_sem_definer() {
         let proc = "CREATE DEFINER=CURRENT_USER PROCEDURE `p`() BEGIN \
                     UPDATE t SET definer = 1; SELECT '`app`.`t` DEFINER=root'; END";
-        let (limpa, removeu) = limpar_definicao("app", proc);
+        let (limpa, removeu, avisos) = limpar_definicao("app", TipoCodigo::Procedure, "p", proc);
+        assert!(avisos.is_empty(), "{avisos:?}");
         assert!(removeu);
         assert!(limpa.starts_with("CREATE PROCEDURE `p`()"), "{limpa}");
         assert!(limpa.contains("SET definer = 1"), "{limpa}");
         assert!(limpa.contains("'`app`.`t` DEFINER=root'"), "{limpa}");
 
         let sem = "CREATE VIEW `app`.`v` AS SELECT 1 -- DEFINER=x\n";
-        let (limpa, removeu) = limpar_definicao("app", sem);
+        let (limpa, removeu, avisos) = limpar_definicao("app", TipoCodigo::View, "v", sem);
+        assert!(avisos.is_empty(), "{avisos:?}");
         assert!(!removeu);
         assert_eq!(limpa, "CREATE VIEW `v` AS SELECT 1 -- DEFINER=x\n");
 
         let conta = "CREATE DEFINER = 'u'@'h' FUNCTION `f`() RETURNS INT DETERMINISTIC RETURN 1";
-        let (limpa, removeu) = limpar_definicao("app", conta);
+        let (limpa, removeu, avisos) = limpar_definicao("app", TipoCodigo::Function, "f", conta);
+        assert!(avisos.is_empty(), "{avisos:?}");
         assert!(removeu);
         assert_eq!(limpa, "CREATE FUNCTION `f`() RETURNS INT DETERMINISTIC RETURN 1");
+    }
+
+    #[test]
+    fn qualificador_de_view_so_sai_quando_e_o_banco() {
+        let def = "CREATE ALGORITHM=UNDEFINED DEFINER=`root`@`localhost` SQL SECURITY DEFINER VIEW `loja`.`v` AS \
+                   select `loja`.`loja`.`id` AS `id`, `loja`.`t`.`loja` AS `col`, `loja`.`id` AS `alias` \
+                   from `loja`.`loja` join `outro`.`u` on `outro`.`u`.`id` = `loja`.`t`.`id` \
+                   , `loja`.`t` where `loja`.`loja`.`id` = `loja`.`id`";
+        let (limpa, removeu, avisos) = limpar_definicao("loja", TipoCodigo::View, "v", def);
+        assert!(removeu, "{limpa}");
+        assert!(limpa.contains("VIEW `v`"), "{limpa}");
+        assert!(limpa.contains("`loja`.`id` AS `id`"), "{limpa}");
+        assert!(limpa.contains("`t`.`loja` AS `col`"), "{limpa}");
+        assert!(limpa.contains("`loja`.`id` AS `alias`"), "{limpa}");
+        assert!(limpa.contains("from `loja` join"), "{limpa}");
+        assert!(limpa.contains("on `outro`.`u`.`id` = `t`.`id`"), "{limpa}");
+        assert!(limpa.contains(", `t` where"), "{limpa}");
+        assert!(!limpa.contains("`loja`.`loja`"), "{limpa}");
+        assert!(!limpa.contains("from `loja`.`loja`"), "{limpa}");
+        assert!(!limpa.contains(", `loja`.`t`"), "{limpa}");
+        assert!(!avisos.is_empty(), "esperava aviso para os qualificadores ambíguos");
+        assert!(avisos.iter().all(|a| a.contains("v") && a.contains("loja")), "{avisos:?}");
+
+        let alias = "CREATE VIEW `loja`.`v_alias` AS select `loja`.`id` from `loja`.`t` as `loja`";
+        let (limpa, _, avisos) = limpar_definicao("loja", TipoCodigo::View, "v_alias", alias);
+        assert!(limpa.contains("select `loja`.`id` from `t` as `loja`"), "{limpa}");
+        assert!(avisos.iter().any(|a| a.contains("v_alias") && a.contains("loja")), "{avisos:?}");
+    }
+
+    #[test]
+    fn rotina_mantem_corpo_e_tira_so_qualificador_do_cabecalho() {
+        let proc = "CREATE DEFINER=`root`@`localhost` PROCEDURE `loja`.`p`(IN `loja` INT) BEGIN \
+                    UPDATE `loja` SET `loja` = `loja` + 1 WHERE `loja`.`id` = `loja`; END";
+        let (limpa, removeu, avisos) = limpar_definicao("loja", TipoCodigo::Procedure, "p", proc);
+        assert!(removeu);
+        assert_eq!(
+            limpa,
+            "CREATE PROCEDURE `p`(IN `loja` INT) BEGIN UPDATE `loja` SET `loja` = `loja` + 1 WHERE `loja`.`id` = `loja`; END"
+        );
+        assert_eq!(avisos.len(), 1, "{avisos:?}");
+        assert!(avisos[0].contains("p") && avisos[0].contains("loja") && avisos[0].contains("corpo"));
+
+        let exato = "CREATE PROCEDURE `loja`.`p2`() BEGIN UPDATE loja SET x=1 WHERE loja.id = id; END";
+        let (limpa, _, avisos) = limpar_definicao("loja", TipoCodigo::Procedure, "p2", exato);
+        assert_eq!(limpa, "CREATE PROCEDURE `p2`() BEGIN UPDATE loja SET x=1 WHERE loja.id = id; END");
+        assert!(avisos.iter().any(|a| a.contains("p2")), "{avisos:?}");
+
+        let func = "CREATE FUNCTION `loja`.`f`(`loja` INT) RETURNS INT DETERMINISTIC RETURN `loja` + 1";
+        let (limpa, removeu, avisos) = limpar_definicao("loja", TipoCodigo::Function, "f", func);
+        assert!(!removeu);
+        assert_eq!(limpa, "CREATE FUNCTION `f`(`loja` INT) RETURNS INT DETERMINISTIC RETURN `loja` + 1");
+        assert!(avisos.is_empty(), "{avisos:?}");
+    }
+
+    #[test]
+    fn show_create_table_extrai_expressoes_e_desfaz_escape_do_mysql() {
+        let create = "CREATE TABLE `t` (\n\
+                      `a` varchar(20) DEFAULT NULL,\n\
+                      `g` varchar(80) GENERATED ALWAYS AS (concat(`a`,_utf8mb4'x\\\\y')) VIRTUAL,\n\
+                      `d` varchar(80) DEFAULT (concat(_utf8mb4'it\\'s',_utf8mb4'b')),\n\
+                      `ts` timestamp NULL DEFAULT CURRENT_TIMESTAMP,\n\
+                      PRIMARY KEY (`a`)\n\
+                      ) ENGINE=InnoDB";
+        let exp = extrair_expressoes_show_create(create).expect("parse");
+        assert_eq!(exp["g"].gerada.as_deref(), Some(r"concat(`a`,_utf8mb4'x\\y')"));
+        assert_eq!(exp["d"].padrao.as_deref(), Some(r"concat(_utf8mb4'it\'s',_utf8mb4'b')"));
+        assert_eq!(exp["ts"].padrao.as_deref(), Some("CURRENT_TIMESTAMP"));
+        assert_eq!(exp["a"], ExpressoesColuna::default());
+        assert!(extrair_expressoes_show_create("CREATE TABLE `t` (`g` int GENERATED ALWAYS AS (a + )").is_none());
+
+        assert_eq!(
+            desfazer_escape_mysql(r"concat(_latin1\'it\\\'s\',_latin1\'b\')"),
+            r"concat(_latin1'it\'s',_latin1'b')"
+        );
+        assert_eq!(desfazer_escape_mysql(r"concat(`a`,_latin1\'x\\\\y\')"), r"concat(`a`,_latin1'x\\y')");
+    }
+
+    #[test]
+    fn montar_banco_usa_show_create_e_cai_no_escape_sem_mariadb() {
+        let mut g = coluna("app", "t", "g");
+        g.tipo = "varchar(80)".into();
+        g.extra = "VIRTUAL GENERATED".into();
+        g.geracao = Some(r"concat(_latin1\'x\')".into());
+        let mut d = coluna("app", "t", "d");
+        d.tipo = "varchar(80)".into();
+        d.extra = "DEFAULT_GENERATED".into();
+        d.padrao = Some(r"concat(_latin1\'it\\\'s\',_latin1\'b\')".into());
+        let mut m = coluna("app", "t", "m");
+        m.tipo = "varchar(80)".into();
+        m.extra = "VIRTUAL GENERATED".into();
+        m.geracao = Some(r"concat(_latin1\'y\')".into());
+        let tabelas = vec![tabela("app", "t", "BASE TABLE")];
+        let mut exp = ExpressoesTabela::new();
+        exp.insert("g".into(), ExpressoesColuna { gerada: Some(r"concat(_utf8mb4'x')".into()), padrao: None });
+        exp.insert(
+            "d".into(),
+            ExpressoesColuna { gerada: None, padrao: Some(r"concat(_utf8mb4'it\'s',_utf8mb4'b')".into()) },
+        );
+        let mut expressoes = HashMap::new();
+        expressoes.insert("t".into(), Some(exp));
+        let dados = DadosDoBanco { tabelas, colunas: vec![g.clone(), d, m], expressoes, ..Default::default() };
+        let leitura = montar_banco("app", false, dados);
+        let t = &leitura.banco.tabelas[0];
+        assert_eq!(t.colunas[0].gerada.as_ref().map(|g| g.expressao.as_str()), Some(r"concat(_utf8mb4'x')"));
+        assert_eq!(t.colunas[1].padrao, Some(Padrao::Expressao(r"concat(_utf8mb4'it\'s',_utf8mb4'b')".into())));
+        assert_eq!(t.colunas[2].gerada.as_ref().map(|g| g.expressao.as_str()), Some(r"concat(_latin1'y')"));
+        assert!(
+            leitura.avisos.iter().any(|a| a.contains("m") && a.contains("SHOW CREATE TABLE")),
+            "{:?}",
+            leitura.avisos
+        );
+
+        // MariaDB tem outro formato: não desfaz o escape nem usa o SHOW CREATE.
+        let dados =
+            DadosDoBanco { tabelas: vec![tabela("app", "t", "BASE TABLE")], colunas: vec![g], ..Default::default() };
+        let leitura = montar_banco("app", true, dados);
+        assert_eq!(
+            leitura.banco.tabelas[0].colunas[0].gerada.as_ref().map(|g| g.expressao.as_str()),
+            Some(r"concat(_latin1\'x\')")
+        );
+    }
+
+    #[test]
+    fn banco_de_sistema_e_erro_claro() {
+        assert!(erro_banco_de_sistema("mysql").to_string().contains("`mysql`"));
+        assert!(erro_banco_de_sistema("mysql").to_string().contains("sistema"));
     }
 
     #[test]
