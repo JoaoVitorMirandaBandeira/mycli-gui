@@ -2389,6 +2389,66 @@ fn schema_read_nome_igual_ao_banco_no_servidor() {
     assert!(avisos.contains("`p`") && avisos.contains("corpo"), "{avisos}");
 }
 
+type ResultadoViewJoin = (String, Vec<(String, String)>, String, mygui_core::schema_diff::Diferencas);
+
+#[test]
+fn schema_read_view_com_join_usa_tabelas_do_destino() {
+    let Some(mut s) = session() else { return };
+    let src = "_mygui_diff_37_join_src";
+    let dest = "_mygui_diff_37_join_dest";
+    let _limpeza = LimpezaDeBancos::nova(&s, &[src, dest]);
+    let resultado = (|| -> db::DbResult<ResultadoViewJoin> {
+        for db in [src, dest] {
+            s.query(&format!("DROP DATABASE IF EXISTS {db}"), 0)?;
+            s.query(&format!("CREATE DATABASE {db}"), 0)?;
+            s.query(&format!("CREATE TABLE {db}.t (id INT PRIMARY KEY, nome VARCHAR(20)) ENGINE=InnoDB"), 0)?;
+            s.query(
+                &format!(
+                    "CREATE TABLE {db}.u (id INT PRIMARY KEY, t_id INT NOT NULL, valor VARCHAR(20)) ENGINE=InnoDB"
+                ),
+                0,
+            )?;
+        }
+        s.query(&format!("INSERT INTO {src}.t VALUES (1, 'origem-um'), (2, 'origem-dois')"), 0)?;
+        s.query(&format!("INSERT INTO {src}.u VALUES (10, 1, 'origem-a'), (20, 2, 'origem-b')"), 0)?;
+        s.query(&format!("INSERT INTO {dest}.t VALUES (1, 'destino-um'), (2, 'destino-dois')"), 0)?;
+        s.query(&format!("INSERT INTO {dest}.u VALUES (10, 1, 'destino-a'), (20, 2, 'destino-b')"), 0)?;
+        s.query(
+            &format!(
+                "CREATE VIEW {src}.v_join AS SELECT t.id AS id, u.valor AS valor \
+                 FROM {src}.t JOIN {src}.u ON {src}.u.t_id = {src}.t.id"
+            ),
+            0,
+        )?;
+
+        let origem = s.ler_banco(src)?;
+        let antes = s.ler_banco(dest)?;
+        let dif = mygui_core::schema_diff::diff(&origem.banco, &antes.banco);
+        let roteiro = mygui_core::schema_diff::script(&dif);
+        aplicar_script(&s, dest, &roteiro)?;
+        let depois = s.ler_banco(dest)?;
+        let novo = mygui_core::schema_diff::diff(&origem.banco, &depois.banco);
+        let linhas = s.query(&format!("SELECT id, valor FROM {dest}.v_join ORDER BY id"), 100)?;
+        let linhas: Vec<(String, String)> = linhas[0]
+            .rows
+            .iter()
+            .map(|r| (r[0].as_deref().unwrap_or_default().to_string(), r[1].as_deref().unwrap_or_default().to_string()))
+            .collect();
+        let show = s.query(&format!("SHOW CREATE VIEW {dest}.v_join"), 1)?;
+        let definicao = show[0].rows[0][1].as_deref().unwrap_or_default().to_string();
+        Ok((roteiro, linhas, definicao, novo))
+    })();
+    let (roteiro, linhas, definicao, novo) = resultado.unwrap();
+
+    assert_eq!(
+        linhas,
+        [("1".to_string(), "destino-a".to_string()), ("2".to_string(), "destino-b".to_string())],
+        "a view do destino leu outro banco:\n{roteiro}"
+    );
+    assert!(!definicao.contains(src), "SHOW CREATE VIEW cita o banco de origem:\n{definicao}");
+    assert!(novo.vazia(), "{}", mygui_core::schema_diff::script(&novo));
+}
+
 #[test]
 fn schema_read_banco_de_sistema_e_erro_claro() {
     let Some(mut s) = session() else { return };

@@ -1303,9 +1303,18 @@ fn aplicar_remocoes(src: &str, mut ranges: Vec<TrechoRemovido>) -> String {
     out
 }
 
+fn abre_subconsulta(tokens: &[Token<'_>], abre: usize) -> bool {
+    matches!(
+        proximo_token(tokens, abre + 1, tokens.len()),
+        Some(j) if eh_palavra_token(&tokens[j], "SELECT") || eh_palavra_token(&tokens[j], "WITH")
+    )
+}
+
 /// Marca os tokens que abrem uma referência de tabela: depois de `FROM`, `JOIN` ou vírgula da
 /// lista de `FROM`, rastreando parênteses para subconsultas e ignorando `FROM` de expressões
-/// (`EXTRACT(... FROM ...)`), onde ainda não há `SELECT` no parêntese.
+/// (`EXTRACT(... FROM ...)`), onde ainda não há `SELECT` no parêntese. Parênteses de lista de
+/// tabelas (`FROM (t JOIN u ...)`) mantêm a posição de tabela por dentro; subconsulta e função
+/// abrem um contexto novo como antes.
 fn posicoes_de_tabela(tokens: &[Token<'_>]) -> Vec<bool> {
     struct Contexto {
         tem_select: bool,
@@ -1329,7 +1338,7 @@ fn posicoes_de_tabela(tokens: &[Token<'_>]) -> Vec<bool> {
                     tem_select && em_from
                 } else if eh_palavra_token(prev, "JOIN") || eh_palavra_token(prev, "STRAIGHT_JOIN") {
                     true
-                } else if eh_op(prev, ",") {
+                } else if eh_op(prev, ",") || eh_op(prev, "(") {
                     em_from
                 } else {
                     false
@@ -1339,7 +1348,11 @@ fn posicoes_de_tabela(tokens: &[Token<'_>]) -> Vec<bool> {
         };
         match token.kind {
             TokenKind::Op if token.text == "(" => {
-                pilha.push(Contexto { tem_select: false, em_from: false });
+                if out[i] && !abre_subconsulta(tokens, i) {
+                    pilha.push(Contexto { tem_select, em_from: true });
+                } else {
+                    pilha.push(Contexto { tem_select: false, em_from: false });
+                }
             }
             TokenKind::Op if token.text == ")" => {
                 if pilha.len() > 1 {
@@ -1849,6 +1862,83 @@ mod tests {
         let (limpa, _, avisos) = limpar_definicao("loja", TipoCodigo::View, "v_alias", alias);
         assert!(limpa.contains("select `loja`.`id` from `t` as `loja`"), "{limpa}");
         assert!(avisos.iter().any(|a| a.contains("v_alias") && a.contains("loja")), "{avisos:?}");
+    }
+
+    #[test]
+    fn join_entre_parenteses_tira_qualificador_de_todas_as_tabelas() {
+        let def = "CREATE VIEW `app`.`v` AS select `t`.`id` AS `id`, `u`.`valor` AS `valor` \
+                   from (`app`.`t` join `app`.`u` on((`app`.`u`.`t_id` = `app`.`t`.`id`)))";
+        let (limpa, _, avisos) = limpar_definicao("app", TipoCodigo::View, "v", def);
+        assert!(avisos.is_empty(), "{avisos:?}");
+        assert!(limpa.contains("from (`t` join `u` on("), "{limpa}");
+        assert!(!limpa.contains("`app`.`t`") && !limpa.contains("`app`.`u`"), "{limpa}");
+
+        let aninhado = "CREATE VIEW `app`.`v` AS select 1 \
+                        from ((`app`.`t` join `app`.`u` on((`app`.`u`.`t_id` = `app`.`t`.`id`))) \
+                        left join `app`.`w` on((`app`.`w`.`id` = `app`.`t`.`id`)))";
+        let (limpa, _, avisos) = limpar_definicao("app", TipoCodigo::View, "v", aninhado);
+        assert!(avisos.is_empty(), "{avisos:?}");
+        assert!(limpa.contains("from ((`t` join `u` on("), "{limpa}");
+        assert!(limpa.contains("left join `w` on("), "{limpa}");
+        assert!(!limpa.contains("`app`."), "{limpa}");
+
+        let virgula = "CREATE VIEW `app`.`v` AS select 1 from (`app`.`t`, `app`.`u`, `app`.`w`)";
+        let (limpa, _, avisos) = limpar_definicao("app", TipoCodigo::View, "v", virgula);
+        assert!(avisos.is_empty(), "{avisos:?}");
+        assert!(limpa.contains("from (`t`, `u`, `w`)"), "{limpa}");
+    }
+
+    #[test]
+    fn join_com_subconsulta_union_straight_using_e_nome_do_banco() {
+        let subconsulta = "CREATE VIEW `app`.`v` AS select `s`.`id` AS `id` \
+                           from (select `app`.`t`.`id` AS `id` from `app`.`t` \
+                           join `app`.`u` on((`app`.`u`.`t_id` = `app`.`t`.`id`))) `s` \
+                           join `app`.`w` on((`app`.`w`.`id` = `s`.`id`))";
+        let (limpa, _, avisos) = limpar_definicao("app", TipoCodigo::View, "v", subconsulta);
+        assert!(avisos.is_empty(), "{avisos:?}");
+        assert!(limpa.contains("from (select `t`.`id` AS `id` from `t` join `u` on("), "{limpa}");
+        assert!(limpa.contains(") `s` join `w` on("), "{limpa}");
+        assert!(!limpa.contains("`app`."), "{limpa}");
+
+        let union = "CREATE VIEW `app`.`v` AS select `t`.`id` AS `id` \
+                     from (`app`.`t` join `app`.`u` on((`app`.`u`.`t_id` = `app`.`t`.`id`))) \
+                     union all select `w`.`id` AS `id` from `app`.`w`";
+        let (limpa, _, avisos) = limpar_definicao("app", TipoCodigo::View, "v", union);
+        assert!(avisos.is_empty(), "{avisos:?}");
+        assert!(limpa.contains("from (`t` join `u` on("), "{limpa}");
+        assert!(limpa.contains("union all select `w`.`id` AS `id` from `w`"), "{limpa}");
+        assert!(!limpa.contains("`app`."), "{limpa}");
+
+        let straight = "CREATE VIEW `app`.`v` AS select `t`.`id` AS `id` \
+                        from (`app`.`t` straight_join `app`.`u` using (`id`)) \
+                        join `app`.`w` using (`id`)";
+        let (limpa, _, avisos) = limpar_definicao("app", TipoCodigo::View, "v", straight);
+        assert!(avisos.is_empty(), "{avisos:?}");
+        assert!(limpa.contains("from (`t` straight_join `u` using (`id`)) join `w` using (`id`)"), "{limpa}");
+        assert!(!limpa.contains("`app`."), "{limpa}");
+
+        let nome_igual = "CREATE VIEW `app`.`v` AS select `app`.`id` AS `id` \
+                          from (`app`.`app` join `app`.`u` on((`app`.`u`.`app_id` = `app`.`app`.`id`)))";
+        let (limpa, _, avisos) = limpar_definicao("app", TipoCodigo::View, "v", nome_igual);
+        assert!(limpa.contains("from (`app` join `u` on((`u`.`app_id` = `app`.`id`)))"), "{limpa}");
+        assert!(limpa.contains("select `app`.`id` AS `id`"), "{limpa}");
+        assert!(!limpa.contains("`app`.`app`"), "{limpa}");
+        assert!(avisos.iter().any(|a| a.contains("v") && a.contains("app")), "{avisos:?}");
+    }
+
+    #[test]
+    fn parenteses_de_funcao_continuam_sem_posicao_de_tabela() {
+        let def = "CREATE VIEW `app`.`v` AS select 1 \
+                   from (`app`.`t` join `app`.`u` on((coalesce(`app`.`flag`, 0) = `app`.`u`.`flag`)))";
+        let (limpa, _, avisos) = limpar_definicao("app", TipoCodigo::View, "v", def);
+        assert!(limpa.contains("from (`t` join `u` on((coalesce(`app`.`flag`, 0) = `u`.`flag`)))"), "{limpa}");
+        assert!(avisos.iter().any(|a| a.contains("v") && a.contains("app")), "{avisos:?}");
+
+        let alias = "CREATE VIEW `app`.`v` AS select `app`.`id` from (select `app`.`id` from `app`.`t`) `app`";
+        let (limpa, _, avisos) = limpar_definicao("app", TipoCodigo::View, "v", alias);
+        assert!(limpa.contains("from (select `app`.`id` from `t`) `app`"), "{limpa}");
+        assert!(limpa.contains("select `app`.`id`"), "{limpa}");
+        assert!(avisos.iter().any(|a| a.contains("app")), "{avisos:?}");
     }
 
     #[test]
