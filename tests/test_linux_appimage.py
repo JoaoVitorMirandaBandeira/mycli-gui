@@ -24,10 +24,12 @@ def make_elf(path: Path, machine: int) -> Path:
     return path
 
 
-def run_script(out_dir: Path, bin_path: Path, version: str):
+def run_script(out_dir: Path, bin_path: Path, version: str, extra_env=None):
     env = os.environ.copy()
     env['MYGUI_BIN'] = str(bin_path)
     env['MYGUI_VERSION'] = version
+    if extra_env:
+        env.update(extra_env)
     return subprocess.run(
         [str(SCRIPT), str(out_dir)],
         cwd=ROOT,
@@ -51,6 +53,30 @@ class LinuxAppImageScriptTest(unittest.TestCase):
             bad_arch = run_script(out, arm, '2.0.0-alpha.36')
             self.assertNotEqual(bad_arch.returncode, 0)
             self.assertIn('ELF', bad_arch.stderr)
+            self.assertFalse(any(out.glob('*.AppImage')) if out.exists() else False)
+
+    def test_recusa_arquivo_baixado_com_lixo_sem_gerar_pacote(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            fakebin = base / 'bin'
+            fakebin.mkdir()
+            curl = fakebin / 'curl'
+            curl.write_text(
+                '#!/bin/sh\n'
+                'while [ "$#" -gt 0 ]; do\n'
+                '  if [ "$1" = "-o" ]; then printf "nao e o arquivo esperado" > "$2"; exit 0; fi\n'
+                '  shift\n'
+                'done\n'
+                'exit 1\n',
+                encoding='utf-8',
+            )
+            curl.chmod(0o755)
+            out = base / 'dist'
+            x86 = make_elf(base / 'my-gui', 0x3E)
+            path = f'{fakebin}{os.pathsep}{os.environ.get("PATH", "")}'
+            result = run_script(out, x86, '2.0.0-alpha.36', {'PATH': path})
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn('SHA-256', result.stderr)
             self.assertFalse(any(out.glob('*.AppImage')) if out.exists() else False)
 
     def test_ferramentas_fixas_conferidas_por_sha256_e_sem_continuous(self):

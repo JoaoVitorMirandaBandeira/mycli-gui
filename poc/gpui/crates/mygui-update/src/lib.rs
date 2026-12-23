@@ -106,7 +106,9 @@ pub fn is_store_package(exe: &Path) -> bool {
 /// quando o executável está dentro de `$APPDIR`, para não pegar variável herdada de outro app.
 /// A atualização é baixar o AppImage novo da release, nunca trocar o arquivo montado.
 pub fn is_appimage(exe: &Path, appimage: Option<&Path>, appdir: Option<&Path>) -> bool {
-    matches!((appimage, appdir), (Some(_), Some(dir)) if exe.starts_with(dir))
+    let (Some(_), Some(dir)) = (appimage, appdir) else { return false };
+    // `current_exe` resolve links simbólicos, mas `$APPDIR` pode vir com o caminho do link.
+    exe.starts_with(dir) || std::fs::canonicalize(dir).is_ok_and(|dir| exe.starts_with(dir))
 }
 
 /// Recusa trocar o executável quando ele vem de build de desenvolvimento, loja, AppImage ou
@@ -391,6 +393,23 @@ mod tests {
             check_install_target(Path::new("/home/u/bin/my-gui"), Some(image), Some(dir)).is_ok(),
             "fora do APPDIR a variável APPIMAGE herdada não bloqueia a instalação manual"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn appimage_reconhece_appdir_por_link_simbolico() {
+        let base = scratch("appimage-link");
+        let real = std::fs::canonicalize(&base).unwrap().join("mount");
+        let exe = real.join("usr/bin/my-gui");
+        std::fs::create_dir_all(exe.parent().unwrap()).unwrap();
+        std::fs::write(&exe, "").unwrap();
+        let link = base.join("appdir-link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+
+        let image = base.join("my-gui.AppImage");
+        assert!(is_appimage(&exe, Some(&image), Some(&link)));
+        assert!(!is_appimage(Path::new("/usr/bin/my-gui"), Some(&image), Some(&link)));
+        std::fs::remove_dir_all(&base).ok();
     }
 
     #[test]
