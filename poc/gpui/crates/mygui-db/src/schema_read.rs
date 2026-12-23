@@ -562,7 +562,7 @@ fn montar_banco(db: &str, mariadb: bool, dados: DadosDoBanco) -> Leitura {
             ));
         }
         let Some(tabela) = banco.tabelas.iter_mut().find(|t| t.nome == row.tabela) else { continue };
-        let padrao = Padrao::do_servidor(row.padrao.as_deref(), &row.extra, mariadb);
+        let padrao = Padrao::do_servidor(row.padrao.as_deref(), &row.extra, &row.tipo, mariadb);
         tabela.colunas.push(Coluna {
             nome: row.nome,
             tipo: row.tipo,
