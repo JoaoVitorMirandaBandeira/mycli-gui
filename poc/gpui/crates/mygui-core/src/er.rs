@@ -4,7 +4,25 @@
 //! A dedução cobre os bancos legados (MyISAM, sem FK declarada): `cliente_id` ou `id_cliente`
 //! apontam para a PK de uma coluna de `cliente`/`clientes`. A confiança sobe com o tipo
 //! compatível e com o índice na coluna de origem.
+//!
+//! Em volta disso ficam as regras da aba "Mapa": foco em vizinhos ([`focus`]), layout automático
+//! ([`layout`]), `JOIN` e `SELECT` pelo caminho mais curto ([`join_sql`], [`path_sql`]), o
+//! `ALTER TABLE` de uma ligação deduzida ([`add_foreign_key_sql`]) e o SVG ([`svg`]). Tudo é texto
+//! ou cálculo: nada aqui executa SQL.
+use std::collections::HashMap;
 use std::fmt::Write as _;
+
+mod ddl;
+mod focus;
+mod join;
+mod layout;
+mod svg;
+
+pub use ddl::add_foreign_key_sql;
+pub use focus::{Focus, focus};
+pub use join::{join_sql, path_sql};
+pub use layout::{CARD_HEADER_HEIGHT, CARD_ROW_HEIGHT, Card, Layout, layout};
+pub use svg::svg;
 
 /// Coluna de uma tabela do mapa.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -201,6 +219,105 @@ pub fn mermaid(tables: &[ErTable], relations: &[Relation]) -> String {
         let _ = writeln!(out, "    {} ||{line}o{{ {} : \"{label}\"", entity(&r.to), entity(&r.from));
     }
     out
+}
+
+/// Erros das consultas do mapa. A mensagem vai para a tela, então nomeia o que falhou.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum ErError {
+    #[error("a tabela `{0}` não está no mapa")]
+    UnknownTable(String),
+    #[error("a coluna `{column}` não existe na tabela `{table}`")]
+    UnknownColumn { table: String, column: String },
+    #[error("a ligação de `{0}` tem colunas de origem e destino de tamanhos diferentes, ou nenhuma")]
+    BadLink(String),
+    #[error("sem caminho de ligações a partir da primeira tabela escolhida até: {0}")]
+    NoPath(String),
+    #[error("escolha pelo menos duas tabelas diferentes")]
+    TooFew,
+    #[error("a ligação {0} já é uma FK declarada no banco")]
+    Declared(String),
+    #[error("o foco aceita 1 ou 2 saltos, não {0}")]
+    Hops(u8),
+}
+
+/// Posição de cada tabela pelo nome exato (`Users` e `users` são tabelas diferentes). Com nome
+/// repetido, vale a primeira. Nunca se itera sobre este mapa para produzir saída.
+fn index(tables: &[ErTable]) -> HashMap<&str, usize> {
+    let mut out = HashMap::new();
+    for (i, t) in tables.iter().enumerate() {
+        out.entry(t.name.as_str()).or_insert(i);
+    }
+    out
+}
+
+/// Ligações com as duas pontas no mapa, como `(posição, origem, destino)`. Autorreferências entram;
+/// quem as usa decide se as ignora. As ligações com ponta fora do mapa ficam de fora.
+fn ends(names: &HashMap<&str, usize>, relations: &[Relation]) -> Vec<(usize, usize, usize)> {
+    relations
+        .iter()
+        .enumerate()
+        .filter_map(|(i, r)| Some((i, *names.get(r.from.as_str())?, *names.get(r.to.as_str())?)))
+        .collect()
+}
+
+/// Índices de origem e destino de uma ligação, depois de conferir que as colunas existem nas
+/// tabelas e que as duas listas têm o mesmo tamanho (sem `zip` que corte em silêncio).
+fn link_ends(tables: &[ErTable], names: &HashMap<&str, usize>, r: &Relation) -> Result<(usize, usize), ErError> {
+    let from = *names.get(r.from.as_str()).ok_or_else(|| ErError::UnknownTable(r.from.clone()))?;
+    let to = *names.get(r.to.as_str()).ok_or_else(|| ErError::UnknownTable(r.to.clone()))?;
+    if r.from_columns.is_empty() || r.from_columns.len() != r.to_columns.len() {
+        return Err(ErError::BadLink(r.from.clone()));
+    }
+    for (idx, cols) in [(from, &r.from_columns), (to, &r.to_columns)] {
+        let table = &tables[idx];
+        for column in cols {
+            if !table.columns.iter().any(|c| &c.name == column) {
+                return Err(ErError::UnknownColumn { table: table.name.clone(), column: column.clone() });
+            }
+        }
+    }
+    Ok((from, to))
+}
+
+/// Ligação por extenso para mensagens: `pedidos(cliente_id) → clientes(id)`.
+fn link_label(r: &Relation) -> String {
+    format!("{}({}) → {}({})", r.from, r.from_columns.join(", "), r.to, r.to_columns.join(", "))
+}
+
+/// Texto de uma coluna no cartão e no SVG: nome e tipo base (`enum(...)` vira `enum`).
+fn column_label(c: &ErColumn) -> String {
+    let ty = base_type(&c.ty);
+    if ty.is_empty() { c.name.clone() } else { format!("{}  {ty}", c.name) }
+}
+
+#[cfg(test)]
+mod fixtures {
+    use super::*;
+
+    /// Coluna comum, de tipo `ty`.
+    pub fn col(name: &str, ty: &str) -> ErColumn {
+        ErColumn { name: name.into(), ty: ty.into(), primary: false, indexed: false }
+    }
+
+    /// Coluna de chave primária (com índice), de tipo `ty`.
+    pub fn pk(name: &str, ty: &str) -> ErColumn {
+        ErColumn { name: name.into(), ty: ty.into(), primary: true, indexed: true }
+    }
+
+    pub fn table(name: &str, columns: Vec<ErColumn>) -> ErTable {
+        ErTable { name: name.into(), columns }
+    }
+
+    /// Ligação `from(from_columns)` → `to(to_columns)`.
+    pub fn link(from: &str, from_columns: &[&str], to: &str, to_columns: &[&str], origin: Origin) -> Relation {
+        Relation {
+            from: from.into(),
+            from_columns: from_columns.iter().map(|c| c.to_string()).collect(),
+            to: to.into(),
+            to_columns: to_columns.iter().map(|c| c.to_string()).collect(),
+            origin,
+        }
+    }
 }
 
 #[cfg(test)]

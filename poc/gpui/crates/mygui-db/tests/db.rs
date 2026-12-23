@@ -61,6 +61,66 @@ fn palette_catalog_finds_objects_across_databases() {
 }
 
 #[test]
+fn objetos_do_banco_e_definicoes_no_servidor() {
+    use db::objects::{EventInfo, ObjectKind::*, TriggerInfo, editor_text};
+    let Some(mut s) = session() else { return };
+    let schema = "_mygui_objects_35";
+    let commands = [
+        format!("CREATE DATABASE {schema}"),
+        format!("CREATE TABLE {schema}.`pedido``x` (id INT PRIMARY KEY, obs VARCHAR(20))"),
+        format!("CREATE VIEW {schema}.v AS SELECT id FROM {schema}.`pedido``x`"),
+        format!("CREATE PROCEDURE {schema}.`proc` () BEGIN SELECT 1; SELECT 2; END"),
+        format!("CREATE FUNCTION {schema}.`fn` () RETURNS INT DETERMINISTIC RETURN 1"),
+        format!("CREATE TRIGGER {schema}.`trg` BEFORE INSERT ON {schema}.`pedido``x` FOR EACH ROW SET NEW.obs = 'a;b'"),
+        format!("CREATE EVENT {schema}.`ev` ON SCHEDULE EVERY 1 DAY DISABLE DO BEGIN SELECT 1; END"),
+    ];
+    // tudo antes dos asserts, para o banco de teste sair mesmo se uma leitura falhar
+    let result = (|| -> db::DbResult<_> {
+        s.query(&format!("DROP DATABASE IF EXISTS {schema}"), 0)?;
+        for sql in &commands {
+            s.query(sql, 0)?;
+        }
+        let objects = s.db_objects(schema)?;
+        let mut definitions = vec![];
+        for (kind, name) in
+            [(Table, "pedido`x"), (View, "v"), (Procedure, "proc"), (Function, "fn"), (Trigger, "trg"), (Event, "ev")]
+        {
+            definitions.push((kind, s.object_definition(schema, kind, name)?));
+        }
+        Ok((objects, definitions))
+    })();
+    s.query(&format!("DROP DATABASE IF EXISTS {schema}"), 0).unwrap();
+    let (objects, definitions) = result.unwrap();
+
+    assert_eq!(objects.procedures.unwrap(), ["proc"]);
+    assert_eq!(objects.functions.unwrap(), ["fn"]);
+    assert_eq!(
+        objects.triggers.unwrap(),
+        [TriggerInfo { name: "trg".into(), table: "pedido`x".into(), timing: "BEFORE".into(), event: "INSERT".into() }]
+    );
+    let events = objects.events.unwrap();
+    assert_eq!(events, [EventInfo { name: "ev".into(), status: "DISABLED".into() }]);
+
+    for (kind, def) in &definitions {
+        let text = editor_text(*kind, def);
+        assert_eq!(mygui_core::sql::statements(&text).unwrap().len(), 1, "{kind:?}: {text}");
+    }
+    // view e trigger podem vir qualificados com o banco (`_mygui_objects_35`.`v`) quando a sessão
+    // está em outro banco: o marcador fica só no que não depende do prefixo
+    let expected = [
+        (Table, "CREATE TABLE `pedido``x`"),
+        (View, "`v` AS"),
+        (Procedure, "PROCEDURE `proc`"),
+        (Function, "FUNCTION `fn`"),
+        (Trigger, "`trg` BEFORE INSERT"),
+        (Event, "EVENT `ev`"),
+    ];
+    for ((kind, def), (_, marker)) in definitions.iter().zip(expected) {
+        assert!(def.contains(marker), "{kind:?}: {def}");
+    }
+}
+
+#[test]
 fn query_with_limit_and_types() {
     let Some(mut s) = session() else { return };
     let id_before = s.connection_id();
