@@ -5,11 +5,13 @@
 //!
 //! [`decide`] é a trava: lê o `state.json` e o `~/.myclirc` de caminhos recebidos, e recusa quando não
 //! consegue ler, como o MCP faz para as conexões de Produção. Produção também vale pelo servidor: quem
-//! aponta para o `host:porta` de uma conexão salva marcada como Produção é recusado, qualquer que seja o
-//! usuário e mesmo sem alias.
+//! aponta para o mesmo servidor de uma conexão salva marcada como Produção é recusado, qualquer que seja o
+//! usuário e mesmo sem alias. Com túnel SSH e host de loopback (`localhost`, `127.x.x.x`, `::1`), o host é
+//! visto de dentro do servidor SSH, então só conta o mesmo `ssh_host` (ver [`mesmo_servidor`]).
 use std::collections::HashSet;
 use std::fs;
 use std::io;
+use std::net::IpAddr;
 use std::path::Path;
 
 use serde_json::{Value, json};
@@ -18,18 +20,25 @@ use crate::state_file::{self, Environment, StateError};
 use crate::{ConnInfo, saved, vault};
 
 /// A conexão de onde veio o resultado: o alias (`None` se não é salva), o dono `usuário@host:porta` e o
-/// servidor (`host` e `porta`), para a trava de Produção pelo servidor.
+/// servidor (`host`, `porta` e o túnel `ssh_host`), para a trava de Produção pelo servidor.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AskOrigin {
     pub alias: Option<String>,
     pub owner: String,
     pub host: String,
     pub port: u16,
+    pub ssh_host: Option<String>,
 }
 
 impl AskOrigin {
     pub fn new(alias: Option<String>, info: &ConnInfo) -> Self {
-        Self { alias, owner: vault::account(info), host: info.host.clone(), port: info.port }
+        Self {
+            alias,
+            owner: vault::account(info),
+            host: info.host.clone(),
+            port: info.port,
+            ssh_host: info.ssh_host.clone(),
+        }
     }
 }
 
@@ -105,15 +114,31 @@ fn conexoes_salvas(myclirc: Option<&Path>) -> Result<Vec<saved::SavedConnection>
     }
 }
 
-/// `localhost` e `127.0.0.1` são o mesmo servidor; o resto compara sem diferenciar maiúsculas.
+/// O host sem colchetes e sem diferenciar maiúsculas. Todo loopback (`localhost`, `127.x.x.x`, `::1`) vira
+/// a forma `localhost`, porque é a mesma máquina; o resto fica como está.
 fn normaliza_host(host: &str) -> String {
-    let host = host.trim().to_ascii_lowercase();
-    if host == "localhost" { "127.0.0.1".into() } else { host }
+    let host = host.trim().trim_start_matches('[').trim_end_matches(']').to_ascii_lowercase();
+    let loopback = host == "localhost" || host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback());
+    if loopback { "localhost".into() } else { host }
 }
 
-/// A conexão `info` aponta para o mesmo `host:porta` da origem (qualquer usuário).
+/// A conexão `info` é o mesmo servidor da origem (qualquer usuário): mesma porta e mesmo host. Com host de
+/// loopback, o host é a máquina vista de dentro do servidor SSH, então só conta o mesmo `ssh_host` (os dois
+/// sem túnel, ou o mesmo destino, sem diferenciar maiúsculas). Host remoto compara só `host:porta`, com ou
+/// sem túnel.
 fn mesmo_servidor(info: &ConnInfo, origem: &AskOrigin) -> bool {
-    info.port == origem.port && normaliza_host(&info.host) == normaliza_host(&origem.host)
+    let host = normaliza_host(&info.host);
+    if info.port != origem.port || host != normaliza_host(&origem.host) {
+        return false;
+    }
+    if host != "localhost" {
+        return true;
+    }
+    match (&info.ssh_host, &origem.ssh_host) {
+        (None, None) => true,
+        (Some(tunel), Some(outro)) => tunel.eq_ignore_ascii_case(outro),
+        _ => false,
+    }
 }
 
 /// A decisão de acesso com o que está no disco agora. `Err` é recusa: o `state.json` ou o `~/.myclirc`
@@ -129,7 +154,7 @@ pub fn decide(
         .map_err(|e| format!("não consegui ler o state.json ({e}), então não envio linhas"))?;
     let salvas = conexoes_salvas(myclirc)?;
     let marcadas = state_file::environments(&doc);
-    // Produção pelo servidor: a origem sem alias (ou com outro alias) no `host:porta` de uma conexão de
+    // Produção pelo servidor: a origem sem alias (ou com outro alias) no mesmo servidor de uma conexão de
     // Produção é recusada, e nada da sessão vence isso
     let producao_no_servidor = salvas
         .iter()
@@ -264,6 +289,84 @@ mod tests {
         // outra porta no mesmo host é outro servidor: segue (pede a permissão)
         let outra_porta = origem(None, "mysql://ana@127.0.0.1:3399/x");
         assert_eq!(decide(&state, Some(&rc), &outra_porta, &HashSet::new()), Ok(Acesso::Pedir));
+    }
+
+    /// `~/.myclirc` com as linhas `conteudo` (além de `prod`, marcada como Produção no `state.json`).
+    fn com_prod(d: &Path, conteudo: &str) -> (PathBuf, PathBuf) {
+        let rc = d.join("myclirc");
+        fs::write(&rc, format!("[alias_dsn]\n{conteudo}")).unwrap();
+        let state = d.join("state.json");
+        marca_producao(&state, "prod");
+        (state, rc)
+    }
+
+    #[test]
+    fn producao_pelo_tunel_so_bloqueia_o_mesmo_tunel() {
+        let d = dir("tunel");
+        // `prod` é um banco que o túnel `bastion-prod` vê como 127.0.0.1:3306 (dado sintético)
+        let (state, rc) = com_prod(
+            &d,
+            "local = mysql://root:segredo@127.0.0.1:3306/demo\n\
+             prod = mysql://app:segredo@127.0.0.1:3306/vendas?ssh_host=bastion-prod\n",
+        );
+        let none = HashSet::new();
+        // o local sem túnel é outro servidor: não é bloqueado como Produção (pede a permissão)
+        let sem_tunel = origem(None, "mysql://ana@127.0.0.1:3306/x");
+        assert_eq!(decide(&state, Some(&rc), &sem_tunel, &none), Ok(Acesso::Pedir));
+        // o mesmo túnel (com maiúsculas trocadas) é o servidor de Produção
+        let mesmo = origem(None, "mysql://ana@127.0.0.1:3306/x?ssh_host=BASTION-prod");
+        assert_eq!(decide(&state, Some(&rc), &mesmo, &none), Ok(Acesso::Producao));
+        // outro túnel: outro servidor
+        let outro = origem(None, "mysql://ana@127.0.0.1:3306/x?ssh_host=outro-bastion");
+        assert_eq!(decide(&state, Some(&rc), &outro, &none), Ok(Acesso::Pedir));
+        // e a Produção sem túnel não bloqueia a origem que passa pelo túnel
+        let d = dir("tunel-direto");
+        let (state, rc) = com_prod(
+            &d,
+            "local = mysql://root:segredo@127.0.0.1:3306/demo\nprod = mysql://app:segredo@127.0.0.1:3306/vendas\n",
+        );
+        assert_eq!(decide(&state, Some(&rc), &mesmo, &none), Ok(Acesso::Pedir));
+    }
+
+    #[test]
+    fn producao_em_host_remoto_bloqueia_direto_e_pelo_tunel() {
+        let d = dir("remoto");
+        // `prod` é um banco remoto (dado sintético), acessado por um túnel
+        let (state, rc) = com_prod(&d, "prod = mysql://app:segredo@db.exemplo:3306/vendas?ssh_host=bastion-prod\n");
+        for url in [
+            "mysql://ana@DB.Exemplo:3306/x",
+            "mysql://ana@db.exemplo:3306/x?ssh_host=bastion-prod",
+            "mysql://ana@db.exemplo:3306/x?ssh_host=outro-bastion",
+        ] {
+            assert_eq!(decide(&state, Some(&rc), &origem(None, url), &HashSet::new()), Ok(Acesso::Producao), "{url}");
+        }
+    }
+
+    #[test]
+    fn loopback_e_o_mesmo_servidor_em_localhost_ip_e_ipv6() {
+        let d = dir("loopback");
+        let (state, rc) = com_prod(&d, "prod = mysql://app:segredo@[::1]:3398/vendas\n");
+        for url in [
+            "mysql://ana@localhost:3398/x",
+            "mysql://ana@127.0.0.1:3398/x",
+            "mysql://ana@127.0.0.2:3398/x",
+            "mysql://ana@[::1]:3398/x",
+        ] {
+            assert_eq!(decide(&state, Some(&rc), &origem(None, url), &HashSet::new()), Ok(Acesso::Producao), "{url}");
+        }
+        // o host guardado entre colchetes (`[::1]`) é o mesmo `::1`
+        let mut info = ConnInfo::from_url("mysql://ana@127.0.0.1:3398/x").unwrap();
+        info.host = "[::1]".into();
+        assert_eq!(decide(&state, Some(&rc), &AskOrigin::new(None, &info), &HashSet::new()), Ok(Acesso::Producao));
+        // outra porta é outro servidor; e um nome que só começa com 127.0.0.1 é host remoto
+        assert_eq!(
+            decide(&state, Some(&rc), &origem(None, "mysql://ana@localhost:3399/x"), &HashSet::new()),
+            Ok(Acesso::Pedir)
+        );
+        assert_eq!(
+            decide(&state, Some(&rc), &origem(None, "mysql://ana@127.0.0.1.exemplo:3398/x"), &HashSet::new()),
+            Ok(Acesso::Pedir)
+        );
     }
 
     #[test]

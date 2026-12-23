@@ -957,7 +957,8 @@ impl Tab {
             Kind::Documentar => format!("✨ Documentar tabela {}", a.table),
             Kind::Perguntar => "✨ Perguntar ao resultado".to_string(),
         };
-        let mut actions = div().flex().flex_wrap().gap_2();
+        // a linha de ações fica fora da área que rola: "Enviar" e "Ocultar contexto" ficam sempre à vista
+        let mut actions = div().flex().flex_wrap().gap_2().flex_none();
         // sem botão nenhum na linha de ações (resultado de "Gerar" com SQL), ela não entra no painel
         let sem_acoes = matches!(a.stage, Stage::Concluido) && descarta_com_sql(a);
         let mut body: Div = div().flex().flex_col().gap_2();
@@ -1065,29 +1066,34 @@ impl Tab {
                     .child(SharedString::from(context_preview(cfg, prompt))),
             );
         }
+        // o painel tem no máximo 360 px: o corpo (resposta, prévia) rola dentro dele, e o cabeçalho e a
+        // linha de ações ficam de fora da rolagem
         Some(
             div()
                 .id("ai-assist")
+                .test_support()
                 .mx_3()
                 .my_2()
                 .px(px(14.))
                 .py(px(10.))
                 .flex()
                 .flex_col()
+                .min_h_0()
                 .gap_2()
                 .border_l_4()
                 .border_color(p.acc)
                 .bg(p.bg2)
                 .max_h(px(360.))
-                .overflow_y_scroll()
+                .overflow_hidden()
                 .child(
                     div()
+                        .flex_none()
                         .flex()
                         .justify_between()
                         .child(div().font_weight(FontWeight::BOLD).text_size(px(13.)).child(title))
                         .child(div().text_size(px(12.)).text_color(p.mut_).child(a.destination.clone())),
                 )
-                .child(body)
+                .child(div().id("ai-corpo").test_support().min_h_0().overflow_y_scroll().child(body))
                 .children((!sem_acoes).then_some(actions))
                 .into_any_element(),
         )
@@ -1616,8 +1622,16 @@ mod tests {
     /// Aba numa janela, com o editor focado. A conexão aponta para a porta 1, que recusa na hora:
     /// nenhum teste sai da máquina nem usa chave.
     fn aba(cx: &mut TestAppContext, sql: &str) -> (AnyWindowHandle, Entity<Tab>) {
+        aba_em(cx, sql, 900., 650.)
+    }
+
+    /// Como [`aba`], numa janela de `largura` x `altura` px.
+    fn aba_em(cx: &mut TestAppContext, sql: &str, largura: f32, altura: f32) -> (AnyWindowHandle, Entity<Tab>) {
         let options = WindowOptions {
-            window_bounds: Some(WindowBounds::Windowed(Bounds::new(point(px(0.), px(0.)), size(px(900.), px(650.))))),
+            window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                point(px(0.), px(0.)),
+                size(px(largura), px(altura)),
+            ))),
             ..Default::default()
         };
         let sql = sql.to_string();
@@ -2056,6 +2070,70 @@ mod tests {
         cx.run_until_parked();
         assert!(cx.update(|cx| cx.try_global::<AskSession>().is_some_and(|s| s.0.contains(owner))));
         assert_eq!(conexoes(&listener), 0, "conceder não envia");
+    }
+
+    /// "Permitir" numa conexão, com uma prévia de centenas de linhas (dados sintéticos), numa janela de
+    /// `largura` x `altura`: em cada tipo de pedido, "Enviar" fica dentro do painel e o painel dentro da janela.
+    /// `enche`: a prévia leva o painel ao máximo de 360 px (e o corpo tem de rolar).
+    fn previa_longa_no_painel(cx: &mut TestAppContext, largura: f32, altura: f32, enche: bool) {
+        let (listener, url) = servidor_contador();
+        let (handle, tab) = aba_em(cx, "SELECT 1", largura, altura);
+        let longo = (0..400).map(|i| format!("linha {i}: valor sintético")).collect::<Vec<_>>().join("\n");
+        let gate = Gate { origin: origem_de(None, "mysql://ana@127.0.0.1:3398"), state: None, myclirc: None };
+        cx.update_window(handle, |_, window, cx| {
+            tab.update(cx, |t, cx| {
+                let mut a = perguntar(Stage::Permissao, gate);
+                a.cfg = Some(ollama(&url));
+                a.prompt = Some(Prompt {
+                    system: "instruções".into(),
+                    user: format!("Pergunta:\n<DADOS>\n{longo}\n</DADOS>"),
+                });
+                t.assist = Some(a);
+                t.permitir_pergunta(cx);
+            });
+            // "Permitir" abre a prévia; depois, cada tipo de pedido que usa o painel
+            for kind in [Kind::Perguntar, Kind::Gerar, Kind::Explicar, Kind::Documentar] {
+                tab.update(cx, |t, _| {
+                    if let Some(a) = t.assist.as_mut() {
+                        a.kind = kind;
+                    }
+                });
+                window.render_frame(cx);
+                let painel = window.find("ai-assist").bounds();
+                let corpo = window.find("ai-corpo").bounds();
+                let envia = window.find("ai-send").bounds();
+                let (topo, fundo) = (f32::from(painel.origin.y), f32::from(painel.origin.y + painel.size.height));
+                if enche {
+                    assert!(
+                        (f32::from(painel.size.height) - 360.).abs() < 1.,
+                        "a prévia longa enche o painel de 360 px"
+                    );
+                }
+                assert!(f32::from(corpo.size.height) > 0., "o corpo rola, com altura");
+                assert!(f32::from(envia.origin.y) >= topo, "Enviar começa dentro do painel");
+                assert!(f32::from(envia.origin.y + envia.size.height) <= fundo, "Enviar termina dentro do painel");
+                assert!(fundo <= altura, "o painel cabe na janela de {largura}x{altura}");
+            }
+            // sem a prévia, o painel é menor e o corpo continua com altura
+            tab.update(cx, |t, cx| t.alternar_contexto(cx));
+            window.render_frame(cx);
+            let painel = window.find("ai-assist").bounds();
+            assert!(f32::from(painel.size.height) < 360., "sem prévia, o painel não enche");
+            assert!(f32::from(window.find("ai-corpo").bounds().size.height) > 0.);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert_eq!(conexoes(&listener), 0, "conferir o painel não envia nada");
+    }
+
+    #[gpui_kit::test]
+    fn previa_longa_deixa_enviar_visivel_dentro_do_painel(cx: &mut TestAppContext) {
+        previa_longa_no_painel(cx, 1280., 800., true);
+    }
+
+    #[gpui_kit::test]
+    fn previa_longa_em_janela_baixa_deixa_enviar_visivel(cx: &mut TestAppContext) {
+        previa_longa_no_painel(cx, 900., 450., false);
     }
 
     #[gpui_kit::test]
