@@ -1,0 +1,105 @@
+Package: my-gui
+Architecture: amd64
+Version: 2.0.0
+Priority: optional
+Section: database
+Maintainer: João Vitor <105259247+JoaoVitorMirandaBandeira@users.noreply.github.com>
+Installed-Size: 51488
+Depends: libc6 (>= 2.35), libgcc-s1, libxcb1, libxkbcommon0, libxkbcommon-x11-0
+Recommends: libfontconfig1, libvulkan1
+Suggests: mycli
+Filename: pool/main/m/my-gui/my-gui_2.0.0_amd64.deb
+Size: 12117500
+MD5sum: 06b780d665c6b9cab6d9a40b8575185a
+SHA1: 4d2758384b2ba46b65e7d9ffdc8640da00461d2e
+SHA256: 09360fede5ca3a93001313ae49639914a16b90599a6d85d9be3afba3fdb4ac71
+SHA512: 5ba24ffc0019a38a8e07101501bff7615770b87cbe39b66fd549f0ffb178061b4b75a4bfaf820a33384bd000a2fd0c09ed41655956a0e27eb157869c6ff78f4f
+Homepage: https://github.com/JoaoVitorMirandaBandeira/mycli-gui
+Description: Cliente MySQL/MariaDB leve e nativo (v2)
+ Interface gráfica nativa em Rust + GPUI para MySQL e MariaDB,
+ compatível com as conexões salvas em ~/.myclirc do mycli.
+
+Package: my-gui
+Architecture: amd64
+Version: 2.1.0
+Priority: optional
+Section: database
+Maintainer: João Vitor <105259247+JoaoVitorMirandaBandeira@users.noreply.github.com>
+Installed-Size: 52252
+Depends: libc6 (>= 2.35), libgcc-s1, libxcb1, libxkbcommon0, libxkbcommon-x11-0
+Recommends: libfontconfig1, libvulkan1
+Suggests: mycli
+Filename: pool/main/m/my-gui/my-gui_2.1.0_amd64.deb
+Size: 12347472
+MD5sum: d554309d387ecd323285151806fdae5a
+SHA1: 696d41f23d6850c696d6c671639244386032d8ae
+SHA256: af61d203aea36a2116b5bb770e550a642b243d5577c1a4e6a803378e9e20320d
+SHA512: 20faa7c059ffead64f5e2c2478652c09c4d6f6b25507818ae68af84bd7f68337fda161b306ecc69ab8644ba7d16a4e553d92d53aa314c8f08ea9d2eec3e77c3c
+Homepage: https://github.com/JoaoVitorMirandaBandeira/mycli-gui
+Description: Cliente MySQL/MariaDB leve e nativo (v2)
+ Interface gráfica nativa em Rust + GPUI para MySQL e MariaDB,
+ compatível com as conexões salvas em ~/.myclirc do mycli.
+
+Package: my-gui
+Architecture: amd64
+Version: 2.1.1
+Priority: optional
+Section: database
+Maintainer: João Vitor <105259247+JoaoVitorMirandaBandeira@users.noreply.github.com>
+Installed-Size: 52248
+Depends: libc6 (>= 2.35), libgcc-s1, libxcb1, libxkbcommon0, libxkbcommon-x11-0
+Recommends: libfontconfig1, libvulkan1
+Suggests: mycli
+Filename: pool/main/m/my-gui/my-gui_2.1.1_amd64.deb
+Size: 12346988
+MD5sum: 2ea5684c39d7e83f4d2d6db5d98cad43
+SHA1: aab23fe30b77a845ed8d41a5c4181e76e80feda8
+SHA256: f9cc88f3426c834ce96228c91c505bff26cae2367c3f581bc62bc8f6072445ef
+SHA512: 2d63845c67a5e09a678882455a6d31d8ac53b9e77b4b8a7ad496437de18805241e2e2cc5a373848367f1d6d9cc8b66f1a5e43bce2c0c85b0aedcf8b5c5c65bfa
+Homepage: https://github.com/JoaoVitorMirandaBandeira/mycli-gui
+Description: Cliente MySQL/MariaDB leve e nativo (v2)
+ Interface gráfica nativa em Rust + GPUI para MySQL e MariaDB,
+ compatível com as conexões salvas em ~/.myclirc do mycli.
+
+Package: my-gui
+Architecture: amd64
+Version: 2.2.0
+Priority: optional
+Section: database
+Maintainer: João Vitor <105259247+JoaoVitorMirandaBandeira@users.noreply.github.com>
+Installed-Size: 55740
+Depends: libc6 (>= 2.35), libgcc-s1, libxcb1, libxkbcommon0, libxkbcommon-x11-0
+Recommends: libfontconfig1, libvulkan1
+Suggests: mycli
+Filename: pool/main/m/my-gui/my-gui_2.2.0_amd64.deb
+Size: 13421760
+MD5sum: 78fb112ce8c5f13b39458c137e463747
+SHA1: 6ffb24339d00f4f5da16995167781d6e8b752d11
+SHA256: 228225eff70273b02f4309d8104a479bad492f8e4f2a8a49bb061edc64eca711
+SHA512: dff0886f9cf5209f277c99a40c23b46c8fa6c83274c43f50dcc2e7f39466926f5ac8423fc7865df27167f68f18792c5aa06b3ae849a94dd0ecc8dc21bda6b0a6
+Homepage: https://github.com/JoaoVitorMirandaBandeira/mycli-gui
+Description: Cliente MySQL/MariaDB leve e nativo (v2)
+ Interface gráfica nativa em Rust + GPUI para MySQL e MariaDB,
+ compatível com as conexões salvas em ~/.myclirc do mycli.
+
+Package: my-gui
+Architecture: amd64
+Version: 2.3.0
+Priority: optional
+Section: database
+Maintainer: João Vitor <105259247+JoaoVitorMirandaBandeira@users.noreply.github.com>
+Installed-Size: 55784
+Depends: libc6 (>= 2.35), libgcc-s1, libxcb1, libxkbcommon0, libxkbcommon-x11-0
+Recommends: libfontconfig1, libvulkan1
+Suggests: mycli
+Filename: pool/main/m/my-gui/my-gui_2.3.0_amd64.deb
+Size: 13433460
+MD5sum: 66bb55b07a03c8ebb7afd3fb0abadf61
+SHA1: 14b6c9d1bb110105682416a0b758a20a4eddf50c
+SHA256: 330f9cb02d99784fa47f4c052287edf8163952be52af1820e295f8d7d22852a1
+SHA512: b320259f46b88e72964f6fd8e19e02719ad655d7d042b93459eda6d44b72b9d1afdfed96fc17eab250fa3c405b59a11e9e5e230c490d63bc4f4f60c521226078
+Homepage: https://github.com/JoaoVitorMirandaBandeira/mycli-gui
+Description: Cliente MySQL/MariaDB leve e nativo (v2)
+ Interface gráfica nativa em Rust + GPUI para MySQL e MariaDB,
+ compatível com as conexões salvas em ~/.myclirc do mycli.
+

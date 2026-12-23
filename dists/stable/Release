@@ -1,0 +1,24 @@
+Architectures: amd64
+Codename: stable
+Components: main
+Date: Wed, 23 Dec 2026 21:34:05 +0000
+Description: my-gui: cliente MySQL/MariaDB leve e nativo
+Label: my-gui
+Origin: my-gui
+Suite: stable
+MD5Sum:
+ efd51a11420d540d4f58fc8431a62081             4700 main/binary-amd64/Packages
+ bea11ede34509005487733a3e7d23699             1438 main/binary-amd64/Packages.gz
+ f74515aee61c09d91552031ec580be4e             1400 main/binary-amd64/Packages.xz
+SHA1:
+ 6c8fdf9a3245a314281caeafc08a71bab00b77f6             4700 main/binary-amd64/Packages
+ 00e4a68e49bd943347a695d84caca7ea8f5592e8             1438 main/binary-amd64/Packages.gz
+ ef847f78dfeac28aca5c84b8c004fef7c41ce331             1400 main/binary-amd64/Packages.xz
+SHA256:
+ 1a2f3bf1a8125695180d6cee23696356b9916db12be0aec9ceb78cff4edc0e5d             4700 main/binary-amd64/Packages
+ 0b896a25d51db16dccb373d185816d6db4252191e8f922c317cf360822d71d31             1438 main/binary-amd64/Packages.gz
+ d5e2c5257dbc70ea5adc093242b8c1ad5f23a110ef3ba29f3d5dd8ab67a0fd9f             1400 main/binary-amd64/Packages.xz
+SHA512:
+ 495f8d306524d5a2a0e94a6af641ad6a8313d3e6123aca6bd49019ab124e3265944854caea2387964d72820343bbce5518cbbb98c33229d7047516c34cf26ffb             4700 main/binary-amd64/Packages
+ 672cbba26c749e8445a320ce8b84e76a1257fd23cda620f8055e1e1f382894d37e58899c443214507bb1ccfef3709ed27688e6e56294577bdc3036346ccef565             1438 main/binary-amd64/Packages.gz
+ 4db4dca8559a27c0c892bd3d041683357f33012f87c3ad470f7e41c95c57aeaa05a77904a98e54cb5a2a9124d89b71703c837f0a5be3508bfd369e891cdb70c3             1400 main/binary-amd64/Packages.xz

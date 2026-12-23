@@ -1,0 +1,25 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<title>my-gui: repositório apt</title>
+<style>
+body { font: 16px/1.5 system-ui, sans-serif; max-width: 46rem; margin: 2rem auto; padding: 0 1rem; color: #1f2328; }
+pre { background: #f6f8fa; padding: 1rem; overflow-x: auto; border-radius: 6px; }
+code { font-family: ui-monospace, monospace; }
+</style>
+</head>
+<body>
+<h1>my-gui: repositório apt</h1>
+<p>Cliente MySQL/MariaDB leve e nativo para Ubuntu e Debian (amd64). Versão mais recente: <strong>2.3.0</strong>.</p>
+<p>Instale com um comando só:</p>
+<pre><code>wget -qO- https://joaovitormirandabandeira.github.io/mycli-gui/install.sh | sudo sh</code></pre>
+<p>Depois disso, as versões novas chegam com <code>sudo apt update &amp;&amp; sudo apt upgrade</code>.</p>
+<p>Prefere fazer à mão? São três linhas:</p>
+<pre><code>sudo wget -qO /etc/apt/keyrings/my-gui.gpg https://joaovitormirandabandeira.github.io/mycli-gui/my-gui.gpg
+sudo wget -qO /etc/apt/sources.list.d/my-gui.sources https://joaovitormirandabandeira.github.io/mycli-gui/my-gui.sources
+sudo apt update &amp;&amp; sudo apt install my-gui</code></pre>
+<p>Impressão digital da chave de assinatura: <code>03CB 7623 EF0A C058 3715 E9ED 833F 2CFC 757D 8930</code></p>
+<p><a href="install.sh">Ver o instalador</a> · <a href="https://github.com/JoaoVitorMirandaBandeira/mycli-gui">Código-fonte e releases no GitHub</a></p>
+</body>
+</html>
