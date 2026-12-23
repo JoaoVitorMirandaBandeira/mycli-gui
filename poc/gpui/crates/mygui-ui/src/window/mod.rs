@@ -224,6 +224,9 @@ pub struct MainWindow {
     /// Frases (#29) que o usuário marcou para guardar no cofre, por `ssh_host`, com as conexões que as
     /// esperavam: a frase só vai ao cofre quando uma dessas conexões abrir com ela.
     frases_a_guardar: HashMap<String, (String, Vec<EntityId>)>,
+    /// Senhas digitadas com "Guardar no cofre do sistema" (#22), por alias: (usuário@host:porta, senha). Só
+    /// vão ao cofre quando a conexão abre com elas; um `1045` ou a troca de conexão tira a pendência.
+    senhas_a_guardar: HashMap<String, (String, String)>,
     /// Conexões salvas marcadas como somente leitura (`connections` do `state.json`, #30).
     read_only: HashSet<String>,
     environments: HashMap<String, state_file::Environment>,
@@ -340,6 +343,7 @@ impl MainWindow {
             prompting: HashSet::new(),
             prompting_frase: HashSet::new(),
             frases_a_guardar: HashMap::new(),
+            senhas_a_guardar: HashMap::new(),
             read_only,
             environments: state_file::environments(&doc),
             handle: window.window_handle(),
@@ -1584,6 +1588,7 @@ impl MainWindow {
             prompting: HashSet::new(),
             prompting_frase: HashSet::new(),
             frases_a_guardar: HashMap::new(),
+            senhas_a_guardar: HashMap::new(),
             read_only: HashSet::new(),
             environments: HashMap::new(),
             handle: window.window_handle(),
@@ -1841,6 +1846,53 @@ mod tests {
         });
         cx.update(|cx| view.update(cx, |w, cx| w.frase_em_uso(&espera, cx)));
         assert!(!cx.update(|cx| view.read(cx).frases_a_guardar.contains_key("bastion-teste")));
+    }
+
+    /// A senha pendente de "Guardar" (#22) só vai ao cofre quando a conexão abre com ela. Recusada (1045),
+    /// uma conexão sai da pendência sem gravar nada; outra senha ou outro servidor não a tira; o formulário
+    /// (`remember_password`) e o apagar/renomear (`forget_password`) também a tiram. Sem `Connected` com a
+    /// senha pendente aqui: a gravação no cofre do sistema não roda nos testes.
+    #[gpui_kit::test]
+    fn pendencia_de_guardar_so_sai_pela_recusa_ou_pelo_formulario(cx: &mut TestAppContext) {
+        use mygui_db::TlsState;
+        let (_handle, view) = janela_de_estado(cx);
+        let info = |url: &str| ConnInfo::from_url(url).unwrap();
+        let com_senha = info("mysql://root:senha-sintetica@127.0.0.1:1/demo");
+        let quem = password::identity(&com_senha);
+        let conn = cx.update(|cx| {
+            cx.new(|cx| Connection::new(info("mysql://root@127.0.0.1:1/demo"), Some("alvo-teste".into()), cx))
+        });
+        let pendente = |w: &mut MainWindow| {
+            w.senhas_a_guardar.insert("alvo-teste".into(), (quem.clone(), "senha-sintetica".into()));
+        };
+        let tem = |cx: &mut TestAppContext| cx.update(|cx| view.read(cx).senhas_a_guardar.contains_key("alvo-teste"));
+        // conectou com outra senha: a pendência segue
+        cx.update(|cx| view.update(cx, |w, _| pendente(w)));
+        cx.update(|cx| {
+            conn.update(cx, |c, cx| {
+                c.status = Status::Connected { version: "teste".into(), tls: TlsState::Plain };
+                cx.notify();
+            })
+        });
+        cx.update(|cx| view.update(cx, |w, cx| w.senha_em_uso(&conn, cx)));
+        assert!(tem(cx), "a conexão abriu com outra senha: a pendência não devia sair");
+        // recusada de novo (1045): a pendência sai, sem gravar
+        cx.update(|cx| {
+            conn.update(cx, |c, cx| {
+                c.status = Status::Denied("Access denied".into());
+                cx.notify();
+            })
+        });
+        cx.update(|cx| view.update(cx, |w, cx| w.senha_em_uso(&conn, cx)));
+        assert!(!tem(cx), "a senha recusada continuou pendente");
+        // o formulário grava a senha: a pendência antiga não pode sobrescrevê-la depois
+        cx.update(|cx| view.update(cx, |w, _| pendente(w)));
+        cx.update(|cx| view.update(cx, |w, _| w.remember_password("alvo-teste", &com_senha)));
+        assert!(!tem(cx), "o formulário deixou a pendência para trás");
+        // apagar ou renomear a conexão também tira a pendência
+        cx.update(|cx| view.update(cx, |w, _| pendente(w)));
+        cx.update(|cx| view.update(cx, |w, _| w.forget_password("alvo-teste")));
+        assert!(!tem(cx), "a conexão apagada manteve a pendência");
     }
 
     /// A janela de teste abre sem nenhum diálogo: qualquer alerta que um teste confere é deste teste, e não de

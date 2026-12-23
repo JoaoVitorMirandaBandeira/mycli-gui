@@ -208,29 +208,82 @@ pub fn save_many(path: &Path, entries: &[(&str, &ConnInfo)]) -> io::Result<Vec<S
     Ok(kept)
 }
 
-/// Tira a senha da URL de `alias` (a senha foi para o cofre, #22) mexendo só nela: parâmetros,
-/// aspas e comentários da linha ficam como estão. Só tira se a conexão no texto ainda é
-/// `expected` (editada por fora no meio do caminho, fica como está); `None` quando não tirou.
+/// As linhas `alias = …` do alias na seção `[alias_dsn]`, com o número da linha no texto (ordem do arquivo).
+fn linhas_do_alias<'a>(text: &'a str, alias: &str) -> Vec<(usize, &'a str)> {
+    let mut inside = false;
+    let mut out = Vec::new();
+    for (i, raw) in text.split_inclusive('\n').enumerate() {
+        let t = raw.trim();
+        if let Some(rest) = t.strip_prefix('[') {
+            inside = rest.split_once(']').map(|(n, _)| n.trim()) == Some("alias_dsn");
+        } else if inside
+            && !t.is_empty()
+            && !t.starts_with('#')
+            && !t.starts_with(';')
+            && t.split_once('=').is_some_and(|(a, _)| a.trim() == alias)
+        {
+            out.push((i, raw));
+        }
+    }
+    out
+}
+
+/// A conexão que a linha lê, pelas mesmas regras de `parse`; `None` se a linha é ilegível.
+fn info_da_linha(raw: &str) -> Option<ConnInfo> {
+    let (_, value) = raw.trim().split_once('=')?;
+    ConnInfo::from_url(strip_quotes(strip_inline_comment(value))).ok()
+}
+
+/// Mesmo servidor, usuário e senha: a linha repetida com isso não perde nada ao tirar a senha, porque o
+/// cofre já tem essa mesma senha. Outro banco ou parâmetro não entra na conta.
+fn mesma_senha(a: &ConnInfo, b: &ConnInfo) -> bool {
+    (a.user.as_str(), a.host.as_str(), a.port, a.password.as_deref())
+        == (b.user.as_str(), b.host.as_str(), b.port, b.password.as_deref())
+}
+
+/// Onde está a senha na URL da linha: o trecho `:senha` (de `:` até `@`), em bytes. `None` sem `@`.
+fn senha_no_texto(line: &str) -> Option<std::ops::Range<usize>> {
+    let start = line.find("://")? + 3;
+    let rest = &line[start..];
+    let end = rest.find(|c: char| matches!(c, '?' | '#' | '\'' | '"') || c.is_whitespace()).unwrap_or(rest.len());
+    let at = rest[..end].rfind('@')?;
+    let colon = rest[..at].find(':')?;
+    Some(start + colon..start + at)
+}
+
+/// Há senha não vazia nesta linha: a que o `parse` lê, ou a do texto quando a linha é ilegível.
+fn linha_tem_senha(raw: &str) -> bool {
+    match info_da_linha(raw) {
+        Some(info) => crate::vault::secret(&info).is_some(),
+        None => senha_no_texto(raw).is_some_and(|r| r.len() > 1),
+    }
+}
+
+/// Ainda sobra senha no arquivo para `alias`: alguma linha dele, na seção, traz senha não vazia (uma
+/// linha repetida com outro servidor, usuário ou senha que não foi tocada).
+pub fn sobra_senha(text: &str, alias: &str) -> bool {
+    linhas_do_alias(text, alias).into_iter().any(|(_, raw)| linha_tem_senha(raw))
+}
+
+/// Tira a senha das linhas de `alias` (a senha foi para o cofre, #22) mexendo só nela: parâmetros,
+/// aspas e comentários da linha ficam como estão. Só tira se a conexão no texto ainda é `expected`
+/// (editada por fora no meio do caminho, fica como está); `None` quando não tirou.
+///
+/// Tira de todas as linhas do alias com o mesmo servidor, usuário e senha que `expected`. Linha repetida
+/// com outro servidor, usuário ou senha não perde a senha em silêncio: fica como está, e `sobra_senha` avisa.
 pub fn strip_password_text(text: &str, alias: &str, expected: &ConnInfo) -> Option<String> {
     if crate::vault::secret(expected).is_none() || !parse(text).iter().any(|s| s.alias == alias && s.info == *expected)
     {
         return None;
     }
-    // a linha que vale é a última do alias na seção (como em `parse`)
-    let mut inside = false;
-    let mut target = None;
-    for (i, raw) in text.split_inclusive('\n').enumerate() {
-        let t = raw.trim();
-        if let Some(rest) = t.strip_prefix('[') {
-            inside = rest.split_once(']').map(|(n, _)| n.trim()) == Some("alias_dsn");
-        } else if inside && t.split_once('=').is_some_and(|(a, _)| a.trim() == alias) {
-            target = Some(i);
-        }
-    }
-    let target = target?;
+    let iguais: Vec<usize> = linhas_do_alias(text, alias)
+        .into_iter()
+        .filter(|(_, raw)| info_da_linha(raw).is_some_and(|info| mesma_senha(&info, expected)))
+        .map(|(i, _)| i)
+        .collect();
     let mut out = String::with_capacity(text.len());
     for (i, raw) in text.split_inclusive('\n').enumerate() {
-        if i == target {
+        if iguais.contains(&i) {
             out.push_str(&strip_line_password(raw)?);
         } else {
             out.push_str(raw);
@@ -242,29 +295,35 @@ pub fn strip_password_text(text: &str, alias: &str, expected: &ConnInfo) -> Opti
 
 /// `alias = mysql://u:senha@h/...` → `alias = mysql://u@h/...`, só no trecho do usuário.
 fn strip_line_password(line: &str) -> Option<String> {
-    let start = line.find("://")? + 3;
-    let rest = &line[start..];
-    let end = rest.find(|c: char| matches!(c, '?' | '#' | '\'' | '"') || c.is_whitespace()).unwrap_or(rest.len());
-    let at = rest[..end].rfind('@')?;
-    let colon = rest[..at].find(':')?;
-    Some(format!("{}{}{}", &line[..start + colon], &rest[at..end], &rest[end..]))
+    let r = senha_no_texto(line)?;
+    Some(format!("{}{}", &line[..r.start], &line[r.end..]))
 }
 
-/// Tira as senhas de vários aliases numa única escrita atômica, relendo o arquivo agora; devolve
-/// os aliases que de fato perderam a senha (os editados por fora no meio ficam como estão).
-pub fn strip_passwords(path: &Path, entries: &[(&str, &ConnInfo)]) -> io::Result<Vec<String>> {
+/// O que `strip_passwords` fez: os aliases que perderam a senha e os que ainda têm senha no arquivo.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Retirada {
+    pub feitas: Vec<String>,
+    pub sobram: Vec<String>,
+}
+
+/// Tira as senhas de vários aliases numa única escrita atômica, relendo o arquivo agora. `feitas` são
+/// os que de fato perderam a senha (os editados por fora no meio ficam como estão); `sobram` são os
+/// aliases que ainda têm senha no arquivo depois disso.
+pub fn strip_passwords(path: &Path, entries: &[(&str, &ConnInfo)]) -> io::Result<Retirada> {
     let mut text = read_for_edit(path)?;
-    let mut done = vec![];
+    let mut feitas = vec![];
     for (alias, expected) in entries {
         if let Some(edited) = strip_password_text(&text, alias, expected) {
             text = edited;
-            done.push(alias.to_string());
+            feitas.push(alias.to_string());
         }
     }
-    if !done.is_empty() {
+    if !feitas.is_empty() {
         write_atomic(path, &text)?;
     }
-    Ok(done)
+    let sobram =
+        entries.iter().filter(|(alias, _)| sobra_senha(&text, alias)).map(|(alias, _)| alias.to_string()).collect();
+    Ok(Retirada { feitas, sobram })
 }
 
 /// Apaga `alias` do arquivo; sem o alias, não mexe em nada.
@@ -544,8 +603,52 @@ mod tests {
         // `b` foi editada por fora depois da leitura: não perde a senha nova
         let b_velho = ConnInfo::from_url("mysql://u:velha@h/").unwrap();
         let done = strip_passwords(&path, &[("a", &a), ("b", &b_velho)]).unwrap();
-        assert_eq!(done, ["a"]);
+        assert_eq!(done.feitas, ["a"]);
+        assert_eq!(done.sobram, ["b"]);
         assert_eq!(fs::read_to_string(&path).unwrap(), "[alias_dsn]\na = mysql://u@h/?x=1\nb = mysql://u:q@h/\n");
+        _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn linhas_repetidas_com_a_mesma_senha_saem_todas() {
+        let text = "[alias_dsn]\na = mysql://u:s3nha@h:3306/x\na = mysql://u:s3nha@h:3306/y?ssl=true\n";
+        let last = ConnInfo::from_url("mysql://u:s3nha@h:3306/y?ssl=true").unwrap();
+        assert_eq!(
+            strip_password_text(text, "a", &last).unwrap(),
+            "[alias_dsn]\na = mysql://u@h:3306/x\na = mysql://u@h:3306/y?ssl=true\n"
+        );
+        assert!(!sobra_senha(&strip_password_text(text, "a", &last).unwrap(), "a"));
+    }
+
+    #[test]
+    fn linha_repetida_com_outra_senha_ou_servidor_fica_e_avisa() {
+        // mesma conta com outra senha, outro usuário e outro servidor: nenhuma das três sai do arquivo
+        // a última linha (a que vale) é a conexão do cofre; as outras três não são a mesma conta
+        let text = "[alias_dsn]\na = mysql://u:velha@h/\na = mysql://v:nova@h/\na = mysql://u:nova@outro/\na = mysql://u:nova@h/\n";
+        let last = ConnInfo::from_url("mysql://u:nova@h/").unwrap();
+        let got = strip_password_text(text, "a", &last).unwrap();
+        assert_eq!(
+            got,
+            "[alias_dsn]\na = mysql://u:velha@h/\na = mysql://v:nova@h/\na = mysql://u:nova@outro/\na = mysql://u@h/\n"
+        );
+        assert!(sobra_senha(&got, "a"));
+        // a conta toda sem senha sobrando: não avisa
+        assert!(!sobra_senha("[alias_dsn]\na = mysql://u@h/\n", "a"));
+        // a linha ilegível com senha também conta como sobra
+        assert!(sobra_senha("[alias_dsn]\na = mysql://u:p@h:x/\n", "a"));
+        assert!(!sobra_senha("[alias_dsn]\na = mysql://u:@h:x/\n", "a"));
+    }
+
+    #[test]
+    fn strip_passwords_avisa_sobra_de_linha_repetida() {
+        let d = dir("strip-sobra");
+        let path = d.join(".myclirc");
+        let original = "[alias_dsn]\na = mysql://u:outra@h/\na = mysql://u:p@h/\n";
+        fs::write(&path, original).unwrap();
+        let a = ConnInfo::from_url("mysql://u:p@h/").unwrap();
+        let done = strip_passwords(&path, &[("a", &a)]).unwrap();
+        assert_eq!(done, Retirada { feitas: vec!["a".into()], sobram: vec!["a".into()] });
+        assert_eq!(fs::read_to_string(&path).unwrap(), "[alias_dsn]\na = mysql://u:outra@h/\na = mysql://u@h/\n");
         _ = fs::remove_dir_all(&d);
     }
 

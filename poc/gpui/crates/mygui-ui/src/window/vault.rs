@@ -190,6 +190,8 @@ impl MainWindow {
     /// novo nem usar uma senha antiga digitada antes). Sem senha ("perguntar ao conectar"), a que
     /// estava em memória sai: o próximo conectar pergunta.
     pub(super) fn remember_password(&mut self, alias: &str, info: &ConnInfo) {
+        // a senha gravada agora (pelo formulário ou pela migração) substitui qualquer "guardar" pendente (#22)
+        self.senhas_a_guardar.remove(alias);
         match &info.password {
             Some(password) => {
                 self.session_passwords.insert(alias.to_string(), (identity(info), password.clone()));
@@ -203,6 +205,7 @@ impl MainWindow {
     /// A conexão saiu (apagada ou renomeada): a senha em memória do nome antigo sai junto.
     pub(super) fn forget_password(&mut self, alias: &str) {
         self.session_passwords.remove(alias);
+        self.senhas_a_guardar.remove(alias);
     }
 
     /// Conexões com a senha em texto puro no `~/.myclirc`.
@@ -253,13 +256,24 @@ impl MainWindow {
             .ok_or_else(|| "sem HOME".to_string())
             .and_then(|path| saved::strip_passwords(&path, &entries).map_err(|e| format!("{}: {e}", path.display())));
         let mut text = match written {
-            Ok(done) => {
+            Ok(retirada) => {
+                let done = &retirada.feitas;
                 for s in moved.iter().filter(|s| done.contains(&s.alias)) {
                     self.remember_password(&s.alias, &s.info);
                 }
                 self.saved_changed(cx);
-                let mut t =
-                    format!("{} senha(s) movida(s) para o cofre do sistema; o ~/.myclirc ficou sem elas.", done.len());
+                // só diz que o arquivo ficou sem senhas quando de fato não sobrou nenhuma (linha repetida com
+                // outra senha, servidor ou usuário fica como estava e é listada)
+                let mut t = if retirada.sobram.is_empty() {
+                    format!("{} senha(s) movida(s) para o cofre do sistema; o ~/.myclirc ficou sem elas.", done.len())
+                } else {
+                    format!(
+                        "{} senha(s) movida(s) para o cofre do sistema. Ainda há senha no ~/.myclirc de {}: linha \
+                         repetida com outro servidor, usuário ou senha, ou alterada agora; ficou como estava.",
+                        done.len(),
+                        retirada.sobram.join(", ")
+                    )
+                };
                 if done.len() < moved.len() {
                     t.push_str(&format!(
                         " {} conexão(ões) mudou(aram) no ~/.myclirc durante a operação e ficou(aram) como estava(m).",
