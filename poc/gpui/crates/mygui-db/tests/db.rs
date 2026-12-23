@@ -1169,11 +1169,7 @@ fn schema_read_script_ativo_no_destino_deixa_so_o_comentado() {
     let soma = conta.colunas.iter().find(|c| c.nome == "soma").unwrap();
     assert!(soma.gerada.as_ref().is_some_and(|g| g.armazenada), "gerada: {:?}", soma.gerada);
     let criado = conta.colunas.iter().find(|c| c.nome == "criado_em").unwrap();
-    assert!(
-        matches!(criado.padrao, Some(mygui_core::schema_diff::Padrao::Expressao(_))),
-        "padrão: {:?}",
-        criado.padrao
-    );
+    assert!(matches!(criado.padrao, Some(Padrao::Expressao(_))), "padrão: {:?}", criado.padrao);
     let proc = origem.banco.codigo.iter().find(|c| c.nome == "p_conta").unwrap();
     assert!(proc.definicao.contains(&format!("'{src}.cliente'")), "{}", proc.definicao);
     assert!(
@@ -1225,4 +1221,988 @@ fn schema_read_script_ativo_no_destino_deixa_so_o_comentado() {
         assert!(restante.contains(nome), "faltou {nome} no bloco comentado:\n{restante}");
         assert!(restante2.contains(nome), "faltou {nome} no bloco comentado seguinte:\n{restante2}");
     }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Editor de tabela (#35): ida e volta contra o servidor e algoritmo verificado no MySQL 8.4.
+
+use mygui_core::schema_diff::{Coluna, ColunaGerada, Padrao};
+use mygui_core::table_edit::{
+    Alvo, ChaveRascunho, ColunaIndiceRascunho, ColunaRascunho, IndiceRascunho, Nivel, Rascunho, Servidor, Versao,
+    algoritmo, alterar, criar,
+};
+
+fn versao_do_servidor(s: &mut db::Session) -> Versao {
+    let info = s.server_info().expect("versão do servidor");
+    let [maior, menor, patch] = info.numbers();
+    let (maior, menor, patch) = (maior as u16, menor as u16, patch as u16);
+    if info.is_mariadb() { Versao::mariadb(maior, menor, patch) } else { Versao::mysql(maior, menor, patch) }
+}
+
+fn coluna_do_rascunho<'a>(r: &'a mut Rascunho, origem: &str) -> &'a mut ColunaRascunho {
+    r.colunas
+        .iter_mut()
+        .find(|c| c.origem.as_deref() == Some(origem))
+        .unwrap_or_else(|| panic!("coluna `{origem}` não está no rascunho"))
+}
+
+fn id_da_coluna(r: &Rascunho, origem: &str) -> usize {
+    r.colunas
+        .iter()
+        .find(|c| c.origem.as_deref() == Some(origem))
+        .unwrap_or_else(|| panic!("coluna `{origem}` não está no rascunho"))
+        .id
+}
+
+fn normaliza_tipo(tipo: &str) -> String {
+    let texto = tipo.split_whitespace().collect::<Vec<_>>().join(" ").to_ascii_lowercase();
+    for base in ["tinyint", "smallint", "mediumint", "int", "integer", "bigint"] {
+        if let Some(resto) = texto.strip_prefix(base)
+            && let Some(fecha) = resto.find(')')
+            && !texto.contains("zerofill")
+        {
+            let depois = resto[fecha + 1..].trim();
+            return if depois.is_empty() { base.to_string() } else { format!("{base} {depois}") };
+        }
+    }
+    texto
+}
+
+fn norm_expressao(expressao: &str) -> String {
+    let compacto: String = expressao.chars().filter(|c| !c.is_whitespace()).collect::<String>().replace('`', "");
+    let mut texto = compacto.to_ascii_lowercase();
+    loop {
+        if !(texto.starts_with('(') && texto.ends_with(')')) {
+            break;
+        }
+        let mut profundidade = 0i32;
+        let mut externo = true;
+        for (i, c) in texto.char_indices() {
+            match c {
+                '(' => profundidade += 1,
+                ')' => {
+                    profundidade -= 1;
+                    if profundidade == 0 && i + 1 < texto.len() {
+                        externo = false;
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if !externo {
+            break;
+        }
+        texto = texto[1..texto.len() - 1].to_string();
+    }
+    texto.replace("current_timestamp()", "current_timestamp")
+}
+
+fn norm_extra(extra: &str) -> String {
+    let marcas = ["default_generated", "generated", "virtual", "stored", "persistent"];
+    let texto = extra
+        .split_whitespace()
+        .filter(|t| !marcas.iter().any(|m| t.eq_ignore_ascii_case(m)))
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_ascii_lowercase();
+    texto.replace("current_timestamp()", "current_timestamp")
+}
+
+fn norm_acao(acao: &str) -> String {
+    let normal = acao.split_whitespace().collect::<Vec<_>>().join(" ").to_ascii_uppercase();
+    if normal.is_empty() || normal == "NO ACTION" || normal == "RESTRICT" { "RESTRICT".into() } else { normal }
+}
+
+fn norm_padrao(padrao: Option<&Padrao>) -> String {
+    match padrao {
+        None => "sem padrão".into(),
+        Some(Padrao::Texto(texto)) => format!("texto:{texto}"),
+        Some(Padrao::Expressao(expressao)) => format!("expressão:{}", norm_expressao(expressao)),
+    }
+}
+
+/// Representação sem `origem` nem `id` para comparar o rascunho desejado com o lido do servidor.
+fn texto_canonico(r: &Rascunho) -> String {
+    let mut linhas = vec![format!(
+        "tabela {:?} engine={} charset={} collation={} comment={:?}",
+        r.nome,
+        r.engine.to_ascii_lowercase(),
+        r.charset.to_ascii_lowercase(),
+        r.collation.to_ascii_lowercase(),
+        r.comentario
+    )];
+    for c in &r.colunas {
+        let base = c.coluna.tipo.trim().split(['(', ' ']).next().unwrap_or_default().to_ascii_lowercase();
+        let textual = matches!(
+            base.as_str(),
+            "char" | "varchar" | "tinytext" | "text" | "mediumtext" | "longtext" | "enum" | "set"
+        );
+        let collation =
+            c.coluna.collation.clone().or_else(|| textual.then(|| r.collation.clone())).map(|s| s.to_ascii_lowercase());
+        let gerada = match &c.coluna.gerada {
+            None => "sem".to_string(),
+            Some(g) => format!("{}:{}", g.armazenada, norm_expressao(&g.expressao)),
+        };
+        linhas.push(format!(
+            "coluna {:?} tipo={} nulo={} padrão={} extra={:?} comment={:?} collation={:?} gerada={}",
+            c.coluna.nome,
+            normaliza_tipo(&c.coluna.tipo),
+            c.coluna.nulo,
+            norm_padrao(c.coluna.padrao.as_ref()),
+            norm_extra(&c.coluna.extra),
+            c.coluna.comentario,
+            collation,
+            gerada
+        ));
+    }
+    let mut indices: Vec<String> = r
+        .indices
+        .iter()
+        .map(|ix| {
+            let tipo = if ix.tipo.is_empty() { "BTREE".to_string() } else { ix.tipo.to_ascii_uppercase() };
+            let colunas = ix
+                .colunas
+                .iter()
+                .map(|c| format!("{}:{:?}:{}", r.nome_coluna(c.coluna), c.prefixo, c.desc))
+                .collect::<Vec<_>>()
+                .join(",");
+            format!("índice {:?} único={} tipo={} colunas=[{colunas}]", ix.nome, ix.unico, tipo)
+        })
+        .collect();
+    indices.sort();
+    linhas.extend(indices);
+    let mut chaves: Vec<String> = r
+        .chaves
+        .iter()
+        .map(|f| {
+            let locais = f.colunas.iter().map(|&id| r.nome_coluna(id)).collect::<Vec<_>>().join(",");
+            let refs = f
+                .colunas_ref
+                .iter()
+                .map(|a| match a {
+                    Alvo::Propria(id) => r.nome_coluna(*id),
+                    Alvo::Externa(nome) => nome.clone(),
+                })
+                .collect::<Vec<_>>()
+                .join(",");
+            format!(
+                "fk {:?} locais=[{locais}] ref={:?} refs=[{refs}] delete={} update={}",
+                f.nome,
+                f.tabela_ref,
+                norm_acao(&f.on_delete),
+                norm_acao(&f.on_update)
+            )
+        })
+        .collect();
+    chaves.sort();
+    linhas.extend(chaves);
+    linhas.join("\n")
+}
+
+fn dado(v: &str) -> Option<Box<str>> {
+    Some(v.into())
+}
+
+fn linhas(s: &mut db::Session, sql: &str) -> Vec<Vec<Option<Box<str>>>> {
+    let sets = s.query(sql, 100).unwrap_or_else(|e| panic!("consulta `{sql}` falhou: {e}"));
+    sets.first().map(|r| r.rows.iter().map(|row| row.to_vec()).collect()).unwrap_or_default()
+}
+
+struct Cenario<'a> {
+    caso: &'a str,
+    tabela: &'a str,
+    preparo: &'a [&'a str],
+    inserts: &'a [&'a str],
+}
+
+impl<'a> Cenario<'a> {
+    fn novo(caso: &'a str, tabela: &'a str, preparo: &'a [&'a str], inserts: &'a [&'a str]) -> Self {
+        Self { caso, tabela, preparo, inserts }
+    }
+}
+
+fn executar_ida_volta(
+    s: &mut db::Session,
+    banco: &'static str,
+    versao: Versao,
+    cenario: Cenario<'_>,
+    editar: impl FnOnce(&mut Rascunho),
+    conferir_dados: impl FnOnce(&mut db::Session),
+) {
+    let Cenario { caso, tabela, preparo, inserts } = cenario;
+    s.query(&format!("DROP DATABASE IF EXISTS {banco}"), 0).unwrap();
+    s.query(&format!("CREATE DATABASE {banco}"), 0).unwrap();
+    let info = db::ConnInfo { db: Some(banco.to_string()), ..s.info().clone() };
+    let mut alvo = db::Session::connect(&info).expect("conectar banco do teste");
+    for sql in preparo {
+        alvo.query(sql, 0).unwrap_or_else(|e| panic!("{caso}: preparo `{sql}` falhou: {e}"));
+    }
+    for sql in inserts {
+        alvo.query(sql, 0).unwrap_or_else(|e| panic!("{caso}: insert `{sql}` falhou: {e}"));
+    }
+    let leitura = s.ler_banco(banco).unwrap_or_else(|e| panic!("{caso}: ler banco: {e}"));
+    let original = leitura
+        .banco
+        .tabelas
+        .iter()
+        .find(|t| t.nome == tabela)
+        .unwrap_or_else(|| panic!("{caso}: tabela `{tabela}` não foi lida"))
+        .clone();
+    let mut r = Rascunho::de(&original);
+    editar(&mut r);
+    let a = alterar(&original, &r, versao).unwrap_or_else(|e| panic!("{caso}: alterar falhou: {e}"));
+    aplicar_script(s, banco, &a.sql).unwrap_or_else(|e| panic!("{caso}: aplicar falhou: {e}\n{}", a.sql));
+    let depois = s.ler_banco(banco).unwrap_or_else(|e| panic!("{caso}: reler banco: {e}"));
+    let final_t = depois
+        .banco
+        .tabelas
+        .iter()
+        .find(|t| t.nome == r.nome)
+        .unwrap_or_else(|| panic!("{caso}: tabela `{}` não existe depois de:\n{}", r.nome, a.sql))
+        .clone();
+    if r.nome != tabela {
+        assert!(
+            !depois.banco.tabelas.iter().any(|t| t.nome == tabela),
+            "{caso}: a tabela antiga `{tabela}` ficou depois de:\n{}",
+            a.sql
+        );
+    }
+    let lido = Rascunho::de(&final_t);
+    assert_eq!(texto_canonico(&lido), texto_canonico(&r), "{caso}: SQL aplicado:\n{}", a.sql);
+    conferir_dados(&mut alvo);
+}
+
+fn executar_caso_algoritmo(
+    s: &mut db::Session,
+    banco: &'static str,
+    versao: Versao,
+    cenario: Cenario<'_>,
+    editar: impl FnOnce(&mut Rascunho),
+) {
+    let Cenario { caso, tabela, preparo, inserts } = cenario;
+    let eh_84 = versao.servidor == Servidor::MySql && (versao.maior, versao.menor, versao.patch) >= (8, 4, 0);
+    s.query(&format!("DROP DATABASE IF EXISTS {banco}"), 0).unwrap();
+    s.query(&format!("CREATE DATABASE {banco}"), 0).unwrap();
+    let info = db::ConnInfo { db: Some(banco.to_string()), ..s.info().clone() };
+    let mut alvo = db::Session::connect(&info).expect("conectar banco do teste");
+    for sql in preparo {
+        alvo.query(sql, 0).unwrap_or_else(|e| panic!("{caso}: preparo `{sql}` falhou: {e}"));
+    }
+    for sql in inserts {
+        alvo.query(sql, 0).unwrap_or_else(|e| panic!("{caso}: insert `{sql}` falhou: {e}"));
+    }
+    let leitura = s.ler_banco(banco).unwrap_or_else(|e| panic!("{caso}: ler banco: {e}"));
+    let original = leitura
+        .banco
+        .tabelas
+        .iter()
+        .find(|t| t.nome == tabela)
+        .unwrap_or_else(|| panic!("{caso}: tabela `{tabela}` não foi lida"))
+        .clone();
+    let mut r = Rascunho::de(&original);
+    editar(&mut r);
+    let a = alterar(&original, &r, versao).unwrap_or_else(|e| panic!("{caso}: alterar falhou: {e}"));
+    assert_eq!(a.sql.matches("ALTER TABLE").count(), 1, "{caso}: {}\n{}", a.mudancas.len(), a.sql);
+    let decisao = algoritmo(&a.mudancas, versao);
+    let algoritmo_sql = match decisao.nivel {
+        Nivel::Instantaneo => "INSTANT",
+        Nivel::NoLugar => "INPLACE",
+        Nivel::CopiaTabela => {
+            assert!(!eh_84, "{caso}: no MySQL 8.4 a regra não deveria ser cópia: {}", decisao.motivo);
+            return;
+        }
+    };
+    let base = a.sql.trim_end().strip_suffix(';').unwrap_or_else(|| panic!("{caso}: SQL sem `;`: {}", a.sql));
+    let stmt = format!("{base},\n  ALGORITHM={algoritmo_sql};");
+    alvo.query(&stmt, 0).unwrap_or_else(|e| panic!("{caso}: servidor recusou ALGORITHM={algoritmo_sql}:\n{stmt}\n{e}"));
+    let total = linhas(&mut alvo, &format!("SELECT COUNT(*) FROM `{}`", r.nome));
+    assert_eq!(total, vec![vec![dado("2")]], "{caso}: linhas sumiram depois de:\n{stmt}");
+}
+
+fn coluna_simples(nome: &str, tipo: &str) -> Coluna {
+    Coluna {
+        nome: nome.into(),
+        tipo: tipo.into(),
+        nulo: true,
+        padrao: None,
+        extra: String::new(),
+        comentario: String::new(),
+        collation: None,
+        gerada: None,
+    }
+}
+
+#[test]
+fn table_edit_ida_e_volta_contra_o_servidor() {
+    let Some(mut s) = session() else { return };
+    let versao = versao_do_servidor(&mut s);
+    let banco = "_mygui_edit_35_ida_volta";
+    let _limpeza = LimpezaDeBancos::nova(&s, &[banco]);
+    let tabela = "CREATE TABLE t (id INT NOT NULL, nome VARCHAR(40) NULL, x INT NULL, PRIMARY KEY (id)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci";
+    let inserts = ["INSERT INTO t VALUES (1, 'ana', 10)", "INSERT INTO t VALUES (2, 'bia', 20)"];
+
+    executar_ida_volta(
+        &mut s,
+        banco,
+        versao,
+        Cenario::novo("renomear coluna", "t", &[tabela], &inserts),
+        |r| coluna_do_rascunho(r, "nome").coluna.nome = "titulo".into(),
+        |s| {
+            assert_eq!(
+                linhas(s, "SELECT id, titulo, x FROM t ORDER BY id"),
+                vec![vec![dado("1"), dado("ana"), dado("10")], vec![dado("2"), dado("bia"), dado("20")]]
+            );
+        },
+    );
+
+    let tabela_indice = "CREATE TABLE t (id INT NOT NULL, valor INT NULL, PRIMARY KEY (id), INDEX ix_valor (valor)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci";
+    let inserts_indice = ["INSERT INTO t VALUES (1, 10)", "INSERT INTO t VALUES (2, 20)"];
+    executar_ida_volta(
+        &mut s,
+        banco,
+        versao,
+        Cenario::novo("renomear e trocar tipo", "t", &[tabela_indice], &inserts_indice),
+        |r| {
+            let c = coluna_do_rascunho(r, "valor");
+            c.coluna.nome = "total".into();
+            c.coluna.tipo = "bigint".into();
+        },
+        |s| {
+            assert_eq!(
+                linhas(s, "SELECT id, total FROM t ORDER BY id"),
+                vec![vec![dado("1"), dado("10")], vec![dado("2"), dado("20")]]
+            );
+        },
+    );
+
+    let tabela_troca = "CREATE TABLE t (id INT NOT NULL, a INT NULL, b INT NULL, PRIMARY KEY (id)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci";
+    let inserts_troca = ["INSERT INTO t VALUES (1, 10, 20)"];
+    executar_ida_volta(
+        &mut s,
+        banco,
+        versao,
+        Cenario::novo("trocar nomes de duas colunas", "t", &[tabela_troca], &inserts_troca),
+        |r| {
+            coluna_do_rascunho(r, "a").coluna.nome = "b".into();
+            coluna_do_rascunho(r, "b").coluna.nome = "a".into();
+        },
+        |s| {
+            assert_eq!(linhas(s, "SELECT id, b, a FROM t"), vec![vec![dado("1"), dado("10"), dado("20")]]);
+        },
+    );
+
+    let tabela_mover = "CREATE TABLE t (id INT NOT NULL, a INT NULL, b INT NULL, c INT NULL, PRIMARY KEY (id)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci";
+    let inserts_mover = ["INSERT INTO t VALUES (1, 10, 20, 30)"];
+    executar_ida_volta(
+        &mut s,
+        banco,
+        versao,
+        Cenario::novo("mover coluna", "t", &[tabela_mover], &inserts_mover),
+        |r| {
+            let pos = r.colunas.iter().position(|c| c.origem.as_deref() == Some("c")).unwrap();
+            let c = r.colunas.remove(pos);
+            r.colunas.insert(0, c);
+        },
+        |s| {
+            assert_eq!(
+                linhas(s, "SELECT id, a, b, c FROM t"),
+                vec![vec![dado("1"), dado("10"), dado("20"), dado("30")]]
+            );
+        },
+    );
+
+    let tabela_meio = "CREATE TABLE t (id INT NOT NULL, a INT NULL, b INT NULL, PRIMARY KEY (id)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci";
+    let inserts_meio = ["INSERT INTO t VALUES (1, 10, 20)", "INSERT INTO t VALUES (2, 30, 40)"];
+    executar_ida_volta(
+        &mut s,
+        banco,
+        versao,
+        Cenario::novo("adicionar no meio", "t", &[tabela_meio], &inserts_meio),
+        |r| {
+            let mut nova = coluna_simples("meio", "int");
+            nova.comentario = "no meio".into();
+            r.adicionar_coluna(nova);
+            let c = r.colunas.pop().unwrap();
+            r.colunas.insert(1, c);
+        },
+        |s| {
+            assert_eq!(
+                linhas(s, "SELECT id, meio IS NULL, a, b FROM t ORDER BY id"),
+                vec![
+                    vec![dado("1"), dado("1"), dado("10"), dado("20")],
+                    vec![dado("2"), dado("1"), dado("30"), dado("40")],
+                ]
+            );
+        },
+    );
+
+    let tabela_comp = "CREATE TABLE t (id INT NOT NULL, a INT NULL, b INT NULL, c INT NULL, PRIMARY KEY (id), INDEX ix_ab (a, b)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci";
+    let inserts_comp = ["INSERT INTO t VALUES (1, 10, 20, 30)", "INSERT INTO t VALUES (2, 40, 50, 60)"];
+    executar_ida_volta(
+        &mut s,
+        banco,
+        versao,
+        Cenario::novo("remover coluna de índice composto", "t", &[tabela_comp], &inserts_comp),
+        |r| {
+            let id_b = id_da_coluna(r, "b");
+            let id_a = id_da_coluna(r, "a");
+            r.colunas.retain(|c| c.id != id_b);
+            let ix = r.indices.iter_mut().find(|ix| ix.nome == "ix_ab").unwrap();
+            ix.colunas.retain(|c| c.coluna == id_a);
+        },
+        |s| {
+            assert_eq!(
+                linhas(s, "SELECT id, a, c FROM t ORDER BY id"),
+                vec![vec![dado("1"), dado("10"), dado("30")], vec![dado("2"), dado("40"), dado("60")]]
+            );
+        },
+    );
+
+    let tabela_pk = "CREATE TABLE t (id INT NOT NULL, codigo INT NOT NULL, x INT NULL, PRIMARY KEY (id)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci";
+    let inserts_pk = ["INSERT INTO t VALUES (1, 100, 5)", "INSERT INTO t VALUES (2, 200, 6)"];
+    executar_ida_volta(
+        &mut s,
+        banco,
+        versao,
+        Cenario::novo("trocar PK sem AUTO_INCREMENT", "t", &[tabela_pk], &inserts_pk),
+        |r| {
+            let codigo = id_da_coluna(r, "codigo");
+            let pk = r.indices.iter_mut().find(|ix| ix.nome == "PRIMARY").unwrap();
+            pk.colunas = vec![ColunaIndiceRascunho { coluna: codigo, prefixo: None, desc: false }];
+        },
+        |s| {
+            assert_eq!(
+                linhas(s, "SELECT id, codigo, x FROM t ORDER BY id"),
+                vec![vec![dado("1"), dado("100"), dado("5")], vec![dado("2"), dado("200"), dado("6")]]
+            );
+        },
+    );
+
+    let tabela_pk_ai = "CREATE TABLE t (id INT NOT NULL AUTO_INCREMENT, codigo INT NOT NULL, x INT NULL, PRIMARY KEY (id)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci";
+    let inserts_pk_ai = ["INSERT INTO t (codigo, x) VALUES (100, 5), (200, 6)"];
+    executar_ida_volta(
+        &mut s,
+        banco,
+        versao,
+        Cenario::novo("trocar PK com AUTO_INCREMENT", "t", &[tabela_pk_ai], &inserts_pk_ai),
+        |r| {
+            coluna_do_rascunho(r, "id").coluna.extra.clear();
+            coluna_do_rascunho(r, "codigo").coluna.extra = "auto_increment".into();
+            let codigo = id_da_coluna(r, "codigo");
+            let pk = r.indices.iter_mut().find(|ix| ix.nome == "PRIMARY").unwrap();
+            pk.colunas = vec![ColunaIndiceRascunho { coluna: codigo, prefixo: None, desc: false }];
+        },
+        |s| {
+            assert_eq!(
+                linhas(s, "SELECT id, codigo, x FROM t ORDER BY id"),
+                vec![vec![dado("1"), dado("100"), dado("5")], vec![dado("2"), dado("200"), dado("6")]]
+            );
+        },
+    );
+
+    let tabela_ix = "CREATE TABLE t (id INT NOT NULL, a INT NULL, PRIMARY KEY (id), INDEX ix_antigo (a)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci";
+    let inserts_ix = ["INSERT INTO t VALUES (1, 10)", "INSERT INTO t VALUES (2, 20)"];
+    executar_ida_volta(
+        &mut s,
+        banco,
+        versao,
+        Cenario::novo("renomear índice", "t", &[tabela_ix], &inserts_ix),
+        |r| {
+            r.indices.iter_mut().find(|ix| ix.nome == "ix_antigo").unwrap().nome = "ix_novo".into();
+        },
+        |s| {
+            assert_eq!(
+                linhas(s, "SELECT id, a FROM t ORDER BY id"),
+                vec![vec![dado("1"), dado("10")], vec![dado("2"), dado("20")]]
+            );
+        },
+    );
+
+    let pai = "CREATE TABLE pai (id INT NOT NULL PRIMARY KEY) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci";
+    let tabela_fk = "CREATE TABLE t (id INT NOT NULL, pai_id INT NULL, PRIMARY KEY (id), INDEX ix_pai (pai_id), CONSTRAINT fk_pai FOREIGN KEY (pai_id) REFERENCES pai (id) ON DELETE RESTRICT ON UPDATE RESTRICT) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci";
+    let inserts_fk = ["INSERT INTO pai VALUES (1), (2)", "INSERT INTO t VALUES (1, 1), (2, 2)"];
+    executar_ida_volta(
+        &mut s,
+        banco,
+        versao,
+        Cenario::novo("trocar FK de mesmo nome", "t", &[pai, tabela_fk], &inserts_fk),
+        |r| {
+            r.chaves.iter_mut().find(|f| f.nome == "fk_pai").unwrap().on_delete = "CASCADE".into();
+        },
+        |s| {
+            assert_eq!(
+                linhas(s, "SELECT id, pai_id FROM t ORDER BY id"),
+                vec![vec![dado("1"), dado("1")], vec![dado("2"), dado("2")]]
+            );
+        },
+    );
+
+    executar_ida_volta(
+        &mut s,
+        banco,
+        versao,
+        Cenario::novo("renomear coluna usada em FK", "t", &[pai, tabela_fk], &inserts_fk),
+        |r| coluna_do_rascunho(r, "pai_id").coluna.nome = "pai_ref".into(),
+        |s| {
+            assert_eq!(
+                linhas(s, "SELECT id, pai_ref FROM t ORDER BY id"),
+                vec![vec![dado("1"), dado("1")], vec![dado("2"), dado("2")]]
+            );
+        },
+    );
+
+    let tabela_ren = "CREATE TABLE t (id INT NOT NULL, a INT NULL, PRIMARY KEY (id)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci";
+    let inserts_ren = ["INSERT INTO t VALUES (1, 10), (2, 20)"];
+    executar_ida_volta(
+        &mut s,
+        banco,
+        versao,
+        Cenario::novo("renomear tabela", "t", &[tabela_ren], &inserts_ren),
+        |r| r.nome = "t_renomeada".into(),
+        |s| {
+            assert_eq!(
+                linhas(s, "SELECT id, a FROM t_renomeada ORDER BY id"),
+                vec![vec![dado("1"), dado("10")], vec![dado("2"), dado("20")]]
+            );
+        },
+    );
+
+    let tabela_com = "CREATE TABLE t (id INT NOT NULL, nome VARCHAR(30) NULL COMMENT 'antes', PRIMARY KEY (id)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci COMMENT='antes'";
+    let inserts_com = ["INSERT INTO t VALUES (1, 'ana'), (2, 'bia')"];
+    executar_ida_volta(
+        &mut s,
+        banco,
+        versao,
+        Cenario::novo("comentário com aspas e barra", "t", &[tabela_com], &inserts_com),
+        |r| {
+            r.comentario = "d'água \\ fim".into();
+            coluna_do_rascunho(r, "nome").coluna.comentario = "col d'água \\ fim".into();
+        },
+        |s| {
+            assert_eq!(
+                linhas(s, "SELECT id, nome FROM t ORDER BY id"),
+                vec![vec![dado("1"), dado("ana")], vec![dado("2"), dado("bia")]]
+            );
+        },
+    );
+
+    let tabela_pad = "CREATE TABLE t (id INT NOT NULL PRIMARY KEY, dt_text DATETIME NULL DEFAULT '2020-01-01 00:00:00', dt_expr DATETIME NULL DEFAULT CURRENT_TIMESTAMP, dt_none DATETIME NULL) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci";
+    let inserts_pad = ["INSERT INTO t VALUES (1, '2020-05-06 07:08:09', '2021-01-02 03:04:05', '2022-02-03 04:05:06')"];
+    executar_ida_volta(
+        &mut s,
+        banco,
+        versao,
+        Cenario::novo("padrão texto, expressão e nenhum", "t", &[tabela_pad], &inserts_pad),
+        |r| {
+            coluna_do_rascunho(r, "dt_text").coluna.padrao = Some(Padrao::Expressao("current_timestamp()".into()));
+            coluna_do_rascunho(r, "dt_expr").coluna.padrao = None;
+            coluna_do_rascunho(r, "dt_none").coluna.padrao = Some(Padrao::Texto("2023-04-05 06:07:08".into()));
+        },
+        |s| {
+            assert_eq!(
+                linhas(s, "SELECT id, dt_text, dt_expr, dt_none FROM t"),
+                vec![vec![
+                    dado("1"),
+                    dado("2020-05-06 07:08:09"),
+                    dado("2021-01-02 03:04:05"),
+                    dado("2022-02-03 04:05:06"),
+                ]]
+            );
+        },
+    );
+
+    let tabela_ger = "CREATE TABLE t (id INT NOT NULL PRIMARY KEY, a INT NOT NULL, b INT NOT NULL, soma INT GENERATED ALWAYS AS (a + b) STORED, dobro INT GENERATED ALWAYS AS (a * 2) VIRTUAL) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci";
+    let inserts_ger = ["INSERT INTO t (id, a, b) VALUES (1, 3, 4), (2, 5, 6)"];
+    executar_ida_volta(
+        &mut s,
+        banco,
+        versao,
+        Cenario::novo("coluna gerada", "t", &[tabela_ger], &inserts_ger),
+        |r| {
+            coluna_do_rascunho(r, "soma").coluna.gerada =
+                Some(ColunaGerada { expressao: "a * b".into(), armazenada: true });
+            coluna_do_rascunho(r, "dobro").coluna.gerada =
+                Some(ColunaGerada { expressao: "a * 3".into(), armazenada: false });
+        },
+        |s| {
+            assert_eq!(
+                linhas(s, "SELECT id, soma, dobro FROM t ORDER BY id"),
+                vec![vec![dado("1"), dado("12"), dado("9")], vec![dado("2"), dado("30"), dado("15")]]
+            );
+        },
+    );
+}
+
+#[test]
+fn table_edit_criar_com_tudo_no_servidor() {
+    let Some(mut s) = session() else { return };
+    let banco = "_mygui_edit_35_criar";
+    let _limpeza = LimpezaDeBancos::nova(&s, &[banco]);
+    s.query(&format!("DROP DATABASE IF EXISTS {banco}"), 0).unwrap();
+    s.query(&format!("CREATE DATABASE {banco}"), 0).unwrap();
+    let info = db::ConnInfo { db: Some(banco.to_string()), ..s.info().clone() };
+    let mut alvo = db::Session::connect(&info).unwrap();
+    alvo.query("CREATE TABLE pai (id INT NOT NULL PRIMARY KEY) ENGINE=InnoDB", 0).unwrap();
+    alvo.query("INSERT INTO pai VALUES (1)", 0).unwrap();
+
+    let mut r = Rascunho::nova("tudo");
+    r.engine = "InnoDB".into();
+    r.charset = "utf8mb4".into();
+    r.collation = "utf8mb4_general_ci".into();
+    r.comentario = "tabela d'água \\ fim".into();
+
+    let mut id_col = coluna_simples("id", "int");
+    id_col.nulo = false;
+    id_col.extra = "auto_increment".into();
+    id_col.comentario = "identificador".into();
+    let id = r.adicionar_coluna(id_col);
+
+    let mut nome_col = coluna_simples("nome", "varchar(80)");
+    nome_col.comentario = "nome d'água \\ fim".into();
+    nome_col.collation = Some("utf8mb4_general_ci".into());
+    r.adicionar_coluna(nome_col);
+
+    let mut a_col = coluna_simples("a", "int");
+    a_col.nulo = false;
+    a_col.padrao = Some(Padrao::Texto("1".into()));
+    r.adicionar_coluna(a_col);
+
+    let mut b_col = coluna_simples("b", "int");
+    b_col.nulo = false;
+    b_col.padrao = Some(Padrao::Texto("2".into()));
+    r.adicionar_coluna(b_col);
+
+    let mut total_col = coluna_simples("total", "int");
+    total_col.gerada = Some(ColunaGerada { expressao: "a + b".into(), armazenada: true });
+    r.adicionar_coluna(total_col);
+
+    let mut virtual_col = coluna_simples("virtual_col", "int");
+    virtual_col.gerada = Some(ColunaGerada { expressao: "a * 2".into(), armazenada: false });
+    r.adicionar_coluna(virtual_col);
+
+    let mut criado_col = coluna_simples("criado_em", "datetime");
+    criado_col.padrao = Some(Padrao::Expressao("current_timestamp()".into()));
+    r.adicionar_coluna(criado_col);
+
+    let mut texto_col = coluna_simples("texto", "text");
+    texto_col.collation = Some("utf8mb4_general_ci".into());
+    r.adicionar_coluna(texto_col);
+
+    let mut rotulo_col = coluna_simples("rotulo", "varchar(30)");
+    rotulo_col.padrao = Some(Padrao::Texto("d'água".into()));
+    rotulo_col.collation = Some("utf8mb4_general_ci".into());
+    r.adicionar_coluna(rotulo_col);
+
+    let pai_id = r.adicionar_coluna(coluna_simples("pai_id", "int"));
+
+    r.indices.push(IndiceRascunho {
+        origem: None,
+        nome: "PRIMARY".into(),
+        unico: true,
+        tipo: String::new(),
+        colunas: vec![ColunaIndiceRascunho { coluna: id, prefixo: None, desc: false }],
+    });
+    let id_nome = r.colunas.iter().find(|c| c.coluna.nome == "nome").unwrap().id;
+    let id_a = r.colunas.iter().find(|c| c.coluna.nome == "a").unwrap().id;
+    let id_texto = r.colunas.iter().find(|c| c.coluna.nome == "texto").unwrap().id;
+    let id_pai = r.colunas.iter().find(|c| c.coluna.nome == "pai_id").unwrap().id;
+    r.indices.push(IndiceRascunho {
+        origem: None,
+        nome: "uq_nome".into(),
+        unico: true,
+        tipo: String::new(),
+        colunas: vec![ColunaIndiceRascunho { coluna: id_nome, prefixo: None, desc: false }],
+    });
+    r.indices.push(IndiceRascunho {
+        origem: None,
+        nome: "ix_comp".into(),
+        unico: false,
+        tipo: String::new(),
+        colunas: vec![
+            ColunaIndiceRascunho { coluna: id_nome, prefixo: Some(10), desc: true },
+            ColunaIndiceRascunho { coluna: id_a, prefixo: None, desc: false },
+        ],
+    });
+    r.indices.push(IndiceRascunho {
+        origem: None,
+        nome: "ft_texto".into(),
+        unico: false,
+        tipo: "FULLTEXT".into(),
+        colunas: vec![ColunaIndiceRascunho { coluna: id_texto, prefixo: None, desc: false }],
+    });
+    r.indices.push(IndiceRascunho {
+        origem: None,
+        nome: "ix_pai".into(),
+        unico: false,
+        tipo: String::new(),
+        colunas: vec![ColunaIndiceRascunho { coluna: id_pai, prefixo: None, desc: false }],
+    });
+    r.chaves.push(ChaveRascunho {
+        origem: None,
+        nome: "fk_pai".into(),
+        colunas: vec![pai_id],
+        tabela_ref: "pai".into(),
+        colunas_ref: vec![Alvo::Externa("id".into())],
+        on_delete: "CASCADE".into(),
+        on_update: "RESTRICT".into(),
+    });
+
+    let sql = criar(&r).unwrap();
+    assert!(sql.contains("tabela d''água \\\\ fim"), "{sql}");
+    assert!(sql.contains("nome d''água \\\\ fim"), "{sql}");
+    assert!(sql.contains("DEFAULT 'd''água'"), "{sql}");
+    aplicar_script(&s, banco, &sql).unwrap_or_else(|e| panic!("criar: {e}\n{sql}"));
+
+    let leitura = s.ler_banco(banco).unwrap();
+    let tabela = leitura.banco.tabelas.iter().find(|t| t.nome == "tudo").expect("tabela criada");
+    let lido = Rascunho::de(tabela);
+    assert_eq!(texto_canonico(&lido), texto_canonico(&r), "SQL:\n{sql}");
+
+    alvo.query("INSERT INTO tudo (nome, a, b, texto, pai_id) VALUES ('bel', 3, 4, 'algo', 1)", 0).unwrap();
+    assert_eq!(
+        linhas(
+            &mut alvo,
+            "SELECT id, nome, a, b, total, virtual_col, texto, pai_id, rotulo, (criado_em IS NOT NULL) FROM tudo"
+        ),
+        vec![vec![
+            dado("1"),
+            dado("bel"),
+            dado("3"),
+            dado("4"),
+            dado("7"),
+            dado("6"),
+            dado("algo"),
+            dado("1"),
+            dado("d'água"),
+            dado("1"),
+        ]]
+    );
+}
+
+#[test]
+fn table_edit_algoritmo_no_servidor() {
+    let Some(mut s) = session() else { return };
+    let versao = versao_do_servidor(&mut s);
+    let banco = "_mygui_edit_35_algoritmo";
+    let _limpeza = LimpezaDeBancos::nova(&s, &[banco]);
+
+    let base = "CREATE TABLE t (id INT NOT NULL, nome VARCHAR(50) NULL, x INT NULL, PRIMARY KEY (id), INDEX ix_nome (nome)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci";
+    let inserts = ["INSERT INTO t VALUES (1, 'ana', 10)", "INSERT INTO t VALUES (2, 'bia', 20)"];
+
+    executar_caso_algoritmo(
+        &mut s,
+        banco,
+        versao,
+        Cenario::novo("adicionar coluna no fim (instantâneo)", "t", &[base], &inserts),
+        |r| {
+            r.adicionar_coluna(coluna_simples("z", "int"));
+        },
+    );
+
+    executar_caso_algoritmo(
+        &mut s,
+        banco,
+        versao,
+        Cenario::novo("adicionar coluna no meio (instantâneo)", "t", &[base], &inserts),
+        |r| {
+            r.adicionar_coluna(coluna_simples("z", "int"));
+            let c = r.colunas.pop().unwrap();
+            r.colunas.insert(1, c);
+        },
+    );
+
+    let simples = "CREATE TABLE t (id INT NOT NULL PRIMARY KEY, z INT NULL) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci";
+    let inserts_simples = ["INSERT INTO t VALUES (1, 10)", "INSERT INTO t VALUES (2, 20)"];
+    executar_caso_algoritmo(
+        &mut s,
+        banco,
+        versao,
+        Cenario::novo("remover coluna sem índice (instantâneo)", "t", &[simples], &inserts_simples),
+        |r| r.colunas.retain(|c| c.origem.as_deref() != Some("z")),
+    );
+    executar_caso_algoritmo(
+        &mut s,
+        banco,
+        versao,
+        Cenario::novo("renomear coluna sem índice (instantâneo)", "t", &[simples], &inserts_simples),
+        |r| coluna_do_rascunho(r, "z").coluna.nome = "w".into(),
+    );
+
+    let gerada = "CREATE TABLE t (id INT NOT NULL PRIMARY KEY, a INT NULL) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci";
+    let inserts_gerada = ["INSERT INTO t VALUES (1, 10)", "INSERT INTO t VALUES (2, 20)"];
+    executar_caso_algoritmo(
+        &mut s,
+        banco,
+        versao,
+        Cenario::novo("adicionar coluna virtual gerada", "t", &[gerada], &inserts_gerada),
+        |r| {
+            let mut c = coluna_simples("g", "int");
+            c.gerada = Some(ColunaGerada { expressao: "a + 1".into(), armazenada: false });
+            r.adicionar_coluna(c);
+        },
+    );
+
+    let indexada = "CREATE TABLE t (id INT NOT NULL PRIMARY KEY, nome VARCHAR(50) NULL, INDEX ix_nome (nome)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci";
+    let inserts_indexada = ["INSERT INTO t VALUES (1, 'ana')", "INSERT INTO t VALUES (2, 'bia')"];
+    executar_caso_algoritmo(
+        &mut s,
+        banco,
+        versao,
+        Cenario::novo("renomear coluna indexada", "t", &[indexada], &inserts_indexada),
+        |r| coluna_do_rascunho(r, "nome").coluna.nome = "titulo".into(),
+    );
+
+    let composta = "CREATE TABLE t (id INT NOT NULL PRIMARY KEY, x INT NULL, y INT NULL, INDEX ix_x (x)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci";
+    let inserts_composta = ["INSERT INTO t VALUES (1, 10, 100)", "INSERT INTO t VALUES (2, 20, 200)"];
+    executar_caso_algoritmo(
+        &mut s,
+        banco,
+        versao,
+        Cenario::novo("remover coluna indexada", "t", &[composta], &inserts_composta),
+        |r| {
+            r.colunas.retain(|c| c.origem.as_deref() != Some("x"));
+            r.indices.retain(|ix| ix.origem.as_deref() != Some("ix_x"));
+        },
+    );
+
+    let nulo = "CREATE TABLE t (id INT NOT NULL PRIMARY KEY, x INT NULL) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci";
+    let inserts_nulo = ["INSERT INTO t VALUES (1, 10)", "INSERT INTO t VALUES (2, 20)"];
+    executar_caso_algoritmo(
+        &mut s,
+        banco,
+        versao,
+        Cenario::novo("mudar coluna para NOT NULL", "t", &[nulo], &inserts_nulo),
+        |r| coluna_do_rascunho(r, "x").coluna.nulo = false,
+    );
+
+    let posicao = "CREATE TABLE t (id INT NOT NULL PRIMARY KEY, a INT NULL, b INT NULL) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci";
+    let inserts_posicao = ["INSERT INTO t VALUES (1, 10, 20)", "INSERT INTO t VALUES (2, 30, 40)"];
+    executar_caso_algoritmo(
+        &mut s,
+        banco,
+        versao,
+        Cenario::novo("mover coluna", "t", &[posicao], &inserts_posicao),
+        |r| {
+            let pos = r.colunas.iter().position(|c| c.origem.as_deref() == Some("b")).unwrap();
+            let c = r.colunas.remove(pos);
+            r.colunas.insert(0, c);
+        },
+    );
+
+    let padrao = "CREATE TABLE t (id INT NOT NULL PRIMARY KEY, x INT NULL DEFAULT 1) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci";
+    let inserts_padrao = ["INSERT INTO t VALUES (1, 10)", "INSERT INTO t VALUES (2, 20)"];
+    executar_caso_algoritmo(
+        &mut s,
+        banco,
+        versao,
+        Cenario::novo("mudar padrão", "t", &[padrao], &inserts_padrao),
+        |r| coluna_do_rascunho(r, "x").coluna.padrao = Some(Padrao::Texto("2".into())),
+    );
+
+    let comentario = "CREATE TABLE t (id INT NOT NULL PRIMARY KEY, x INT NULL) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci";
+    let inserts_comentario = ["INSERT INTO t VALUES (1, 10)", "INSERT INTO t VALUES (2, 20)"];
+    executar_caso_algoritmo(
+        &mut s,
+        banco,
+        versao,
+        Cenario::novo("mudar comentário da coluna", "t", &[comentario], &inserts_comentario),
+        |r| coluna_do_rascunho(r, "x").coluna.comentario = "novo".into(),
+    );
+
+    let varchar = "CREATE TABLE t (id INT NOT NULL PRIMARY KEY, nome VARCHAR(300) NULL) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci";
+    let inserts_varchar = ["INSERT INTO t VALUES (1, 'ana')", "INSERT INTO t VALUES (2, 'bia')"];
+    executar_caso_algoritmo(
+        &mut s,
+        banco,
+        versao,
+        Cenario::novo("ampliar VARCHAR coberto", "t", &[varchar], &inserts_varchar),
+        |r| coluna_do_rascunho(r, "nome").coluna.tipo = "varchar(400)".into(),
+    );
+
+    let adiciona_ix = "CREATE TABLE t (id INT NOT NULL PRIMARY KEY, x INT NULL) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci";
+    let inserts_ix = ["INSERT INTO t VALUES (1, 10)", "INSERT INTO t VALUES (2, 20)"];
+    executar_caso_algoritmo(
+        &mut s,
+        banco,
+        versao,
+        Cenario::novo("adicionar índice secundário", "t", &[adiciona_ix], &inserts_ix),
+        |r| {
+            let x = id_da_coluna(r, "x");
+            r.indices.push(IndiceRascunho {
+                origem: None,
+                nome: "ix_x".into(),
+                unico: false,
+                tipo: String::new(),
+                colunas: vec![ColunaIndiceRascunho { coluna: x, prefixo: None, desc: false }],
+            });
+        },
+    );
+
+    let remove_ix = "CREATE TABLE t (id INT NOT NULL PRIMARY KEY, x INT NULL, INDEX ix_x (x)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci";
+    let inserts_remove_ix = ["INSERT INTO t VALUES (1, 10)", "INSERT INTO t VALUES (2, 20)"];
+    executar_caso_algoritmo(
+        &mut s,
+        banco,
+        versao,
+        Cenario::novo("remover índice secundário", "t", &[remove_ix], &inserts_remove_ix),
+        |r| r.indices.retain(|ix| ix.nome != "ix_x"),
+    );
+
+    let altera_ix = "CREATE TABLE t (id INT NOT NULL PRIMARY KEY, x INT NULL, y INT NULL, INDEX ix_x (x)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci";
+    let inserts_altera_ix = ["INSERT INTO t VALUES (1, 10, 1)", "INSERT INTO t VALUES (2, 20, 2)"];
+    executar_caso_algoritmo(
+        &mut s,
+        banco,
+        versao,
+        Cenario::novo("alterar índice secundário", "t", &[altera_ix], &inserts_altera_ix),
+        |r| {
+            let y = id_da_coluna(r, "y");
+            let ix = r.indices.iter_mut().find(|ix| ix.nome == "ix_x").unwrap();
+            ix.unico = true;
+            ix.colunas = vec![ColunaIndiceRascunho { coluna: y, prefixo: None, desc: false }];
+        },
+    );
+
+    let renomeia_ix = "CREATE TABLE t (id INT NOT NULL PRIMARY KEY, x INT NULL, INDEX ix_antigo (x)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci";
+    let inserts_renomeia_ix = ["INSERT INTO t VALUES (1, 10)", "INSERT INTO t VALUES (2, 20)"];
+    executar_caso_algoritmo(
+        &mut s,
+        banco,
+        versao,
+        Cenario::novo("renomear índice", "t", &[renomeia_ix], &inserts_renomeia_ix),
+        |r| r.indices.iter_mut().find(|ix| ix.nome == "ix_antigo").unwrap().nome = "ix_novo".into(),
+    );
+
+    let pai = "CREATE TABLE pai (id INT NOT NULL PRIMARY KEY) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci";
+    let com_fk = "CREATE TABLE t (id INT NOT NULL PRIMARY KEY, p INT NULL, INDEX ix_p (p), CONSTRAINT fk_p FOREIGN KEY (p) REFERENCES pai (id)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci";
+    let inserts_fk = ["INSERT INTO pai VALUES (1), (2)", "INSERT INTO t VALUES (1, 1), (2, 2)"];
+    executar_caso_algoritmo(
+        &mut s,
+        banco,
+        versao,
+        Cenario::novo("remover chave estrangeira", "t", &[pai, com_fk], &inserts_fk),
+        |r| r.chaves.clear(),
+    );
+
+    let tabela_comentario = "CREATE TABLE t (id INT NOT NULL PRIMARY KEY) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci COMMENT='antes'";
+    let inserts_tabela = ["INSERT INTO t VALUES (1), (2)"];
+    executar_caso_algoritmo(
+        &mut s,
+        banco,
+        versao,
+        Cenario::novo("mudar comentário da tabela", "t", &[tabela_comentario], &inserts_tabela),
+        |r| r.comentario = "depois".into(),
+    );
+
+    let tabela_renomear =
+        "CREATE TABLE t (id INT NOT NULL PRIMARY KEY) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci";
+    let inserts_tabela = ["INSERT INTO t VALUES (1), (2)"];
+    executar_caso_algoritmo(
+        &mut s,
+        banco,
+        versao,
+        Cenario::novo("renomear tabela", "t", &[tabela_renomear], &inserts_tabela),
+        |r| r.nome = "t_novo".into(),
+    );
 }

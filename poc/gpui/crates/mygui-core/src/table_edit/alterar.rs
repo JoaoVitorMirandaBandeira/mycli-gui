@@ -10,6 +10,7 @@
 use std::collections::HashSet;
 
 use super::EdicaoError;
+use super::algoritmo::Versao;
 use super::rascunho::{Alvo, Rascunho, chave_com, chave_origem, indice_com, tem_auto_increment};
 use super::validar::validar;
 use crate::column_filter::ident;
@@ -104,20 +105,42 @@ pub struct Alteracao {
     pub mudancas: Vec<Mudanca>,
 }
 
+/// Tabela com as opções do rascunho, para `definicao_coluna` comparar conjunto e collation.
+fn tabela_do_rascunho(r: &Rascunho) -> Tabela {
+    Tabela {
+        nome: r.nome.clone(),
+        engine: r.engine.clone(),
+        charset: r.charset.clone(),
+        collation: r.collation.clone(),
+        comentario: r.comentario.clone(),
+        colunas: Vec::new(),
+        indices: Vec::new(),
+        chaves_estrangeiras: Vec::new(),
+    }
+}
+
 /// Gera o `ALTER` (ou os dois, quando uma FK precisa ser solta e recriada) que leva `original` ao
 /// rascunho. Rascunho inválido não gera SQL.
-pub fn alterar(original: &Tabela, rascunho: &Rascunho) -> Result<Alteracao, EdicaoError> {
+pub fn alterar(original: &Tabela, rascunho: &Rascunho, versao: Versao) -> Result<Alteracao, EdicaoError> {
     let problemas = validar(rascunho);
     if !problemas.is_empty() {
         return Err(EdicaoError::Invalido(problemas));
     }
-    let mut g = Gerador::new(original, rascunho);
+    let mut g = Gerador::new(original, rascunho, versao);
     g.colunas()?;
     g.indices()?;
     // Opções antes das FKs: a troca de motor ou de conjunto também conta para copiar a tabela.
     g.opcoes();
     g.chaves()?;
-    Ok(Alteracao { sql: g.sql(), mudancas: g.mudancas })
+    let sql = g.sql();
+    if sql.contains("\n\n") {
+        for m in &mut g.mudancas {
+            m.descricao.push_str(
+                " (aplicada em duas instruções; a segunda pode falhar depois de a primeira já ter sido aplicada)",
+            );
+        }
+    }
+    Ok(Alteracao { sql, mudancas: g.mudancas })
 }
 
 /// `CREATE TABLE` do rascunho, com índices e FKs na própria definição. Rascunho inválido não gera SQL.
@@ -126,7 +149,8 @@ pub fn criar(r: &Rascunho) -> Result<String, EdicaoError> {
     if !problemas.is_empty() {
         return Err(EdicaoError::Invalido(problemas));
     }
-    let mut defs: Vec<String> = r.colunas.iter().map(|c| definicao_coluna(&c.coluna)).collect();
+    let nova = tabela_do_rascunho(r);
+    let mut defs: Vec<String> = r.colunas.iter().map(|c| definicao_coluna(&c.coluna, &nova, &nova)).collect();
     defs.extend(r.indices.iter().map(|ix| definicao_indice(&indice_sql(ix, r))));
     defs.extend(r.chaves.iter().map(|f| definicao_chave(&chave_sql(f, r, &r.nome))));
     let mut opcoes = Vec::new();
@@ -275,6 +299,7 @@ fn descreve(nome: &str, attrs: &[Atributo], movida: bool) -> String {
 struct Gerador<'a> {
     orig: &'a Tabela,
     r: &'a Rascunho,
+    versao: Versao,
     fulltext: bool,
     mudancas: Vec<Mudanca>,
     /// Colunas originais (minúsculas) que são recriadas: VIRTUAL que muda de forma.
@@ -299,12 +324,13 @@ struct Gerador<'a> {
 }
 
 impl<'a> Gerador<'a> {
-    fn new(orig: &'a Tabela, r: &'a Rascunho) -> Gerador<'a> {
+    fn new(orig: &'a Tabela, r: &'a Rascunho, versao: Versao) -> Gerador<'a> {
         let fulltext = orig.indices.iter().any(|ix| ix.tipo.eq_ignore_ascii_case("FULLTEXT"))
             || r.indices.iter().any(|ix| ix.tipo.eq_ignore_ascii_case("FULLTEXT"));
         Gerador {
             orig,
             r,
+            versao,
             fulltext,
             mudancas: Vec::new(),
             recriadas: HashSet::new(),
@@ -339,6 +365,7 @@ impl<'a> Gerador<'a> {
 
     fn colunas(&mut self) -> Result<(), EdicaoError> {
         let (orig, r) = (self.orig, self.r);
+        let nova = tabela_do_rascunho(r);
         // Colunas originais sem correspondente no rascunho saem.
         for c in &orig.colunas {
             if !r.colunas.iter().any(|d| d.origem.as_deref() == Some(c.nome.as_str())) {
@@ -426,7 +453,11 @@ impl<'a> Gerador<'a> {
             if self.recriadas_ids.contains(&c.id) {
                 // DROP + ADD: a coluna volta na segunda instrução, na posição do rascunho.
                 self.solta_coluna.push(format!("DROP COLUMN {}", ident(o)));
-                self.recria_depois.push(format!("ADD COLUMN {}{}", definicao_coluna(&c.coluna), posicao(r, idx)));
+                self.recria_depois.push(format!(
+                    "ADD COLUMN {}{}",
+                    definicao_coluna(&c.coluna, &nova, orig),
+                    posicao(r, idx)
+                ));
                 if renomeada {
                     let operacao = Operacao::RenomearColuna { indexada };
                     self.muda(format!("renomeia a coluna `{o}` para `{}`", c.coluna.nome), false, operacao);
@@ -443,9 +474,11 @@ impl<'a> Gerador<'a> {
             if !attrs.is_empty() || movida {
                 self.muda(descreve(&c.coluna.nome, &attrs, movida), perde, operacao);
             }
-            let def = definicao_coluna(&c.coluna);
+            let def = definicao_coluna(&c.coluna, &nova, orig);
             let pos_sql = if movida { posicao_segura(r, idx, &self.recriadas_ids) } else { String::new() };
-            if renomeada {
+            if renomeada && attrs.is_empty() && !movida && self.versao.suporta_rename_coluna() {
+                self.altera_coluna.push(format!("RENAME COLUMN {} TO {}", ident(o), ident(&c.coluna.nome)));
+            } else if renomeada {
                 self.altera_coluna.push(format!("CHANGE COLUMN {} {}{}", ident(o), def, pos_sql));
             } else {
                 self.altera_coluna.push(format!("MODIFY COLUMN {}{}", def, pos_sql));
@@ -465,8 +498,9 @@ impl<'a> Gerador<'a> {
             auto_incremento: tem_auto_increment(&c.coluna.extra),
             padrao_expressao: matches!(c.coluna.padrao, Some(Padrao::Expressao(_))),
         };
+        let nova = tabela_do_rascunho(r);
         self.muda(format!("adiciona a coluna `{}` ({})", c.coluna.nome, c.coluna.tipo), false, operacao);
-        self.altera_coluna.push(format!("ADD COLUMN {}{}", definicao_coluna(&c.coluna), pos));
+        self.altera_coluna.push(format!("ADD COLUMN {}{}", definicao_coluna(&c.coluna, &nova, self.orig), pos));
     }
 
     fn indices(&mut self) -> Result<(), EdicaoError> {
@@ -503,12 +537,23 @@ impl<'a> Gerador<'a> {
                     // Renomear chave primária não é RENAME INDEX: vira DROP + ADD.
                     let renomeia_pk = renomeado && primario;
                     if attrs.is_none() && !toca && !renomeia_pk {
-                        if renomeado {
+                        if renomeado && self.versao.suporta_rename_index() {
                             self.renomeia_indice.push(format!(
                                 "RENAME INDEX {} TO {}",
                                 ident(&antigo.nome),
                                 ident(&d.nome)
                             ));
+                            let operacao = Operacao::RenomearIndice;
+                            self.muda(
+                                format!("renomeia o índice `{}` para `{}`", antigo.nome, d.nome),
+                                false,
+                                operacao,
+                            );
+                        } else if renomeado {
+                            // MariaDB anterior ao 10.5.2 não tem RENAME INDEX: solta e cria de novo.
+                            self.indices_mudados.insert(chave_nome(&antigo.nome));
+                            self.solta_indice.push(drop_indice(antigo));
+                            self.cria_indice.push(definicao);
                             let operacao = Operacao::RenomearIndice;
                             self.muda(
                                 format!("renomeia o índice `{}` para `{}`", antigo.nome, d.nome),
@@ -699,11 +744,15 @@ mod tests {
         t
     }
 
-    fn sql_de(original: &Tabela, r: &Rascunho) -> String {
-        match alterar(original, r) {
-            Ok(a) => a.sql,
+    fn alteracao(original: &Tabela, r: &Rascunho) -> Alteracao {
+        match alterar(original, r, Versao::mysql(8, 4, 0)) {
+            Ok(a) => a,
             Err(e) => panic!("{e:?}"),
         }
+    }
+
+    fn sql_de(original: &Tabela, r: &Rascunho) -> String {
+        alteracao(original, r).sql
     }
 
     /// Coluna pelo nome original, porque o nome atual muda na edição.
@@ -725,7 +774,7 @@ mod tests {
         t.colunas[1].extra = "STORED GENERATED on update current_timestamp()".into();
         t.indices = vec![indice("PRIMARY", true, &["id"])];
         t.chaves_estrangeiras = vec![chave("fk_x", &["id"], "outra", &["id"])];
-        let a = alterar(&t, &Rascunho::de(&t)).unwrap();
+        let a = alterar(&t, &Rascunho::de(&t), Versao::mysql(8, 4, 0)).unwrap();
         assert_eq!(a.sql, "");
         assert!(a.mudancas.is_empty());
     }
@@ -735,7 +784,7 @@ mod tests {
         // `'\\d+'` tem barra, mas não antes da aspa de fechamento: não é ambíguo.
         let mut t = tabela("t", vec![coluna("x", "varchar(20)"), coluna("g", "int")]);
         t.colunas[1].gerada = Some(ColunaGerada { expressao: "regexp_like(`x`,'\\\\d+')".into(), armazenada: false });
-        let a = alterar(&t, &Rascunho::de(&t)).unwrap();
+        let a = alterar(&t, &Rascunho::de(&t), Versao::mysql(8, 4, 0)).unwrap();
         assert_eq!(a.sql, "");
     }
 
@@ -746,7 +795,7 @@ mod tests {
         let c = coluna_do(&mut r, "nome");
         c.coluna.nome = "titulo".into();
         c.coluna.tipo = "varchar(200)".into();
-        let a = alterar(&t, &r).unwrap();
+        let a = alterar(&t, &r, Versao::mysql(8, 4, 0)).unwrap();
         assert_eq!(a.sql, "ALTER TABLE `t`\n  CHANGE COLUMN `nome` `titulo` varchar(200) NULL;");
         assert_eq!(a.mudancas.len(), 2);
         assert!(!a.mudancas.iter().any(|m| m.perde_dados));
@@ -754,7 +803,7 @@ mod tests {
     }
 
     #[test]
-    fn trocar_nomes_entre_duas_colunas_usa_dois_change_no_mesmo_alter() {
+    fn trocar_nomes_entre_duas_colunas_usa_dois_rename_no_mesmo_alter() {
         let mut t = base();
         t.colunas.push(coluna("a", "int"));
         t.colunas.push(coluna("b", "int"));
@@ -762,8 +811,8 @@ mod tests {
         coluna_do(&mut r, "a").coluna.nome = "b".into();
         coluna_do(&mut r, "b").coluna.nome = "a".into();
         let sql = sql_de(&t, &r);
-        assert!(sql.contains("CHANGE COLUMN `a` `b` int NULL"), "{sql}");
-        assert!(sql.contains("CHANGE COLUMN `b` `a` int NULL"), "{sql}");
+        assert!(sql.contains("RENAME COLUMN `a` TO `b`"), "{sql}");
+        assert!(sql.contains("RENAME COLUMN `b` TO `a`"), "{sql}");
         assert_eq!(sql.matches("ALTER TABLE").count(), 1, "{sql}");
     }
 
@@ -787,7 +836,7 @@ mod tests {
         let mut r = Rascunho::de(&t);
         r.colunas.retain(|c| c.coluna.nome != "x");
         r.indices.retain(|ix| ix.nome != "ix_x");
-        let a = alterar(&t, &r).unwrap();
+        let a = alterar(&t, &r, Versao::mysql(8, 4, 0)).unwrap();
         let p = |trecho: &str| a.sql.find(trecho).unwrap_or_else(|| panic!("falta {trecho} em {}", a.sql));
         assert!(p("DROP INDEX `ix_x`") < p("DROP COLUMN `x`"), "{}", a.sql);
         let removida = a.mudancas.iter().find(|m| m.descricao.contains("`x`")).unwrap();
@@ -801,7 +850,9 @@ mod tests {
         t.indices.push(indice("ix_x", false, &["x"]));
         let mut r = Rascunho::de(&t);
         r.colunas.retain(|c| c.coluna.nome != "x");
-        let Err(EdicaoError::Invalido(problemas)) = alterar(&t, &r) else { panic!("deveria recusar") };
+        let Err(EdicaoError::Invalido(problemas)) = alterar(&t, &r, Versao::mysql(8, 4, 0)) else {
+            panic!("deveria recusar")
+        };
         assert!(problemas.iter().any(|p| p.mensagem.contains("não existe mais")), "{problemas:?}");
     }
 
@@ -813,7 +864,7 @@ mod tests {
         let mut r = Rascunho::de(&t);
         coluna_do(&mut r, "x").coluna.nome = "y".into();
         let sql = sql_de(&t, &r);
-        assert_eq!(sql, "ALTER TABLE `t`\n  CHANGE COLUMN `x` `y` int NULL;", "{sql}");
+        assert_eq!(sql, "ALTER TABLE `t`\n  RENAME COLUMN `x` TO `y`;", "{sql}");
     }
 
     #[test]
@@ -826,7 +877,7 @@ mod tests {
         let c = coluna_do(&mut r, "cli");
         c.coluna.nome = "cliente".into();
         c.coluna.tipo = "bigint".into();
-        let a = alterar(&t, &r).unwrap();
+        let a = alterar(&t, &r, Versao::mysql(8, 4, 0)).unwrap();
         let p = partes(&a.sql);
         assert_eq!(p.len(), 2, "{}", a.sql);
         assert!(p[0].contains("DROP FOREIGN KEY `fk_cli`"), "{}", a.sql);
@@ -843,7 +894,7 @@ mod tests {
         let mut r = Rascunho::de(&t);
         coluna_do(&mut r, "cli").coluna.nome = "cliente".into();
         let sql = sql_de(&t, &r);
-        assert_eq!(sql, "ALTER TABLE `t`\n  CHANGE COLUMN `cli` `cliente` int NULL;", "{sql}");
+        assert_eq!(sql, "ALTER TABLE `t`\n  RENAME COLUMN `cli` TO `cliente`;", "{sql}");
     }
 
     #[test]
@@ -855,7 +906,7 @@ mod tests {
         let mut r = Rascunho::de(&t);
         coluna_do(&mut r, "cli").coluna.nome = "cliente".into();
         r.charset = "latin1".into();
-        let a = alterar(&t, &r).unwrap();
+        let a = alterar(&t, &r, Versao::mysql(8, 4, 0)).unwrap();
         let p = partes(&a.sql);
         assert_eq!(p.len(), 2, "{}", a.sql);
         assert!(p[0].contains("DROP FOREIGN KEY `fk_cli`"), "{}", a.sql);
@@ -879,7 +930,7 @@ mod tests {
             on_delete: String::new(),
             on_update: String::new(),
         });
-        let a = alterar(&t, &r).unwrap();
+        let a = alterar(&t, &r, Versao::mysql(8, 4, 0)).unwrap();
         let p = partes(&a.sql);
         assert_eq!(p.len(), 2, "{}", a.sql);
         assert!(p[0].contains("DROP FOREIGN KEY `fk_cli`"), "{}", a.sql);
@@ -906,7 +957,7 @@ mod tests {
             tipo: String::new(),
             colunas: vec![ColunaIndiceRascunho { coluna: id, prefixo: None, desc: false }],
         });
-        let a = alterar(&t, &r).unwrap();
+        let a = alterar(&t, &r, Versao::mysql(8, 4, 0)).unwrap();
         let p = partes(&a.sql);
         assert_eq!(p.len(), 2, "{}", a.sql);
         assert!(p[0].contains("DROP FOREIGN KEY `fk_pai`"), "{}", a.sql);
@@ -930,7 +981,7 @@ mod tests {
             on_delete: String::new(),
             on_update: String::new(),
         });
-        let a = alterar(&t, &r).unwrap();
+        let a = alterar(&t, &r, Versao::mysql(8, 4, 0)).unwrap();
         let p = partes(&a.sql);
         assert_eq!(p.len(), 2, "{}", a.sql);
         assert!(p[0].contains("RENAME TO `pedidos`") && !p[0].contains("ADD CONSTRAINT"), "{}", a.sql);
@@ -946,7 +997,7 @@ mod tests {
         let mut r = Rascunho::de(&t);
         coluna_do(&mut r, "g").coluna.gerada = Some(ColunaGerada { expressao: "`id` + 1".into(), armazenada: true });
         r.adicionar_coluna(coluna("n", "int"));
-        let a = alterar(&t, &r).unwrap();
+        let a = alterar(&t, &r, Versao::mysql(8, 4, 0)).unwrap();
         let p = partes(&a.sql);
         assert_eq!(p.len(), 2, "{}", a.sql);
         assert!(!p[0].contains("AFTER `g`"), "{}", a.sql);
@@ -966,7 +1017,7 @@ mod tests {
         coluna_do(&mut r, "b").coluna.nome = "a".into();
         let sql = sql_de(&t, &r);
         assert!(!sql.contains("INDEX"), "{sql}");
-        assert_eq!(sql.matches("CHANGE COLUMN").count(), 2, "{sql}");
+        assert_eq!(sql.matches("RENAME COLUMN").count(), 2, "{sql}");
     }
 
     #[test]
@@ -991,7 +1042,7 @@ mod tests {
         let novo = r.adicionar_coluna(coluna("codigo", "int"));
         r.colunas.last_mut().unwrap().coluna.nulo = false;
         r.indices[0].colunas = vec![ColunaIndiceRascunho { coluna: novo, prefixo: None, desc: false }];
-        let a = alterar(&t, &r).unwrap();
+        let a = alterar(&t, &r, Versao::mysql(8, 4, 0)).unwrap();
         assert!(a.sql.contains("DROP PRIMARY KEY,"), "{}", a.sql);
         assert!(a.sql.contains("ADD PRIMARY KEY (`codigo`)"), "{}", a.sql);
         assert_eq!(a.sql.matches("ALTER TABLE").count(), 1, "{}", a.sql);
@@ -1106,7 +1157,7 @@ mod tests {
         let mut r = Rascunho::de(&t);
         coluna_do(&mut r, "nome").coluna.tipo = "varchar(40)".into();
         coluna_do(&mut r, "nome").coluna.nulo = false;
-        let a = alterar(&t, &r).unwrap();
+        let a = alterar(&t, &r, Versao::mysql(8, 4, 0)).unwrap();
         let m = &a.mudancas[0];
         assert!(m.perde_dados, "{m:?}");
         assert!(m.descricao.contains("tipo"), "{}", m.descricao);
@@ -1120,7 +1171,7 @@ mod tests {
         let mut r = Rascunho::de(&t);
         r.collation = "latin1_swedish_ci".into();
         coluna_do(&mut r, "nome").coluna.collation = None;
-        let a = alterar(&t, &r).unwrap();
+        let a = alterar(&t, &r, Versao::mysql(8, 4, 0)).unwrap();
         assert!(a.mudancas.iter().any(|m| m.perde_dados && m.descricao.contains("nome")), "{:?}", a.mudancas);
     }
 
@@ -1129,7 +1180,7 @@ mod tests {
         let t = base();
         let mut r = Rascunho::de(&t);
         coluna_do(&mut r, "id").coluna.extra = "auto_increment".into();
-        let a = alterar(&t, &r).unwrap();
+        let a = alterar(&t, &r, Versao::mysql(8, 4, 0)).unwrap();
         assert_eq!(a.sql, "ALTER TABLE `t`\n  MODIFY COLUMN `id` int NOT NULL auto_increment;", "{}", a.sql);
         assert_eq!(algoritmo(&a.mudancas, Versao::mysql(8, 4, 0)).nivel, Nivel::CopiaTabela);
     }
@@ -1142,7 +1193,7 @@ mod tests {
         let mut r = Rascunho::de(&t);
         r.nome = "pedidos".into();
         coluna_do(&mut r, "cli").coluna.tipo = "bigint".into();
-        let a = alterar(&t, &r).unwrap();
+        let a = alterar(&t, &r, Versao::mysql(8, 4, 0)).unwrap();
         let p = partes(&a.sql);
         assert_eq!(p.len(), 2, "{}", a.sql);
         assert!(p[0].contains("RENAME TO `pedidos`"), "{}", a.sql);
@@ -1241,7 +1292,7 @@ mod tests {
         let mut r = Rascunho::de(&t);
         coluna_do(&mut r, "nome").coluna.gerada =
             Some(ColunaGerada { expressao: "upper(`id`)".into(), armazenada: true });
-        let a = alterar(&t, &r).unwrap();
+        let a = alterar(&t, &r, Versao::mysql(8, 4, 0)).unwrap();
         assert!(
             a.mudancas
                 .iter()
@@ -1252,7 +1303,7 @@ mod tests {
 
         let mut r = Rascunho::de(&t);
         coluna_do(&mut r, "nome").coluna.padrao = Some(Padrao::Texto("vazio".into()));
-        let a = alterar(&t, &r).unwrap();
+        let a = alterar(&t, &r, Versao::mysql(8, 4, 0)).unwrap();
         assert!(
             a.mudancas.iter().any(|m| matches!(m.operacao, Operacao::AlterarColuna { padrao: true, outro: false, .. })),
             "{:?}",
@@ -1261,7 +1312,7 @@ mod tests {
 
         let mut r = Rascunho::de(&t);
         coluna_do(&mut r, "nome").coluna.comentario = "novo".into();
-        let a = alterar(&t, &r).unwrap();
+        let a = alterar(&t, &r, Versao::mysql(8, 4, 0)).unwrap();
         assert!(
             a.mudancas.iter().any(|m| matches!(m.operacao, Operacao::AlterarColuna { outro: true, padrao: false, .. })),
             "{:?}",
@@ -1278,7 +1329,7 @@ mod tests {
         t.colunas[2].gerada = Some(ColunaGerada { expressao: "`id` + 1".into(), armazenada: false });
         let mut r = Rascunho::de(&t);
         coluna_do(&mut r, "g").coluna.gerada = None;
-        let a = alterar(&t, &r).unwrap();
+        let a = alterar(&t, &r, Versao::mysql(8, 4, 0)).unwrap();
         assert!(a.sql.contains("DROP COLUMN `g`"), "{}", a.sql);
         assert!(a.mudancas.iter().any(|m| m.perde_dados && m.descricao.contains("`g`")), "{:?}", a.mudancas);
 
@@ -1286,7 +1337,7 @@ mod tests {
         t.colunas.push(coluna("g", "int"));
         let mut r = Rascunho::de(&t);
         coluna_do(&mut r, "g").coluna.gerada = Some(ColunaGerada { expressao: "`id` + 1".into(), armazenada: true });
-        let a = alterar(&t, &r).unwrap();
+        let a = alterar(&t, &r, Versao::mysql(8, 4, 0)).unwrap();
         assert!(a.sql.contains("MODIFY COLUMN `g` int AS (`id` + 1) STORED"), "{}", a.sql);
         assert!(a.mudancas.iter().any(|m| m.perde_dados && m.descricao.contains("`g`")), "{:?}", a.mudancas);
     }
@@ -1301,7 +1352,7 @@ mod tests {
         let mut r = Rascunho::de(&t);
         r.charset = "latin1".into();
         coluna_do(&mut r, "nome").coluna.collation = None;
-        let a = alterar(&t, &r).unwrap();
+        let a = alterar(&t, &r, Versao::mysql(8, 4, 0)).unwrap();
         assert!(a.sql.contains("DEFAULT CHARSET=latin1"), "{}", a.sql);
         assert!(a.mudancas.iter().any(|m| m.perde_dados && m.descricao.contains("nome")), "{:?}", a.mudancas);
     }
@@ -1312,7 +1363,67 @@ mod tests {
         let mut r = Rascunho::de(&t);
         coluna_do(&mut r, "nome").coluna.nome = "titulo".into();
         coluna_do(&mut r, "nome").coluna.tipo = "varchar(200)".into();
-        let a = alterar(&t, &r).unwrap();
+        let a = alterar(&t, &r, Versao::mysql(8, 4, 0)).unwrap();
         assert_eq!(algoritmo(&a.mudancas, Versao::mysql(8, 4, 0)).nivel, Nivel::CopiaTabela);
+    }
+
+    #[test]
+    fn versoes_antigas_usam_change_column_e_drop_add_index_quando_falta_rename() {
+        let mut t = base();
+        t.colunas.push(coluna("cli", "int"));
+        t.indices.push(indice("ix_cli", false, &["cli"]));
+        let mut r = Rascunho::de(&t);
+        coluna_do(&mut r, "cli").coluna.nome = "cliente".into();
+        r.indices.iter_mut().find(|ix| ix.nome == "ix_cli").unwrap().nome = "ix_cliente".into();
+
+        let mysql57 = match alterar(&t, &r, Versao::mysql(5, 7, 44)) {
+            Ok(a) => a,
+            Err(e) => panic!("{e:?}"),
+        };
+        assert!(mysql57.sql.contains("CHANGE COLUMN `cli` `cliente` int NULL"), "{}", mysql57.sql);
+        assert!(mysql57.sql.contains("RENAME INDEX `ix_cli` TO `ix_cliente`"), "{}", mysql57.sql);
+        assert!(!mysql57.sql.contains("RENAME COLUMN"), "{}", mysql57.sql);
+
+        let maria104 = match alterar(&t, &r, Versao::mariadb(10, 4, 0)) {
+            Ok(a) => a,
+            Err(e) => panic!("{e:?}"),
+        };
+        assert!(maria104.sql.contains("CHANGE COLUMN `cli` `cliente` int NULL"), "{}", maria104.sql);
+        assert!(maria104.sql.contains("DROP INDEX `ix_cli`"), "{}", maria104.sql);
+        assert!(maria104.sql.contains("ADD INDEX `ix_cliente` (`cliente`)"), "{}", maria104.sql);
+        assert!(!maria104.sql.contains("RENAME INDEX"), "{}", maria104.sql);
+        assert!(!maria104.sql.contains("RENAME COLUMN"), "{}", maria104.sql);
+
+        let maria1052 = match alterar(&t, &r, Versao::mariadb(10, 5, 2)) {
+            Ok(a) => a,
+            Err(e) => panic!("{e:?}"),
+        };
+        assert!(maria1052.sql.contains("RENAME COLUMN `cli` TO `cliente`"), "{}", maria1052.sql);
+        assert!(maria1052.sql.contains("RENAME INDEX `ix_cli` TO `ix_cliente`"), "{}", maria1052.sql);
+    }
+
+    #[test]
+    fn descricao_avisa_quando_o_sql_sai_em_duas_instrucoes() {
+        let mut t = base();
+        t.colunas.push(coluna("cli", "int"));
+        t.indices.push(indice("ix_cli", false, &["cli"]));
+        t.chaves_estrangeiras = vec![chave("fk_cli", &["cli"], "clientes", &["id"])];
+        let mut r = Rascunho::de(&t);
+        coluna_do(&mut r, "cli").coluna.tipo = "bigint".into();
+        let a = alterar(&t, &r, Versao::mysql(8, 4, 0)).unwrap();
+        assert_eq!(partes(&a.sql).len(), 2, "{}", a.sql);
+        assert!(
+            a.mudancas
+                .iter()
+                .all(|m| m.descricao.contains("duas instruções") && m.descricao.contains("segunda pode falhar")),
+            "{:?}",
+            a.mudancas
+        );
+
+        let mut r = Rascunho::de(&base());
+        coluna_do(&mut r, "nome").coluna.comentario = "novo".into();
+        let b = alterar(&base(), &r, Versao::mysql(8, 4, 0)).unwrap();
+        assert!(!b.sql.contains("\n\n"), "{}", b.sql);
+        assert!(!b.mudancas.iter().any(|m| m.descricao.contains("duas instruções")), "{:?}", b.mudancas);
     }
 }

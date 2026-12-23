@@ -2,11 +2,11 @@
 //! `NoLugar` (INPLACE) ou `CopiaTabela` (COPY). O `ALTER` inteiro usa o pior nível entre as
 //! mudanças. Na dúvida responde `CopiaTabela`: nunca promete `Instantaneo` sem regra conhecida.
 //!
-//! As regras seguem a página "Online DDL Operations" do MySQL (5.7, 8.0 e 8.4) e a página "Online
-//! DDL" do MariaDB. Os nomes de linha citados em cada caso são os da tabela de operações dessa
-//! página, escritos de memória: **não foram conferidos contra o texto de cada versão**. Quem mantém
-//! deve conferir antes de confiar nos níveis. Versões anteriores ao MySQL 5.7 e ao MariaDB 10.3 são
-//! `CopiaTabela`: não há regra conhecida para elas.
+//! As regras do MySQL 8.4 foram conferidas contra um servidor real (testes de integração em
+//! `mygui-db`). As regras das demais versões vêm das páginas "Online DDL Operations" do MySQL e
+//! "Online DDL" do MariaDB, ainda sem conferência contra esses servidores: onde o nível difere do
+//! MySQL 8.4 verificado, a resposta conservadora é `CopiaTabela`. Versões anteriores ao MySQL 5.7
+//! e ao MariaDB 10.3 também são `CopiaTabela`: não há regra conhecida para elas.
 use super::alterar::{Mudanca, Operacao, Tipo};
 
 /// Do mais barato para o mais caro: a ordem derivada é a ordem de comparação.
@@ -51,6 +51,22 @@ impl Versao {
         match self.servidor {
             Servidor::MySql => !self.desde(5, 7, 0),
             Servidor::MariaDb => !self.desde(10, 3, 0),
+        }
+    }
+
+    /// `ALTER TABLE ... RENAME INDEX old TO new` existe no MySQL 5.7+ e no MariaDB 10.5.2+.
+    pub(super) fn suporta_rename_index(&self) -> bool {
+        match self.servidor {
+            Servidor::MySql => self.desde(5, 7, 0),
+            Servidor::MariaDb => self.desde(10, 5, 2),
+        }
+    }
+
+    /// `ALTER TABLE ... RENAME COLUMN old TO new` existe no MySQL 8.0.3+ e no MariaDB 10.5.2+.
+    pub(super) fn suporta_rename_coluna(&self) -> bool {
+        match self.servidor {
+            Servidor::MySql => self.desde(8, 0, 3),
+            Servidor::MariaDb => self.desde(10, 5, 2),
         }
     }
 
@@ -125,39 +141,52 @@ fn avalia(m: &Mudanca, v: Versao) -> Algoritmo {
             if *auto_incremento {
                 return copia(v, "AUTO_INCREMENT numa coluna nova: tratado como cópia por cautela");
             }
-            // "Adding a column": INSTANT no fim desde MySQL 8.0.12 e em qualquer posição desde 8.0.29;
-            // no MariaDB, no fim desde 10.3 e em qualquer posição desde 10.4. FULLTEXT na tabela tira.
-            let posicao_instantanea = match v.servidor {
-                Servidor::MySql => v.desde(8, 0, 29) || (v.desde(8, 0, 12) && *no_fim),
-                Servidor::MariaDb => v.desde(10, 4, 0) || (v.desde(10, 3, 0) && *no_fim),
-            };
-            if posicao_instantanea && !m.tabela_fulltext {
-                instantaneo(v, "\"Adding a column\": ADD COLUMN de coluna comum é instantâneo aqui")
-            } else {
-                no_lugar(v, "\"Adding a column\": fora da regra instantânea, reconstrói a tabela sem copiar")
+            // Tabela com FULLTEXT exige cópia para ADD COLUMN comum no MySQL 8.4 verificado.
+            if m.tabela_fulltext {
+                return copia(v, "\"Adding a column\": com índice FULLTEXT, reconstrói a tabela por cópia");
             }
+            // "Adding a column": INSTANT no fim desde MySQL 8.0.12 e em qualquer posição desde 8.0.29;
+            // no MariaDB, no fim desde 10.3 e em qualquer posição desde 10.4. Fora dessas regras
+            // verificadas no 8.4, sem certeza das versões antigas, responde cópia.
+            match v.servidor {
+                Servidor::MySql if v.desde(8, 0, 29) => {}
+                Servidor::MySql if v.desde(8, 0, 12) && *no_fim => {}
+                Servidor::MariaDb if v.desde(10, 4, 0) => {}
+                Servidor::MariaDb if v.desde(10, 3, 0) && *no_fim => {}
+                _ => {
+                    return copia(v, "\"Adding a column\": posição fora da regra instantânea verificada; cópia");
+                }
+            }
+            instantaneo(v, "\"Adding a column\": ADD COLUMN de coluna comum é instantâneo aqui")
         }
         Operacao::RemoverColuna { indexada } => {
-            // "Dropping a column": INSTANT desde MySQL 8.0.29 (MariaDB 10.4), fora de índice e sem FULLTEXT.
+            // Em tabela com FULLTEXT, DROP COLUMN exige cópia no MySQL 8.4 verificado.
+            if m.tabela_fulltext {
+                return copia(v, "\"Dropping a column\": com índice FULLTEXT, reconstrói a tabela por cópia");
+            }
+            // "Dropping a column": INSTANT desde MySQL 8.0.29 (MariaDB 10.4), fora de índice.
             let instantanea = !indexada
-                && !m.tabela_fulltext
                 && match v.servidor {
                     Servidor::MySql => v.desde(8, 0, 29),
                     Servidor::MariaDb => v.desde(10, 4, 0),
                 };
             if instantanea {
                 instantaneo(v, "\"Dropping a column\": coluna fora de índice é instantânea nesta versão")
+            } else if *indexada {
+                no_lugar(v, "\"Dropping a column\": coluna em índice reconstrói a tabela sem copiar")
             } else {
-                no_lugar(v, "\"Dropping a column\": reconstrói a tabela sem copiar")
+                copia(v, "\"Dropping a column\": versão fora da regra instantânea verificada; cópia")
             }
         }
         Operacao::RenomearColuna { indexada } => {
-            // "Renaming a column": INSTANT desde MySQL 8.0.29, só para coluna fora de índice e de chave,
-            // porque outra tabela pode citá-la.
+            // "Renaming a column": INSTANT no MySQL 8.0.29+ fora de índice e de chave. Em MariaDB
+            // ou versão antiga a mesma regra não foi verificada: responder cópia.
             if !indexada && !m.tabela_fulltext && v.servidor == Servidor::MySql && v.desde(8, 0, 29) {
                 instantaneo(v, "\"Renaming a column\": coluna fora de índice é instantânea nesta versão")
-            } else {
+            } else if *indexada || m.tabela_fulltext {
                 no_lugar(v, "\"Renaming a column\": feito sem copiar, mas não é instantâneo aqui")
+            } else {
+                copia(v, "\"Renaming a column\": versão fora da regra instantânea verificada; cópia")
             }
         }
         Operacao::AlterarColuna { tipo, nulo, padrao, gerada, collation, auto_incremento, outro, posicao } => {
@@ -182,10 +211,19 @@ fn avalia(m: &Mudanca, v: Versao) -> Algoritmo {
                 return copia(v, "AUTO_INCREMENT ligado ou desligado: tratado como cópia por cautela");
             }
             if *nulo {
+                if m.tabela_fulltext {
+                    return copia(
+                        v,
+                        "\"Making a column NOT NULL\": com índice FULLTEXT, reconstrói a tabela por cópia",
+                    );
+                }
                 // "Making a column NOT NULL": reconstrói a tabela, sem copiar por completo.
                 return no_lugar(v, "\"Making a column NOT NULL\": reconstrói a tabela, sem cópia completa");
             }
             if *posicao {
+                if m.tabela_fulltext {
+                    return copia(v, "\"Reordering columns\": com índice FULLTEXT, reconstrói a tabela por cópia");
+                }
                 // "Reordering columns": reconstrói a tabela, sem cópia completa.
                 return no_lugar(v, "\"Reordering columns\": a mudança de posição reconstrói a tabela");
             }
@@ -222,9 +260,13 @@ fn avalia(m: &Mudanca, v: Versao) -> Algoritmo {
             }
         }
         Operacao::RenomearIndice => {
-            // "Renaming an index": in-place. RENAME INDEX só existe no MariaDB 10.5.2 ou mais novo.
-            if v.servidor == Servidor::MariaDb && !v.desde(10, 5, 2) {
-                copia(v, "RENAME INDEX só existe no MariaDB 10.5.2 ou mais novo: o SQL não roda antes disso")
+            // "Renaming an index": in-place. RENAME INDEX só existe no MariaDB 10.5.2 ou mais novo;
+            // antes disso o SQL cai em DROP INDEX + ADD INDEX, tratado como cópia por cautela.
+            if !v.suporta_rename_index() {
+                copia(
+                    v,
+                    "RENAME INDEX só existe no MariaDB 10.5.2 ou mais novo; DROP INDEX + ADD INDEX é cópia por cautela",
+                )
             } else {
                 no_lugar(v, "\"Renaming an index\": feito sem copiar a tabela")
             }
@@ -286,12 +328,16 @@ mod tests {
 
     #[test]
     fn add_column_no_mysql_depende_da_versao_e_da_posicao() {
-        assert_eq!(nivel(muda(add(true)), Versao::mysql(5, 7, 44)), Nivel::NoLugar);
-        assert_eq!(nivel(muda(add(true)), Versao::mysql(8, 0, 11)), Nivel::NoLugar);
+        assert_eq!(nivel(muda(add(true)), Versao::mysql(5, 7, 44)), Nivel::CopiaTabela);
+        assert_eq!(nivel(muda(add(true)), Versao::mysql(8, 0, 11)), Nivel::CopiaTabela);
         assert_eq!(nivel(muda(add(true)), Versao::mysql(8, 0, 12)), Nivel::Instantaneo);
-        assert_eq!(nivel(muda(add(false)), Versao::mysql(8, 0, 12)), Nivel::NoLugar);
+        assert_eq!(nivel(muda(add(false)), Versao::mysql(8, 0, 12)), Nivel::CopiaTabela);
         assert_eq!(nivel(muda(add(false)), Versao::mysql(8, 0, 29)), Nivel::Instantaneo);
         assert_eq!(nivel(muda(add(false)), Versao::mysql(8, 4, 0)), Nivel::Instantaneo);
+        // MariaDB: a mesma regra só é mantida onde o nível bate com o 8.4 verificado.
+        assert_eq!(nivel(muda(add(false)), Versao::mariadb(10, 4, 0)), Nivel::Instantaneo);
+        assert_eq!(nivel(muda(add(false)), Versao::mariadb(10, 3, 9)), Nivel::CopiaTabela);
+        assert_eq!(nivel(muda(add(true)), Versao::mariadb(10, 3, 9)), Nivel::Instantaneo);
     }
 
     #[test]
@@ -315,7 +361,7 @@ mod tests {
         assert_eq!(nivel(muda(expr), v), Nivel::CopiaTabela);
         let mut com_fulltext = muda(add(true));
         com_fulltext.tabela_fulltext = true;
-        assert_eq!(nivel(com_fulltext, v), Nivel::NoLugar);
+        assert_eq!(nivel(com_fulltext, v), Nivel::CopiaTabela);
     }
 
     #[test]
@@ -342,11 +388,14 @@ mod tests {
     #[test]
     fn drop_column_instantaneo_so_fora_de_indice_e_a_partir_de_8029() {
         let drop = |indexada| Op::RemoverColuna { indexada };
-        assert_eq!(nivel(muda(drop(false)), Versao::mysql(8, 0, 28)), Nivel::NoLugar);
+        assert_eq!(nivel(muda(drop(false)), Versao::mysql(8, 0, 28)), Nivel::CopiaTabela);
         assert_eq!(nivel(muda(drop(false)), Versao::mysql(8, 0, 29)), Nivel::Instantaneo);
         assert_eq!(nivel(muda(drop(true)), Versao::mysql(8, 0, 29)), Nivel::NoLugar);
-        assert_eq!(nivel(muda(drop(false)), Versao::mariadb(10, 3, 9)), Nivel::NoLugar);
+        assert_eq!(nivel(muda(drop(false)), Versao::mariadb(10, 3, 9)), Nivel::CopiaTabela);
         assert_eq!(nivel(muda(drop(false)), Versao::mariadb(10, 4, 0)), Nivel::Instantaneo);
+        let mut fulltext = muda(drop(false));
+        fulltext.tabela_fulltext = true;
+        assert_eq!(nivel(fulltext, Versao::mysql(8, 4, 0)), Nivel::CopiaTabela);
     }
 
     #[test]
@@ -354,8 +403,11 @@ mod tests {
         let ren = |indexada| Op::RenomearColuna { indexada };
         assert_eq!(nivel(muda(ren(false)), Versao::mysql(8, 0, 29)), Nivel::Instantaneo);
         assert_eq!(nivel(muda(ren(true)), Versao::mysql(8, 0, 29)), Nivel::NoLugar);
-        assert_eq!(nivel(muda(ren(false)), Versao::mysql(8, 0, 28)), Nivel::NoLugar);
-        assert_eq!(nivel(muda(ren(false)), Versao::mariadb(10, 6, 0)), Nivel::NoLugar);
+        assert_eq!(nivel(muda(ren(false)), Versao::mysql(8, 0, 28)), Nivel::CopiaTabela);
+        assert_eq!(nivel(muda(ren(false)), Versao::mariadb(10, 6, 0)), Nivel::CopiaTabela);
+        let mut fulltext = muda(ren(false));
+        fulltext.tabela_fulltext = true;
+        assert_eq!(nivel(fulltext, Versao::mysql(8, 4, 0)), Nivel::NoLugar);
     }
 
     #[test]
@@ -404,6 +456,58 @@ mod tests {
         let a = algoritmo(&[muda(nulo)], v);
         assert_eq!(a.nivel, Nivel::NoLugar);
         assert!(a.motivo.contains("reconstrói"), "{}", a.motivo);
+    }
+
+    #[test]
+    fn fulltext_exige_copia_para_alterar_nulidade_ou_posicao() {
+        let v = Versao::mysql(8, 4, 0);
+        for (nulo, posicao) in [(true, false), (false, true)] {
+            let op = Op::AlterarColuna {
+                tipo: Tipo::Igual,
+                nulo,
+                padrao: false,
+                gerada: false,
+                collation: false,
+                auto_incremento: false,
+                outro: false,
+                posicao,
+            };
+            let mut m = muda(op);
+            m.tabela_fulltext = true;
+            let a = algoritmo(&[m], v);
+            assert_eq!(a.nivel, Nivel::CopiaTabela);
+            assert!(a.motivo.contains("FULLTEXT"), "{}", a.motivo);
+        }
+    }
+
+    #[test]
+    fn outros_verbos_em_tabela_fulltext_mantem_o_nivel_verificado() {
+        let v = Versao::mysql(8, 4, 0);
+        let virtual_ = Op::AdicionarColuna {
+            no_fim: true,
+            gerada: true,
+            armazenada: false,
+            auto_incremento: false,
+            padrao_expressao: false,
+        };
+        let mut m = muda(virtual_);
+        m.tabela_fulltext = true;
+        assert_eq!(nivel(m, v), Nivel::NoLugar);
+        let mut rename = muda(Op::RenomearColuna { indexada: false });
+        rename.tabela_fulltext = true;
+        assert_eq!(nivel(rename, v), Nivel::NoLugar);
+        let mut comment = muda(Op::AlterarColuna {
+            tipo: Tipo::Igual,
+            nulo: false,
+            padrao: false,
+            gerada: false,
+            collation: false,
+            auto_incremento: false,
+            outro: true,
+            posicao: false,
+        });
+        comment.tabela_fulltext = true;
+        assert_eq!(nivel(comment, v), Nivel::NoLugar);
     }
 
     #[test]
