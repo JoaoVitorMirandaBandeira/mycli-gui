@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use mygui_core::er::{ErColumn, ErTable, Origin as ErOrigin, Relation};
 use mysql::Conn;
@@ -102,6 +102,9 @@ pub struct Session {
     conn: Option<Conn>,
     /// Rótulo para a UI, p.ex. `MariaDB 10.11.6` (ver [`label_from_version`]).
     server_label: String,
+    /// Início da última operação. `SystemTime` e não `Instant`: o relógio monotônico não anda com o
+    /// notebook suspenso, e a VPN costuma cair nesse caso.
+    usada_em: SystemTime,
 }
 
 impl Session {
@@ -111,7 +114,7 @@ impl Session {
         let conn = info.connect()?;
         let (a, b, c) = conn.server_version();
         let server_label = format!("MySQL {a}.{b}.{c}");
-        Ok(Session { info: info.clone(), conn: Some(conn), server_label })
+        Ok(Session { info: info.clone(), conn: Some(conn), server_label, usada_em: SystemTime::now() })
     }
 
     /// Lê `SELECT VERSION()` e guarda o rótulo `MySQL x.y.z` ou `MariaDB x.y.z`.
@@ -128,6 +131,7 @@ impl Session {
     }
 
     pub(crate) fn conn(&mut self) -> DbResult<&mut Conn> {
+        self.usada_em = SystemTime::now();
         match self.conn {
             Some(ref mut conn) => Ok(conn),
             None => {
@@ -152,6 +156,21 @@ impl Session {
         self.conn.as_mut().is_some_and(|c| c.ping().is_ok())
     }
 
+    /// Como [`Session::ping`], mas espera no máximo `limite` e não muda o `read_timeout` das consultas.
+    pub fn ping_within(&mut self, limite: Duration) -> bool {
+        self.conn.as_mut().is_some_and(|c| c.ping_within(limite).is_ok())
+    }
+
+    /// A última operação começou há mais que `limite`? Relógio que voltou conta como parada.
+    pub fn parada_ha_mais_de(&self, limite: Duration) -> bool {
+        !self.usada_em.elapsed().is_ok_and(|parada| parada <= limite)
+    }
+
+    /// O servidor diz que a sessão tem transação aberta (ver `Conn::in_transaction`).
+    pub fn in_transaction(&self) -> bool {
+        self.conn.as_ref().is_some_and(Conn::in_transaction)
+    }
+
     pub fn connection_id(&self) -> u32 {
         self.conn.as_ref().map_or(0, Conn::connection_id)
     }
@@ -172,7 +191,8 @@ impl Session {
         self.query_inner(sql, limit, false)
     }
 
-    /// Na transação manual, drena o resultado para preservar a mesma conexão após o limite.
+    /// Drena o resultado para preservar a mesma conexão após o limite: na transação manual e numa sessão
+    /// com estado (USE, variáveis), que a conexão nova não refaz.
     pub fn query_in_transaction(&mut self, sql: &str, limit: usize) -> DbResult<Vec<ResultSet>> {
         self.query_inner(sql, limit, true)
     }
@@ -878,14 +898,20 @@ mod tests {
         let info = mock_info(port, None);
         let short = info.opts().read_timeout(Some(Duration::from_millis(150)));
         let conn = Conn::new(short.clone()).unwrap();
-        let mut s_query = Session { info: info.clone(), server_label: "MySQL".into(), conn: Some(conn) };
+        let mut s_query =
+            Session { info: info.clone(), server_label: "MySQL".into(), conn: Some(conn), usada_em: SystemTime::now() };
         let t0 = Instant::now();
         let err = s_query.query("SELECT 1", 10).unwrap_err();
         assert!(err.is_connectivity_error(), "{err:?}");
         assert!(t0.elapsed() < Duration::from_secs(2));
 
         let conn2 = Conn::new(short).unwrap();
-        let mut s_ping = Session { info: info.clone(), server_label: "MySQL".into(), conn: Some(conn2) };
+        let mut s_ping = Session {
+            info: info.clone(),
+            server_label: "MySQL".into(),
+            conn: Some(conn2),
+            usada_em: SystemTime::now(),
+        };
         let t1 = Instant::now();
         assert!(!s_ping.ping());
         assert!(t1.elapsed() < Duration::from_secs(2));

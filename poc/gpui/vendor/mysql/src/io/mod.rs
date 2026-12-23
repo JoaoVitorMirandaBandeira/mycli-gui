@@ -143,6 +143,28 @@ impl Stream {
         matches!(self, Stream::SocketStream(_))
     }
 
+    /// Troca os timeouts de leitura e escrita do socket (o TLS usa o mesmo socket por baixo).
+    pub fn set_timeouts(&mut self, read: Option<Duration>, write: Option<Duration>) -> io::Result<()> {
+        match self {
+            #[cfg(unix)]
+            Stream::SocketStream(stream) => {
+                stream.get_ref().set_read_timeout(read)?;
+                stream.get_ref().set_write_timeout(write)
+            }
+            #[cfg(windows)]
+            Stream::SocketStream(stream) => {
+                stream.get_mut().set_read_timeout(read);
+                stream.get_mut().set_write_timeout(write);
+                Ok(())
+            }
+            Stream::TcpStream(stream) => {
+                let socket = stream.socket();
+                socket.set_read_timeout(read)?;
+                socket.set_write_timeout(write)
+            }
+        }
+    }
+
     #[cfg(all(not(feature = "native-tls"), not(feature = "rustls")))]
     pub fn make_secure(self, _host: url::Host, _ssl_opts: crate::SslOpts) -> MyResult<Stream> {
         panic!(
@@ -169,6 +191,19 @@ pub enum TcpStream {
     #[cfg(feature = "rustls")]
     Secure(BufStream<Box<rustls::StreamOwned<rustls::ClientConnection, net::TcpStream>>>),
     Insecure(BufStream<net::TcpStream>),
+}
+
+impl TcpStream {
+    /// O socket TCP por baixo, com ou sem TLS: é nele que valem os timeouts.
+    fn socket(&self) -> &net::TcpStream {
+        match self {
+            #[cfg(feature = "native-tls")]
+            TcpStream::Secure(stream) => stream.get_ref().get_ref(),
+            #[cfg(feature = "rustls")]
+            TcpStream::Secure(stream) => stream.get_ref().get_ref(),
+            TcpStream::Insecure(stream) => stream.get_ref(),
+        }
+    }
 }
 
 #[cfg(unix)]
