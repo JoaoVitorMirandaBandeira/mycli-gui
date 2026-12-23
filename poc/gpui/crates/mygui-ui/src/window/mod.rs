@@ -16,6 +16,7 @@ pub use header::MACOS_TRAFFIC_LIGHTS;
 mod help;
 pub(crate) mod history;
 mod objects;
+mod passphrase;
 mod password;
 mod schemas;
 mod settings;
@@ -217,6 +218,12 @@ pub struct MainWindow {
     moving_to_vault: bool,
     /// Conexões com o pedido de senha aberto (não abrir dois para a mesma).
     prompting: HashSet<String>,
+    /// Destinos SSH com o pedido de frase aberto ou cancelado (#29), por `ssh_host`. Cancelar (Esc) mantém
+    /// o destino aqui: as notificações da conexão não reabrem o pedido; o botão do estado pede de novo.
+    prompting_frase: HashSet<String>,
+    /// Frases (#29) que o usuário marcou para guardar no cofre, por `ssh_host`, com as conexões que as
+    /// esperavam: a frase só vai ao cofre quando uma dessas conexões abrir com ela.
+    frases_a_guardar: HashMap<String, (String, Vec<EntityId>)>,
     /// Conexões salvas marcadas como somente leitura (`connections` do `state.json`, #30).
     read_only: HashSet<String>,
     environments: HashMap<String, state_file::Environment>,
@@ -331,6 +338,8 @@ impl MainWindow {
             session_passwords: HashMap::new(),
             moving_to_vault: false,
             prompting: HashSet::new(),
+            prompting_frase: HashSet::new(),
+            frases_a_guardar: HashMap::new(),
             read_only,
             environments: state_file::environments(&doc),
             handle: window.window_handle(),
@@ -772,10 +781,14 @@ impl MainWindow {
         }
     }
 
-    /// Abre uma aba nova diretamente numa conexão salva (usado por pedidos de instância única).
-    pub fn open_alias_tab(&mut self, alias: &str, window: &mut Window, cx: &mut Context<Self>) {
+    /// Abre uma aba nova diretamente numa conexão salva (usado por pedidos de instância única). Devolve
+    /// se abriu: uma conexão salva depois de a janela abrir só vale depois de reler o `~/.myclirc` (#46).
+    pub fn open_alias_tab(&mut self, alias: &str, window: &mut Window, cx: &mut Context<Self>) -> bool {
         if !self.saved.iter().any(|s| s.alias == alias) {
-            return;
+            self.reload_saved();
+        }
+        if !self.saved.iter().any(|s| s.alias == alias) {
+            return false;
         }
         let db = self.last_db.get(alias).cloned();
         let conn = self.target(Some(alias.to_string()), db, cx);
@@ -783,6 +796,7 @@ impl MainWindow {
         if conn.read(cx).is_disconnected() {
             conn.update(cx, |c, cx| c.reload(cx));
         }
+        true
     }
 
     /// Abre uma aba NOVA numa conexão salva, com `sql` no editor, e não executa nada: quem roda é o
@@ -1055,7 +1069,7 @@ impl MainWindow {
         }
     }
 
-    /// ≡ na lateral: mostra ou esconde as colunas da tabela.
+    /// ▥ na lateral: mostra ou esconde as colunas da tabela.
     pub fn toggle_columns(&mut self, table: &str, cx: &mut Context<Self>) {
         if !self.open_tables.remove(table) {
             self.open_tables.insert(table.to_string());
@@ -1568,6 +1582,8 @@ impl MainWindow {
             session_passwords: HashMap::new(),
             moving_to_vault: false,
             prompting: HashSet::new(),
+            prompting_frase: HashSet::new(),
+            frases_a_guardar: HashMap::new(),
             read_only: HashSet::new(),
             environments: HashMap::new(),
             handle: window.window_handle(),
@@ -1624,6 +1640,8 @@ mod tests {
     use super::*;
     use gpui_kit::test::TestWindowExt as _;
     use gpui_kit::{Bounds, TestAppContext, WindowBounds, WindowOptions, point, size};
+
+    use crate::connection::Status;
 
     #[test]
     fn sql_tab_recusa_conexao_nao_salva_e_de_producao() {
@@ -1732,6 +1750,99 @@ mod tests {
         cx.run_until_parked();
     }
 
+    /// Põe a conexão ativa da janela de teste em "pede frase" (#29), como o `ssh` sem a frase deixaria. Com
+    /// `recusada`, o pedido vai direto ao diálogo: não lê o cofre do sistema, que o teste não toca.
+    fn pede_frase(cx: &mut TestAppContext, view: &Entity<MainWindow>, recusada: bool) -> Entity<Connection> {
+        let conn = cx.update(|cx| view.read(cx).active_connection(cx));
+        cx.update(|cx| {
+            conn.update(cx, |c, cx| {
+                c.status = Status::NeedsPassphrase {
+                    destino: "bastion-teste".into(),
+                    recusada,
+                    detalhe: "Permission denied (publickey).".into(),
+                };
+                cx.notify();
+            })
+        });
+        conn
+    }
+
+    /// A frase do túnel recusada abre o pedido de frase e não mexe nas senhas do banco (#29).
+    #[gpui_kit::test]
+    fn frase_recusada_abre_o_pedido_sem_mexer_na_senha_do_banco(cx: &mut TestAppContext) {
+        let (handle, view) = janela_de_estado(cx);
+        let senhas_antes = cx.update(|cx| view.read(cx).session_passwords.len());
+        pede_frase(cx, &view, true);
+        cx.run_until_parked();
+        assert!(alerta_aberto(cx, handle), "a frase recusada devia abrir o pedido");
+        let senhas_depois = cx.update(|cx| view.read(cx).session_passwords.len());
+        assert_eq!(senhas_depois, senhas_antes, "a frase do túnel mexeu na senha do banco");
+        fecha_alerta(cx, handle);
+    }
+
+    /// Cancelar o pedido não o reabre a cada notificação da conexão; o botão do estado pede de novo (#29).
+    #[gpui_kit::test]
+    fn cancelar_o_pedido_da_frase_nao_o_reabre_a_cada_notificacao(cx: &mut TestAppContext) {
+        let (handle, view) = janela_de_estado(cx);
+        let conn = pede_frase(cx, &view, true);
+        cx.run_until_parked();
+        assert!(alerta_aberto(cx, handle));
+        fecha_alerta(cx, handle);
+        // a janela notifica a conexão a cada atualização: o pedido cancelado não volta por isso
+        cx.update(|cx| conn.update(cx, |_, cx| cx.notify()));
+        cx.run_until_parked();
+        assert!(!alerta_aberto(cx, handle), "o pedido cancelado voltou sozinho");
+        // o botão do estado (ask_passphrase com force) pede de novo
+        cx.update(|cx| view.update(cx, |w, cx| w.ask_passphrase(conn.clone(), true, cx)));
+        cx.run_until_parked();
+        assert!(alerta_aberto(cx, handle), "o botão do estado devia pedir a frase de novo");
+        fecha_alerta(cx, handle);
+    }
+
+    /// A gravação pendente da frase sai pela recusa só da conexão que a esperava (#29): outra conexão do
+    /// mesmo destino, fora da espera, não a tira. (A gravação no cofre, pela conexão que abre, não roda aqui.)
+    #[gpui_kit::test]
+    fn recusa_tira_a_gravacao_pendente_so_da_conexao_que_esperava(cx: &mut TestAppContext) {
+        let (handle, view) = janela_de_estado(cx);
+        pede_frase(cx, &view, true);
+        cx.run_until_parked();
+        fecha_alerta(cx, handle);
+        // duas conexões do mesmo destino SSH: uma esperava a frase; a outra não
+        let url = "mysql://test:segredo-de-teste@127.0.0.1:1/demo?ssh_host=bastion-teste";
+        let info = || ConnInfo::from_url(url).unwrap();
+        let espera = cx.update(|cx| cx.new(|cx| Connection::new(info(), None, cx)));
+        let fora = cx.update(|cx| cx.new(|cx| Connection::new(info(), None, cx)));
+        cx.update(|cx| {
+            view.update(cx, |w, _| {
+                w.frases_a_guardar.insert("bastion-teste".into(), ("frase-sintetica".into(), vec![espera.entity_id()]));
+            })
+        });
+        // a conexão que não estava na espera é recusada: a pendência fica
+        cx.update(|cx| {
+            fora.update(cx, |c, _| {
+                c.status = Status::NeedsPassphrase {
+                    destino: "bastion-teste".into(),
+                    recusada: true,
+                    detalhe: "incorrect passphrase supplied".into(),
+                };
+            })
+        });
+        cx.update(|cx| view.update(cx, |w, cx| w.frase_em_uso(&fora, cx)));
+        assert!(cx.update(|cx| view.read(cx).frases_a_guardar.contains_key("bastion-teste")));
+        // a conexão que estava na espera é recusada: a pendência sai
+        cx.update(|cx| {
+            espera.update(cx, |c, _| {
+                c.status = Status::NeedsPassphrase {
+                    destino: "bastion-teste".into(),
+                    recusada: true,
+                    detalhe: "incorrect passphrase supplied".into(),
+                };
+            })
+        });
+        cx.update(|cx| view.update(cx, |w, cx| w.frase_em_uso(&espera, cx)));
+        assert!(!cx.update(|cx| view.read(cx).frases_a_guardar.contains_key("bastion-teste")));
+    }
+
     /// A janela de teste abre sem nenhum diálogo: qualquer alerta que um teste confere é deste teste, e não de
     /// uma senha pedida pela fixture.
     #[gpui_kit::test]
@@ -1739,6 +1850,32 @@ mod tests {
         let (handle, _view) = janela_de_estado(cx);
         cx.run_until_parked();
         assert!(!alerta_aberto(cx, handle), "a janela de teste não traz diálogo");
+    }
+
+    /// Pedido de `my -g ALIAS` com a janela aberta: a conexão salva depois de a janela abrir vale, porque
+    /// `open_alias_tab` relê o `~/.myclirc` antes de recusar (#46). O `HOME` é a casa temporária do teste.
+    #[gpui_kit::test]
+    fn open_alias_tab_rele_o_myclirc_antes_de_recusar(cx: &mut TestAppContext) {
+        let Some(casa) =
+            crate::tab::teste_casa::em_casa_temporaria("window::tests::open_alias_tab_rele_o_myclirc_antes_de_recusar")
+        else {
+            return;
+        };
+        let (handle, view) = abre_janela_inicial(cx);
+        // a conexão é salva no ~/.myclirc depois de a janela abrir, como faz o formulário
+        std::fs::write(casa.join(".myclirc"), "[alias_dsn]\nnovo = mysql://test:segredo-de-teste@127.0.0.1:1/demo\n")
+            .unwrap();
+        cx.update_window(handle, |_, window, cx| {
+            view.update(cx, |win, cx| {
+                assert!(!win.open_alias_tab("inexistente", window, cx), "alias que não existe não abre aba");
+                assert_eq!(win.tabs.itens().len(), 1);
+                assert!(win.open_alias_tab("novo", window, cx), "a conexão salva depois de abrir também abre");
+                assert_eq!(win.tabs.itens().len(), 2);
+                let aba = win.tabs.itens()[1].read(cx);
+                assert_eq!(aba.connection().read(cx).alias.as_deref(), Some("novo"));
+            });
+        })
+        .unwrap();
     }
 
     /// Abre de verdade (`MainWindow::new`) a janela com a conexão `local`, como o app abre. O `HOME` é o que o teste

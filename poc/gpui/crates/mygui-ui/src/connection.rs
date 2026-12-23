@@ -22,6 +22,13 @@ pub enum Status {
     NeedsPassword,
     /// `1045 Access denied`: usuário ou senha recusados; a janela pergunta de novo.
     Denied(SharedString),
+    /// A chave SSH do túnel (`destino`) pede frase e a janela precisa perguntá-la (#29). `recusada`:
+    /// a frase informada ou a do cofre não abriu a chave. `detalhe`: o que o `ssh` disse.
+    NeedsPassphrase {
+        destino: SharedString,
+        recusada: bool,
+        detalhe: SharedString,
+    },
     /// O usuário desconectou: nenhuma sessão aberta. O clique no estado ou uma consulta reconecta.
     Disconnected,
 }
@@ -30,6 +37,16 @@ impl Status {
     /// A janela precisa pedir a senha para seguir.
     pub fn needs_password(&self) -> bool {
         matches!(self, Status::NeedsPassword | Status::Denied(_))
+    }
+
+    /// A janela precisa pedir a frase da chave SSH do túnel (#29). Não é a senha do banco.
+    pub fn needs_passphrase(&self) -> bool {
+        matches!(self, Status::NeedsPassphrase { .. })
+    }
+
+    /// A conexão espera a frase deste destino SSH.
+    pub fn needs_passphrase_for(&self, destino: &str) -> bool {
+        matches!(self, Status::NeedsPassphrase { destino: d, .. } if d.as_ref() == destino)
     }
 }
 
@@ -196,6 +213,17 @@ impl Connection {
                         this.warning = (!errors.is_empty()).then(|| errors.join(" · ").into());
                     }
                     Err(e) if e.is_access_denied() => this.status = Status::Denied(e.to_string().into()),
+                    Err(DbError::TunnelFrasePedida(destino, detalhe)) => {
+                        this.status = Status::NeedsPassphrase {
+                            destino: destino.into(),
+                            recusada: false,
+                            detalhe: detalhe.into(),
+                        }
+                    }
+                    Err(DbError::TunnelFraseRecusada(destino, detalhe)) => {
+                        this.status =
+                            Status::NeedsPassphrase { destino: destino.into(), recusada: true, detalhe: detalhe.into() }
+                    }
                     Err(e) => this.status = Status::Failed(e.to_string().into()),
                 }
                 cx.notify();
@@ -227,7 +255,7 @@ impl Connection {
     }
 
     /// Lê, em segundo plano, as colunas das tabelas pedidas que ainda não as têm (a lista lateral
-    /// ao abrir ≡ e o autocomplete para as tabelas que o código cita). Sem a consulta única de
+    /// ao abrir ▥ e o autocomplete para as tabelas que o código cita). Sem a consulta única de
     /// todas as colunas do banco, que travava os bancos grandes.
     pub fn ensure_columns<'a>(&mut self, names: impl IntoIterator<Item = &'a str>, cx: &mut Context<Self>) {
         let wanted: Vec<String> =
@@ -315,5 +343,16 @@ mod tests {
         // desconectar não pede senha: o clique no estado só reconecta
         assert!(!Status::Disconnected.needs_password());
         assert!(!Status::Connected { version: "8".into(), tls: TlsState::Plain }.needs_password());
+    }
+
+    #[test]
+    fn frase_da_chave_ssh_nao_e_senha_do_banco() {
+        let pede =
+            Status::NeedsPassphrase { destino: "bastion".into(), recusada: false, detalhe: "Permission denied".into() };
+        assert!(pede.needs_passphrase());
+        assert!(pede.needs_passphrase_for("bastion"));
+        assert!(!pede.needs_passphrase_for("outro"));
+        assert!(!pede.needs_password(), "a frase do túnel não pode mexer na senha do banco");
+        assert!(!Status::NeedsPassword.needs_passphrase());
     }
 }

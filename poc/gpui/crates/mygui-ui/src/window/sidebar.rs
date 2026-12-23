@@ -1,4 +1,4 @@
-//! Lateral da v1: filtro, ⟳ (relê o schema), tabelas em mono com ≡ para ver as colunas e a
+//! Lateral da v1: filtro, ⟳ (relê o schema), tabelas em mono com ▥ para ver as colunas e a
 //! contagem no rodapé. Clique no nome abre `SELECT` numa aba nova e executa. Abaixo das tabelas,
 //! os objetos do banco (#35) em grupos recolhíveis: clique abre a definição numa aba nova, sem
 //! executar; "DDL" de tabela e view faz o mesmo. No topo, o seletor "Tabelas | Consultas" troca
@@ -311,7 +311,7 @@ pub(super) fn render(
                                             this.open_indexes(&name, window, cx);
                                         }
                                     }))
-                                    .child("⌗"),
+                                    .child("≡"),
                             )
                         })
                         .children((!view).then(|| {
@@ -382,7 +382,7 @@ pub(super) fn render(
                                     cx.stop_propagation();
                                     this.toggle_columns(&name, cx);
                                 }))
-                                .child("≡"),
+                                .child("▥"),
                         ),
                     Row::Column { name, ty, primary } => div()
                         .id(i)

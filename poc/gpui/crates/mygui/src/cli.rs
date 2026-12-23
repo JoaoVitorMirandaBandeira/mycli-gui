@@ -1,10 +1,10 @@
-//! Linha de comando do `my-gui`: `--help`, `--version`, `--dsn-stdin`, `--new-instance`, `--mcp` e um alias
+//! Linha de comando do `my-gui`: `--help`, `--version`, `--dsn-stdin`, `--new-instance`, `--mcp`, `--rollback` e um alias
 //! posicional que abre a conexão salva. Puro (sem GPUI) para ser testado sem abrir janela.
 //! A URL de conexão nunca vem por argumento: o `ps` mostraria a senha (#21).
 
 /// Saída de erro de uso (argumento inválido, alias inexistente, URL inválida).
 pub const EXIT_USAGE: i32 = 2;
-/// Falha em tempo de execução (por exemplo, a janela não abriu).
+/// Falha em tempo de execução (por exemplo, a janela não abriu ou o `--rollback` não trocou a versão).
 pub const EXIT_FAILURE: i32 = 1;
 
 pub const HELP: &str = "\
@@ -23,6 +23,7 @@ Opções:
                       Claude Desktop consultar as conexões salvas (somente leitura, sem as de Produção;
                       open_in_my só abre uma aba no my-gui com o SQL, sem executar)
                       claude mcp add my-gui -- my-gui --mcp
+      --rollback      volta à versão anterior (o .bak da última atualização) e sai, sem abrir janela
   -h, --help          mostra esta ajuda e sai
   -V, --version       mostra a versão e sai
 
@@ -30,7 +31,7 @@ Ambiente:
   MYGUI_DSN        URL mysql:// da conexão (ignorada se houver ALIAS)
 
 Com a janela já aberta, rodar de novo traz essa janela para frente (e abre uma aba no ALIAS).
-Códigos de saída: 0 ok, 1 falha ao abrir a janela, 2 argumento ou conexão inválidos.
+Códigos de saída: 0 ok, 1 falha ao abrir a janela ou no --rollback, 2 argumento ou conexão inválidos.
 ";
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -40,6 +41,8 @@ pub struct Args {
     pub new_instance: bool,
     /// Servidor MCP pela entrada/saída padrão, sem janela (#41).
     pub mcp: bool,
+    /// Volta ao executável anterior (`.bak`), sem janela (#46).
+    pub rollback: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -57,6 +60,8 @@ pub enum Error {
     DsnAndAlias,
     /// `--mcp` com ALIAS ou `--dsn-stdin`: o servidor MCP usa as conexões salvas (menos as de Produção).
     McpWithConnection,
+    /// `--rollback` com ALIAS ou outra opção: ele só troca o executável e não abre conexão nem janela.
+    RollbackAlone,
 }
 
 impl std::fmt::Display for Error {
@@ -66,6 +71,7 @@ impl std::fmt::Display for Error {
             Error::ExtraArgument(a) => write!(f, "argumento a mais: {} (só um alias é aceito)", shown(a)),
             Error::DsnAndAlias => write!(f, "--dsn-stdin e ALIAS não podem ser usados juntos"),
             Error::McpWithConnection => write!(f, "--mcp usa as conexões salvas: não aceita ALIAS nem --dsn-stdin"),
+            Error::RollbackAlone => write!(f, "--rollback não aceita ALIAS nem outras opções"),
         }
     }
 }
@@ -104,11 +110,15 @@ where
             "--dsn-stdin" => out.dsn_stdin = true,
             "--new-instance" => out.new_instance = true,
             "--mcp" => out.mcp = true,
+            "--rollback" => out.rollback = true,
             other => _ = error.get_or_insert_with(|| Error::UnknownOption(other.to_string())),
         }
     }
     if let Some(e) = error {
         return Err(e);
+    }
+    if out.rollback && (out.mcp || out.dsn_stdin || out.new_instance || out.alias.is_some()) {
+        return Err(Error::RollbackAlone);
     }
     if out.mcp && (out.dsn_stdin || out.alias.is_some()) {
         return Err(Error::McpWithConnection);
@@ -186,6 +196,19 @@ mod tests {
     }
 
     #[test]
+    fn rollback_runs_alone() {
+        let Ok(Parsed::Run(a)) = run(&["--rollback"]) else { panic!("esperava Run") };
+        assert!(a.rollback && a.alias.is_none() && !a.mcp && !a.dsn_stdin);
+        assert_eq!(run(&["--rollback", "prod"]), Err(Error::RollbackAlone));
+        assert_eq!(run(&["prod", "--rollback"]), Err(Error::RollbackAlone));
+        assert_eq!(run(&["--rollback", "--mcp"]), Err(Error::RollbackAlone));
+        assert_eq!(run(&["--rollback", "--dsn-stdin"]), Err(Error::RollbackAlone));
+        assert_eq!(run(&["--rollback", "--new-instance"]), Err(Error::RollbackAlone));
+        // --help vence, como nas outras opções
+        assert_eq!(run(&["--rollback", "--help"]), Ok(Parsed::Help));
+    }
+
+    #[test]
     fn cofre_filho_nao_e_mais_opcao() {
         // o modo que devolvia a senha pela saída padrão foi removido (#41): é opção desconhecida
         assert_eq!(run(&["--cofre-filho"]), Err(Error::UnknownOption("--cofre-filho".into())));
@@ -219,7 +242,8 @@ mod tests {
 
     #[test]
     fn help_mentions_every_option() {
-        for opt in ["--dsn-stdin", "--new-instance", "--mcp", "--help", "--version", "ALIAS", "MYGUI_DSN"] {
+        for opt in ["--dsn-stdin", "--new-instance", "--mcp", "--rollback", "--help", "--version", "ALIAS", "MYGUI_DSN"]
+        {
             assert!(HELP.contains(opt), "ajuda sem {opt}");
         }
     }
