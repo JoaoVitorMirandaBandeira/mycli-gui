@@ -2,7 +2,8 @@
 //! - "Linhas máx. por resultado" da aba ativa (migrado do dropdown anterior);
 //! - "✨ Assistente de IA" (#40): Desligado, CLIs locais (Claude, Gemini, OpenAI/Codex),
 //!   Anthropic (API Key), Gemini (API Key), OpenAI compatível e Ollama (local), com botão
-//!   "Testar", aviso de privacidade e armazenamento exclusivo de chaves no cofre do sistema (#22).
+//!   "Testar", aviso de privacidade e armazenamento exclusivo de chaves no cofre do sistema (#22);
+//! - "Claude (MCP)" (#41): conectar ao Claude Code e ver a atividade do MCP (em `settings_mcp.rs`).
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -25,6 +26,7 @@ use mygui_db::state_file;
 use serde_json::Value;
 
 use super::MainWindow;
+use super::settings_mcp::McpPart;
 use super::vault::{delete_ai_secret, read_ai_secret, write_ai_secret};
 use crate::connection::{LIMITS, limit_label};
 use crate::editor::{ACCEPT_WITH_TAB, AUTO_ALIAS, AliasStyle, HIGH_CONTRAST, Preferences};
@@ -227,6 +229,8 @@ pub struct SettingsDialog {
     error: Option<SharedString>,
     connection_error: Option<SharedString>,
     editor_error: Option<SharedString>,
+    /// Parte "Claude (MCP)" (#41), em `settings_mcp.rs`.
+    pub(super) mcp: McpPart,
     saving: bool,
     save_queued: bool,
     _probe: Task<()>,
@@ -238,6 +242,7 @@ pub struct SettingsDialog {
 impl Drop for SettingsDialog {
     fn drop(&mut self) {
         self.cancel_probe();
+        self.mcp.stop();
     }
 }
 
@@ -371,6 +376,7 @@ impl SettingsDialog {
             error: None,
             connection_error: None,
             editor_error: None,
+            mcp: McpPart::new(),
             saving: false,
             save_queued: false,
             _probe: Task::ready(()),
@@ -1185,6 +1191,8 @@ impl Render for SettingsDialog {
                             ),
                     ),
             )
+            .child(div().h(px(1.)).bg(p.line))
+            .child(self.render_mcp(&p, cx))
             .children(self.error.clone().map(|e| div().text_size(px(13.)).text_color(p.err).child(e)))
     }
 }
@@ -1208,7 +1216,10 @@ impl MainWindow {
                     false
                 })
                 .on_close(move |_, _, cx| {
-                    close_probe.update(cx, |f, _| f.cancel_probe());
+                    close_probe.update(cx, |f, _| {
+                        f.cancel_probe();
+                        f.mcp.stop();
+                    });
                 })
                 .child(div().id("settings-scroll").max_h(px(max_body_h)).overflow_y_scroll().child(form.clone()))
                 .footer(
@@ -1217,7 +1228,10 @@ impl MainWindow {
                         .justify_end()
                         .gap_2()
                         .child(button("settings-cancel", &p).child("Cancelar").on_click(move |_, window, cx| {
-                            cancel_probe.update(cx, |f, _| f.cancel_probe());
+                            cancel_probe.update(cx, |f, _| {
+                                f.cancel_probe();
+                                f.mcp.stop();
+                            });
                             window.close_dialog(cx);
                         }))
                         .child(

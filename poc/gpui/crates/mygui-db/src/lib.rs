@@ -1,6 +1,7 @@
 //! Conexão com o MySQL/MariaDB: consulta com limite de linhas, cancelamento, EXPLAIN, schema e
 //! edição pela grade.
 //! TLS em Rust puro (rustls), para não depender da versão do OpenSSL de cada sistema.
+pub mod applog;
 pub mod beekeeper;
 mod conn_form;
 mod conn_info;
@@ -20,6 +21,7 @@ mod protection;
 pub mod saved;
 pub mod saved_queries;
 mod schema;
+pub mod schema_read;
 pub mod server_panel;
 mod session;
 pub mod state_file;
@@ -38,6 +40,7 @@ pub use introspect::{IncomingFk, IndexInfo, MCP_STATEMENT_SECS};
 pub use plan::{Measure, PlanReport, ServerInfo, Tabular, Warning};
 pub use saved::SavedConnection;
 pub use schema::{ColumnInfo, Schema, TableInfo};
+pub use schema_read::Leitura;
 pub use session::{ConnectionTest, Origin, ResultSet, Row, Session, kill_query, test_connection};
 
 pub use palette::{CatalogKind, CatalogObject};
