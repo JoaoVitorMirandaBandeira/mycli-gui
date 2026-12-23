@@ -1580,6 +1580,13 @@ mod tests {
         assert!(m.prompt.user.contains("WHERE id = :id"));
     }
 
+    impl Tab {
+        /// Põe um pedido de ajuda em curso, com o `cancel` dado, para o teste de `encerrar_ia` na janela.
+        pub(crate) fn pedido_em_curso_para_teste(&mut self, cancel: Arc<Cancel>) {
+            self.assist = Some(pedido(Stage::Enviando, "SELECT 1", 0..0, cancel, ""));
+        }
+    }
+
     /// Um pedido "Gerar" no estado dado, sobre o trecho `target` de `snapshot`, com a resposta `text`.
     fn pedido(stage: Stage, snapshot: &str, target: Range<usize>, cancel: Arc<Cancel>, text: &str) -> Assist {
         Assist {

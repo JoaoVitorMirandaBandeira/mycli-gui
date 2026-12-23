@@ -437,7 +437,7 @@ impl SettingsDialog {
         fields.detected = detect_cli(spec.bin, custom);
     }
 
-    fn cancel_probe(&mut self) {
+    pub(super) fn cancel_probe(&mut self) {
         if let Probe::Running(cancel) = &self.probe {
             cancel.cancel();
         }
@@ -1310,6 +1310,7 @@ impl MainWindow {
         let tab = self.active_tab().read(cx);
         let (tab_title, limit) = (tab.title.clone(), tab.limit);
         let form = cx.new(|cx| SettingsDialog::new(win, tab_title, limit, window, cx));
+        self.ajustes = Some(form.downgrade());
         let max_body_h = (f32::from(window.viewport_size().height) - 180.).clamp(200., 540.);
         window.open_dialog(cx, move |dialog, _, cx| {
             let p = Palette::of(cx);
@@ -1375,6 +1376,31 @@ mod tests {
 
     fn vars<'a>(pairs: &'a [(&'a str, &'a str)]) -> impl Fn(&str) -> Option<String> + 'a {
         move |k| pairs.iter().find(|(n, _)| *n == k).map(|(_, v)| v.to_string())
+    }
+
+    /// Encerrar a IA cancela o teste de conexão das Configurações abertas: o `Drop` do diálogo só viria depois
+    /// do `close_all`, então sem isto o Grok poderia criar a pasta do prompt depois de limpa.
+    #[gpui_kit::test]
+    fn encerrar_ia_cancela_o_teste_de_conexao_das_configuracoes(cx: &mut gpui_kit::TestAppContext) {
+        let Some(_casa) = crate::tab::teste_casa::em_casa_temporaria(
+            "window::settings::tests::encerrar_ia_cancela_o_teste_de_conexao_das_configuracoes",
+        ) else {
+            return;
+        };
+        let (handle, main) = crate::window::tests::janela_de_estado(cx);
+        let cancel = Arc::new(Cancel::new());
+        // o diálogo fica segurado até depois do assert: se soltasse antes, o `Drop` cancelaria e o teste não provaria nada
+        let form = cx
+            .update_window(handle, |_, window, cx| {
+                main.update(cx, |w, cx| w.open_settings(window, cx));
+                let form = main.read(cx).ajustes.as_ref().and_then(|f| f.upgrade()).expect("as Configurações abertas");
+                form.update(cx, |f, _| f.probe = Probe::Running(cancel.clone()));
+                form
+            })
+            .unwrap();
+        cx.update_window(handle, |_, _, cx| main.update(cx, |w, cx| w.encerrar_ia(cx))).unwrap();
+        assert!(cancel.is_cancelled(), "encerrar a IA deixou o teste de conexão andando");
+        drop(form);
     }
 
     #[test]

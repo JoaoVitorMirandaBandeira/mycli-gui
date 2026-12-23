@@ -110,23 +110,28 @@ struct PastaGrok {
 }
 
 impl PastaGrok {
-    fn criar(prompt: &str) -> Result<Self, AiError> {
+    /// Cria a pasta em `base`, grava o prompt e registra a pasta, tudo sob a trava de [`PASTAS_GROK`], que o
+    /// `close_all` também usa para limpar. O cancelamento é conferido dentro dessa trava: ou o `close_all` já
+    /// vê a pasta e a apaga, ou esta chamada vê o cancelamento e não cria nada.
+    fn criar(base: &Path, prompt: &str, cancel: &Cancel) -> Result<Self, AiError> {
         let falha = |e: std::io::Error| AiError::Cli(format!("não foi possível preparar o prompt do Grok: {e}"));
+        let mut pastas = PASTAS_GROK.lock().unwrap_or_else(|e| e.into_inner());
+        if cancel.is_cancelled() {
+            return Err(AiError::Cancelled);
+        }
         let mut tentativas = 0;
         let raiz = loop {
-            let raiz = std::env::temp_dir().join(format!("mygui-grok-{}", nome_imprevisivel()));
+            let raiz = base.join(format!("mygui-grok-{}", nome_imprevisivel()));
             match criar_pasta_privada(&raiz) {
                 Ok(()) => break raiz,
                 Err(e) if e.kind() == ErrorKind::AlreadyExists && tentativas < 8 => tentativas += 1,
                 Err(e) => return Err(falha(e)),
             }
         };
-        // registrada já: se algo falhar daqui em diante, o `Drop` desta pasta a apaga
-        PASTAS_GROK.lock().unwrap_or_else(|e| e.into_inner()).push(raiz.clone());
-        let pasta = PastaGrok { raiz };
-        criar_pasta_privada(&pasta.pasta_trabalho()).map_err(falha)?;
-        escrever_privado(&pasta.arquivo_prompt(), prompt).map_err(falha)?;
-        Ok(pasta)
+        // registrada já: se algo falhar daqui em diante, a pasta é apagada aqui mesmo
+        pastas.push(raiz.clone());
+        preparar_pasta(&mut pastas, &raiz, prompt).map_err(falha)?;
+        Ok(Self { raiz })
     }
 
     fn arquivo_prompt(&self) -> PathBuf {
@@ -141,11 +146,27 @@ impl PastaGrok {
 impl Drop for PastaGrok {
     fn drop(&mut self) {
         let mut pastas = PASTAS_GROK.lock().unwrap_or_else(|e| e.into_inner());
-        _ = std::fs::remove_dir_all(&self.raiz);
-        // se a pasta ainda existir (a remoção falhou), continua registrada para o `close_all`
-        if !self.raiz.exists() {
-            pastas.retain(|p| p != &self.raiz);
-        }
+        apagar_pasta(&mut pastas, &self.raiz);
+    }
+}
+
+/// Preenche a pasta recém-criada e registrada: `trabalho/` e `prompt.txt`. Se falhar, apaga a pasta e a tira
+/// de `pastas`. Recebe o registro já travado, e não um `PastaGrok`, porque o `Drop` dele trava de novo.
+fn preparar_pasta(pastas: &mut Vec<PathBuf>, raiz: &Path, prompt: &str) -> std::io::Result<()> {
+    let preparo =
+        criar_pasta_privada(&raiz.join("trabalho")).and_then(|()| escrever_privado(&raiz.join("prompt.txt"), prompt));
+    if preparo.is_err() {
+        apagar_pasta(pastas, raiz);
+    }
+    preparo
+}
+
+/// Apaga a pasta do Grok e a tira do registro só se ela saiu do disco: se a remoção falhou, continua
+/// registrada para o `close_all`. Chamada com a trava de [`PASTAS_GROK`] já tomada.
+fn apagar_pasta(pastas: &mut Vec<PathBuf>, raiz: &Path) {
+    _ = std::fs::remove_dir_all(raiz);
+    if !raiz.exists() {
+        pastas.retain(|p| p != raiz);
     }
 }
 
@@ -669,7 +690,7 @@ pub(crate) fn stream_cli(
     }
     // declarada antes do processo: no fim da função o processo já foi recolhido e só então a pasta some
     let pasta = match cfg.provider {
-        Provider::GrokCli => Some(PastaGrok::criar(&format_prompt(prompt))?),
+        Provider::GrokCli => Some(PastaGrok::criar(&std::env::temp_dir(), &format_prompt(prompt), cancel)?),
         _ => None,
     };
     let mut cmd = Command::new(&cfg.cli_path);
@@ -1561,6 +1582,69 @@ mod tests {
         let err = stream_cli(&cfg, &prompt, &Cancel::new(), false, |_| {}).unwrap_err();
         assert!(matches!(err, AiError::Cli(ref m) if m.contains("não foi possível iniciar")), "{err:?}");
         assert!(PASTAS_GROK.lock().unwrap_or_else(|e| e.into_inner()).is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn grok_cancelado_antes_do_preparo_nao_cria_pasta_nem_abre_processo() {
+        let _guard = CLI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = pasta_de_teste("antes_do_preparo");
+        let base = dir.join("base");
+        std::fs::create_dir(&base).unwrap();
+        let marca = dir.join("abriu.txt");
+        let script = write_fake_script("grok_antes_do_preparo.sh", &format!("echo abriu > '{}'", marca.display()));
+        let cfg = cli_cfg_for("grok-cli", &script.to_string_lossy(), "");
+        let prompt = Prompt { system: "s".into(), user: "u".into() };
+
+        // 1. cancelado, e o `close_all` roda antes da preparação: nada é criado e o CLI não abre
+        let cancel = Cancel::new();
+        cancel.cancel();
+        close_all();
+        assert!(matches!(PastaGrok::criar(&base, "SELECT 1", &cancel), Err(AiError::Cancelled)));
+        assert_eq!(stream_cli(&cfg, &prompt, &cancel, false, |_| {}), Err(AiError::Cancelled));
+        assert_eq!(std::fs::read_dir(&base).unwrap().count(), 0, "cancelado deixou pasta no disco");
+        assert!(!marca.exists(), "o Grok abriu mesmo cancelado");
+        assert!(PASTAS_GROK.lock().unwrap_or_else(|e| e.into_inner()).is_empty());
+
+        // 2. cancelamento que chega enquanto a chamada espera a trava: a conferência é feita só depois de tomá-la
+        let cancel = Arc::new(Cancel::new());
+        let trava = PASTAS_GROK.lock().unwrap_or_else(|e| e.into_inner());
+        let (cancel_bg, base_bg) = (cancel.clone(), base.clone());
+        let handle = thread::spawn(move || {
+            matches!(PastaGrok::criar(&base_bg, "SELECT 1", &cancel_bg), Err(AiError::Cancelled))
+        });
+        cancel.cancel();
+        drop(trava);
+        assert!(handle.join().unwrap(), "a preparação não viu o cancelamento");
+        assert_eq!(std::fs::read_dir(&base).unwrap().count(), 0, "cancelado deixou pasta no disco");
+        assert!(PASTAS_GROK.lock().unwrap_or_else(|e| e.into_inner()).is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn grok_falha_ao_criar_a_pasta_nao_deixa_registro() {
+        let _guard = CLI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = pasta_de_teste("falha_ao_criar");
+        // a base é um arquivo, não uma pasta: a criação falha antes de registrar qualquer coisa
+        let arquivo = dir.join("nao_e_pasta");
+        std::fs::write(&arquivo, "").unwrap();
+        let err = PastaGrok::criar(&arquivo, "SELECT 1", &Cancel::new()).err();
+        assert!(matches!(err, Some(AiError::Cli(ref m)) if m.contains("não foi possível preparar")), "{err:?}");
+        assert!(PASTAS_GROK.lock().unwrap_or_else(|e| e.into_inner()).is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn grok_preparo_que_falha_no_meio_apaga_a_pasta_e_tira_do_registro() {
+        let dir = pasta_de_teste("preparo_falha");
+        let raiz = dir.join("mygui-grok-teste");
+        std::fs::create_dir(&raiz).unwrap();
+        // `trabalho/` já existe: o preparo falha depois de a pasta estar registrada
+        std::fs::create_dir(raiz.join("trabalho")).unwrap();
+        let mut pastas = vec![raiz.clone()];
+        assert!(preparar_pasta(&mut pastas, &raiz, "SELECT 1").is_err());
+        assert!(!raiz.exists(), "o preparo que falhou deixou a pasta no disco");
+        assert!(pastas.is_empty(), "a pasta apagada continuou registrada");
     }
 
     #[cfg(unix)]
