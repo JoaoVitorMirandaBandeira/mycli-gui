@@ -36,7 +36,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     App, AppContext as _, ClipboardItem, Context, Entity, EntityId, Focusable as _, Global, InteractiveElement,
     IntoElement, KeyBinding, KeyDownEvent, MouseButton, MouseMoveEvent, ParentElement, Render, Styled, Subscription,
-    Task, Window, actions, div, px,
+    Task, WeakEntity, Window, actions, div, px,
 };
 use mygui_core::history::HistEntry;
 use mygui_core::session::{Session, TabState};
@@ -151,6 +151,43 @@ fn alias_action(
 /// Quanto esperar depois da última mudança antes de gravar a sessão.
 const SAVE_DELAY: Duration = Duration::from_millis(300);
 
+/// Recupera o `state.json` pelo `.bak` se ele estiver ilegível ou sumido (#274). Devolve o motivo quando não deu
+/// para recuperar. Quando deu, a pendência já está no próprio arquivo, e o alerta dela sai de
+/// [`MainWindow::mostra_aviso_pendente`].
+fn recupera_state(path: &std::path::Path) -> Option<String> {
+    let e = state_file::recupera(path).err()?;
+    Some(match e {
+        state_file::StateError::Unreadable(_) | state_file::StateError::Ausente(_) => "Não consegui ler o state.json nem o .bak. As gravações ficam paradas até o arquivo ser corrigido, e as marcas de Produção e somente leitura não se sabem agora.".to_string(),
+        outro => format!("Não consegui recuperar o state.json pelo .bak ({outro}). As gravações ficam paradas até o problema ser resolvido."),
+    })
+}
+
+/// O alerta do `state.json` (#274), com os avisos em parágrafos. Um alerta, e não um toast, porque pede que
+/// as marcas de Produção sejam conferidas.
+fn alerta_de_estado(avisos: &[String], window: &mut Window, cx: &mut App) {
+    let texto = avisos.join("\n\n");
+    window.open_alert_dialog(cx, move |alert, _, _| alert.title("state.json").description(texto.clone()));
+}
+
+/// O alerta da pendência de recuperação (#274). Só o OK tira a pendência, e grava no arquivo as marcas da sessão que
+/// ele perdeu. Fechar de outro jeito a deixa no arquivo: a janela a mostra de novo ao fechar, ao salvar uma conexão,
+/// numa recuperação nova ou na próxima abertura (gravações comuns não reabrem o alerta dispensado).
+fn alerta_da_pendencia(janela: WeakEntity<MainWindow>, texto: String, window: &mut Window, cx: &mut App) {
+    window.open_alert_dialog(cx, move |alert, _, _| {
+        let (ok, fechado) = (janela.clone(), janela.clone());
+        alert
+            .title("state.json")
+            .description(texto.clone())
+            .on_ok(move |_, _, cx| {
+                _ = ok.update(cx, |w, cx| w.confirma_aviso(cx));
+                true
+            })
+            .on_close(move |_, _, cx| {
+                _ = fechado.update(cx, |w, _| w.aviso_aberto = false);
+            })
+    });
+}
+
 /// De onde a janela abriu: a conexão inicial (alias `None` se veio de `MYGUI_DSN`).
 pub struct Home {
     pub alias: Option<String>,
@@ -206,6 +243,13 @@ pub struct MainWindow {
     state_path: Option<PathBuf>,
     /// O aviso de fechar a janela com edições pendentes já está na tela.
     close_prompt: bool,
+    /// O alerta da pendência de recuperação do `state.json` (#274) está na tela: não se abre outro por cima.
+    aviso_aberto: bool,
+    /// A pendência já apareceu num fechar desta janela: o fechar seguinte fecha, sem prender a pessoa (#274).
+    aviso_ao_fechar: bool,
+    /// Carimbo da pendência que o alerta já mostrou nesta janela ([`state_file::recuperacao_quando`]). A gravação só
+    /// reabre o alerta de uma pendência ainda não mostrada: o dispensado (Esc, X) não volta a cada tecla (#274).
+    aviso_visto: Option<u64>,
     /// Gravação pendente: cada mudança substitui a anterior (debounce).
     _save: Task<()>,
     /// Leitura do mapa do banco (◫ na lateral); um novo clique substitui o anterior.
@@ -255,6 +299,8 @@ impl MainWindow {
             }),
         ];
         let state_path = state_file::path();
+        // antes de qualquer leitura, o `state.json` ilegível ou sumido volta pelo `.bak` (#274)
+        let erro_de_recuperacao = state_path.as_deref().and_then(recupera_state);
         let session = state_path.as_deref().map(state_file::load_session).unwrap_or_default();
         let doc = state_path.as_deref().map(state_file::load).unwrap_or_default();
         let pasta_consultas = state_file::pref(&doc, consultas::PREF_PASTA).and_then(|v| v.as_str()).map(PathBuf::from);
@@ -297,6 +343,9 @@ impl MainWindow {
             contributors: None,
             state_path,
             close_prompt: false,
+            aviso_aberto: false,
+            aviso_ao_fechar: false,
+            aviso_visto: None,
             _save: Task::ready(()),
             _er_map: Task::ready(()),
             map: None,
@@ -325,6 +374,14 @@ impl MainWindow {
             }
             this.activate(session.act, window, cx);
         }
+        // o erro de recuperação e a pendência (#274) vão para alertas quando a janela já estiver pronta
+        if let Some(erro) = erro_de_recuperacao {
+            window.defer(cx, move |window, cx| alerta_de_estado(&[erro], window, cx));
+        }
+        let pendencia = cx.entity().downgrade();
+        window.defer(cx, move |window, cx| {
+            _ = pendencia.update(cx, |w, cx| w.mostra_aviso_pendente(window, cx));
+        });
         // fechar a janela grava na hora, sem esperar o debounce, e cancela no servidor as
         // consultas em andamento (senão o MySQL seguiria executando depois que o app saiu)
         let weak = cx.entity().downgrade();
@@ -577,23 +634,68 @@ impl MainWindow {
         cx.notify();
     }
 
-    /// Relê o `~/.myclirc` e as marcas do `state.json` sem mexer nos destinos já abertos.
-    fn reload_saved(&mut self) {
+    /// Relê o `~/.myclirc` e as marcas do `state.json` sem mexer nos destinos já abertos. Com a pendência de
+    /// recuperação no arquivo (#274), as marcas da memória não somem: o arquivo recuperado pode ser mais antigo.
+    /// Devolve se a pendência existe; quem chama decide se abre o alerta.
+    fn reload_saved(&mut self) -> bool {
         if let Some(path) = mygui_db::saved::myclirc_path() {
             self.saved = mygui_db::saved::load(&path);
         }
+        let mut pendente = false;
         if let Some(path) = &self.state_path {
-            let doc = state_file::load(path);
-            self.read_only = state_file::read_only_aliases(&doc);
-            self.environments = state_file::environments(&doc);
+            // sem ler o `state.json` de verdade, as marcas da memória valem até ele voltar (sem o `.bak`, #274)
+            if let Ok(doc) = state_file::load_estrito(path) {
+                let mut read_only = state_file::read_only_aliases(&doc);
+                let mut environments = state_file::environments(&doc);
+                pendente = state_file::recuperacao_pendente(&doc).is_some();
+                if pendente {
+                    read_only.extend(self.read_only.iter().cloned());
+                    for (alias, env) in &self.environments {
+                        // a Produção da memória vale sempre; o resto segue o arquivo, e a memória preenche o que falta
+                        if *env == state_file::Environment::Production || !environments.contains_key(alias) {
+                            environments.insert(alias.clone(), *env);
+                        }
+                    }
+                }
+                self.read_only = read_only;
+                self.environments = environments;
+            }
         }
+        pendente
+    }
+
+    /// Uma conexão foi gravada ou apagada no formulário (#274): a marca que ela tem agora (`alias`, `ro`, `env`) vale
+    /// na memória e no arquivo, mesmo com a pendência de recuperação, que não a traz de volta. `antigo` é o nome de
+    /// antes, se mudou; apagar é `None` com `ro` falso e `Unspecified`. Apagar não libera o alerta dispensado.
+    pub fn protecao_editada(&mut self, antigo: Option<&str>, alias: &str, ro: bool, env: state_file::Environment) {
+        for nome in antigo.into_iter().chain([alias]) {
+            self.read_only.remove(nome);
+            self.environments.remove(nome);
+        }
+        if ro {
+            self.read_only.insert(alias.into());
+        }
+        if env != state_file::Environment::Unspecified {
+            self.environments.insert(alias.into(), env);
+        }
+    }
+
+    /// A conexão foi salva no formulário (#274): o alerta da pendência, se foi dispensado, volta no próximo `saved_changed`.
+    pub fn conexao_gravada(&mut self) {
+        self.aviso_visto = None;
     }
 
     /// O `~/.myclirc` mudou (criar, editar, apagar): relê as conexões e atualiza o seletor sem
     /// reiniciar. Destinos abertos de uma conexão editada reconectam com os dados novos; os de
     /// uma conexão apagada saem da lista (as abas que já os usam seguem até fechar).
     pub fn saved_changed(&mut self, cx: &mut Context<Self>) {
-        self.reload_saved();
+        if self.reload_saved() {
+            // depois do formulário que chamou (ele pode fechar o próprio diálogo logo em seguida)
+            let janela = cx.entity().downgrade();
+            cx.defer(move |cx| {
+                _ = janela.update(cx, |w, cx| w.mostra_pendencia_nao_vista(cx));
+            });
+        }
         let keys: Vec<(String, String)> = self.targets.keys().cloned().collect();
         for key in keys {
             if key.0.is_empty() {
@@ -752,8 +854,133 @@ impl MainWindow {
     fn schedule_save(&mut self, cx: &mut Context<Self>) {
         self._save = cx.spawn(async move |this, cx| {
             cx.background_executor().timer(SAVE_DELAY).await;
-            _ = this.update(cx, |w, cx| w.save_now(cx));
+            // a gravação pode recuperar o `state.json`: o alerta abre só se a pendência ainda não foi mostrada (#274)
+            _ = this.update(cx, |w, cx| {
+                if w.save_now(cx) {
+                    w.mostra_pendencia_nao_vista(cx);
+                }
+            });
         });
+    }
+
+    /// O alerta da pendência de recuperação do `state.json` (#274), quando ela existe e o alerta não está na tela.
+    /// Para a abertura e o fechar, que já têm a janela em mãos. Quem só tem a entidade usa
+    /// [`MainWindow::mostra_aviso_pendente_na_janela`].
+    /// Devolve se o alerta abriu agora.
+    fn mostra_aviso_pendente(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        // a flag só segura com o diálogo mesmo na tela; um alerta dispensado (Esc, X) não segura nada
+        if self.aviso_aberto && window.has_active_dialog(cx) {
+            return false;
+        }
+        let Some((texto, quando)) = self.texto_da_pendencia() else { return false };
+        self.aviso_aberto = true;
+        self.aviso_visto = Some(quando);
+        alerta_da_pendencia(cx.entity().downgrade(), texto, window, cx);
+        true
+    }
+
+    /// Como [`MainWindow::mostra_aviso_pendente`], pelo handle da própria janela (que não depende de ela estar com o
+    /// foco). Só abre fora do ciclo atual, para o formulário que chamou poder terminar antes.
+    fn mostra_aviso_pendente_na_janela(&mut self, cx: &mut Context<Self>) {
+        let Some((texto, quando)) = self.texto_da_pendencia() else { return };
+        let janela = cx.entity().downgrade();
+        let segurar = self.aviso_aberto;
+        // a flag só segura se o diálogo também está na tela; e só fica marcada se o alerta abriu de fato
+        let resultado = self.handle.update(cx, move |_, window, cx| {
+            if segurar && window.has_active_dialog(cx) {
+                return false;
+            }
+            alerta_da_pendencia(janela, texto, window, cx);
+            true
+        });
+        match resultado {
+            Ok(true) => {
+                self.aviso_aberto = true;
+                self.aviso_visto = Some(quando);
+            }
+            Ok(false) => {}
+            Err(_) => self.aviso_aberto = false,
+        }
+    }
+
+    /// Abre o alerta da pendência só se ela ainda não foi mostrada nesta janela (#274). É o caminho das gravações e do
+    /// `saved_changed`: o alerta dispensado (Esc, X) não volta a cada gravação; volta com uma recuperação nova, ao
+    /// salvar uma conexão ([`MainWindow::conexao_gravada`]) ou ao fechar a janela.
+    fn mostra_pendencia_nao_vista(&mut self, cx: &mut Context<Self>) {
+        if self.pendencia_nao_vista() {
+            self.mostra_aviso_pendente_na_janela(cx);
+        }
+    }
+
+    /// Há pendência de recuperação no arquivo que o alerta desta janela ainda não mostrou (ver `aviso_visto`).
+    fn pendencia_nao_vista(&self) -> bool {
+        self.texto_da_pendencia().is_some_and(|(_, quando)| self.aviso_visto != Some(quando))
+    }
+
+    /// O texto do alerta da pendência (#274), se ela existe, com o carimbo dela. Lista as marcas desta sessão que o
+    /// arquivo recuperado não tem: o OK as grava nele, então a pessoa vê quais são, e tira uma marca editando a conexão.
+    fn texto_da_pendencia(&self) -> Option<(String, u64)> {
+        let path = self.state_path.as_deref()?;
+        let doc = state_file::load_estrito(path).ok()?;
+        let mut texto = state_file::recuperacao_pendente(&doc)?;
+        let quando = state_file::recuperacao_quando(&doc);
+        let env_do_arquivo = state_file::environments(&doc);
+        let ro_do_arquivo = state_file::read_only_aliases(&doc);
+        // por conexão, as marcas que o OK vai gravar
+        let mut mantidas: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+        for (alias, env) in &self.environments {
+            if *env == state_file::Environment::Production
+                && env_do_arquivo.get(alias) != Some(&state_file::Environment::Production)
+            {
+                mantidas.entry(alias.as_str()).or_default().push("Produção");
+            }
+        }
+        for alias in &self.read_only {
+            if !ro_do_arquivo.contains(alias) {
+                mantidas.entry(alias.as_str()).or_default().push("somente leitura");
+            }
+        }
+        if !mantidas.is_empty() {
+            let lista: Vec<String> =
+                mantidas.iter().map(|(alias, marcas)| format!("{alias} ({})", marcas.join(" e "))).collect();
+            texto.push_str(&format!(
+                "\n\nMarcas mantidas desta sessão: {}. Para tirar uma delas, edite a conexão.",
+                lista.join(", ")
+            ));
+        }
+        Some((texto, quando))
+    }
+
+    /// O OK do alerta da pendência (#274): grava no arquivo as marcas desta sessão que ele perdeu (Produção e somente
+    /// leitura) e tira a pendência, na mesma escrita. Depois recarrega as marcas, que chegam aos destinos abertos pelo
+    /// `saved_changed`. Se a gravação falha, a pendência segue no arquivo e um alerta diz o erro.
+    fn confirma_aviso(&mut self, cx: &mut Context<Self>) {
+        self.aviso_aberto = false;
+        let Some(path) = self.state_path.clone() else { return };
+        let producao: HashSet<String> = self
+            .environments
+            .iter()
+            .filter(|(_, env)| **env == state_file::Environment::Production)
+            .map(|(alias, _)| alias.clone())
+            .collect();
+        match state_file::confirma_recuperacao(&path, &producao, &self.read_only) {
+            Ok(()) => {
+                // uma recuperação nova, depois deste OK, volta a avisar no próximo fechar
+                self.aviso_ao_fechar = false;
+                self.aviso_visto = None;
+                self.saved_changed(cx);
+            }
+            Err(e) => {
+                // o OK não passou: a pendência segue, e o alerta não some para sempre (volta na próxima abertura)
+                let erro = format!(
+                    "Não consegui confirmar o aviso do state.json ({e}). Ele continua pendente e volta, no mais tardar, na próxima abertura."
+                );
+                let handle = self.handle;
+                cx.defer(move |cx| {
+                    _ = handle.update(cx, |_, window, cx| alerta_de_estado(&[erro], window, cx));
+                });
+            }
+        }
     }
 
     /// O que se guarda de uma aba: título, SQL, destino e limite.
@@ -773,10 +1000,12 @@ impl MainWindow {
 
     /// Grava abas, SQL, aba ativa e o alias e banco de cada uma. Sem alias (conexão vinda de
     /// `MYGUI_DSN`), não grava: uma URL de teste não deve trocar a sessão salva do dia a dia.
-    fn save_now(&self, cx: &App) {
-        let Some(path) = &self.state_path else { return };
+    /// Devolve se a pendência de recuperação do `state.json` existe depois da gravação (#274).
+    fn save_now(&self, cx: &App) -> bool {
+        let Some(path) = &self.state_path else { return false };
+        // sem alias a sessão não é gravada, mas a pendência de recuperação das outras gravações ainda aparece
         if self.home.alias.is_none() {
-            return;
+            return state_file::aviso_pendente(path).is_some();
         }
         let tabs: Vec<TabState> = self.tabs.itens().iter().map(|t| self.tab_state(t, cx)).collect();
         let alias = self.active_connection(cx).read(cx).alias.clone().unwrap_or_default();
@@ -792,6 +1021,7 @@ impl MainWindow {
         if let Err(e) = state_file::save_session(path, &session) {
             eprintln!("não foi possível gravar a sessão: {e}");
         }
+        state_file::aviso_pendente(path).is_some()
     }
 
     pub fn toggle_sidebar(&mut self, cx: &mut Context<Self>) {
@@ -1025,7 +1255,15 @@ impl MainWindow {
     /// Fechar a janela (X, Alt+F4): grava a sessão na hora. Com edições pendentes na grade de
     /// alguma aba, não fecha: pergunta antes. Devolve se a janela pode fechar já.
     fn should_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        self.save_now(cx);
+        // a pendência de recuperação do `state.json` (#274) é mostrada antes de fechar, uma vez por janela (e de novo
+        // se ela for uma recuperação nova): a janela fica aberta para o alerta. O fechar seguinte segue; a pendência
+        // fica no arquivo para a próxima abertura
+        if self.save_now(cx) && (!self.aviso_ao_fechar || self.pendencia_nao_vista()) {
+            self.aviso_ao_fechar = true;
+            if self.mostra_aviso_pendente(window, cx) {
+                return false;
+            }
+        }
         let pending = self
             .tabs
             .itens()
@@ -1339,6 +1577,9 @@ impl MainWindow {
             contributors: None,
             state_path: None,
             close_prompt: false,
+            aviso_aberto: false,
+            aviso_ao_fechar: false,
+            aviso_visto: None,
             _save: Task::ready(()),
             _er_map: Task::ready(()),
             map: None,
@@ -1370,6 +1611,7 @@ fn sql_tab_refusal(saved: bool, production: bool) -> Option<&'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use gpui_kit::test::TestWindowExt as _;
     use gpui_kit::{Bounds, TestAppContext, WindowBounds, WindowOptions, point, size};
 
     #[test]
@@ -1428,6 +1670,562 @@ mod tests {
             });
         })
         .unwrap();
+    }
+
+    /// Um `state.json` com a marca de Produção e o principal corrompido: o `.bak` (a gravação anterior) tem a marca.
+    fn state_com_producao_e_principal_corrompido(state: &std::path::Path) {
+        state_file::set_protection(state, None, "local", false, state_file::Environment::Production).unwrap();
+        state_file::set_pref_flag(state, settings::CONNECTION_NEW_TAB, true).unwrap();
+        std::fs::write(state, "{ truncado").unwrap();
+    }
+
+    /// Abre a janela de teste com a conexão `local` (sem servidor), como as telas de estado usam.
+    fn janela_de_estado(cx: &mut TestAppContext) -> (gpui_kit::AnyWindowHandle, Entity<MainWindow>) {
+        let options = WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(Bounds::new(point(px(0.), px(0.)), size(px(900.), px(650.))))),
+            ..Default::default()
+        };
+        let janela = cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::init(cx);
+            gpui_kit::open_window(options, cx, |window, cx| {
+                // com senha sintética: sem ela, a conexão pede senha e abre um diálogo que não é deste teste
+                let info = ConnInfo::from_url("mysql://test:segredo-de-teste@127.0.0.1:1/demo").unwrap();
+                let saved = vec![SavedConnection { alias: "local".into(), info: info.clone() }];
+                let home = Home { alias: Some("local".into()), info };
+                cx.new(|cx| MainWindow::for_test(home, saved, true, "SELECT 1", window, cx))
+            })
+            .unwrap()
+        });
+        // a abertura já agendou gravações (a aba criada marca a sessão): o teste as drena antes de montar o seu
+        // cenário, senão a gravação pendente reabre o alerta no primeiro `advance_clock` do teste
+        cx.executor().advance_clock(SAVE_DELAY);
+        cx.run_until_parked();
+        janela
+    }
+
+    /// Há um diálogo aberto na janela de teste? (Pinta antes: o diálogo que foi fechado só sai no frame seguinte.)
+    fn alerta_aberto(cx: &mut TestAppContext, handle: gpui_kit::AnyWindowHandle) -> bool {
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.has_active_dialog(cx)
+        })
+        .unwrap()
+    }
+
+    /// Fecha o diálogo da janela de teste, como o botão de fechar faria: a saída do diálogo tem animação, então o
+    /// relógio do teste anda antes de conferir.
+    fn fecha_alerta(cx: &mut TestAppContext, handle: gpui_kit::AnyWindowHandle) {
+        cx.update_window(handle, |_, window, cx| window.close_dialog(cx)).unwrap();
+        cx.executor().advance_clock(Duration::from_secs(1));
+        cx.run_until_parked();
+    }
+
+    /// A janela de teste abre sem nenhum diálogo: qualquer alerta que um teste confere é deste teste, e não de
+    /// uma senha pedida pela fixture.
+    #[gpui_kit::test]
+    fn janela_de_teste_abre_sem_nenhum_dialogo(cx: &mut TestAppContext) {
+        let (handle, _view) = janela_de_estado(cx);
+        cx.run_until_parked();
+        assert!(!alerta_aberto(cx, handle), "a janela de teste não traz diálogo");
+    }
+
+    /// Abre de verdade (`MainWindow::new`) a janela com a conexão `local`, como o app abre. O `HOME` é o que o teste
+    /// preparou (`em_casa_temporaria`).
+    fn abre_janela_inicial(cx: &mut TestAppContext) -> (gpui_kit::AnyWindowHandle, Entity<MainWindow>) {
+        let options = WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(Bounds::new(point(px(0.), px(0.)), size(px(900.), px(650.))))),
+            ..Default::default()
+        };
+        let (handle, view) = cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::init(cx);
+            gpui_kit::open_window(options, cx, |window, cx| {
+                // com senha sintética: sem ela, a conexão pede senha e abre um diálogo que não é deste teste
+                let info = ConnInfo::from_url("mysql://test:segredo-de-teste@127.0.0.1:1/demo").unwrap();
+                let saved = vec![SavedConnection { alias: "local".into(), info: info.clone() }];
+                let home = Home { alias: Some("local".into()), info };
+                let relaunch = mygui_update::Relaunch { args: Vec::new(), dsn: None };
+                cx.new(|cx| MainWindow::new(home, saved, relaunch, window, cx))
+            })
+            .unwrap()
+        });
+        // a checagem de atualização que a abertura agenda não roda no teste (sem rede): o `Updater` vira o parado
+        cx.update(|cx| view.update(cx, |w, cx| w.updater = cx.new(|_| Updater::idle())));
+        (handle, view)
+    }
+
+    /// Abrir de verdade (`MainWindow::new`) com o `state.json` ilegível: a recuperação pelo `.bak` acontece antes
+    /// de ler, a marca de Produção volta, o arquivo ilegível fica ao lado e o alerta abre na janela.
+    #[gpui_kit::test]
+    fn abrir_com_state_ilegivel_recupera_pelo_bak_e_abre_o_alerta(cx: &mut TestAppContext) {
+        let Some(casa) = crate::tab::teste_casa::em_casa_temporaria(
+            "window::tests::abrir_com_state_ilegivel_recupera_pelo_bak_e_abre_o_alerta",
+        ) else {
+            return;
+        };
+        // o `new` lê o caminho do `HOME` do teste: o `state.json` fica onde ele espera
+        let state = casa.join(".config").join("my-gui").join("state.json");
+        std::fs::create_dir_all(state.parent().unwrap()).unwrap();
+        state_com_producao_e_principal_corrompido(&state);
+        let (handle, view) = abre_janela_inicial(cx);
+        cx.run_until_parked();
+        cx.update_window(handle, |_, window, cx| assert!(window.has_active_dialog(cx), "o alerta abre")).unwrap();
+        cx.read(|cx| {
+            assert_eq!(
+                view.read(cx).environments.get("local"),
+                Some(&state_file::Environment::Production),
+                "a marca de Produção veio do .bak"
+            );
+        });
+        assert!(state.with_extension("json.ilegivel").exists(), "o ilegível foi guardado ao lado");
+        assert!(state_file::load_estrito(&state).is_ok(), "o recuperado vale como atual");
+        assert!(state_file::aviso_pendente(&state).is_some(), "a pendência fica no arquivo");
+    }
+
+    /// Fechar com a pendência de recuperação: a janela não fecha e mostra o alerta. Dispensado sem OK, o fechar
+    /// seguinte fecha, e a pendência continua no arquivo.
+    #[gpui_kit::test]
+    fn fechar_com_state_recuperado_mostra_o_alerta_antes_de_fechar(cx: &mut TestAppContext) {
+        let Some(casa) = crate::tab::teste_casa::em_casa_temporaria(
+            "window::tests::fechar_com_state_recuperado_mostra_o_alerta_antes_de_fechar",
+        ) else {
+            return;
+        };
+        let state = casa.join("state.json");
+        state_file::set_protection(&state, None, "local", false, state_file::Environment::Production).unwrap();
+        let (handle, view) = janela_de_estado(cx);
+        cx.update_window(handle, |_, _, cx| view.update(cx, |w, _| w.state_path = Some(state.clone()))).unwrap();
+        // a gravação seguinte põe a marca no `.bak`; depois o principal some do disco, corrompido
+        state_file::set_pref_flag(&state, settings::CONNECTION_NEW_TAB, true).unwrap();
+        std::fs::write(&state, "{ truncado").unwrap();
+
+        let fechar = |cx: &mut TestAppContext| {
+            cx.update_window(handle, |_, window, cx| view.update(cx, |w, cx| w.should_close(window, cx))).unwrap()
+        };
+        assert!(!fechar(cx), "com a pendência, a janela não fecha");
+        cx.run_until_parked();
+        cx.update_window(handle, |_, window, cx| assert!(window.has_active_dialog(cx), "o alerta abre")).unwrap();
+        assert!(state_file::aviso_pendente(&state).is_some(), "a pendência fica no arquivo até o OK");
+        // dispensado sem OK: o alerta sai, e o fechar seguinte fecha com a pendência no arquivo
+        fecha_alerta(cx, handle);
+        assert!(!alerta_aberto(cx, handle), "o alerta saiu");
+        assert!(fechar(cx), "o fechar seguinte fecha");
+        assert!(state_file::aviso_pendente(&state).is_some(), "sem o OK, a pendência continua");
+        assert_eq!(
+            state_file::environments(&state_file::load(&state)).get("local"),
+            Some(&state_file::Environment::Production)
+        );
+    }
+
+    /// A pendência que a gravação deixa abre o alerta pelo handle da própria janela, e só um por vez.
+    #[gpui_kit::test]
+    fn pendencia_da_gravacao_abre_o_alerta_pelo_handle_da_janela(cx: &mut TestAppContext) {
+        let Some(casa) = crate::tab::teste_casa::em_casa_temporaria(
+            "window::tests::pendencia_da_gravacao_abre_o_alerta_pelo_handle_da_janela",
+        ) else {
+            return;
+        };
+        let state = casa.join("state.json");
+        state_com_producao_e_principal_corrompido(&state);
+        state_file::recupera(&state).unwrap();
+        let (handle, view) = janela_de_estado(cx);
+        cx.update_window(handle, |_, _, cx| view.update(cx, |w, _| w.state_path = Some(state.clone()))).unwrap();
+        // fora de `update_window`, como a gravação agendada: a janela não está emprestada
+        cx.update(|cx| view.update(cx, |w, cx| w.mostra_aviso_pendente_na_janela(cx)));
+        cx.run_until_parked();
+        cx.update_window(handle, |_, window, cx| assert!(window.has_active_dialog(cx), "o alerta abre")).unwrap();
+        assert!(cx.read(|cx| view.read(cx).aviso_aberto));
+        // com o alerta na tela, a próxima chamada não abre outro: fechar o único que há não deixa outro por trás
+        cx.update(|cx| view.update(cx, |w, cx| w.mostra_aviso_pendente_na_janela(cx)));
+        cx.run_until_parked();
+        fecha_alerta(cx, handle);
+        assert!(!alerta_aberto(cx, handle), "um alerta só: fechar o único não deixa outro por trás");
+        // dispensado sem OK, o aviso volta na chamada seguinte (a flag não prende)
+        cx.update(|cx| view.update(cx, |w, cx| w.mostra_aviso_pendente_na_janela(cx)));
+        cx.run_until_parked();
+        assert!(alerta_aberto(cx, handle), "dispensado sem OK, o aviso volta");
+    }
+
+    /// O caminho real da gravação agendada: com o principal corrompido, o `schedule_save` depois do `SAVE_DELAY` abre
+    /// o alerta uma vez, e a gravação seguinte não abre outro.
+    #[gpui_kit::test]
+    fn gravacao_agendada_com_principal_corrompido_abre_um_alerta(cx: &mut TestAppContext) {
+        let Some(casa) = crate::tab::teste_casa::em_casa_temporaria(
+            "window::tests::gravacao_agendada_com_principal_corrompido_abre_um_alerta",
+        ) else {
+            return;
+        };
+        let state = casa.join("state.json");
+        state_com_producao_e_principal_corrompido(&state);
+        let (handle, view) = janela_de_estado(cx);
+        cx.update_window(handle, |_, _, cx| view.update(cx, |w, _| w.state_path = Some(state.clone()))).unwrap();
+        for _ in 0..2 {
+            cx.update_window(handle, |_, _, cx| view.update(cx, |w, cx| w.schedule_save(cx))).unwrap();
+            cx.executor().advance_clock(SAVE_DELAY);
+            cx.run_until_parked();
+        }
+        assert!(alerta_aberto(cx, handle), "a gravação recupera e abre o alerta");
+        assert!(state_file::aviso_pendente(&state).is_some(), "a pendência fica no arquivo");
+        fecha_alerta(cx, handle);
+        assert!(!alerta_aberto(cx, handle), "um alerta só: fechar o único não deixa outro por trás");
+    }
+
+    /// O OK (Enter) tira a pendência do arquivo e solta as flags. Uma recuperação nova depois dele volta a aparecer
+    /// no fechar, em vez de a janela fechar.
+    #[gpui_kit::test]
+    fn ok_do_alerta_tira_a_pendencia_e_uma_nova_volta_no_fechar(cx: &mut TestAppContext) {
+        let Some(casa) = crate::tab::teste_casa::em_casa_temporaria(
+            "window::tests::ok_do_alerta_tira_a_pendencia_e_uma_nova_volta_no_fechar",
+        ) else {
+            return;
+        };
+        let state = casa.join("state.json");
+        state_com_producao_e_principal_corrompido(&state);
+        state_file::recupera(&state).unwrap();
+        let (handle, view) = janela_de_estado(cx);
+        cx.update_window(handle, |_, _, cx| view.update(cx, |w, _| w.state_path = Some(state.clone()))).unwrap();
+        let fechar = |cx: &mut TestAppContext| {
+            cx.update_window(handle, |_, window, cx| view.update(cx, |w, cx| w.should_close(window, cx))).unwrap()
+        };
+        assert!(!fechar(cx), "com a pendência, a janela não fecha");
+        cx.run_until_parked();
+        assert!(alerta_aberto(cx, handle), "o alerta abre");
+        // o OK do alerta chama `confirma_aviso`: tira a pendência do arquivo
+        fecha_alerta(cx, handle);
+        cx.update_window(handle, |_, _, cx| view.update(cx, |w, cx| w.confirma_aviso(cx))).unwrap();
+        cx.run_until_parked();
+        assert!(!alerta_aberto(cx, handle), "o OK fecha o alerta");
+        assert!(state_file::aviso_pendente(&state).is_none(), "o OK tira a pendência do arquivo");
+        cx.read(|cx| {
+            let w = view.read(cx);
+            assert!(!w.aviso_aberto && !w.aviso_ao_fechar, "o OK solta as flags");
+        });
+        // uma recuperação nova, depois do OK: o fechar mostra o alerta de novo
+        std::fs::write(&state, "{ truncado de novo").unwrap();
+        state_file::recupera(&state).unwrap();
+        assert!(!fechar(cx), "a recuperação nova volta a aparecer no fechar");
+        cx.run_until_parked();
+        assert!(alerta_aberto(cx, handle), "o alerta volta");
+    }
+
+    /// O OK com o principal ilegível de novo não tira nada: aparece um alerta de erro, e o Enter seguinte o fecha.
+    #[gpui_kit::test]
+    fn ok_com_principal_ilegivel_mostra_o_erro_e_nao_apaga_nada(cx: &mut TestAppContext) {
+        let Some(casa) = crate::tab::teste_casa::em_casa_temporaria(
+            "window::tests::ok_com_principal_ilegivel_mostra_o_erro_e_nao_apaga_nada",
+        ) else {
+            return;
+        };
+        let state = casa.join("state.json");
+        state_com_producao_e_principal_corrompido(&state);
+        state_file::recupera(&state).unwrap();
+        let (handle, view) = janela_de_estado(cx);
+        cx.update_window(handle, |_, _, cx| view.update(cx, |w, _| w.state_path = Some(state.clone()))).unwrap();
+        cx.update(|cx| view.update(cx, |w, cx| w.mostra_aviso_pendente_na_janela(cx)));
+        cx.run_until_parked();
+        assert!(alerta_aberto(cx, handle), "o alerta abre");
+        // o alerta da pendência sai antes; o OK, com o principal ilegível de novo, não tira nada
+        fecha_alerta(cx, handle);
+        std::fs::write(&state, "{ de novo truncado").unwrap();
+        cx.update_window(handle, |_, _, cx| view.update(cx, |w, cx| w.confirma_aviso(cx))).unwrap();
+        cx.run_until_parked();
+        assert!(alerta_aberto(cx, handle), "o erro do OK aparece e continua na tela");
+        assert_eq!(std::fs::read_to_string(&state).unwrap(), "{ de novo truncado", "nada foi gravado");
+        cx.read(|cx| assert!(!view.read(cx).aviso_aberto, "o alerta da pendência já não está aberto"));
+        fecha_alerta(cx, handle);
+        assert!(!alerta_aberto(cx, handle), "fechado o erro, não sobra diálogo");
+    }
+
+    /// Salvar conexão com a pendência no arquivo não tira as marcas da memória (a de Produção, em especial), e o OK
+    /// devolve as marcas que o arquivo recuperado tem.
+    #[gpui_kit::test]
+    fn salvar_conexao_com_pendencia_nao_perde_marca_da_memoria(cx: &mut TestAppContext) {
+        let Some(casa) = crate::tab::teste_casa::em_casa_temporaria(
+            "window::tests::salvar_conexao_com_pendencia_nao_perde_marca_da_memoria",
+        ) else {
+            return;
+        };
+        let state = casa.join("state.json");
+        // o arquivo recuperado não tem a marca de `local`; a memória tem
+        state_file::set_protection(&state, None, "outra", false, state_file::Environment::Staging).unwrap();
+        state_file::set_pref_flag(&state, settings::CONNECTION_NEW_TAB, true).unwrap();
+        std::fs::write(&state, "{ truncado").unwrap();
+        state_file::recupera(&state).unwrap();
+        let (handle, view) = janela_de_estado(cx);
+        cx.update_window(handle, |_, _, cx| {
+            view.update(cx, |w, _| {
+                w.state_path = Some(state.clone());
+                w.environments.insert("local".into(), state_file::Environment::Production);
+                w.read_only.insert("local".into());
+            });
+        })
+        .unwrap();
+
+        // o formulário salva uma conexão: `saved_changed` relê o arquivo com a pendência
+        cx.update_window(handle, |_, _, cx| view.update(cx, |w, cx| w.saved_changed(cx))).unwrap();
+        cx.run_until_parked();
+        cx.update_window(handle, |_, window, cx| assert!(window.has_active_dialog(cx), "o alerta abre")).unwrap();
+        cx.read(|cx| {
+            let w = view.read(cx);
+            assert_eq!(w.environments.get("local"), Some(&state_file::Environment::Production));
+            assert!(w.read_only.contains("local"));
+        });
+
+        // o texto do alerta diz quais marcas da sessão o OK mantém, e como tirar uma delas
+        let (texto, _) = cx.read(|cx| view.read(cx).texto_da_pendencia()).expect("há pendência");
+        assert!(texto.contains("Marcas mantidas desta sessão: local (Produção e somente leitura)"), "{texto}");
+        assert!(!texto.contains("outra"), "{texto}");
+
+        // o OK tira a pendência e grava no arquivo as marcas que a sessão tinha e ele perdeu; `outra` não muda
+        cx.update_window(handle, |_, _, cx| view.update(cx, |w, cx| w.confirma_aviso(cx))).unwrap();
+        assert!(state_file::aviso_pendente(&state).is_none());
+        let doc = state_file::load_estrito(&state).unwrap();
+        assert_eq!(state_file::environments(&doc).get("local"), Some(&state_file::Environment::Production));
+        assert!(state_file::read_only_aliases(&doc).contains("local"));
+        assert_eq!(state_file::environments(&doc).get("outra"), Some(&state_file::Environment::Staging));
+        cx.read(|cx| {
+            let w = view.read(cx);
+            assert_eq!(w.environments.get("local"), Some(&state_file::Environment::Production));
+            assert!(w.read_only.contains("local"));
+            assert_eq!(w.environments.get("outra"), Some(&state_file::Environment::Staging));
+        });
+    }
+
+    /// Uma gravação agendada, como a que o app faz a cada tecla: espera o `SAVE_DELAY` e roda o `schedule_save`.
+    fn gravacao_agendada(cx: &mut TestAppContext, handle: gpui_kit::AnyWindowHandle, view: &Entity<MainWindow>) {
+        cx.update_window(handle, |_, _, cx| view.update(cx, |w, cx| w.schedule_save(cx))).unwrap();
+        cx.executor().advance_clock(SAVE_DELAY);
+        cx.run_until_parked();
+    }
+
+    /// Editar a conexão durante a pendência vale na tela e no arquivo: o formulário grava o arquivo e chama
+    /// `protecao_editada` (desmarcar, renomear e apagar). O OK não traz de volta o que a pessoa tirou (#274).
+    #[gpui_kit::test]
+    fn edicao_explicita_durante_a_pendencia_vence_na_tela_e_no_arquivo(cx: &mut TestAppContext) {
+        let Some(casa) = crate::tab::teste_casa::em_casa_temporaria(
+            "window::tests::edicao_explicita_durante_a_pendencia_vence_na_tela_e_no_arquivo",
+        ) else {
+            return;
+        };
+        let state = casa.join("state.json");
+        // o `.bak` não tem marca nenhuma: as marcas de `local`, `outra` e `apagada` existem só na memória da janela
+        state_file::set_pref_flag(&state, settings::CONNECTION_NEW_TAB, true).unwrap();
+        state_file::set_pref_flag(&state, settings::CONNECTION_NEW_TAB, false).unwrap();
+        std::fs::write(&state, "{ truncado").unwrap();
+        state_file::recupera(&state).unwrap();
+        let (handle, view) = janela_de_estado(cx);
+        cx.update_window(handle, |_, _, cx| {
+            view.update(cx, |w, _| {
+                w.state_path = Some(state.clone());
+                for alias in ["local", "outra", "apagada"] {
+                    w.environments.insert(alias.into(), state_file::Environment::Production);
+                }
+                w.read_only.insert("local".into());
+            });
+        })
+        .unwrap();
+
+        // o formulário desmarca `local`, renomeia `outra` para `nova` (somente leitura) e apaga `apagada`
+        state_file::set_protection(&state, None, "local", false, state_file::Environment::Unspecified).unwrap();
+        state_file::set_protection(&state, Some("outra"), "nova", true, state_file::Environment::Unspecified).unwrap();
+        state_file::set_protection(&state, None, "apagada", false, state_file::Environment::Unspecified).unwrap();
+        cx.update_window(handle, |_, _, cx| {
+            view.update(cx, |w, cx| {
+                w.protecao_editada(None, "local", false, state_file::Environment::Unspecified);
+                w.protecao_editada(Some("outra"), "nova", true, state_file::Environment::Unspecified);
+                w.protecao_editada(None, "apagada", false, state_file::Environment::Unspecified);
+                w.saved_changed(cx);
+            });
+        })
+        .unwrap();
+        cx.run_until_parked();
+
+        // na tela, nada do que a pessoa tirou volta; o alerta não lista marca nenhuma (a memória já é a do arquivo)
+        cx.read(|cx| {
+            let w = view.read(cx);
+            assert_eq!(w.environments.get("local"), None);
+            assert!(!w.read_only.contains("local"));
+            assert!(!w.environments.contains_key("apagada"));
+            assert!(!w.environments.contains_key("outra") && !w.read_only.contains("outra"));
+            assert!(w.read_only.contains("nova"));
+            assert!(!w.texto_da_pendencia().expect("há pendência").0.contains("Marcas mantidas"));
+        });
+
+        // o OK grava só o que a memória tem, que é a somente leitura de `nova` (já no arquivo)
+        cx.update_window(handle, |_, _, cx| view.update(cx, |w, cx| w.confirma_aviso(cx))).unwrap();
+        assert!(state_file::aviso_pendente(&state).is_none());
+        let doc = state_file::load_estrito(&state).unwrap();
+        assert!(state_file::environments(&doc).is_empty(), "{doc}");
+        assert_eq!(state_file::read_only_aliases(&doc), HashSet::from(["nova".to_string()]));
+    }
+
+    /// O alerta dispensado sem OK (Esc, X) não volta a cada gravação da sessão, que acontece a cada tecla. Fechar a
+    /// janela mostra o alerta uma vez; a pendência continua no arquivo (#274).
+    #[gpui_kit::test]
+    fn alerta_dispensado_nao_reabre_a_cada_gravacao(cx: &mut TestAppContext) {
+        let Some(casa) =
+            crate::tab::teste_casa::em_casa_temporaria("window::tests::alerta_dispensado_nao_reabre_a_cada_gravacao")
+        else {
+            return;
+        };
+        let state = casa.join("state.json");
+        state_com_producao_e_principal_corrompido(&state);
+        let (handle, view) = janela_de_estado(cx);
+        cx.update_window(handle, |_, _, cx| view.update(cx, |w, _| w.state_path = Some(state.clone()))).unwrap();
+        gravacao_agendada(cx, handle, &view);
+        assert!(alerta_aberto(cx, handle), "a gravação recupera e abre o alerta");
+        fecha_alerta(cx, handle);
+        for _ in 0..3 {
+            gravacao_agendada(cx, handle, &view);
+            assert!(!alerta_aberto(cx, handle), "dispensado, a gravação não reabre o alerta");
+        }
+        assert!(state_file::aviso_pendente(&state).is_some(), "a pendência fica no arquivo");
+        // fechar a janela mostra o alerta uma vez, e o fechar seguinte fecha
+        let fechar = |cx: &mut TestAppContext| {
+            cx.update_window(handle, |_, window, cx| view.update(cx, |w, cx| w.should_close(window, cx))).unwrap()
+        };
+        assert!(!fechar(cx), "o fechar mostra o alerta");
+        cx.run_until_parked();
+        assert!(alerta_aberto(cx, handle), "o alerta volta ao fechar");
+        fecha_alerta(cx, handle);
+        assert!(fechar(cx), "o fechar seguinte fecha");
+    }
+
+    /// Dispensado o alerta, ele volta com uma recuperação nova (o arquivo ficou ilegível de novo) e ao salvar uma
+    /// conexão (o formulário grava a marca e avisa a janela).
+    #[gpui_kit::test]
+    fn recuperacao_nova_e_salvar_conexao_reabrem_o_alerta_dispensado(cx: &mut TestAppContext) {
+        let Some(casa) = crate::tab::teste_casa::em_casa_temporaria(
+            "window::tests::recuperacao_nova_e_salvar_conexao_reabrem_o_alerta_dispensado",
+        ) else {
+            return;
+        };
+        let state = casa.join("state.json");
+        state_com_producao_e_principal_corrompido(&state);
+        let (handle, view) = janela_de_estado(cx);
+        cx.update_window(handle, |_, _, cx| view.update(cx, |w, _| w.state_path = Some(state.clone()))).unwrap();
+        gravacao_agendada(cx, handle, &view);
+        assert!(alerta_aberto(cx, handle), "a gravação recupera e abre o alerta");
+        fecha_alerta(cx, handle);
+
+        // o arquivo fica ilegível de novo: a gravação recupera de novo, e isso é uma pendência nova
+        std::fs::write(&state, "{ truncado de novo").unwrap();
+        gravacao_agendada(cx, handle, &view);
+        assert!(alerta_aberto(cx, handle), "uma recuperação nova reabre o alerta");
+        fecha_alerta(cx, handle);
+        gravacao_agendada(cx, handle, &view);
+        assert!(!alerta_aberto(cx, handle), "a mesma pendência, já mostrada, não reabre");
+
+        // apagar uma conexão não reabre o alerta dispensado (a marca dela sai da tela e do arquivo)
+        state_file::set_protection(&state, None, "local", false, state_file::Environment::Unspecified).unwrap();
+        cx.update_window(handle, |_, _, cx| {
+            view.update(cx, |w, cx| {
+                w.protecao_editada(None, "local", false, state_file::Environment::Unspecified);
+                w.saved_changed(cx);
+            });
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert!(!alerta_aberto(cx, handle), "apagar uma conexão não reabre o alerta");
+
+        // salvar uma conexão reabre o alerta dispensado (o formulário chama `conexao_gravada` antes do `saved_changed`)
+        state_file::set_protection(&state, None, "local", true, state_file::Environment::Production).unwrap();
+        cx.update_window(handle, |_, _, cx| {
+            view.update(cx, |w, cx| {
+                w.protecao_editada(None, "local", true, state_file::Environment::Production);
+                w.conexao_gravada();
+                w.saved_changed(cx);
+            });
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert!(alerta_aberto(cx, handle), "salvar uma conexão reabre o alerta");
+    }
+
+    /// Salvar a conexão no formulário, mesmo quando só a marca falha, libera o alerta dispensado: o `conexao_gravada`
+    /// é o que o formulário chama nos dois ramos (a conexão já está no `~/.myclirc`).
+    #[gpui_kit::test]
+    fn conexao_gravada_libera_o_alerta_dispensado_mesmo_sem_a_marca(cx: &mut TestAppContext) {
+        let Some(casa) = crate::tab::teste_casa::em_casa_temporaria(
+            "window::tests::conexao_gravada_libera_o_alerta_dispensado_mesmo_sem_a_marca",
+        ) else {
+            return;
+        };
+        let state = casa.join("state.json");
+        state_com_producao_e_principal_corrompido(&state);
+        let (handle, view) = janela_de_estado(cx);
+        cx.update_window(handle, |_, _, cx| view.update(cx, |w, _| w.state_path = Some(state.clone()))).unwrap();
+        gravacao_agendada(cx, handle, &view);
+        fecha_alerta(cx, handle);
+        gravacao_agendada(cx, handle, &view);
+        assert!(!alerta_aberto(cx, handle), "dispensado, a gravação não reabre");
+        // o ramo em que `set_protection` falhou: sem marca, mas a conexão foi salva
+        cx.update_window(handle, |_, _, cx| {
+            view.update(cx, |w, cx| {
+                w.conexao_gravada();
+                w.saved_changed(cx);
+            });
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert!(alerta_aberto(cx, handle), "salvar a conexão, sem a marca, reabre o alerta");
+    }
+
+    /// O OK que não grava (o `state.json` não lê na hora) mostra o erro, e a pendência segue no arquivo. Fechar a janela
+    /// mostra o alerta uma vez, mesmo depois desse OK que falhou: o fechar seguinte fecha (#274).
+    #[gpui_kit::test]
+    fn ok_que_falha_nao_prende_o_fechar_alem_do_alerta_de_uma_vez(cx: &mut TestAppContext) {
+        let Some(casa) = crate::tab::teste_casa::em_casa_temporaria(
+            "window::tests::ok_que_falha_nao_prende_o_fechar_alem_do_alerta_de_uma_vez",
+        ) else {
+            return;
+        };
+        let state = casa.join("state.json");
+        state_com_producao_e_principal_corrompido(&state);
+        let (handle, view) = janela_de_estado(cx);
+        cx.update_window(handle, |_, _, cx| view.update(cx, |w, _| w.state_path = Some(state.clone()))).unwrap();
+        let fechar = |cx: &mut TestAppContext| {
+            cx.update_window(handle, |_, window, cx| view.update(cx, |w, cx| w.should_close(window, cx))).unwrap()
+        };
+        // o primeiro fechar recupera e mostra o alerta, e a janela fica
+        assert!(!fechar(cx), "com a pendência, a janela não fecha");
+        cx.run_until_parked();
+        assert!(alerta_aberto(cx, handle), "o alerta abre");
+        fecha_alerta(cx, handle);
+        // a gravação do OK falha: uma pasta no caminho do temporário impede a escrita, e o arquivo segue legível
+        std::fs::create_dir(state.with_extension("json.tmp")).unwrap();
+        cx.update_window(handle, |_, _, cx| view.update(cx, |w, cx| w.confirma_aviso(cx))).unwrap();
+        cx.run_until_parked();
+        assert!(alerta_aberto(cx, handle), "o erro do OK aparece");
+        fecha_alerta(cx, handle);
+        assert!(state_file::aviso_pendente(&state).is_some(), "a pendência segue no arquivo");
+        // o fechar seguinte mostra o alerta uma vez, e o outro fecha: o OK que falhou não prende a janela
+        assert!(fechar(cx), "o fechar não fica preso: o alerta já foi mostrado nesta janela");
+        std::fs::remove_dir(state.with_extension("json.tmp")).unwrap();
+    }
+
+    /// Depois de uma recuperação por largura (o app fechou antes de avisar), abrir de novo mostra o alerta: a
+    /// pendência é do arquivo, não da memória.
+    #[gpui_kit::test]
+    fn abrir_com_pendencia_no_arquivo_abre_o_alerta(cx: &mut TestAppContext) {
+        let Some(casa) =
+            crate::tab::teste_casa::em_casa_temporaria("window::tests::abrir_com_pendencia_no_arquivo_abre_o_alerta")
+        else {
+            return;
+        };
+        let state = casa.join(".config").join("my-gui").join("state.json");
+        std::fs::create_dir_all(state.parent().unwrap()).unwrap();
+        state_com_producao_e_principal_corrompido(&state);
+        // a gravação de uma largura recupera pelo `.bak` e deixa a pendência; o app fecha sem avisar
+        state_file::set_table_column_widths(&state, "app.t", &HashMap::from([("id".into(), 64.0)])).unwrap();
+        assert!(state_file::aviso_pendente(&state).is_some());
+        let (handle, view) = abre_janela_inicial(cx);
+        cx.run_until_parked();
+        cx.update_window(handle, |_, window, cx| assert!(window.has_active_dialog(cx), "o alerta abre")).unwrap();
+        cx.read(|cx| {
+            assert_eq!(view.read(cx).environments.get("local"), Some(&state_file::Environment::Production));
+        });
     }
 
     #[test]
