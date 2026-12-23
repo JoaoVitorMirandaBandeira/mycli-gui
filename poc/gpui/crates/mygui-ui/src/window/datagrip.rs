@@ -15,7 +15,6 @@ use gpui_kit::{
 use mygui_db::{SavedConnection, datagrip, saved};
 
 use super::MainWindow;
-use super::connections::import_summary;
 use crate::theme::Palette;
 use crate::widgets::{button, primary};
 
@@ -29,7 +28,6 @@ struct Item {
 struct DatagripDialog {
     win: WeakEntity<MainWindow>,
     home: Option<PathBuf>,
-    path: Option<PathBuf>,
     items: Vec<Item>,
     without_tunnel: Vec<String>,
     warnings: Vec<String>,
@@ -44,7 +42,6 @@ impl DatagripDialog {
         let mut dialog = DatagripDialog {
             win,
             home: None,
-            path: None,
             items: Vec::new(),
             without_tunnel: Vec::new(),
             warnings: Vec::new(),
@@ -67,14 +64,13 @@ impl DatagripDialog {
                 (Some(home), Some(_)) => datagrip::read_home(home),
                 _ => Err("Não achei a pasta pessoal (HOME) para ler o DataGrip e gravar o ~/.myclirc.".to_string()),
             };
-            (home, path, taken, report)
+            (home, taken, report)
         });
         self.task = cx.spawn(async move |this, cx| {
-            let (home, path, taken, report) = work.await;
+            let (home, taken, report) = work.await;
             _ = this.update(cx, |dialog, cx| {
                 dialog.loading = false;
                 dialog.home = home;
-                dialog.path = path;
                 match (report, taken) {
                     (Ok(report), Ok(taken)) => {
                         dialog.set_report(report, &taken);
@@ -184,38 +180,39 @@ impl DatagripDialog {
             cx.notify();
             return;
         }
-        let Some(path) = self.path.clone() else {
-            self.error = Some("Não achei a pasta pessoal (HOME) para gravar o ~/.myclirc.".into());
-            cx.notify();
-            return;
+        // o aviso das conexões sem túnel vai no fim do resumo, que sai depois que o cofre responde (#22)
+        let without_tunnel: Vec<&str> = self
+            .items
+            .iter()
+            .filter(|item| item.selected && !item.exists && self.without_tunnel.contains(&item.conn.alias))
+            .map(|item| item.conn.alias.as_str())
+            .collect();
+        let sufixo = if without_tunnel.is_empty() {
+            String::new()
+        } else {
+            format!(
+                " {} conexão(ões) com SSH no DataGrip ficaram sem túnel (os arquivos não bastam para montar o túnel): {}.",
+                without_tunnel.len(),
+                without_tunnel.join(", ")
+            )
         };
-        match import_summary("DataGrip", &path, &selected) {
-            Ok(mut text) => {
-                let without_tunnel: Vec<&str> = self
-                    .items
-                    .iter()
-                    .filter(|item| item.selected && !item.exists && self.without_tunnel.contains(&item.conn.alias))
-                    .map(|item| item.conn.alias.as_str())
-                    .collect();
-                if !without_tunnel.is_empty() {
-                    text.push_str(&format!(
-                        " {} conexão(ões) com SSH no DataGrip ficaram sem túnel (os arquivos não bastam para \
-                         montar o túnel): {}.",
-                        without_tunnel.len(),
-                        without_tunnel.join(", ")
-                    ));
-                }
-                let win = self.win.clone();
+        // o diálogo fecha só quando a importação começa: um erro (arquivo ilegível, outra operação de senhas
+        // em andamento) fica na própria janela, com a seleção. O resumo sai depois de fechar, para o alerta
+        // não ser aberto sobre este diálogo
+        let win = self.win.clone();
+        match win.update(cx, |w, cx| w.importar_de("DataGrip", Ok(selected), sufixo, cx)) {
+            Ok(Ok(resumo)) => {
                 window.close_dialog(cx);
-                _ = win.update(cx, |w, cx| {
-                    w.saved_changed(cx);
-                    w.show_connection_error(&text, cx);
-                });
+                if let Some(texto) = resumo {
+                    _ = win.update(cx, |w, cx| w.show_connection_error(&texto, cx));
+                }
             }
-            Err(e) => {
+            Ok(Err(e)) => {
                 self.error = Some(e.into());
                 cx.notify();
             }
+            // a janela principal já fechou: nada a importar
+            Err(_) => window.close_dialog(cx),
         }
     }
 }
