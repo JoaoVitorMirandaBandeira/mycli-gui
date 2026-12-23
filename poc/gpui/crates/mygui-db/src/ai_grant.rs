@@ -5,7 +5,8 @@
 //! sessão (o chamador guarda o `HashSet` de donos).
 //!
 //! [`decide`] é a trava: lê o `state.json` e o `~/.myclirc` de caminhos recebidos, e recusa quando não
-//! consegue ler. O `state.json` é lido sem cair no `.bak` ([`state_file::load_estrito`]): o `.bak` é o
+//! consegue ler, e também enquanto o `state.json` tiver a pendência de recuperação sem OK no my-gui (#274).
+//! O `state.json` é lido sem cair no `.bak` ([`state_file::load_estrito`]): o `.bak` é o
 //! estado anterior, e pode não ter a marca de Produção ou ainda ter uma permissão já retirada. Produção
 //! também vale pelo servidor: quem
 //! aponta para o mesmo servidor de uma conexão salva marcada como Produção é recusado, qualquer que seja o
@@ -150,8 +151,8 @@ fn mesmo_servidor(info: &ConnInfo, origem: &AskOrigin) -> bool {
 }
 
 /// A decisão de acesso com o que está no disco agora. `Err` é recusa: o `state.json` ou o `~/.myclirc`
-/// não lê, ou o alias da origem não existe mais no `~/.myclirc` com o mesmo dono (renomeado, apagado ou
-/// repontado).
+/// não lê, o `state.json` foi recuperado e o alerta ainda não foi confirmado no my-gui (#274), ou o alias da
+/// origem não existe mais no `~/.myclirc` com o mesmo dono (renomeado, apagado ou repontado).
 pub fn decide(
     state: &Path,
     myclirc: Option<&Path>,
@@ -160,6 +161,12 @@ pub fn decide(
 ) -> Result<Acesso, String> {
     let doc = state_file::load_estrito(state)
         .map_err(|e| format!("não consegui ler o state.json ({e}), então não envio linhas"))?;
+    // as marcas de Produção ainda não foram conferidas no my-gui: nenhuma origem recebe linhas (como no MCP)
+    if state_file::recuperacao_pendente(&doc).is_some() {
+        return Err(
+            "o state.json foi recuperado da cópia anterior e as marcas de Produção ainda não foram conferidas: confirme o alerta do state.json no my-gui (se você o dispensou, ele volta ao fechar a janela, ao salvar uma conexão ou na próxima abertura). “Perguntar ao resultado” volta a atender depois do OK.".into(),
+        );
+    }
     let salvas = conexoes_salvas(myclirc)?;
     let marcadas = state_file::environments(&doc);
     // Produção pelo servidor: a origem sem alias (ou com outro alias) no mesmo servidor de uma conexão de
@@ -544,6 +551,41 @@ mod tests {
         fs::write(&state, "{ truncado").unwrap();
         assert_eq!(grants(&state_file::load_checked(&state).unwrap()).len(), 1);
         recusa_sem_mexer(&d, &state, &rc);
+    }
+
+    /// Com a pendência de recuperação no arquivo, a IA recusa (inclusive origem sem alias), e o OK libera de novo. A
+    /// marca de Produção que só a memória tinha entra no arquivo com o OK, e então a trava a vê.
+    #[test]
+    fn pendencia_recusa_ate_o_ok_e_o_ok_grava_a_producao_da_memoria() {
+        let d = dir("pendente");
+        let state = d.join("state.json");
+        let rc = myclirc(&d, "root:segredo@127.0.0.1:3398/demo");
+        grant(&state, "local", DONO).unwrap();
+        state_file::save(&state, &json!({})).unwrap(); // o `.bak` tem a permissão
+        fs::write(&state, "{ truncado").unwrap();
+        state_file::recupera(&state).unwrap();
+        let local = origem(Some("local"), "mysql://root@127.0.0.1:3398");
+        let erro = decide(&state, Some(&rc), &local, &HashSet::new()).unwrap_err();
+        assert!(erro.contains("recuperado") && erro.contains("alerta"), "{erro}");
+        let sem_alias = origem(None, "mysql://ana@10.0.0.9:3306");
+        let sessao = HashSet::from(["ana@10.0.0.9:3306".to_string()]);
+        assert!(decide(&state, Some(&rc), &sem_alias, &sessao).is_err());
+        // o OK sem marca nova: volta a valer a permissão
+        let sem = HashSet::new();
+        state_file::confirma_recuperacao(&state, &sem, &sem).unwrap();
+        assert_eq!(decide(&state, Some(&rc), &local, &HashSet::new()), Ok(Acesso::Permitida));
+
+        // a Produção que só a memória tinha: o OK a grava, e a trava recusa a origem
+        let d = dir("pendente-producao");
+        let state = d.join("state.json");
+        let rc = myclirc(&d, "root:segredo@127.0.0.1:3398/demo");
+        grant(&state, "local", DONO).unwrap();
+        state_file::save(&state, &json!({})).unwrap();
+        fs::write(&state, "{ truncado").unwrap();
+        state_file::recupera(&state).unwrap();
+        let memoria = HashSet::from(["local".to_string()]);
+        state_file::confirma_recuperacao(&state, &memoria, &sem).unwrap();
+        assert_eq!(decide(&state, Some(&rc), &local, &HashSet::new()), Ok(Acesso::Producao));
     }
 
     #[test]

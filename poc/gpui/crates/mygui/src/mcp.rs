@@ -1302,7 +1302,8 @@ mod tests {
         let texto = r["result"]["content"][0]["text"].as_str().unwrap();
         assert!(texto.contains("abra o my-gui") && !texto.contains("ilegível"), "{texto}");
         // confirmado no my-gui: as ferramentas voltam, e `local` continua escondida (a marca está no arquivo)
-        state_file::confirma_recuperacao(&state).unwrap();
+        let sem = HashSet::new();
+        state_file::confirma_recuperacao(&state, &sem, &sem).unwrap();
         let mut s = Server::new(Some(myclirc), Some(state), |_| {});
         let r = tool(&mut s, "list_connections", json!({}));
         assert_ne!(r["result"]["isError"], true, "{r}");

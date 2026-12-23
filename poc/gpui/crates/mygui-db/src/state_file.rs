@@ -16,8 +16,9 @@ use serde_json::Value;
 static ESCRITA: Mutex<()> = Mutex::new(());
 
 /// Chave de topo do documento com a pendência de recuperação (#274): presente, com qualquer valor, enquanto o
-/// aviso não foi confirmado no my-gui. O valor é `{"ilegivel": "<caminho>"}` quando havia arquivo ilegível guardado,
-/// ou `{}` quando o `state.json` tinha sumido. Fica no próprio arquivo: sobrevive às gravações e ao fechamento do app.
+/// aviso não foi confirmado no my-gui. O valor é `{"ilegivel": "<caminho>", "quando": <n>}` quando havia arquivo
+/// ilegível guardado, ou `{"quando": <n>}` quando o `state.json` tinha sumido. `quando` muda a cada recuperação nova
+/// ([`recuperacao_quando`]). Fica no próprio arquivo: sobrevive às gravações e ao fechamento do app.
 pub const RECUPERADO: &str = "recuperado";
 
 fn trava() -> MutexGuard<'static, ()> {
@@ -362,11 +363,19 @@ fn recupera_sem_trava(path: &Path) -> Result<(), StateError> {
         so_do_dono(path)?;
     }
     // sem arquivo ilegível agora, a pendência que o `.bak` já traz (com o ilegível de antes) não é rebaixada
-    let aviso = if tinha_arquivo {
+    let mut aviso = if tinha_arquivo {
         serde_json::json!({ "ilegivel": ilegivel.display().to_string() })
     } else {
         anterior.get(RECUPERADO).cloned().unwrap_or_else(|| serde_json::json!({}))
     };
+    // cada recuperação ganha um carimbo novo, maior que o da pendência que o `.bak` trazia (#274)
+    let quando = agora_ns().max(recuperacao_quando(&anterior).saturating_add(1));
+    if !aviso.is_object() {
+        aviso = serde_json::json!({});
+    }
+    if let Some(aviso) = aviso.as_object_mut() {
+        aviso.insert("quando".into(), quando.into());
+    }
     raiz(&mut anterior)?.insert(RECUPERADO.into(), aviso);
     let tmp = grava_temporario(path, &anterior)?;
     if tinha_arquivo {
@@ -395,14 +404,58 @@ pub fn aviso_pendente(path: &Path) -> Option<String> {
     recuperacao_pendente(&load_estrito(path).ok()?)
 }
 
-/// O OK do alerta de recuperação: tira a pendência do `state.json`. É estrita, como as decisões de segurança: se o
-/// arquivo não lê agora, erro e a pendência fica. Não recupera pelo `.bak`, senão uma recuperação nova (que põe outra
-/// pendência) seria apagada na mesma trava, sem aviso.
-pub fn confirma_recuperacao(path: &Path) -> Result<(), StateError> {
+/// O carimbo da pendência de recuperação: muda a cada recuperação nova, então a janela sabe se o alerta já mostrou
+/// aquela pendência. `0` se o documento não tem pendência ou se ela é de antes do carimbo.
+pub fn recuperacao_quando(doc: &Value) -> u64 {
+    doc.get(RECUPERADO).and_then(|aviso| aviso.get("quando")).and_then(Value::as_u64).unwrap_or(0)
+}
+
+/// O OK do alerta de recuperação (#274): na mesma escrita atômica que tira a pendência, grava no `state.json` as marcas
+/// que a sessão conhece e o arquivo recuperado perdeu: Produção (`producao`) e somente leitura (`somente_leitura`).
+/// Só acrescenta: nenhuma marca do arquivo sai, e em cada conexão só a chave da marca muda (o resto fica). Estrita,
+/// como as decisões de segurança: se o arquivo não lê agora, erro e a pendência fica. Não recupera pelo `.bak`, senão
+/// uma recuperação nova (que põe outra pendência) seria apagada na mesma trava, sem aviso.
+pub fn confirma_recuperacao(
+    path: &Path,
+    producao: &HashSet<String>,
+    somente_leitura: &HashSet<String>,
+) -> Result<(), StateError> {
     atualiza_estrito(path, |doc| {
+        let com_producao = environments(doc);
+        let com_somente_leitura = read_only_aliases(doc);
+        for alias in producao.iter().filter(|a| com_producao.get(*a) != Some(&Environment::Production)) {
+            grava_marca(doc, alias, "environment", "production".into())?;
+        }
+        for alias in somente_leitura.iter().filter(|a| !com_somente_leitura.contains(*a)) {
+            grava_marca(doc, alias, "read_only", Value::Bool(true))?;
+        }
         raiz(doc)?.remove(RECUPERADO);
         Ok(())
     })
+}
+
+/// Grava `connections.<alias>.<chave>` no documento, criando o que falta e mantendo as outras chaves da conexão.
+fn grava_marca(doc: &mut Value, alias: &str, chave: &str, valor: Value) -> Result<(), StateError> {
+    let root = raiz(doc)?;
+    let conexoes = root.entry("connections").or_insert_with(|| Value::Object(Default::default()));
+    if !conexoes.is_object() {
+        *conexoes = Value::Object(Default::default());
+    }
+    let conexoes = conexoes.as_object_mut().ok_or_else(|| io::Error::other("connections não é um objeto"))?;
+    let conexao = conexoes.entry(alias).or_insert_with(|| Value::Object(Default::default()));
+    if !conexao.is_object() {
+        *conexao = Value::Object(Default::default());
+    }
+    let conexao = conexao.as_object_mut().ok_or_else(|| io::Error::other("a conexão não é um objeto"))?;
+    conexao.insert(chave.into(), valor);
+    Ok(())
+}
+
+/// Nanossegundos desde a época Unix: o carimbo de uma recuperação (0 se o relógio está antes dela).
+fn agora_ns() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX))
 }
 
 /// Grava o documento de forma atômica, sem a trava: quem chama já a segura (ou é um teste). A versão anterior
@@ -807,10 +860,89 @@ mod tests {
         fs::write(&p, "{ truncado").unwrap();
         recupera(&p).unwrap();
         assert!(aviso_pendente(&p).is_some());
-        confirma_recuperacao(&p).unwrap();
+        confirma_recuperacao(&p, &HashSet::new(), &HashSet::new()).unwrap();
         assert!(aviso_pendente(&p).is_none());
         assert_eq!(environments(&load(&p)).get("prod"), Some(&Environment::Production));
         assert_eq!(load_session(&p).tabs[0].sql, "bom");
+    }
+
+    /// Recuperação de um `state.json` com as `conexoes` dadas: o `.bak` tem o documento com `hist` e as conexões, e o
+    /// principal (ilegível) vira o recuperado, com a pendência.
+    fn recuperado(nome: &str, conexoes: Value) -> PathBuf {
+        let p = dir(nome).join("state.json");
+        save(&p, &serde_json::json!({ "connections": conexoes, "hist": [1] })).unwrap();
+        save(&p, &serde_json::json!({ "hist": [2] })).unwrap(); // o `.bak` é o de cima
+        fs::write(&p, "{ truncado").unwrap();
+        recupera(&p).unwrap();
+        assert!(aviso_pendente(&p).is_some());
+        p
+    }
+
+    fn conjunto(itens: &[&str]) -> HashSet<String> {
+        itens.iter().map(|s| s.to_string()).collect()
+    }
+
+    /// O OK grava no arquivo as marcas que a sessão conhece e ele perdeu, e tira a pendência na mesma escrita. Só a
+    /// chave da marca muda na conexão: host e `ssh_host` ficam, e a conexão que não tem marca na sessão segue igual.
+    #[test]
+    fn ok_grava_no_arquivo_a_marca_que_so_a_memoria_tinha() {
+        let p = recuperado(
+            "ok-grava-marca",
+            serde_json::json!({
+                "outra": { "environment": "staging" },
+                "prod": { "host": "db.exemplo", "ssh_host": "bastion" }
+            }),
+        );
+        confirma_recuperacao(&p, &conjunto(&["local"]), &conjunto(&["prod"])).unwrap();
+        assert!(aviso_pendente(&p).is_none());
+        let doc = load_estrito(&p).unwrap();
+        assert_eq!(environments(&doc).get("local"), Some(&Environment::Production));
+        assert_eq!(environments(&doc).get("outra"), Some(&Environment::Staging));
+        assert_eq!(read_only_aliases(&doc), HashSet::from(["prod".to_string()]));
+        assert_eq!(
+            doc["connections"]["prod"],
+            serde_json::json!({ "host": "db.exemplo", "ssh_host": "bastion", "read_only": true })
+        );
+        assert_eq!(doc["hist"], serde_json::json!([1]));
+    }
+
+    /// O OK só acrescenta: marca do arquivo (Produção, somente leitura) não sai, mesmo sem a memória ter nada.
+    #[test]
+    fn ok_sem_marcas_da_memoria_nao_tira_nem_rebaixa_marca_do_arquivo() {
+        let p = recuperado(
+            "ok-nao-rebaixa",
+            serde_json::json!({
+                "prod": { "environment": "production", "read_only": true },
+                "outra": { "environment": "staging" }
+            }),
+        );
+        confirma_recuperacao(&p, &HashSet::new(), &HashSet::new()).unwrap();
+        let doc = load_estrito(&p).unwrap();
+        assert_eq!(environments(&doc).get("prod"), Some(&Environment::Production));
+        assert_eq!(environments(&doc).get("outra"), Some(&Environment::Staging));
+        assert_eq!(read_only_aliases(&doc), HashSet::from(["prod".to_string()]));
+    }
+
+    /// Marca que o arquivo já tem não é regravada, e a de somente leitura só entra se faltar.
+    #[test]
+    fn ok_com_marca_ja_no_arquivo_nao_mexe_nela() {
+        let p =
+            recuperado("ok-ja-tem", serde_json::json!({ "prod": { "environment": "production", "read_only": true } }));
+        confirma_recuperacao(&p, &conjunto(&["prod"]), &conjunto(&["prod"])).unwrap();
+        let doc = load_estrito(&p).unwrap();
+        assert_eq!(doc["connections"]["prod"], serde_json::json!({ "environment": "production", "read_only": true }));
+    }
+
+    /// O carimbo da pendência muda a cada recuperação nova, e a mesma pendência (lida de novo) tem o mesmo carimbo.
+    #[test]
+    fn recuperacao_nova_tem_carimbo_novo() {
+        let p = recuperado("carimbo", serde_json::json!({}));
+        let primeiro = recuperacao_quando(&load(&p));
+        assert!(primeiro > 0);
+        assert_eq!(recuperacao_quando(&load(&p)), primeiro);
+        fs::write(&p, "{ de novo truncado").unwrap();
+        recupera(&p).unwrap();
+        assert!(recuperacao_quando(&load(&p)) > primeiro);
     }
 
     /// O OK não recupera pelo `.bak`: com o principal ilegível de novo, recusa e não apaga a pendência.
@@ -822,7 +954,8 @@ mod tests {
         fs::write(&p, "{ truncado").unwrap();
         recupera(&p).unwrap();
         fs::write(&p, "{ de novo truncado").unwrap();
-        assert!(matches!(confirma_recuperacao(&p), Err(StateError::Unreadable(_))));
+        let sem = HashSet::new();
+        assert!(matches!(confirma_recuperacao(&p, &sem, &sem), Err(StateError::Unreadable(_))));
         assert_eq!(fs::read_to_string(&p).unwrap(), "{ de novo truncado");
         // o `.bak` (a versão "bom", que a recuperação não mexe) lê: a próxima recuperação põe a pendência de volta
         recupera(&p).unwrap();
