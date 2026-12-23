@@ -7,17 +7,23 @@
 //!
 //! Em volta disso ficam as regras da aba "Mapa": foco em vizinhos ([`focus`]), layout automático
 //! ([`layout`]), `JOIN` e `SELECT` pelo caminho mais curto ([`join_sql`], [`path_sql`]), o
-//! `ALTER TABLE` de uma ligação deduzida ([`add_foreign_key_sql`]) e o SVG ([`svg`]). Tudo é texto
-//! ou cálculo: nada aqui executa SQL.
+//! `ALTER TABLE` de uma ligação deduzida ([`add_foreign_key_sql`]), o SVG ([`svg`]) e a conferência
+//! de uma ligação deduzida nos dados ([`conferencia_sql`]), que a camada de banco roda só no clique.
+//! Tudo é texto ou cálculo: nada aqui executa SQL.
 use std::collections::HashMap;
 use std::fmt::Write as _;
 
+mod conferir;
 mod ddl;
 mod focus;
 mod join;
 mod layout;
 mod svg;
 
+pub use conferir::{
+    AMOSTRA, Acesso, Catalogo, Conferencia, LINHAS_VARREDURA, TEMPO_SEGUNDOS, Tipo, conferencia_sql, limite_sql,
+    recusa, recusa_plano, resumo,
+};
 pub use ddl::add_foreign_key_sql;
 pub use focus::{Focus, focus};
 pub use join::{join_sql, path_sql};
@@ -238,6 +244,8 @@ pub enum ErError {
     Declared(String),
     #[error("o foco aceita 1 ou 2 saltos, não {0}")]
     Hops(u8),
+    #[error("a conferência só lê ligação de uma coluna: {0}")]
+    Composta(String),
 }
 
 /// Posição de cada tabela pelo nome exato (`Users` e `users` são tabelas diferentes). Com nome
