@@ -113,6 +113,8 @@ impl MainWindow {
         let conn = self.active_connection(cx);
         if conn.read(cx).status.needs_password() {
             self.ask_password(conn, false, cx);
+        } else if conn.read(cx).status.needs_troca_senha() {
+            self.ask_troca_senha(conn, false, cx);
         } else {
             self.prompt_passphrase_if_needed(cx);
         }
@@ -128,6 +130,13 @@ impl MainWindow {
             // só a conexão da aba ativa pergunta, como a senha
             if self.active_connection(cx).entity_id() == conn.entity_id() {
                 self.ask_passphrase(conn.clone(), false, cx);
+            }
+            return;
+        }
+        if c.status.needs_troca_senha() {
+            // a senha expirada (#288) também só pergunta na aba ativa
+            if self.active_connection(cx).entity_id() == conn.entity_id() {
+                self.ask_troca_senha(conn.clone(), false, cx);
             }
             return;
         }

@@ -191,7 +191,10 @@ impl Tab {
                             *source.update_mut() = Some(spec);
                             tab.deliver_export(source, format, file, window, cx);
                         }
-                        Err(error) => show_error("UPDATE indisponível", error.to_string(), window, cx),
+                        Err(error) => {
+                            tab.avisa_senha_expirada(&error, cx);
+                            show_error("UPDATE indisponível", error.to_string(), window, cx);
+                        }
                     }
                 });
             }));
@@ -369,7 +372,10 @@ impl Tab {
                 match result {
                     Ok(message) => tab.toast(message, window, cx),
                     Err(DbError::Cancelled) => tab.toast("Transferência cancelada", window, cx),
-                    Err(error) => show_error("Falha na transferência", error.to_string(), window, cx),
+                    Err(error) => {
+                        tab.avisa_senha_expirada(&error, cx);
+                        show_error("Falha na transferência", error.to_string(), window, cx);
+                    }
                 }
             });
         });
