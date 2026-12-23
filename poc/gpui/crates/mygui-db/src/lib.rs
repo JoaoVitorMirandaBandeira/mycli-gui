@@ -17,6 +17,7 @@ mod palette;
 mod plan;
 mod protection;
 pub mod saved;
+pub mod saved_queries;
 mod schema;
 mod session;
 pub mod state_file;
