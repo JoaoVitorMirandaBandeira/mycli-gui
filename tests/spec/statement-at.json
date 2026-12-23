@@ -78,6 +78,12 @@
       "delimiter": "//"
     },
     {
+      "name": "bloco BEGIN NOT ATOMIC com DELIMITER usa o bloco inteiro",
+      "doc": "DELIMITER $$\nBEGIN NOT ATOMIC SET @value=1; UPDATE t SET col=‸2; END$$\nDELIMITER ;\nSELECT 3;",
+      "statement": "BEGIN NOT ATOMIC SET @value=1; UPDATE t SET col=2; END$$",
+      "delimiter": "$$"
+    },
+    {
       "name": "depois do DELIMITER ; volta ao ;",
       "doc": "DELIMITER //\nCREATE PROCEDURE p() BEGIN SELECT 1; END//\nDELIMITER ;\nSELECT ‸3;",
       "statement": "SELECT 3;",

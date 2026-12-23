@@ -77,6 +77,14 @@
     "error": "Use DELIMITER"
   },
   {
+    "name": "anonymous MariaDB block inside DELIMITER",
+    "sql": "DELIMITER $$\nBEGIN NOT ATOMIC SET @value=1; UPDATE t SET col=2; END$$\nDELIMITER ;\nSELECT 3;",
+    "statements": [
+      "BEGIN NOT ATOMIC SET @value=1; UPDATE t SET col=2; END",
+      "SELECT 3"
+    ]
+  },
+  {
     "name": "transaction",
     "sql": "BEGIN; SELECT 1; COMMIT;",
     "statements": [
