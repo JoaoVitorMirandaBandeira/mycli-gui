@@ -14,9 +14,11 @@ mod format;
 mod grid_query;
 mod join_links;
 mod lexer;
+pub mod params;
 pub mod production;
 mod readonly;
 mod simple_select;
+mod snippets;
 mod statements;
 
 pub use autocomplete::{
@@ -32,8 +34,10 @@ pub use format::{Token, TokenKind, format_sql, is_keyword, lex};
 pub use grid_query::apply_grid_clauses;
 pub use join_links::{JoinLink, SelectItem, join_links, select_items};
 pub use lexer::{is_js_space, trim_js};
+pub use params::{ParamError, Value as ParamValue, bind as bind_params, fields as param_fields};
 pub use readonly::{allowed_on_read_only, is_read_only, is_read_only_command, is_single_read_only};
 pub use simple_select::{SimpleSelect, simple_select};
+pub use snippets::{ExpandedSnippet, accepted_at, expanded_for, snippet_for};
 pub use statements::{Statement, statements};
 
 /// Acima deste tamanho o editor desliga autocomplete e recolhimento, como na v1.

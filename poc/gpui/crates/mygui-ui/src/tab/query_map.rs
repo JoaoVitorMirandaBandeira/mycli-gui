@@ -91,7 +91,7 @@ impl Tab {
                         return;
                     }
                     let sql = view.sql.clone();
-                    if matches!(tab.output, Output::Plan(_)) && tab.last_raw.trim() == sql.trim() {
+                    if matches!(tab.output, Output::Plan(_)) && tab.last_source.trim() == sql.trim() {
                         tab.show_query_map = false;
                         cx.notify();
                     } else {

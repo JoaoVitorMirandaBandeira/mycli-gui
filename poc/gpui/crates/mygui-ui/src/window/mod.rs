@@ -6,6 +6,7 @@
 mod commands;
 mod connections;
 mod datagrip;
+mod er_map;
 mod goto;
 mod header;
 pub use header::MACOS_TRAFFIC_LIGHTS;
@@ -88,6 +89,8 @@ pub(crate) fn sidebar_extent(cx: &App) -> f32 {
 }
 
 pub(crate) fn bind_keys(cx: &mut App) {
+    // execução (F5, Ctrl+Enter, Ctrl+E, Ctrl+Shift+Enter) não fica na janela: valeria para o filtro
+    // da lateral. Quem executa é a aba (`tab::key_bindings`); o mapa só revela o editor.
     cx.bind_keys([
         KeyBinding::new(secondary!("t"), NewTab, None),
         KeyBinding::new("alt-n", NewTab, None),
@@ -198,6 +201,7 @@ pub struct MainWindow {
     _save: Task<()>,
     /// Leitura do mapa do banco (◫ na lateral); um novo clique substitui o anterior.
     _er_map: Task<()>,
+    map: Option<er_map::OpenMap>,
     /// Leituras de definição de objetos em andamento (#35), uma por pedido; cada uma sai ao
     /// terminar, e fechar a janela cancela todas.
     definitions: HashMap<objects::DefinitionKey, Task<()>>,
@@ -274,6 +278,7 @@ impl MainWindow {
             close_prompt: false,
             _save: Task::ready(()),
             _er_map: Task::ready(()),
+            map: None,
             definitions: HashMap::new(),
             collapsed_groups: HashSet::new(),
             _subs: subs,
@@ -425,6 +430,7 @@ impl MainWindow {
     }
 
     fn open_query_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.revelar_aba(window, cx);
         let origin = self.active_tab().clone();
         let conn = origin.read(cx).connection().clone();
         let paths = cx.prompt_for_paths(gpui_kit::PathPromptOptions {
@@ -518,10 +524,8 @@ impl MainWindow {
         cx.notify();
     }
 
-    /// O `~/.myclirc` mudou (criar, editar, apagar): relê as conexões e atualiza o seletor sem
-    /// reiniciar. Destinos abertos de uma conexão editada reconectam com os dados novos; os de
-    /// uma conexão apagada saem da lista (as abas que já os usam seguem até fechar).
-    pub fn saved_changed(&mut self, cx: &mut Context<Self>) {
+    /// Relê o `~/.myclirc` e as marcas do `state.json` sem mexer nos destinos já abertos.
+    fn reload_saved(&mut self) {
         if let Some(path) = mygui_db::saved::myclirc_path() {
             self.saved = mygui_db::saved::load(&path);
         }
@@ -530,6 +534,13 @@ impl MainWindow {
             self.read_only = state_file::read_only_aliases(&doc);
             self.environments = state_file::environments(&doc);
         }
+    }
+
+    /// O `~/.myclirc` mudou (criar, editar, apagar): relê as conexões e atualiza o seletor sem
+    /// reiniciar. Destinos abertos de uma conexão editada reconectam com os dados novos; os de
+    /// uma conexão apagada saem da lista (as abas que já os usam seguem até fechar).
+    pub fn saved_changed(&mut self, cx: &mut Context<Self>) {
+        self.reload_saved();
         let keys: Vec<(String, String)> = self.targets.keys().cloned().collect();
         for key in keys {
             if key.0.is_empty() {
@@ -611,6 +622,36 @@ impl MainWindow {
         }
     }
 
+    /// Abre uma aba NOVA numa conexão salva, com `sql` no editor, e não executa nada: quem roda é o
+    /// usuário (#41). `database` vazio ou ausente usa o banco padrão da conexão. Não mexe nas abas que
+    /// já existem. Recusa conexão não salva e de Produção.
+    pub fn open_sql_tab(
+        &mut self,
+        alias: &str,
+        database: Option<&str>,
+        sql: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        if !self.saved.iter().any(|s| s.alias == alias) {
+            // o alias pode ter sido salvo depois de a janela abrir: relê antes de recusar
+            self.reload_saved();
+        }
+        let saved = self.saved.iter().any(|s| s.alias == alias);
+        // o ambiente também é o relido acima: Produção continua recusada mesmo com o alias novo
+        let production = self.environment(alias) == state_file::Environment::Production;
+        if let Some(motivo) = sql_tab_refusal(saved, production) {
+            return Err(format!("'{alias}': {motivo}"));
+        }
+        let db = database.filter(|d| !d.is_empty()).map(str::to_string);
+        let conn = self.target(Some(alias.to_string()), db, cx);
+        self.open_tab(sql, conn.clone(), window, cx);
+        if conn.read(cx).is_disconnected() {
+            conn.update(cx, |c, cx| c.reload(cx));
+        }
+        Ok(())
+    }
+
     /// Seletor de banco do cabeçalho: a aba ativa passa para o banco, na mesma conexão.
     pub fn choose_db(&mut self, db: &str, cx: &mut Context<Self>) {
         let alias = self.active_connection(cx).read(cx).alias.clone();
@@ -632,6 +673,7 @@ impl MainWindow {
     }
 
     pub fn activate(&mut self, i: usize, window: &mut Window, cx: &mut Context<Self>) {
+        self.revelar_aba(window, cx);
         self.tabs.ativar(i);
         self.sync_sidebar_target(cx);
         self.prompt_if_needed(cx);
@@ -821,7 +863,7 @@ impl MainWindow {
 
     /// ▶ Executar do cabeçalho: roda na aba ativa, onde quer que esteja o foco.
     pub fn run_active(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.active_tab().clone().update(cx, |t, cx| t.run(false, window, cx));
+        self.executar_aba(window, cx, |t, window, cx| t.run(false, window, cx));
     }
 
     /// ■ Cancelar do cabeçalho: cancela a consulta da aba ativa.
@@ -829,7 +871,15 @@ impl MainWindow {
         self.active_tab().clone().update(cx, |t, cx| t.cancel(window, cx));
     }
 
-    /// Fecha a aba `i`; com alterações pendentes na grade, pergunta antes.
+    /// Ctrl+W: com o mapa aberto, fecha só o mapa; sem ele, fecha a aba ativa.
+    fn close_ativa(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.revelar_aba(window, cx) {
+            self.close(self.tabs.ativa(), window, cx);
+        }
+    }
+
+    /// Fecha a aba `i`; com alterações pendentes na grade, pergunta antes. O mapa não sai aqui:
+    /// só sai quando a aba dele fecha de verdade (`close_now`).
     pub fn close(&mut self, i: usize, window: &mut Window, cx: &mut Context<Self>) {
         let Some(tab) = self.tabs.get(i) else { return };
         let transaction = tab.read(cx).has_managed_work();
@@ -866,6 +916,11 @@ impl MainWindow {
     /// Fechar a última aba abre uma vazia: a janela nunca fica sem editor. Uma consulta em
     /// andamento é cancelada no servidor (`KILL QUERY`) e as assinaturas da aba são soltas.
     fn close_now(&mut self, i: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(id) = self.tabs.get(i).map(|t| t.entity_id()) else { return };
+        // o mapa é da aba ativa: só sai se for a aba dele que fecha, e antes de a lista mudar
+        if self.map.as_ref().is_some_and(|m| m.tab == id) {
+            self.revelar_aba(window, cx);
+        }
         let Some(tab) = self.tabs.remover(i) else { return };
         self.tab_subs.remove(&tab.entity_id());
         // aba sem texto não vale reabrir (como na v1)
@@ -880,8 +935,11 @@ impl MainWindow {
         tab.read(cx).close_runner();
         if self.tabs.is_empty() {
             self.new_tab("", window, cx);
-        } else {
+        } else if self.map.is_none() {
             self.activate(self.tabs.ativa(), window, cx);
+        } else {
+            // com o mapa aberto, a aba ativa é a dele (que não fechou): `activate` o fecharia
+            cx.notify();
         }
         self.schedule_save(cx);
     }
@@ -1000,6 +1058,7 @@ impl MainWindow {
 
 impl Render for MainWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.check_map(cx);
         let p = Palette::of(cx);
         let width = f32::from(window.viewport_size().width);
         let header = header::render(self, &p, width, window.is_fullscreen(), cx);
@@ -1031,7 +1090,7 @@ impl Render for MainWindow {
         div()
             .key_context("MainWindow")
             .on_action(cx.listener(|this, _: &NewTab, window, cx| _ = this.new_tab("", window, cx)))
-            .on_action(cx.listener(|this, _: &CloseTab, window, cx| this.close(this.tabs.ativa(), window, cx)))
+            .on_action(cx.listener(|this, _: &CloseTab, window, cx| this.close_ativa(window, cx)))
             .on_action(cx.listener(|this, _: &NextTab, window, cx| this.cycle(1, window, cx)))
             .on_action(cx.listener(|this, _: &PrevTab, window, cx| this.cycle(-1, window, cx)))
             .on_action(cx.listener(|this, _: &OpenHistory, window, cx| this.open_history(window, cx)))
@@ -1068,17 +1127,14 @@ impl Render for MainWindow {
             .font_family(Palette::ui(cx))
             .text_size(px(14.))
             .child(header)
-            .child(
-                div().flex().flex_1().min_h_0().children(sidebar).child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .flex_1()
-                        .min_w_0()
-                        .child(tab_bar)
-                        .child(div().flex_1().min_h_0().child(self.active_tab().clone())),
-                ),
-            )
+            .child(div().flex().flex_1().min_h_0().children(sidebar).child(
+                div().flex().flex_col().flex_1().min_w_0().child(tab_bar).child(div().flex_1().min_h_0().child(
+                    match &self.map {
+                        Some(map) => map.view.clone().into_any_element(),
+                        None => self.active_tab().clone().into_any_element(),
+                    },
+                )),
+            ))
     }
 }
 
@@ -1128,6 +1184,7 @@ impl MainWindow {
             close_prompt: false,
             _save: Task::ready(()),
             _er_map: Task::ready(()),
+            map: None,
             definitions: HashMap::new(),
             collapsed_groups: HashSet::new(),
             _subs: Vec::new(),
@@ -1137,10 +1194,79 @@ impl MainWindow {
     }
 }
 
+/// Por que uma aba com SQL não abre numa conexão: não salva, ou de Produção (#41). `None` = pode abrir.
+fn sql_tab_refusal(saved: bool, production: bool) -> Option<&'static str> {
+    if !saved {
+        Some("a conexão não está salva no ~/.myclirc")
+    } else if production {
+        Some("a conexão é de Produção: o SQL não abre nela pelo MCP")
+    } else {
+        None
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use gpui_kit::{Bounds, TestAppContext, WindowBounds, WindowOptions, point, size};
+
+    #[test]
+    fn sql_tab_recusa_conexao_nao_salva_e_de_producao() {
+        assert!(sql_tab_refusal(false, false).is_some());
+        assert!(sql_tab_refusal(false, true).is_some());
+        assert!(sql_tab_refusal(true, true).is_some());
+        assert_eq!(sql_tab_refusal(true, false), None);
+    }
+
+    #[gpui_kit::test]
+    fn open_sql_tab_abre_aba_nova_com_o_sql_sem_executar_e_preserva_as_existentes(cx: &mut TestAppContext) {
+        let options = WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(Bounds::new(point(px(0.), px(0.)), size(px(900.), px(650.))))),
+            ..Default::default()
+        };
+        let (handle, view) = cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::init(cx);
+            gpui_kit::open_window(options, cx, |window, cx| {
+                let info_a = ConnInfo::from_url("mysql://test@127.0.0.1:1/db_a").unwrap();
+                let info_b = ConnInfo::from_url("mysql://test@127.0.0.1:1/db_b").unwrap();
+                let saved = vec![
+                    SavedConnection { alias: "a".into(), info: info_a.clone() },
+                    SavedConnection { alias: "b".into(), info: info_b },
+                ];
+                let home = Home { alias: Some("a".into()), info: info_a };
+                cx.new(|cx| MainWindow::for_test(home, saved, true, "SELECT 1", window, cx))
+            })
+            .unwrap()
+        });
+
+        cx.update_window(handle, |_, window, cx| {
+            view.update(cx, |win, cx| {
+                assert_eq!(win.tabs.itens().len(), 1);
+                let sql = "DELETE FROM pedidos WHERE id = 1;\n-- 'ação' \"aspas\"";
+                win.open_sql_tab("b", Some("db_b"), sql, window, cx).unwrap();
+                assert_eq!(win.tabs.itens().len(), 2);
+                assert_eq!(win.tabs.ativa(), 1);
+                // a aba que já existia fica como estava
+                let antiga = win.tabs.itens()[0].read(cx);
+                assert_eq!(antiga.editor.read(cx).value(), "SELECT 1");
+                assert_eq!(antiga.connection().read(cx).alias.as_deref(), Some("a"));
+                assert!(!antiga.is_running());
+                // a nova leva o SQL no editor, no destino pedido, e não dispara execução
+                let nova = win.tabs.itens()[1].read(cx);
+                assert_eq!(nova.editor.read(cx).value(), sql);
+                assert_eq!(nova.connection().read(cx).alias.as_deref(), Some("b"));
+                assert_eq!(nova.connection().read(cx).info.db.as_deref(), Some("db_b"));
+                assert!(!nova.is_running(), "open_sql_tab não pode executar o SQL");
+                // Produção com o dado de ambiente da janela continua recusada
+                win.environments.insert("b".into(), state_file::Environment::Production);
+                let r = win.open_sql_tab("b", None, "SELECT 2", window, cx);
+                assert!(r.unwrap_err().contains("Produção"));
+                assert_eq!(win.tabs.itens().len(), 2);
+            });
+        })
+        .unwrap();
+    }
 
     #[test]
     fn alias_action_preserva_aba_e_transacao_ao_trocar_para_outra_conexao() {

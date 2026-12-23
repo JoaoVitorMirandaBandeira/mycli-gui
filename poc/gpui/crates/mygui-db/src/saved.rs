@@ -1,4 +1,5 @@
 //! Conexões salvas: a seção `[alias_dsn]` do `~/.myclirc`, a mesma que o mycli e a v1 usam.
+use std::collections::HashSet;
 use std::fs;
 use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
@@ -46,25 +47,29 @@ pub fn load(path: &Path) -> Vec<SavedConnection> {
     fs::read_to_string(path).map(|text| parse(&text)).unwrap_or_default()
 }
 
-pub fn parse(text: &str) -> Vec<SavedConnection> {
+/// Linhas `alias = valor` da seção `[alias_dsn]`, com as regras de leitura do arquivo: o cabeçalho
+/// `[nome]` (com comentário opcional depois), linhas em branco e comentários (`#`, `;`) ignorados,
+/// nome vazio ignorado. Não olha se o valor é uma URL válida: quem chama decide (ver `parse`).
+fn section_entries(text: &str) -> impl Iterator<Item = (&str, &str)> {
     let mut inside = false;
-    let mut out: Vec<SavedConnection> = Vec::new();
-    for line in text.lines().map(str::trim) {
+    text.lines().map(str::trim).filter_map(move |line| {
         if let Some(rest) = line.strip_prefix('[') {
-            // cabeçalho `[nome]` com comentário opcional depois: `[alias_dsn] # ...`
-            let name = rest.split_once(']').map(|(n, _)| n.trim());
-            inside = name == Some("alias_dsn");
-            continue;
+            inside = rest.split_once(']').map(|(n, _)| n.trim()) == Some("alias_dsn");
+            return None;
         }
         if !inside || line.is_empty() || line.starts_with('#') || line.starts_with(';') {
-            continue;
+            return None;
         }
-        let Some((alias, url)) = line.split_once('=') else { continue };
+        let (alias, value) = line.split_once('=')?;
         let alias = alias.trim();
-        if alias.is_empty() {
-            continue;
-        }
-        let Ok(info) = ConnInfo::from_url(strip_quotes(strip_inline_comment(url))) else { continue };
+        (!alias.is_empty()).then_some((alias, value))
+    })
+}
+
+pub fn parse(text: &str) -> Vec<SavedConnection> {
+    let mut out: Vec<SavedConnection> = Vec::new();
+    for (alias, value) in section_entries(text) {
+        let Ok(info) = ConnInfo::from_url(strip_quotes(strip_inline_comment(value))) else { continue };
         // alias repetido: vale o último (como na v1), na posição da primeira ocorrência
         let saved = SavedConnection { alias: alias.to_string(), info };
         match out.iter_mut().find(|s| s.alias == saved.alias) {
@@ -73,6 +78,23 @@ pub fn parse(text: &str) -> Vec<SavedConnection> {
         }
     }
     out
+}
+
+/// Nomes ocupados na seção `[alias_dsn]`, inclusive os de linhas que `parse` não lê (URL inválida,
+/// por exemplo). Quem grava não pode tomar um desses nomes sem o usuário escolher.
+pub fn taken_aliases(text: &str) -> HashSet<String> {
+    section_entries(text).map(|(alias, _)| alias.to_string()).collect()
+}
+
+/// Nomes ocupados no arquivo, lidos agora. Ausente é vazio; ilegível (permissão, não UTF-8) é erro:
+/// nunca vira "nenhum alias", senão a gravação passaria por cima do que não deu para ler.
+pub fn read_taken_aliases(path: &Path) -> io::Result<HashSet<String>> {
+    read_for_edit(path).map(|text| taken_aliases(&text))
+}
+
+/// Mensagem para um nome que já existe no `~/.myclirc`, legível ou não (a mesma no formulário).
+pub fn ja_existe(alias: &str) -> String {
+    format!("Já existe uma conexão chamada “{alias}”.")
 }
 
 /// Nome de conexão aceito pelo gerenciador: letras, números, `_`, `.` e `-` (como na v1).
@@ -139,36 +161,51 @@ fn valid_line(alias: &str, info: &ConnInfo) -> io::Result<()> {
     Ok(())
 }
 
-/// Grava `alias` no arquivo (renomeando `old` quando o nome mudou) de forma atômica.
+/// Grava `alias` no arquivo (renomeando `old` quando o nome mudou) de forma atômica. Um nome que já
+/// existe no arquivo, legível ou não, é recusado (`AlreadyExists`) e o arquivo fica como está; editar
+/// a própria conexão (`old == alias`) não é isso.
 pub fn save(path: &Path, old: Option<&str>, alias: &str, info: &ConnInfo) -> io::Result<()> {
     if !valid_alias(alias) {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "Nome inválido: use só letras, números, _ . -"));
     }
     valid_line(alias, info)?;
     let mut text = read_for_edit(path)?;
+    if old != Some(alias) && taken_aliases(&text).contains(alias) {
+        return Err(io::Error::new(io::ErrorKind::AlreadyExists, ja_existe(alias)));
+    }
     if let Some(old) = old.filter(|o| *o != alias) {
         text = edit_text(&text, old, None);
     }
     write_atomic(path, &edit_text(&text, alias, Some(&info.to_url())))
 }
 
-/// Grava vários aliases numa única escrita atômica (a importação do DBeaver); lista vazia não toca
-/// no arquivo.
-pub fn save_many(path: &Path, entries: &[(&str, &ConnInfo)]) -> io::Result<()> {
-    if entries.is_empty() {
-        return Ok(());
-    }
-    if let Some((alias, _)) = entries.iter().find(|(a, _)| !valid_alias(a)) {
-        return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("Nome inválido: {alias}")));
-    }
-    for (alias, info) in entries {
-        valid_line(alias, info)?;
-    }
+/// Grava vários aliases numa única escrita atômica (a importação do DBeaver). Quem já existe no
+/// arquivo, legível ou não, não é tocado: a função devolve esses nomes e grava só os novos, lidos
+/// do mesmo texto. Se nenhum for novo, o arquivo não é escrito.
+pub fn save_many(path: &Path, entries: &[(&str, &ConnInfo)]) -> io::Result<Vec<String>> {
     let mut text = read_for_edit(path)?;
+    let taken = taken_aliases(&text);
+    let mut kept = Vec::new();
+    let mut new = Vec::new();
     for (alias, info) in entries {
+        if taken.contains(*alias) {
+            kept.push(alias.to_string());
+            continue;
+        }
+        if !valid_alias(alias) {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("Nome inválido: {alias}")));
+        }
+        valid_line(alias, info)?;
+        new.push((*alias, *info));
+    }
+    if new.is_empty() {
+        return Ok(kept);
+    }
+    for (alias, info) in new {
         text = edit_text(&text, alias, Some(&info.to_url()));
     }
-    write_atomic(path, &text)
+    write_atomic(path, &text)?;
+    Ok(kept)
 }
 
 /// Tira a senha da URL de `alias` (a senha foi para o cofre, #22) mexendo só nela: parâmetros,
@@ -509,6 +546,109 @@ mod tests {
         let done = strip_passwords(&path, &[("a", &a), ("b", &b_velho)]).unwrap();
         assert_eq!(done, ["a"]);
         assert_eq!(fs::read_to_string(&path).unwrap(), "[alias_dsn]\na = mysql://u@h/?x=1\nb = mysql://u:q@h/\n");
+        _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn nomes_ocupados_incluem_as_linhas_ilegiveis() {
+        let text = "[main]\nx = 1\n[alias_dsn]  # conexões\n# comentário\n; outro\nlegivel = mysql://u@h/db\nruim = http://x  # nota\n  espacado   =   mysql://u@h/  \nCaixa = mysql://u@h/\n[Alias_DSN]\nnao = mysql://u@h/\n[outra]\nfora = 1\n";
+        let taken = taken_aliases(text);
+        let mut nomes: Vec<&str> = taken.iter().map(String::as_str).collect();
+        nomes.sort();
+        assert_eq!(nomes, ["Caixa", "espacado", "legivel", "ruim"]);
+        // o mesmo critério de `edit_text`: cada nome ocupado tem uma linha que a remoção acharia
+        for nome in &taken {
+            assert_ne!(edit_text(text, nome, None), text, "{nome}");
+        }
+        for fora in ["x", "fora", "nao", "comentário", "outro"] {
+            assert!(!taken.contains(fora), "{fora}");
+            assert_eq!(edit_text(text, fora, None), text, "{fora}");
+        }
+    }
+
+    #[test]
+    fn save_nao_sobrescreve_nome_ilegivel() {
+        let d = dir("ilegivel-save");
+        let path = d.join(".myclirc");
+        let original = "[alias_dsn]\na = mysql://u@h/a\nruim = http://x  # nota\n";
+        fs::write(&path, original).unwrap();
+        let info = ConnInfo::from_url("mysql://u@h/nova").unwrap();
+        // criar com o nome de uma linha ilegível, ou renomear para ele: recusa e não mexe no arquivo
+        let err = save(&path, None, "ruim", &info).unwrap_err();
+        assert_eq!((err.kind(), err.to_string()), (io::ErrorKind::AlreadyExists, ja_existe("ruim")));
+        assert_eq!(save(&path, Some("a"), "ruim", &info).unwrap_err().kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read_to_string(&path).unwrap(), original);
+        // editar a própria conexão e renomear para um nome livre continuam funcionando
+        save(&path, Some("a"), "a", &info).unwrap();
+        save(&path, Some("a"), "b", &info).unwrap();
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(text.contains("ruim = http://x  # nota\n"), "{text}");
+        assert_eq!(load(&path).iter().map(|s| s.alias.as_str()).collect::<Vec<_>>(), ["b"]);
+        _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn save_many_preserva_a_linha_ilegivel_e_grava_so_os_novos() {
+        let d = dir("many-ilegivel");
+        let path = d.join(".myclirc");
+        let ruim = "ruim = http://x  # nota\r\n";
+        fs::write(&path, format!("[main]\r\nx = 1\r\n[alias_dsn]\r\n{ruim}local = mysql://u@h/db\r\n")).unwrap();
+        let info = ConnInfo::from_url("mysql://u@h/nova").unwrap();
+        let kept = save_many(&path, &[("ruim", &info), ("local", &info), ("nova", &info)]).unwrap();
+        assert_eq!(kept, ["ruim", "local"]);
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(text.contains(ruim), "{text}");
+        assert!(!text.replace("\r\n", "").contains('\n'), "fim de linha misturado: {text:?}");
+        assert_eq!(load(&path).iter().map(|s| s.alias.as_str()).collect::<Vec<_>>(), ["local", "nova"]);
+        _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn save_many_sem_nome_novo_nao_escreve() {
+        let d = dir("many-nada");
+        let path = d.join(".myclirc");
+        let original = "[alias_dsn]\nruim = http://x\nlocal = mysql://u@h/db\n";
+        fs::write(&path, original).unwrap();
+        let info = ConnInfo::from_url("mysql://u@h/").unwrap();
+        assert_eq!(save_many(&path, &[("ruim", &info), ("local", &info)]).unwrap(), ["ruim", "local"]);
+        assert_eq!(fs::read_to_string(&path).unwrap(), original);
+        assert!(!d.join(".myclirc.tmp").exists());
+        _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn nome_que_nao_se_le_nao_vira_nenhum_alias() {
+        let d = dir("ilegivel-leitura");
+        let path = d.join(".myclirc");
+        let info = ConnInfo::from_url("mysql://u@h/").unwrap();
+        // ausente é lista vazia (pode criar); não UTF-8 é erro, e a gravação não toca no arquivo
+        assert!(read_taken_aliases(&path).unwrap().is_empty());
+        let bruto = [b'[', b'a', 0xff, b'\n'];
+        fs::write(&path, bruto).unwrap();
+        assert!(read_taken_aliases(&path).is_err());
+        assert!(save_many(&path, &[("nova", &info)]).is_err());
+        assert!(save(&path, None, "nova", &info).is_err());
+        assert_eq!(fs::read(&path).unwrap(), bruto);
+        // diretório no lugar do arquivo também é erro
+        let como_pasta = d.join("pasta");
+        fs::create_dir(&como_pasta).unwrap();
+        assert!(read_taken_aliases(&como_pasta).is_err());
+        assert!(save_many(&como_pasta, &[("nova", &info)]).is_err());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let legivel = "[alias_dsn]\nruim = http://x\n";
+            fs::write(&path, legivel).unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o000)).unwrap();
+            // root lê qualquer arquivo: a parte da permissão só vale se a leitura de fato falha
+            if fs::read(&path).is_err() {
+                assert!(read_taken_aliases(&path).is_err());
+                assert!(save_many(&path, &[("nova", &info)]).is_err());
+                assert!(save(&path, None, "nova", &info).is_err());
+            }
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+            assert_eq!(fs::read_to_string(&path).unwrap(), legivel);
+        }
         _ = fs::remove_dir_all(&d);
     }
 
