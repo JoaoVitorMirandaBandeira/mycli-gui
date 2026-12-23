@@ -14,16 +14,22 @@ pub const SQL_VISTO: usize = 300;
 /// Linhas da árvore de bloqueios desenhadas no máximo; passando disso, o painel avisa.
 pub const LINHAS_ARVORE: usize = 400;
 
-/// Os processos que casam com o filtro: ativos primeiro, mais tempo dentro de cada grupo e, em
-/// empate, pelo id (assim as linhas não trocam de lugar a cada leitura).
-pub fn lista_processos<'a>(processos: &'a [Processo], filtro: &str) -> Vec<&'a Processo> {
+/// As posições (em `processos`) dos que casam com o filtro: ativos primeiro, mais tempo dentro de cada
+/// grupo e, em empate, pelo id (assim as linhas não trocam de lugar a cada leitura). Devolve posições
+/// para a tela não copiar os processos a cada desenho.
+pub fn ordem_processos(processos: &[Processo], filtro: &str) -> Vec<usize> {
     let needle = filtro.trim().to_lowercase();
-    let mut out: Vec<&Processo> = processos.iter().filter(|p| needle.is_empty() || casa(p, &needle)).collect();
-    out.sort_by(|a, b| e_inativo(a).cmp(&e_inativo(b)).then(b.tempo_s.cmp(&a.tempo_s)).then(a.id.cmp(&b.id)));
+    let mut out: Vec<usize> =
+        (0..processos.len()).filter(|&i| needle.is_empty() || casa(&processos[i], &needle)).collect();
+    out.sort_by(|&a, &b| {
+        let (a, b) = (&processos[a], &processos[b]);
+        e_inativo(a).cmp(&e_inativo(b)).then(b.tempo_s.cmp(&a.tempo_s)).then(a.id.cmp(&b.id))
+    });
     out
 }
 
-/// O filtro procura no id, usuário, host, banco, comando, estado e SQL, sem diferença de caixa.
+/// O filtro procura no id, usuário, host, banco, comando, estado e SQL, sem diferença de caixa. O SQL é
+/// o corte que a lista traz (o começo da consulta).
 fn casa(p: &Processo, needle: &str) -> bool {
     let contem = |s: &str| s.to_lowercase().contains(needle);
     contem(&p.id.to_string())
@@ -51,23 +57,34 @@ pub fn e_deste_painel(p: &Processo, proprio: Option<u64>) -> bool {
 }
 
 /// O processo que a confirmação do `KILL` mostrou. O comando segue o id; usuário e host dizem se o
-/// id ainda é o mesmo processo na hora de executar.
+/// id ainda é o mesmo processo na hora de executar. O tamanho e o MD5 são da consulta inteira, para
+/// reconferir o `KILL QUERY` mesmo quando a tela só tem o corte.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Alvo {
     pub id: u64,
     pub usuario: String,
     pub host: String,
     pub sql: Option<String>,
+    pub sql_tamanho: Option<u64>,
+    pub sql_md5: Option<String>,
 }
 
 impl Alvo {
     pub fn de(p: &Processo) -> Self {
-        Alvo { id: p.id, usuario: p.usuario.clone(), host: p.host.clone(), sql: p.sql.clone() }
+        Alvo {
+            id: p.id,
+            usuario: p.usuario.clone(),
+            host: p.host.clone(),
+            sql: p.sql.clone(),
+            sql_tamanho: p.sql_tamanho,
+            sql_md5: p.sql_md5.clone(),
+        }
     }
 }
 
 /// Confere o alvo com a lista mais nova do servidor. `Err` traz o motivo para o usuário: nesse caso
-/// nada é encerrado.
+/// nada é encerrado. O `KILL QUERY` exige a mesma consulta: o mesmo tamanho e o mesmo MD5 do texto
+/// inteiro, e sem tamanho ou MD5 de referência a conferência recusa.
 pub fn confere_alvo(atual: &[Processo], alvo: &Alvo, so_consulta: bool) -> Result<(), String> {
     let Some(p) = atual.iter().find(|p| p.id == alvo.id) else {
         return Err(format!("O processo {} já não existe. Nada foi encerrado.", alvo.id));
@@ -75,8 +92,12 @@ pub fn confere_alvo(atual: &[Processo], alvo: &Alvo, so_consulta: bool) -> Resul
     if p.usuario != alvo.usuario || p.host != alvo.host {
         return Err(format!("O id {} agora é de outro usuário ou host. Nada foi encerrado.", alvo.id));
     }
-    if so_consulta && (alvo.sql.as_deref().is_none_or(|s| s.trim().is_empty()) || p.sql != alvo.sql) {
-        return Err("o processo já está em outra consulta. Nada foi encerrado.".into());
+    if so_consulta {
+        let tem_texto = alvo.sql.as_deref().is_some_and(|s| !s.trim().is_empty());
+        let mesma = alvo.sql_md5.is_some() && p.sql_tamanho == alvo.sql_tamanho && p.sql_md5 == alvo.sql_md5;
+        if !tem_texto || !mesma {
+            return Err("o processo já está em outra consulta. Nada foi encerrado.".into());
+        }
     }
     Ok(())
 }
@@ -212,6 +233,7 @@ pub fn texto_ciclo(ciclo: &[u64]) -> String {
 mod tests {
     use super::*;
 
+    /// Um processo; o tamanho e o MD5 saem do próprio `sql` (o MD5 é sintético: muda com o texto).
     fn proc(id: u64, usuario: &str, host: &str, tempo_s: u64, sql: Option<&str>) -> Processo {
         Processo {
             id,
@@ -222,11 +244,18 @@ mod tests {
             tempo_s,
             estado: None,
             sql: sql.map(String::from),
+            sql_tamanho: sql.map(|s| s.chars().count() as u64),
+            sql_md5: sql.map(|s| format!("md5:{s}")),
         }
     }
 
     fn bl(bloqueado: u64, bloqueador: u64, tabela: Option<&str>) -> Bloqueio {
         Bloqueio { bloqueado, bloqueador, tabela: tabela.map(String::from), sql: None }
+    }
+
+    /// Os ids na ordem em que a tela os mostra.
+    fn ids(lista: &[Processo], filtro: &str) -> Vec<u64> {
+        ordem_processos(lista, filtro).into_iter().map(|i| lista[i].id).collect()
     }
 
     #[test]
@@ -239,30 +268,47 @@ mod tests {
             lista.push(p);
         }
         assert!(e_longo(&lista[0]));
-        assert_eq!(lista_processos(&lista, "").iter().map(|p| p.id).collect::<Vec<_>>(), [2, 1, 6, 5, 4, 3]);
+        assert_eq!(ids(&lista, ""), [2, 1, 6, 5, 4, 3]);
     }
 
     #[test]
-    fn kill_query_confere_sql_completo_e_kill_so_confere_dono() {
-        let sql = format!("SELECT '{}'", "a".repeat(1100));
-        let p = proc(7, "app", "h", 30, Some(&sql));
+    fn kill_query_confere_a_consulta_inteira_e_kill_so_confere_dono() {
+        // a lista traz só o corte de 1000 caracteres: a mesma cabeça com outro final não pode passar
+        let corte = "a".repeat(1000);
+        let p = Processo {
+            sql: Some(corte),
+            sql_tamanho: Some(1100),
+            sql_md5: Some("md5-1".into()),
+            ..proc(7, "app", "h", 30, None)
+        };
         let alvo = Alvo::de(&p);
         assert_eq!(confere_alvo(std::slice::from_ref(&p), &alvo, true), Ok(()));
-        let outro_sql = format!("{sql} + 1");
-        for sql in [Some(outro_sql.as_str()), None, Some("")] {
-            let atual = [proc(7, "app", "h", 1, sql)];
-            assert!(confere_alvo(&atual, &alvo, true).unwrap_err().contains("o processo já está em outra consulta"));
-            assert_eq!(confere_alvo(&atual, &alvo, false), Ok(()));
+        let mudou = [
+            // mesmo corte, outro final: só o MD5 denuncia
+            Processo { sql_md5: Some("md5-2".into()), ..p.clone() },
+            // mesmo corte, mais longa: o tamanho denuncia
+            Processo { sql_tamanho: Some(1101), ..p.clone() },
+            // o servidor não deu tamanho nem MD5 (INFO nulo)
+            Processo { sql: None, sql_tamanho: None, sql_md5: None, ..p.clone() },
+        ];
+        for atual in &mudou {
+            let atual = std::slice::from_ref(atual);
+            assert!(confere_alvo(atual, &alvo, true).unwrap_err().contains("o processo já está em outra consulta"));
+            // o KILL de conexão não olha a consulta: continua conferindo só o dono
+            assert_eq!(confere_alvo(atual, &alvo, false), Ok(()));
         }
-        let sem_sql = proc(7, "app", "h", 0, None);
-        assert!(confere_alvo(std::slice::from_ref(&sem_sql), &Alvo::de(&sem_sql), true).is_err());
+        // sem MD5 de referência, o KILL QUERY não tem o que conferir
+        let sem_md5 = Alvo { sql_md5: None, ..alvo.clone() };
+        assert!(confere_alvo(std::slice::from_ref(&p), &sem_md5, true).is_err());
+        // processo ocioso (sem consulta): o KILL QUERY não tem o que encerrar
+        let ocioso = proc(7, "app", "h", 0, None);
+        assert!(confere_alvo(std::slice::from_ref(&ocioso), &Alvo::de(&ocioso), true).is_err());
     }
 
     #[test]
     fn processos_mais_longos_primeiro_e_empate_pelo_id() {
         let lista = [proc(3, "a", "h", 5, None), proc(9, "b", "h", 20, None), proc(4, "c", "h", 5, None)];
-        let ids: Vec<u64> = lista_processos(&lista, "").iter().map(|p| p.id).collect();
-        assert_eq!(ids, [9, 3, 4]);
+        assert_eq!(ids(&lista, ""), [9, 3, 4]);
     }
 
     #[test]
@@ -271,12 +317,12 @@ mod tests {
             proc(1, "Ana", "10.0.0.5", 1, Some("SELECT * FROM pedidos")),
             proc(2, "bruno", "10.0.0.6", 1, Some("UPDATE contas SET x = 1")),
         ];
-        assert_eq!(lista_processos(&lista, "ANA")[0].id, 1);
-        assert_eq!(lista_processos(&lista, "pedidos")[0].id, 1);
-        assert_eq!(lista_processos(&lista, "contas")[0].id, 2);
-        assert_eq!(lista_processos(&lista, "2")[0].id, 2);
-        assert!(lista_processos(&lista, "nada-disso").is_empty());
-        assert_eq!(lista_processos(&lista, "  ").len(), 2);
+        assert_eq!(ids(&lista, "ANA")[0], 1);
+        assert_eq!(ids(&lista, "pedidos")[0], 1);
+        assert_eq!(ids(&lista, "contas")[0], 2);
+        assert_eq!(ids(&lista, "2")[0], 2);
+        assert!(ids(&lista, "nada-disso").is_empty());
+        assert_eq!(ids(&lista, "  ").len(), 2);
     }
 
     #[test]

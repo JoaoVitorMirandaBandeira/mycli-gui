@@ -38,8 +38,12 @@ pub struct Processo {
     pub comando: String,
     pub tempo_s: u64,
     pub estado: Option<String>,
-    /// A instrução completa em curso, preservada para reconferir o alvo de `KILL QUERY`.
+    /// A instrução em curso, cortada em `SQL_MAX_CHARS` (a lista não traz o texto inteiro).
     pub sql: Option<String>,
+    /// Tamanho, em caracteres, da instrução inteira (`CHAR_LENGTH(INFO)`).
+    pub sql_tamanho: Option<u64>,
+    /// MD5 da instrução inteira (`MD5(INFO)`): com o tamanho, reconfere o alvo de `KILL QUERY` depois do corte.
+    pub sql_md5: Option<String>,
 }
 
 /// Uma espera de bloqueio: `bloqueado` espera pelo `bloqueador` (ids de processo, os mesmos do `KILL`).
@@ -122,8 +126,7 @@ impl Session {
     /// Processos do servidor. MySQL 8.0.22+ lê `performance_schema.processlist`; se ele não existir,
     /// ou vier vazio (o Performance Schema desligado), cai para `information_schema.processlist`.
     pub fn processos(&mut self, info: &ServerInfo) -> PainelResult<Vec<Processo>> {
-        // as duas tabelas têm as mesmas colunas (ID, USER, HOST, DB, COMMAND, TIME, STATE, INFO)
-        let colunas = "ID, USER, HOST, DB, COMMAND, TIME, STATE, INFO";
+        let colunas = colunas_processos();
         if !info.is_mariadb() && info.numbers() >= [8, 0, 22] {
             let sql = format!("SELECT {colunas} FROM performance_schema.processlist");
             match self.query(&sql, usize::MAX) {
@@ -485,7 +488,13 @@ fn replicas_de(set: &ResultSet) -> PainelResult<Vec<Replica>> {
         .collect())
 }
 
-/// Processos das colunas `ID, USER, HOST, DB, COMMAND, TIME, STATE, INFO` (ou as do `performance_schema`).
+/// As colunas de `processlist` que o painel lê, nas duas fontes (mesmos nomes). O `INFO` vem cortado, com o
+/// tamanho e o MD5 do texto inteiro: a lista não traz a consulta completa a cada tique.
+fn colunas_processos() -> String {
+    format!("ID, USER, HOST, DB, COMMAND, TIME, STATE, LEFT(INFO, {SQL_MAX_CHARS}), CHAR_LENGTH(INFO), MD5(INFO)")
+}
+
+/// Processos das colunas de [`colunas_processos`] (ou as do `performance_schema`, na mesma ordem).
 fn processos_de(set: &ResultSet) -> Vec<Processo> {
     set.rows
         .iter()
@@ -499,6 +508,8 @@ fn processos_de(set: &ResultSet) -> Vec<Processo> {
                 tempo_s: texto(row, 5).and_then(|t| t.parse().ok()).unwrap_or(0),
                 estado: texto(row, 6).filter(|s| !s.is_empty()),
                 sql: texto(row, 7).filter(|s| !s.is_empty()),
+                sql_tamanho: texto(row, 8).and_then(|t| t.parse().ok()),
+                sql_md5: texto(row, 9).filter(|s| !s.is_empty()),
             })
         })
         .collect()
@@ -643,13 +654,48 @@ mod tests {
     }
 
     #[test]
-    fn processo_preserva_sql_alem_do_corte_da_tela() {
-        let sql = format!("SELECT '{}'", "é".repeat(1500));
+    fn processo_traz_o_corte_o_tamanho_e_o_md5_do_sql_inteiro() {
+        // a consulta tem 1500 caracteres: o servidor devolve os 1000 primeiros, o tamanho e o MD5 do todo
+        let corte = "é".repeat(1000);
         let s = set(
             &[],
-            vec![linha(&[Some("7"), Some("app"), Some("h"), None, Some("Query"), Some("1"), None, Some(&sql)])],
+            vec![linha(&[
+                Some("7"),
+                Some("app"),
+                Some("h"),
+                None,
+                Some("Query"),
+                Some("1"),
+                None,
+                Some(&corte),
+                Some("1500"),
+                Some("0123456789abcdef0123456789abcdef"),
+            ])],
         );
-        assert_eq!(processos_de(&s)[0].sql.as_deref(), Some(sql.as_str()));
+        let p = &processos_de(&s)[0];
+        assert_eq!(p.sql.as_deref(), Some(corte.as_str()));
+        assert_eq!(p.sql_tamanho, Some(1500));
+        assert_eq!(p.sql_md5.as_deref(), Some("0123456789abcdef0123456789abcdef"));
+    }
+
+    #[test]
+    fn processlist_nao_traz_o_info_inteiro() {
+        let colunas = colunas_processos();
+        assert!(colunas.contains("LEFT(INFO, 1000)"), "{colunas}");
+        assert!(colunas.contains("CHAR_LENGTH(INFO)") && colunas.contains("MD5(INFO)"), "{colunas}");
+        // o INFO só aparece dentro de uma função: nenhum `INFO` solto pede o texto inteiro
+        assert_eq!(colunas.matches("INFO").count(), colunas.matches("(INFO").count(), "{colunas}");
+    }
+
+    #[test]
+    fn processo_sem_info_fica_sem_sql_tamanho_nem_md5() {
+        // INFO NULL (conexão ociosa): nada disso existe, e a conferência do KILL QUERY recusa
+        let s = set(
+            &[],
+            vec![linha(&[Some("7"), Some("app"), Some("h"), None, Some("Sleep"), None, None, None, None, None])],
+        );
+        let p = &processos_de(&s)[0];
+        assert_eq!((p.sql.as_deref(), p.sql_tamanho, p.sql_md5.as_deref()), (None, None, None));
     }
 
     #[test]

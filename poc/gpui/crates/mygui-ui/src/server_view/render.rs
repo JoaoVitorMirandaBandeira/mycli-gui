@@ -166,20 +166,26 @@ impl ServerView {
             Some(Err(motivo)) => return corpo.child(div().text_color(p.err).child(motivo.clone())),
             Some(Ok(lista)) => lista,
         };
-        let linhas: Vec<Processo> = regras::lista_processos(lista, &filtro).into_iter().cloned().collect();
+        // só as posições que casam com o filtro: os processos ficam em `self.processos`, sem copiar a cada desenho
+        let ordem = regras::ordem_processos(lista, &filtro);
         corpo = corpo.child(div().text_size(px(12.)).text_color(p.mut_).child(format!(
             "{} de {} processo(s) · ativos primeiro, por tempo",
-            linhas.len(),
+            ordem.len(),
             lista.len()
         )));
-        let total = linhas.len();
+        let total = ordem.len();
         // lista virtual: só as linhas à vista são montadas
         let tabela = uniform_list(
             "server-processos",
             total,
             cx.processor(move |this, range: Range<usize>, _, cx| -> Vec<AnyElement> {
                 let p = Palette::of(cx);
-                range.map(|i| this.linha_processo(&linhas[i], somente, &p, cx).into_any_element()).collect()
+                // a ordem foi feita com esta lista: a leitura nova chega com novo desenho, então os índices batem
+                let Some(Ok(lista)) = &this.processos else { return vec![] };
+                range
+                    .filter_map(|i| ordem.get(i).and_then(|&j| lista.get(j)))
+                    .map(|proc| this.linha_processo(proc, somente, &p, cx).into_any_element())
+                    .collect()
             }),
         )
         .w_full()

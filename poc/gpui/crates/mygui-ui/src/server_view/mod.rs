@@ -12,8 +12,8 @@ use std::time::Duration;
 
 use gpui_kit::component::input::{EditorState, InputEvent, InputState};
 use gpui_kit::{
-    App, AppContext as _, Context, Entity, EntityId, FocusHandle, Focusable as _, KeyBinding, SharedString,
-    Subscription, Task, WeakEntity, Window, actions,
+    App, AppContext as _, Context, Entity, EntityId, FocusHandle, KeyBinding, SharedString, Subscription, Task,
+    WeakEntity, Window, actions,
 };
 use mygui_db::server_panel::{
     self, Amostra, Bloqueio, Cadeias, PainelError, PainelResult, Processo, Pulso, Replica, TopConsultas, kill_processo,
@@ -177,18 +177,12 @@ impl MainWindow {
         cx.notify();
     }
 
-    /// Fecha o painel: encerra a leitura, a sessão e a consulta em curso. Não devolve o foco: quem
-    /// fecha usa `foca_editor` antes, porque daqui não há `Window`.
+    /// Fecha o painel: encerra a leitura, a sessão e a consulta em curso. Não mexe no foco: quem precisa
+    /// mostrar o editor usa `revelar_aba`, que fecha o painel e foca o editor.
     pub(crate) fn close_server_panel(&mut self, cx: &mut Context<Self>) {
         let Some(panel) = self.server_panel.take() else { return };
         panel.update(cx, |p, cx| p.encerra(cx));
         cx.notify();
-    }
-
-    /// Devolve o foco ao editor da aba ativa.
-    pub(crate) fn foca_editor(&self, window: &mut Window, cx: &mut Context<Self>) {
-        let editor = self.active_tab().read(cx).editor.clone();
-        window.focus(&editor.focus_handle(cx), cx);
     }
 
     /// O trabalho de fechar o app: cancela no servidor a consulta do painel, se houver uma em curso.
@@ -220,7 +214,7 @@ impl ServerView {
                 }
             }));
         }
-        subs.push(cx.observe(&conn, |v, conn, cx| v.conexao_mudou(&conn, cx)));
+        subs.push(cx.observe_in(&conn, window, |v, conn, window, cx| v.conexao_mudou(&conn, window, cx)));
         ServerView {
             main,
             conn,
@@ -422,13 +416,13 @@ impl ServerView {
 
     /// O destino mudou de dados (conexão editada) ou caiu: o painel não lê mais por ele, então fecha.
     /// Nunca troca `info` nem a sessão por dentro: uma leitura em voo não pode misturar servidores.
-    fn conexao_mudou(&mut self, conn: &Entity<Connection>, cx: &mut Context<Self>) {
+    fn conexao_mudou(&mut self, conn: &Entity<Connection>, window: &mut Window, cx: &mut Context<Self>) {
         let fechar = {
             let c = conn.read(cx);
             *self.info != *c.info || c.is_disconnected()
         };
         if fechar {
-            self.fecha_depois(cx);
+            self.fecha(window, cx);
         }
     }
 
@@ -469,31 +463,24 @@ impl ServerView {
         self.pede_leitura(cx);
     }
 
-    /// "Abrir no editor": uma aba nova com o texto, sem executar, e o painel fecha para a aba aparecer.
-    /// Tudo é adiado: quem chama está dentro de um clique do painel, e abrir a aba troca a aba ativa,
-    /// o que mexe neste mesmo painel (`sync_sidebar_target`).
+    /// "Abrir no editor": uma aba nova com o texto, sem executar. A aba nova revela o editor, o que fecha
+    /// o painel. Tudo é adiado: quem chama está dentro de um clique do painel, e abrir a aba troca a aba
+    /// ativa, o que mexe neste mesmo painel (`sync_sidebar_target`).
     pub(crate) fn abre_no_editor(&mut self, sql: &str, window: &mut Window, cx: &mut Context<Self>) {
         let sql = sql.to_string();
         let main = self.main.clone();
         window.defer(cx, move |window, cx| {
             _ = main.update(cx, |w, cx| {
-                w.close_server_panel(cx);
                 w.new_tab(&sql, window, cx);
             });
         });
     }
 
-    /// Fechar pelo botão ou pelo Escape. Devolve o foco ao editor e fecha depois do clique.
-    pub(super) fn fecha(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// Fechar pelo botão, pelo Escape e quando o destino muda: mostra o editor (`revelar_aba`), que fecha
+    /// o painel e devolve o foco. Adiado: quem chama pode estar dentro de uma atualização do próprio painel.
+    pub(super) fn fecha(&self, window: &mut Window, cx: &mut Context<Self>) {
         let main = self.main.clone();
-        _ = main.update(cx, |w, cx| w.foca_editor(window, cx));
-        self.fecha_depois(cx);
-    }
-
-    /// Fecha o painel no próximo ciclo, quando o clique atual já terminou.
-    fn fecha_depois(&self, cx: &mut Context<Self>) {
-        let main = self.main.clone();
-        cx.defer(move |cx| _ = main.update(cx, |w, cx| w.close_server_panel(cx)));
+        window.defer(cx, move |window, cx| _ = main.update(cx, |w, cx| w.revelar_aba(window, cx)));
     }
 
     /// Ele é de produção? (a confirmação do `KILL` avisa em destaque)

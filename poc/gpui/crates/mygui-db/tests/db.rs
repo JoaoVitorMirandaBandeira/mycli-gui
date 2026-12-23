@@ -921,6 +921,9 @@ fn painel_do_servidor_contra_servidor_real() {
 
     let processos = processos.expect("processos()");
     assert!(processos.iter().any(|p| p.id == id_a) && processos.iter().any(|p| p.id == id_b), "{processos:?}");
+    // o INFO chega cortado, com o tamanho e o MD5 do texto inteiro: a conferência do KILL QUERY usa os dois
+    let bloqueado = processos.iter().find(|p| p.id == id_b).expect("processo bloqueado");
+    assert!(bloqueado.sql_tamanho.is_some() && bloqueado.sql_md5.is_some(), "{bloqueado:?}");
 
     // o Performance Schema decide o que é esperado no ranking, não o sabor do servidor
     let ps_ligado = c.query("SELECT @@performance_schema", 1).unwrap()[0].rows[0][0].as_deref() == Some("1");
