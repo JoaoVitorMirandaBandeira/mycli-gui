@@ -227,7 +227,7 @@ impl Connection {
     }
 
     /// Lê, em segundo plano, as colunas das tabelas pedidas que ainda não as têm (a lista lateral
-    /// ao abrir ≡ e o autocomplete para as tabelas que o código cita). Sem a consulta única de
+    /// ao abrir ▥ e o autocomplete para as tabelas que o código cita). Sem a consulta única de
     /// todas as colunas do banco, que travava os bancos grandes.
     pub fn ensure_columns<'a>(&mut self, names: impl IntoIterator<Item = &'a str>, cx: &mut Context<Self>) {
         let wanted: Vec<String> =

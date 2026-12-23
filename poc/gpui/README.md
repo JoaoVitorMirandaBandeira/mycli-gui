@@ -120,7 +120,7 @@ cargo build --release                      # ~6 min do zero; incremental em segu
 MYGUI_DSN='mysql://root:demo@127.0.0.1:3398/demo' ./target/release/my-gui
 ```
 
-Linha de comando (`my-gui --help`): `my-gui [ALIAS]` abre a conexão salva no `~/.myclirc`; `--version`; `--dsn-stdin` lê a URL da entrada padrão. Saída: 0 ok, 1 a janela não abriu, 2 argumento ou conexão inválidos. `my -g ALIAS` (o `bin/my` da v1) repassa o alias à v2.
+Linha de comando (`my-gui --help`): `my-gui [ALIAS]` abre a conexão salva no `~/.myclirc`; `--version`; `--dsn-stdin` lê a URL da entrada padrão; `--rollback` volta à versão anterior guardada pela última atualização (`.bak`), sem abrir janela, e a atual fica como `.bak` para desfazer. Saída: 0 ok, 1 a janela não abriu ou o `--rollback` falhou, 2 argumento ou conexão inválidos. `my -g ALIAS` (o `bin/my` da v1) repassa o alias à v2.
 
 **Instância única.** Rodar de novo com a janela aberta traz a janela para frente e, com ALIAS, abre uma aba nessa conexão (socket Unix em `$XDG_RUNTIME_DIR/my-gui.sock`, ou `~/.cache/my-gui/v2.sock`; sem dependências). O `open_in_my` do MCP (#41) usa o mesmo socket: a janela abre uma aba com o SQL no editor, sem executá-lo, e só se o alias estiver salvo e não for de Produção. Quem abriu com `MYGUI_DSN`/`--dsn-stdin` não participa (a senha não trafega); `--new-instance` assume o lugar em vez de entregar (é o que o atualizador usa ao reabrir). No Wayland o compositor pode só piscar o ícone em vez de focar.
 
@@ -331,6 +331,10 @@ tools/make-linux-deb.sh            # gera dist/my-gui-vX.Y.Z-linux-amd64.deb + .
 - Usa `~` na versão Debian para pré-releases (`2.0.0~alpha.N < 2.0.0`), permitindo atualizar da prévia para a versão final via `apt`/`dpkg`.
 - Só precisa do `dpkg-deb` (já vem no Debian/Ubuntu). O workflow `prerelease-v2.yml` gera e publica o `.deb` + `.sha256` junto com o `.tar.xz`.
 - Cópias instaladas em `/usr/bin` não se autossubstituem pelo atualizador interno: para atualizar, instale o `.deb` novo (`sudo apt install ./my-gui-v...deb`).
+
+## Pacote para Linux (.AppImage)
+
+`tools/make-linux-appimage.sh` gera `dist/my-gui-vX.Y.Z-linux-x86_64.AppImage` + `.sha256` com `AppRun` apontando direto para o binário, `.desktop`, ícone SVG e licenças; dentro do AppImage o botão de atualização abre a página da release em vez de se autossubstituir.
 
 ## SSL/TLS nas conexões (#23, #174)
 
