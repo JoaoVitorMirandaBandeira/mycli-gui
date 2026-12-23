@@ -1,8 +1,10 @@
 //! Uma aba: editor SQL, a sessão própria da aba e o resultado.
 mod ai;
 mod chart;
+mod compare;
 mod confirm;
 mod edit;
+mod file;
 mod grid_controls;
 mod index;
 mod inspector;
@@ -77,6 +79,8 @@ pub enum TabEvent {
     Finished { sql: String, outcome: mygui_core::history::Outcome },
     /// "Abrir em nova aba" no plano: a aba nova leva o SQL e, com `report`, já mostra o plano.
     OpenPlan { sql: String, report: Option<std::sync::Arc<mygui_db::PlanReport>> },
+    /// "Comparar resultado com outra aba…": a janela junta as outras abas com resultado em grade.
+    Compare,
 }
 
 /// Onde a grade estava ao seguir uma FK: a primeira linha à vista e a célula ativa, como linhas da
@@ -217,6 +221,14 @@ pub struct Tab {
     pending_grid_state: Option<grid_controls::PendingGridState>,
     grid_rerun: bool,
     _width_save_task: Task<()>,
+    /// A comparação de resultados aberta a partir desta aba (#37), enquanto estiver na tela.
+    compare: Option<gpui_kit::WeakEntity<crate::result_diff_view::ResultDiffView>>,
+    /// Um salvar terminou com a comparação aberta: a releitura da grade espera a comparação fechar.
+    releitura_pendente: bool,
+    /// Arquivo da pasta de consultas em que a aba está ligada (#34), se houver.
+    pub(crate) arquivo: Option<file::Ligacao>,
+    /// O editor tem alterações que o arquivo ainda não tem.
+    pub(crate) modificado_arquivo: bool,
 }
 
 impl Tab {
@@ -302,6 +314,10 @@ impl Tab {
             pending_grid_state: None,
             grid_rerun: false,
             _width_save_task: Task::ready(()),
+            compare: None,
+            releitura_pendente: false,
+            arquivo: None,
+            modificado_arquivo: false,
         };
         tab.apply_folds(cx);
         tab
@@ -341,8 +357,11 @@ impl Tab {
     }
 
     /// Como a v1: o SQL com os espaços colapsados, até 28 caracteres; vazio vira "consulta".
+    /// Toda troca do texto passa aqui (digitação, `set_sql`, histórico, FK): recalcula o título e
+    /// se a aba ligada tem alterações não salvas.
     fn update_title(&mut self, cx: &mut Context<Self>) {
-        let title = title_of(&self.editor.read(cx).value());
+        self.atualizar_modificado(cx);
+        let title = self.titulo_da_aba(cx);
         if title != self.title {
             self.title = title;
             cx.notify();
@@ -428,7 +447,8 @@ impl Tab {
     }
 
     pub fn run(&mut self, explain: bool, window: &mut Window, cx: &mut Context<Self>) {
-        if self.is_running() {
+        // com a comparação na tela, o editor escondido não executa (Executar, F5, paleta, atalhos)
+        if self.is_running() || self.comparing() {
             return;
         }
         // Seleção com várias instruções (ou com `DELIMITER`, que o servidor não entende): é script.
@@ -454,7 +474,7 @@ impl Tab {
     /// Executa `sql` na sessão da aba. Com parâmetros, o formulário pede os valores antes. Com
     /// alterações pendentes na grade, pergunta antes.
     pub fn execute(&mut self, sql: String, explain: bool, window: &mut Window, cx: &mut Context<Self>) {
-        if self.is_running() {
+        if self.is_running() || self.comparing() {
             return;
         }
         let then: Then = Rc::new(move |t, prepared, window, cx| t.execute_prepared(prepared, explain, window, cx));
@@ -467,7 +487,7 @@ impl Tab {
     /// `execute` com o SQL já substituído (ou sem parâmetros). As proteções veem o SQL que vai ao
     /// servidor; o formulário não se abre de novo.
     fn execute_prepared(&mut self, prepared: Prepared, explain: bool, window: &mut Window, cx: &mut Context<Self>) {
-        if self.is_running() {
+        if self.is_running() || self.comparing() {
             return;
         }
         let sql = prepared.sql.clone();
@@ -517,7 +537,13 @@ impl Tab {
     }
 
     /// Repete a última execução com o SQL que já foi ao servidor: sem abrir o formulário de novo.
+    /// Com a comparação na tela, a repetição fica pendente e roda quando ela fecha (ver `compare.rs`):
+    /// a grade não muda enquanto a pessoa compara, e a releitura não se perde.
     pub(super) fn execute_again(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.comparing() {
+            self.releitura_pendente = true;
+            return;
+        }
         let prepared = Prepared { sql: self.last_raw.clone(), source: self.last_source.clone() };
         self.execute_prepared(prepared, false, window, cx);
     }
@@ -525,7 +551,7 @@ impl Tab {
     /// Manda o SQL ao servidor: tudo já foi perguntado (alterações pendentes, comando perigoso).
     fn start(&mut self, prepared: Prepared, explain: bool, window: &mut Window, cx: &mut Context<Self>) {
         let sql = prepared.sql.clone();
-        if self.is_running() || !self.sync_runner(cx) || (!explain && self.refuse_write(&sql, cx)) {
+        if self.is_running() || self.comparing() || !self.sync_runner(cx) || (!explain && self.refuse_write(&sql, cx)) {
             return;
         }
         if !explain
@@ -556,6 +582,8 @@ impl Tab {
     /// O que toda execução faz antes de mandar ao servidor: guarda o SQL (para a barra do
     /// resultado, o "Gravar" e as FKs) e confere se a sessão ainda é da conexão atual.
     fn begin_execution(&mut self, prepared: &Prepared, cx: &mut Context<Self>) {
+        // uma execução nova substitui a releitura que ficou esperando a comparação
+        self.releitura_pendente = false;
         self.remember_chart();
         self.show_query_map = false;
         if !self.grid_rerun {
@@ -862,6 +890,7 @@ impl Tab {
             col_filter_op: mygui_core::column_filter::FilterOp::Eq,
             col_filter_val,
             col_filter_end,
+            quando: crate::window::history::now_ms(),
         }));
         cx.notify();
         table
@@ -1047,6 +1076,7 @@ impl Render for Tab {
             .flex_col()
             .children(protection)
             .children(self.transfer_status(&p, cx))
+            .children(self.barra_do_arquivo(&p, cx))
             .child(
                 div().flex_1().min_h_0().child(
                     v_resizable("tab-split")

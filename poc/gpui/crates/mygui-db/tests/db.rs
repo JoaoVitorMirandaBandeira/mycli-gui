@@ -921,6 +921,9 @@ fn painel_do_servidor_contra_servidor_real() {
 
     let processos = processos.expect("processos()");
     assert!(processos.iter().any(|p| p.id == id_a) && processos.iter().any(|p| p.id == id_b), "{processos:?}");
+    // o INFO chega cortado, com o tamanho e o MD5 do texto inteiro: a conferência do KILL QUERY usa os dois
+    let bloqueado = processos.iter().find(|p| p.id == id_b).expect("processo bloqueado");
+    assert!(bloqueado.sql_tamanho.is_some() && bloqueado.sql_md5.is_some(), "{bloqueado:?}");
 
     // o Performance Schema decide o que é esperado no ranking, não o sabor do servidor
     let ps_ligado = c.query("SELECT @@performance_schema", 1).unwrap()[0].rows[0][0].as_deref() == Some("1");
@@ -1253,16 +1256,26 @@ fn schema_read_expressoes_do_show_create_ida_e_volta() {
         Ok((origem, roteiro, novo))
     })();
     let (origem, roteiro, novo) = resultado.unwrap();
+    let mariadb = s.server_info().unwrap().is_mariadb();
 
     let t = &origem.banco.tabelas[0];
     let g = t.colunas.iter().find(|c| c.nome == "g").unwrap();
     let gexp = &g.gerada.as_ref().expect("expressão gerada").expressao;
-    assert!(gexp.contains("_utf8mb4'"), "{gexp}");
+    assert!(gexp.contains("concat("), "{gexp}");
+    assert!(gexp.contains(r"'x\\y'"), "a barra precisa chegar escapada: {gexp}");
+    if !mariadb {
+        assert!(gexp.contains("_utf8mb4'"), "{gexp}");
+    }
     let d = t.colunas.iter().find(|c| c.nome == "d").unwrap();
     let Some(mygui_core::schema_diff::Padrao::Expressao(dexpr)) = &d.padrao else {
         panic!("padrão de expressão: {:?}", d.padrao);
     };
-    assert!(dexpr.contains("_utf8mb4'"), "{dexpr}");
+    assert!(dexpr.contains("concat("), "{dexpr}");
+    assert!(dexpr.contains("'it''s'") || dexpr.contains(r"'it\'s'"), "as aspas precisam chegar escapadas: {dexpr}");
+    assert!(dexpr.contains("'b'"), "{dexpr}");
+    if !mariadb {
+        assert!(dexpr.contains("_utf8mb4'"), "{dexpr}");
+    }
     assert!(!origem.avisos.iter().any(|a| a.contains("SHOW CREATE TABLE")), "{:?}", origem.avisos);
     assert!(!roteiro.contains("_latin1"), "{roteiro}");
     assert!(novo.vazia(), "{}", mygui_core::schema_diff::script(&novo));
@@ -1311,16 +1324,20 @@ fn schema_read_indice_invisivel_nao_gera_drop_nem_add() {
     let src = "_mygui_diff_37_inv_src";
     let dest = "_mygui_diff_37_inv_dest";
     let _limpeza = LimpezaDeBancos::nova(&s, &[src, dest]);
+    let mariadb = s.server_info().unwrap().is_mariadb();
+    let opcao = if mariadb { "IGNORED" } else { "INVISIBLE" };
+    let aviso_indice = if mariadb { "IGNORED (ignorado)" } else { "invisível" };
+    let aviso_diff = if mariadb { "ignorado" } else { "invisível" };
     let resultado = (|| -> db::DbResult<(db::Leitura, db::Leitura, mygui_core::schema_diff::Diferencas)> {
         for db in [src, dest] {
             s.query(&format!("DROP DATABASE IF EXISTS {db}"), 0)?;
             s.query(&format!("CREATE DATABASE {db}"), 0)?;
         }
         for sql in [
-            format!("CREATE TABLE {src}.sem_drop (id INT PRIMARY KEY, a INT, INDEX ix (a) INVISIBLE) ENGINE=InnoDB"),
+            format!("CREATE TABLE {src}.sem_drop (id INT PRIMARY KEY, a INT, INDEX ix (a) {opcao}) ENGINE=InnoDB"),
             format!("CREATE TABLE {dest}.sem_drop (id INT PRIMARY KEY, a INT, INDEX ix (a)) ENGINE=InnoDB"),
             format!("CREATE TABLE {src}.sem_add (id INT PRIMARY KEY, a INT, INDEX ix (a)) ENGINE=InnoDB"),
-            format!("CREATE TABLE {dest}.sem_add (id INT PRIMARY KEY, a INT, INDEX ix (a) INVISIBLE) ENGINE=InnoDB"),
+            format!("CREATE TABLE {dest}.sem_add (id INT PRIMARY KEY, a INT, INDEX ix (a) {opcao}) ENGINE=InnoDB"),
         ] {
             s.query(&sql, 0)?;
         }
@@ -1331,10 +1348,10 @@ fn schema_read_indice_invisivel_nao_gera_drop_nem_add() {
     })();
     let (origem, destino, dif) = resultado.unwrap();
 
-    assert!(origem.avisos.iter().any(|a| a.contains("ix") && a.contains("invisível")), "{:?}", origem.avisos);
-    assert!(destino.avisos.iter().any(|a| a.contains("ix") && a.contains("invisível")), "{:?}", destino.avisos);
+    assert!(origem.avisos.iter().any(|a| a.contains("ix") && a.contains(aviso_indice)), "{:?}", origem.avisos);
+    assert!(destino.avisos.iter().any(|a| a.contains("ix") && a.contains(aviso_indice)), "{:?}", destino.avisos);
     assert!(dif.vazia(), "{}", mygui_core::schema_diff::script(&dif));
-    assert!(dif.avisos.iter().any(|a| a.contains("ix") && a.contains("invisível")), "{:?}", dif.avisos);
+    assert!(dif.avisos.iter().any(|a| a.contains("ix") && a.contains(aviso_diff)), "{:?}", dif.avisos);
     let roteiro = mygui_core::schema_diff::script(&dif);
     assert!(!roteiro.contains("DROP INDEX") && !roteiro.contains("ADD INDEX"), "{roteiro}");
 }
@@ -1380,6 +1397,66 @@ fn schema_read_nome_igual_ao_banco_no_servidor() {
     let avisos = leitura.avisos.join("\n");
     assert!(avisos.contains("v_alias") && avisos.contains(&format!("`{db}.`")), "{avisos}");
     assert!(avisos.contains("`p`") && avisos.contains("corpo"), "{avisos}");
+}
+
+type ResultadoViewJoin = (String, Vec<(String, String)>, String, mygui_core::schema_diff::Diferencas);
+
+#[test]
+fn schema_read_view_com_join_usa_tabelas_do_destino() {
+    let Some(mut s) = session() else { return };
+    let src = "_mygui_diff_37_join_src";
+    let dest = "_mygui_diff_37_join_dest";
+    let _limpeza = LimpezaDeBancos::nova(&s, &[src, dest]);
+    let resultado = (|| -> db::DbResult<ResultadoViewJoin> {
+        for db in [src, dest] {
+            s.query(&format!("DROP DATABASE IF EXISTS {db}"), 0)?;
+            s.query(&format!("CREATE DATABASE {db}"), 0)?;
+            s.query(&format!("CREATE TABLE {db}.t (id INT PRIMARY KEY, nome VARCHAR(20)) ENGINE=InnoDB"), 0)?;
+            s.query(
+                &format!(
+                    "CREATE TABLE {db}.u (id INT PRIMARY KEY, t_id INT NOT NULL, valor VARCHAR(20)) ENGINE=InnoDB"
+                ),
+                0,
+            )?;
+        }
+        s.query(&format!("INSERT INTO {src}.t VALUES (1, 'origem-um'), (2, 'origem-dois')"), 0)?;
+        s.query(&format!("INSERT INTO {src}.u VALUES (10, 1, 'origem-a'), (20, 2, 'origem-b')"), 0)?;
+        s.query(&format!("INSERT INTO {dest}.t VALUES (1, 'destino-um'), (2, 'destino-dois')"), 0)?;
+        s.query(&format!("INSERT INTO {dest}.u VALUES (10, 1, 'destino-a'), (20, 2, 'destino-b')"), 0)?;
+        s.query(
+            &format!(
+                "CREATE VIEW {src}.v_join AS SELECT t.id AS id, u.valor AS valor \
+                 FROM {src}.t JOIN {src}.u ON {src}.u.t_id = {src}.t.id"
+            ),
+            0,
+        )?;
+
+        let origem = s.ler_banco(src)?;
+        let antes = s.ler_banco(dest)?;
+        let dif = mygui_core::schema_diff::diff(&origem.banco, &antes.banco);
+        let roteiro = mygui_core::schema_diff::script(&dif);
+        aplicar_script(&s, dest, &roteiro)?;
+        let depois = s.ler_banco(dest)?;
+        let novo = mygui_core::schema_diff::diff(&origem.banco, &depois.banco);
+        let linhas = s.query(&format!("SELECT id, valor FROM {dest}.v_join ORDER BY id"), 100)?;
+        let linhas: Vec<(String, String)> = linhas[0]
+            .rows
+            .iter()
+            .map(|r| (r[0].as_deref().unwrap_or_default().to_string(), r[1].as_deref().unwrap_or_default().to_string()))
+            .collect();
+        let show = s.query(&format!("SHOW CREATE VIEW {dest}.v_join"), 1)?;
+        let definicao = show[0].rows[0][1].as_deref().unwrap_or_default().to_string();
+        Ok((roteiro, linhas, definicao, novo))
+    })();
+    let (roteiro, linhas, definicao, novo) = resultado.unwrap();
+
+    assert_eq!(
+        linhas,
+        [("1".to_string(), "destino-a".to_string()), ("2".to_string(), "destino-b".to_string())],
+        "a view do destino leu outro banco:\n{roteiro}"
+    );
+    assert!(!definicao.contains(src), "SHOW CREATE VIEW cita o banco de origem:\n{definicao}");
+    assert!(novo.vazia(), "{}", mygui_core::schema_diff::script(&novo));
 }
 
 #[test]

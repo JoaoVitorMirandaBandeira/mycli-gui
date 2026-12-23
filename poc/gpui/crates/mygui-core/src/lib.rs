@@ -4,6 +4,7 @@
 //! Cada regra é especificada pelas fixtures de `tests/spec/` na raiz do repositório.
 pub mod cell;
 pub mod column_filter;
+pub mod consultas;
 pub mod er;
 pub mod export;
 pub mod fuzzy;

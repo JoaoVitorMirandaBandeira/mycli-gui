@@ -214,6 +214,7 @@ pub(super) fn render(
 /// "Ctrl+↵" só quando a linha tem espaço.
 fn run_button(p: &Palette, hint: bool, running: bool, cx: &mut Context<MainWindow>) -> impl IntoElement {
     primary("run", p)
+        .debug_selector(|| "executar".into())
         .on_click(cx.listener(move |this, _, window, cx| {
             if running {
                 this.cancel_active(window, cx);
@@ -302,95 +303,108 @@ fn version_and_update(
 /// Conexões salvas no `~/.myclirc`: a aba ativa passa para a escolhida (no último banco dela).
 fn connection_menu(win: &Entity<MainWindow>, label: String, p: &Palette) -> impl IntoElement {
     let win = win.clone();
-    MenuTrigger::new(select_box("conn", label, p).min_w(px(120.)).max_w(px(260.)).flex_shrink(1.)).dropdown_menu(
-        move |menu, _, cx| {
-            let w = win.read(cx);
-            let current = w.active_connection(cx).read(cx).alias.clone();
-            let items: Vec<_> = w
-                .saved()
-                .iter()
-                .map(|s| (s.alias.clone(), format!("{} — {}:{}", s.alias, s.info.host, s.info.port)))
-                .collect();
-            let exists = current.as_ref().filter(|c| items.iter().any(|(a, _)| a == *c)).cloned();
-            let menu = if items.is_empty() {
-                menu.item(PopupMenuItem::label("nenhuma conexão em ~/.myclirc ([alias_dsn])"))
-            } else {
-                items.into_iter().fold(menu.max_h(px(420.)).scrollable(true), |menu, (alias, text)| {
-                    let win = win.clone();
-                    menu.item(PopupMenuItem::new(text).checked(current.as_deref() == Some(&alias)).on_click(
-                        move |_, window: &mut Window, cx: &mut App| {
-                            win.update(cx, |w, cx| w.choose_alias(&alias, window, cx))
-                        },
-                    ))
-                })
-            };
-            let connected =
-                matches!(w.active_connection(cx).read(cx).status, Status::Connected { .. } | Status::Connecting);
-            let menu = if connected {
-                let off = win.clone();
-                menu.separator().item(PopupMenuItem::new("⏏ Desconectar").on_click(
-                    move |_, window: &mut Window, cx: &mut App| off.update(cx, |w, cx| w.disconnect(window, cx)),
-                ))
-            } else {
-                menu
-            };
-            let new = win.clone();
-            let map_win = win.clone();
-            let menu = menu.item(PopupMenuItem::new("Mapa do banco").on_click(move |_, window, cx| {
-                map_win.update(cx, |w, cx| w.open_er_map(window, cx));
-            }));
-            let schemas_win = win.clone();
-            let menu = menu.item(PopupMenuItem::new("Comparar schemas…").on_click(move |_, window, cx| {
-                schemas_win.update(cx, |w, cx| w.open_compare(window, cx));
-            }));
-            let menu = menu.separator().item(PopupMenuItem::new("＋ Nova conexão…").on_click(
-                move |_, window: &mut Window, cx: &mut App| {
-                    new.update(cx, |w, cx| w.open_connection_form(None, window, cx))
-                },
-            ));
-            let import = win.clone();
-            let menu = menu.item(
-                PopupMenuItem::new("⇩ Importar do DBeaver")
-                    .on_click(move |_, _: &mut Window, cx: &mut App| import.update(cx, |w, cx| w.import_dbeaver(cx))),
-            );
-            let import = win.clone();
-            let menu = menu
-                .item(PopupMenuItem::new("⇩ Importar do Beekeeper Studio").on_click(
-                    move |_, _: &mut Window, cx: &mut App| import.update(cx, |w, cx| w.import_beekeeper(cx)),
-                ));
-            let import = win.clone();
-            let menu = menu.item(PopupMenuItem::new("⇩ Importar do DataGrip…").on_click(
-                move |_, window: &mut Window, cx: &mut App| import.update(cx, |w, cx| w.import_datagrip(window, cx)),
-            ));
-            // senhas em texto puro no ~/.myclirc (#22): um clique as leva para o cofre do sistema
-            let plain = win.read(cx).plain_passwords();
-            let menu = if plain > 0 {
-                let to_vault = win.clone();
-                menu.item(PopupMenuItem::new(format!("🔒 Mover {plain} senha(s) para o cofre do sistema")).on_click(
-                    move |_, _: &mut Window, cx: &mut App| to_vault.update(cx, |w, cx| w.move_passwords_to_vault(cx)),
-                ))
-            } else {
-                menu
-            };
-            match exists {
-                Some(alias) => {
-                    let (edit_win, del_win, edit_alias, del_alias) =
-                        (win.clone(), win.clone(), alias.clone(), alias.clone());
-                    menu.item(PopupMenuItem::new(format!("✎ Editar “{alias}”…")).on_click(
-                        move |_, window: &mut Window, cx: &mut App| {
-                            edit_win.update(cx, |w, cx| w.open_connection_form(Some(edit_alias.clone()), window, cx))
-                        },
-                    ))
-                    .item(PopupMenuItem::new(format!("🗑 Apagar “{alias}”…")).on_click(
-                        move |_, window: &mut Window, cx: &mut App| {
-                            del_win.update(cx, |w, cx| w.confirm_delete_connection(del_alias.clone(), window, cx))
-                        },
-                    ))
-                }
-                None => menu,
-            }
-        },
+    MenuTrigger::new(
+        select_box("conn", label, p)
+            .min_w(px(120.))
+            .max_w(px(260.))
+            .flex_shrink(1.)
+            .debug_selector(|| "conn-gatilho".into()),
     )
+    .dropdown_menu(move |menu, _, cx| {
+        let w = win.read(cx);
+        let current = w.active_connection(cx).read(cx).alias.clone();
+        let items: Vec<_> = w
+            .saved()
+            .iter()
+            .map(|s| (s.alias.clone(), format!("{} — {}:{}", s.alias, s.info.host, s.info.port)))
+            .collect();
+        let exists = current.as_ref().filter(|c| items.iter().any(|(a, _)| a == *c)).cloned();
+        let menu = if items.is_empty() {
+            menu.item(PopupMenuItem::label("nenhuma conexão em ~/.myclirc ([alias_dsn])"))
+        } else {
+            items.into_iter().fold(menu.max_h(px(420.)).scrollable(true), |menu, (alias, text)| {
+                let win = win.clone();
+                menu.item(PopupMenuItem::new(text).checked(current.as_deref() == Some(&alias)).on_click(
+                    move |_, window: &mut Window, cx: &mut App| {
+                        win.update(cx, |w, cx| w.choose_alias(&alias, window, cx))
+                    },
+                ))
+            })
+        };
+        let connected =
+            matches!(w.active_connection(cx).read(cx).status, Status::Connected { .. } | Status::Connecting);
+        let menu = if connected {
+            let off = win.clone();
+            let servidor = win.clone();
+            menu.separator()
+                .item(PopupMenuItem::new("▦ Painel do servidor…").on_click(
+                    move |_, window: &mut Window, cx: &mut App| {
+                        servidor.update(cx, |w, cx| w.open_server_panel(window, cx))
+                    },
+                ))
+                .separator()
+                .item(PopupMenuItem::new("⏏ Desconectar").on_click(move |_, window: &mut Window, cx: &mut App| {
+                    off.update(cx, |w, cx| w.disconnect(window, cx))
+                }))
+        } else {
+            menu
+        };
+        let new = win.clone();
+        let map_win = win.clone();
+        let menu = menu.item(PopupMenuItem::new("Mapa do banco").on_click(move |_, window, cx| {
+            map_win.update(cx, |w, cx| w.open_er_map(window, cx));
+        }));
+        let schemas_win = win.clone();
+        let menu = menu.item(PopupMenuItem::new("Comparar schemas…").on_click(move |_, window, cx| {
+            schemas_win.update(cx, |w, cx| w.open_compare(window, cx));
+        }));
+        let menu = menu.separator().item(PopupMenuItem::new("＋ Nova conexão…").on_click(
+            move |_, window: &mut Window, cx: &mut App| {
+                new.update(cx, |w, cx| w.open_connection_form(None, window, cx))
+            },
+        ));
+        let import = win.clone();
+        let menu = menu.item(
+            PopupMenuItem::new("⇩ Importar do DBeaver")
+                .on_click(move |_, _: &mut Window, cx: &mut App| import.update(cx, |w, cx| w.import_dbeaver(cx))),
+        );
+        let import = win.clone();
+        let menu = menu.item(
+            PopupMenuItem::new("⇩ Importar do Beekeeper Studio")
+                .on_click(move |_, _: &mut Window, cx: &mut App| import.update(cx, |w, cx| w.import_beekeeper(cx))),
+        );
+        let import = win.clone();
+        let menu = menu.item(PopupMenuItem::new("⇩ Importar do DataGrip…").on_click(
+            move |_, window: &mut Window, cx: &mut App| import.update(cx, |w, cx| w.import_datagrip(window, cx)),
+        ));
+        // senhas em texto puro no ~/.myclirc (#22): um clique as leva para o cofre do sistema
+        let plain = win.read(cx).plain_passwords();
+        let menu = if plain > 0 {
+            let to_vault = win.clone();
+            menu.item(PopupMenuItem::new(format!("🔒 Mover {plain} senha(s) para o cofre do sistema")).on_click(
+                move |_, _: &mut Window, cx: &mut App| to_vault.update(cx, |w, cx| w.move_passwords_to_vault(cx)),
+            ))
+        } else {
+            menu
+        };
+        match exists {
+            Some(alias) => {
+                let (edit_win, del_win, edit_alias, del_alias) =
+                    (win.clone(), win.clone(), alias.clone(), alias.clone());
+                menu.item(PopupMenuItem::new(format!("✎ Editar “{alias}”…")).on_click(
+                    move |_, window: &mut Window, cx: &mut App| {
+                        edit_win.update(cx, |w, cx| w.open_connection_form(Some(edit_alias.clone()), window, cx))
+                    },
+                ))
+                .item(PopupMenuItem::new(format!("🗑 Apagar “{alias}”…")).on_click(
+                    move |_, window: &mut Window, cx: &mut App| {
+                        del_win.update(cx, |w, cx| w.confirm_delete_connection(del_alias.clone(), window, cx))
+                    },
+                ))
+            }
+            None => menu,
+        }
+    })
 }
 
 /// Bancos que combinam com o texto do filtro (sem caixa, em qualquer parte do nome), na ordem do
@@ -419,7 +433,9 @@ fn database_menu(
                 window.focus(&handle, cx);
             }
         })
-        .trigger(MenuTrigger::new(select_box("db", db, p).w(px(200.)).min_w(px(90.)).flex_shrink(1.)))
+        .trigger(MenuTrigger::new(
+            select_box("db", db, p).w(px(200.)).min_w(px(90.)).flex_shrink(1.).debug_selector(|| "db-gatilho".into()),
+        ))
         .content(move |state, _, cx| {
             let p = Palette::of(cx);
             let connection = win.read(cx).active_connection(cx);
@@ -447,6 +463,7 @@ fn database_menu(
                     let checked = current.as_deref() == Some(name.as_str());
                     div()
                         .id(("db-item", i))
+                        .debug_selector(move || format!("db-item-{i}"))
                         .px(px(8.))
                         .py(px(5.))
                         .rounded(px(4.))
@@ -456,9 +473,10 @@ fn database_menu(
                         .hover(|d| d.bg(p.bg3))
                         .child(format!("{}{name}", if checked { "✓ " } else { "" }))
                         .on_click(move |_, window: &mut Window, cx: &mut App| {
-                            win.update(cx, |w, cx| w.choose_db(&pick, cx));
-                            filter.update(cx, |f, cx| f.set_value("", window, cx));
+                            // o popover fecha antes da troca, que mostra o editor e fica com o último mexer no foco
                             popover.update(cx, |s, cx| s.dismiss(window, cx));
+                            filter.update(cx, |f, cx| f.set_value("", window, cx));
+                            win.update(cx, |w, cx| w.choose_db(&pick, window, cx));
                         })
                 })),
             };

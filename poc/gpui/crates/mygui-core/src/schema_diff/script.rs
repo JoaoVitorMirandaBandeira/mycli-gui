@@ -7,7 +7,7 @@
 //! O que perde dados, ou que some do banco, sai comentado, em bloco `DESTRUTIVO`. O que depende de
 //! algo comentado, ou colide com ele, também sai comentado, em bloco `PENDENTE`, para o script
 //! continuar válido sem ele. Essa dependência é calculada até estabilizar.
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use super::diff::{Atributo, Delta, Diferencas, MudancaTabela, coluna_com_collation};
 use super::model::{ChaveEstrangeira, Codigo, Coluna, ColunaIndice, Indice, Padrao, Tabela, TipoCodigo};
@@ -416,6 +416,37 @@ impl Plano {
 
         let fks = fks_mudadas(dif);
         let ixs = indices_mudados(dif);
+        let fks_nomes: Vec<String> = fks.iter().map(|f| chave_nome(&f.depois.nome)).collect();
+        let fks_depois_cols: Vec<Vec<String>> =
+            fks.iter().map(|f| f.depois.colunas.iter().map(|c| chave_nome(c)).collect()).collect();
+        let fks_depois_refs: Vec<Vec<String>> =
+            fks.iter().map(|f| f.depois.colunas_ref.iter().map(|c| chave_nome(c)).collect()).collect();
+        let fks_locais: Vec<Vec<String>> =
+            fks.iter().map(|f| f.colunas_locais().into_iter().map(chave_nome).collect()).collect();
+        let fks_refs: Vec<Vec<(String, String)>> = fks
+            .iter()
+            .map(|f| f.colunas_referenciadas().into_iter().map(|(t, c)| (t.to_string(), chave_nome(c))).collect())
+            .collect();
+        let ixs_nomes: Vec<String> = ixs.iter().map(|m| chave_nome(m.nome())).collect();
+        let ixs_depois_cols: Vec<Vec<Vec<String>>> = ixs
+            .iter()
+            .map(|m| m.depois.iter().map(|ix| ix.colunas.iter().map(|c| chave_nome(&c.nome)).collect()).collect())
+            .collect();
+        let ixs_antes_col0: Vec<Option<String>> = ixs
+            .iter()
+            .map(|m| m.antes.as_ref().and_then(|ix| ix.colunas.first()).map(|c| chave_nome(&c.nome)))
+            .collect();
+        let ixs_versoes_cols: Vec<Vec<Vec<String>>> = ixs
+            .iter()
+            .map(|m| m.versoes().map(|ix| ix.colunas.iter().map(|c| chave_nome(&c.nome)).collect()).collect())
+            .collect();
+        let codigos: Vec<((&'static str, String), String)> = dif
+            .codigo
+            .iter()
+            .filter_map(codigo_novo)
+            .map(|c| ((c.tipo.palavra(), chave_nome(&c.nome)), c.definicao.to_lowercase()))
+            .collect();
+        let tabelas_pendentes_min: Vec<String> = p.tabelas_pendentes.iter().map(|t| t.to_lowercase()).collect();
         // FKs que continuam no banco: as de tabelas removidas (DROP comentado) e a versão antiga
         // de cada FK pendente. Elas seguram os índices de origem e de destino que usam.
         let fixas: Vec<(String, ChaveEstrangeira)> = dif
@@ -455,84 +486,98 @@ impl Plano {
                     mudou = true;
                 }
             }
-            let mut vivas = fixas.clone();
-            vivas.extend(
-                fks.iter()
-                    .filter(|f| p.fk_pendentes.contains(&(f.tabela.clone(), chave_nome(&f.depois.nome))))
-                    .filter_map(|f| f.antes.as_ref().map(|a| (f.tabela.clone(), a.clone()))),
-            );
-            for m in &ixs {
+            let mut vivas_por_dono: HashMap<&str, Vec<&ChaveEstrangeira>> = HashMap::new();
+            let mut vivas_por_ref: HashMap<&str, Vec<&ChaveEstrangeira>> = HashMap::new();
+            for (tab, s) in &fixas {
+                vivas_por_dono.entry(tab.as_str()).or_default().push(s);
+                vivas_por_ref.entry(s.tabela_ref.as_str()).or_default().push(s);
+            }
+            for (fi, f) in fks.iter().enumerate() {
+                if p.fk_pendentes.contains(&(f.tabela.clone(), fks_nomes[fi].clone()))
+                    && let Some(a) = f.antes.as_ref()
+                {
+                    vivas_por_dono.entry(f.tabela.as_str()).or_default().push(a);
+                    vivas_por_ref.entry(a.tabela_ref.as_str()).or_default().push(a);
+                }
+            }
+            for (mi, m) in ixs.iter().enumerate() {
                 // ADD que toca coluna comentada
-                let toca = m.depois.iter().any(|ix| {
-                    ix.colunas.iter().any(|c| p.comentadas.contains(&(m.tabela.clone(), chave_nome(&c.nome))))
-                });
+                let toca = ixs_depois_cols[mi]
+                    .iter()
+                    .any(|cols| cols.iter().any(|c| p.comentadas.contains(&(m.tabela.clone(), c.clone()))));
                 // DROP de índice que sustenta uma FK que continua no banco, do lado filho ou do pai
-                let sustenta_fk = vivas.iter().any(|(tab, s)| {
-                    (*tab == m.tabela && m.antes.iter().any(|ix| sustenta(&ix.colunas, &s.colunas)))
-                        || (s.tabela_ref == m.tabela && m.antes.iter().any(|ix| sustenta(&ix.colunas, &s.colunas_ref)))
+                let sustenta_fk = vivas_por_dono.get(m.tabela.as_str()).is_some_and(|vivas| {
+                    m.antes.iter().any(|ix| vivas.iter().any(|s| sustenta(&ix.colunas, &s.colunas)))
+                }) || vivas_por_ref.get(m.tabela.as_str()).is_some_and(|vivas| {
+                    m.antes.iter().any(|ix| vivas.iter().any(|s| sustenta(&ix.colunas, &s.colunas_ref)))
                 });
                 // DROP de índice de coluna AUTO_INCREMENT que sai comentada
-                let saiu_ai = m.antes.iter().any(|ix| {
-                    ix.colunas.first().is_some_and(|f| {
-                        let k = (m.tabela.clone(), chave_nome(&f.nome));
-                        p.ai_sai.contains(&k) && p.comentadas.contains(&k)
-                    })
+                let saiu_ai = ixs_antes_col0[mi].as_ref().is_some_and(|col| {
+                    let k = (m.tabela.clone(), col.clone());
+                    p.ai_sai.contains(&k) && p.comentadas.contains(&k)
                 });
-                let chave = (m.tabela.clone(), chave_nome(m.nome()));
+                let chave = (m.tabela.clone(), ixs_nomes[mi].clone());
                 if (toca || sustenta_fk || saiu_ai) && p.indices_pendentes.insert(chave) {
                     mudou = true;
                 }
             }
-            for f in &fks {
-                let toca = f.colunas_locais().iter().any(|c| p.comentadas.contains(&(f.tabela.clone(), chave_nome(c))))
-                    || f.colunas_referenciadas()
-                        .iter()
-                        .any(|(t, c)| p.comentadas.contains(&(t.to_string(), chave_nome(c))));
-                let colide = p.nomes_fk_remanescentes.contains(&chave_nome(&f.depois.nome));
+            // Índices pendentes por tabela: só eles podem segurar uma FK.
+            let mut indices_pendentes_por_tabela: HashMap<&str, Vec<usize>> = HashMap::new();
+            for (mi, m) in ixs.iter().enumerate() {
+                if p.indices_pendentes.contains(&(m.tabela.clone(), ixs_nomes[mi].clone())) {
+                    indices_pendentes_por_tabela.entry(m.tabela.as_str()).or_default().push(mi);
+                }
+            }
+            for (fi, f) in fks.iter().enumerate() {
+                let toca = fks_locais[fi].iter().any(|c| p.comentadas.contains(&(f.tabela.clone(), c.clone())))
+                    || fks_refs[fi].iter().any(|(t, c)| p.comentadas.contains(&(t.clone(), c.clone())));
+                let colide = p.nomes_fk_remanescentes.contains(&fks_nomes[fi]);
                 // Índice pendente que sustenta a FK, do lado filho ou do lado do pai
-                let sem_indice = ixs.iter().any(|m| {
-                    p.indices_pendentes.contains(&(m.tabela.clone(), chave_nome(m.nome())))
-                        && ((m.tabela == f.tabela && m.versoes().any(|ix| sustenta(&ix.colunas, &f.depois.colunas)))
-                            || (m.tabela == f.depois.tabela_ref
-                                && m.versoes().any(|ix| sustenta(&ix.colunas, &f.depois.colunas_ref))))
-                });
+                let sem_indice_no = |tabela: &str, cols: &[String]| {
+                    indices_pendentes_por_tabela.get(tabela).is_some_and(|ids| {
+                        ids.iter().any(|&mi| ixs_versoes_cols[mi].iter().any(|ic| sustenta_nomes(ic, cols)))
+                    })
+                };
+                let sem_indice = sem_indice_no(&f.tabela, &fks_depois_cols[fi])
+                    || sem_indice_no(&f.depois.tabela_ref, &fks_depois_refs[fi]);
                 // FK de tabela criada pendente, ou que aponta para ela: a tabela não existe ao rodar
                 let tabela_pendente = p.tabelas_pendentes.contains(&chave_nome(&f.tabela))
                     || p.tabelas_pendentes.contains(&chave_nome(&f.depois.tabela_ref));
                 if !(toca || colide || sem_indice || tabela_pendente) {
                     continue;
                 }
-                if p.fk_pendentes.insert((f.tabela.clone(), chave_nome(&f.depois.nome))) {
+                if p.fk_pendentes.insert((f.tabela.clone(), fks_nomes[fi].clone())) {
                     mudou = true;
                 }
                 if f.antes.is_some() {
-                    for c in f.colunas_locais() {
-                        if p.presas.insert((f.tabela.clone(), chave_nome(c))) {
+                    for c in &fks_locais[fi] {
+                        if p.presas.insert((f.tabela.clone(), c.clone())) {
                             mudou = true;
                         }
                     }
-                    for (t, c) in f.colunas_referenciadas() {
-                        if p.presas.insert((t.to_string(), chave_nome(c))) {
+                    for (t, c) in &fks_refs[fi] {
+                        if p.presas.insert((t.clone(), c.clone())) {
                             mudou = true;
                         }
                     }
                 }
             }
             // Sem analisar as colunas usadas, citar uma tabela com coluna pendente basta.
-            for c in dif.codigo.iter().filter_map(codigo_novo) {
-                let chave = (c.tipo.palavra(), chave_nome(&c.nome));
-                if p.codigo_pendentes.contains_key(&chave) {
+            let comentadas_baixas: Vec<(&str, String)> =
+                p.comentadas.iter().map(|(t, _)| (t.as_str(), t.to_lowercase())).collect();
+            for (chave, definicao) in &codigos {
+                if p.codigo_pendentes.contains_key(chave) {
                     continue;
                 }
-                let coluna = p.comentadas.iter().find(|(t, _)| menciona(&c.definicao, t));
-                let cita = p.tabelas_pendentes.iter().any(|t| menciona(&c.definicao, t))
-                    || p.codigo_pendentes.keys().any(|(_, nome)| menciona(&c.definicao, nome));
+                let coluna = comentadas_baixas.iter().find(|(_, tabela)| menciona_baixo(definicao, tabela));
+                let cita = tabelas_pendentes_min.iter().any(|t| menciona_baixo(definicao, t))
+                    || p.codigo_pendentes.keys().any(|(_, nome)| menciona_baixo(definicao, &nome.to_lowercase()));
                 if coluna.is_some() || cita {
                     let motivo = coluna.map_or_else(
                         || "depende de alteração comentada".into(),
                         |(t, _)| format!("cita a tabela {}, que tem coluna pendente", ident(t)),
                     );
-                    p.codigo_pendentes.insert(chave, motivo);
+                    p.codigo_pendentes.insert((*chave).clone(), motivo);
                     mudou = true;
                 }
             }
@@ -579,6 +624,11 @@ fn auto_increment(t: &Tabela) -> HashSet<String> {
 /// Índice cobre a FK: as colunas da FK são o prefixo das colunas do índice.
 fn sustenta(indice: &[ColunaIndice], colunas: &[String]) -> bool {
     colunas.len() <= indice.len() && colunas.iter().zip(indice).all(|(c, i)| chave_nome(c) == chave_nome(&i.nome))
+}
+
+/// Como `sustenta`, com os dois lados já em `chave_nome`.
+fn sustenta_nomes(indice: &[String], colunas: &[String]) -> bool {
+    colunas.len() <= indice.len() && indice[..colunas.len()] == *colunas
 }
 
 /// Literal de texto para `COMMENT` e `DEFAULT`: `'` dobrado; `\` e byte nulo escapados. Vale
@@ -659,26 +709,58 @@ fn criar_codigo(c: &Codigo) -> String {
 /// Ordem de criação das views: a que cita outra vem depois dela. Sem dependência, fica a ordem
 /// original; um ciclo também cai na ordem original. Cada view leva um valor junto (o que for preciso
 /// para criá-la), que não entra na ordem.
-fn ordena_views<T>(mut pendentes: Vec<(&Codigo, T)>) -> Vec<(&Codigo, T)> {
-    let mut ordenadas = Vec::with_capacity(pendentes.len());
-    while !pendentes.is_empty() {
-        let pronta = pendentes
-            .iter()
-            .position(|(v, _)| {
-                !pendentes.iter().any(|(outra, _)| outra.nome != v.nome && menciona(&v.definicao, &outra.nome))
-            })
-            .unwrap_or(0);
-        ordenadas.push(pendentes.remove(pronta));
+fn ordena_views<T>(pendentes: Vec<(&Codigo, T)>) -> Vec<(&Codigo, T)> {
+    let n = pendentes.len();
+    if n == 0 {
+        return Vec::new();
+    }
+    let definicoes: Vec<String> = pendentes.iter().map(|(v, _)| v.definicao.to_lowercase()).collect();
+    let nomes: Vec<String> = pendentes.iter().map(|(v, _)| v.nome.to_lowercase()).collect();
+    let mut dependencias = vec![0usize; n];
+    let mut reverso: Vec<Vec<usize>> = vec![Vec::new(); n];
+    for (i, definicao) in definicoes.iter().enumerate() {
+        for j in 0..n {
+            if i == j || pendentes[i].0.nome == pendentes[j].0.nome {
+                continue;
+            }
+            if menciona_baixo(definicao, &nomes[j]) {
+                dependencias[i] += 1;
+                reverso[j].push(i);
+            }
+        }
+    }
+    let mut restantes: BTreeSet<usize> = (0..n).collect();
+    let mut prontas: BTreeSet<usize> =
+        dependencias.iter().enumerate().filter(|&(_, &grau)| grau == 0).map(|(i, _)| i).collect();
+    let mut ordem = Vec::with_capacity(n);
+    while let Some(&escolha) = prontas.iter().next().or_else(|| restantes.iter().next()) {
+        prontas.remove(&escolha);
+        restantes.remove(&escolha);
+        ordem.push(escolha);
+        for &pred in &reverso[escolha] {
+            if restantes.contains(&pred) {
+                dependencias[pred] -= 1;
+                if dependencias[pred] == 0 {
+                    prontas.insert(pred);
+                }
+            }
+        }
+    }
+    let mut por_indice: Vec<Option<(&Codigo, T)>> = pendentes.into_iter().map(Some).collect();
+    let mut ordenadas = Vec::with_capacity(n);
+    for i in ordem {
+        if let Some(item) = por_indice[i].take() {
+            ordenadas.push(item);
+        }
     }
     ordenadas
 }
 
-/// `definicao` cita `nome` como identificador: com fronteira de palavra (crase ou espaço, por
-/// exemplo). Aproximação: uma coluna de mesmo nome também conta, então a view pode ficar pendente
-/// à toa. Pendente só comenta o CREATE: nunca apaga nada.
-fn menciona(definicao: &str, nome: &str) -> bool {
-    let (definicao, nome) = (definicao.to_lowercase(), nome.to_lowercase());
-    definicao.match_indices(&nome).any(|(i, _)| {
+/// `definicao` e `nome` já em minúsculas: `definicao` cita `nome` como identificador, com
+/// fronteira de palavra (crase ou espaço, por exemplo). Aproximação: uma coluna de mesmo nome
+/// também conta, então a view pode ficar pendente à toa. Pendente só comenta o CREATE: nunca apaga nada.
+fn menciona_baixo(definicao: &str, nome: &str) -> bool {
+    definicao.match_indices(nome).any(|(i, _)| {
         let antes = definicao[..i].chars().next_back();
         let depois = definicao[i + nome.len()..].chars().next();
         !antes.is_some_and(eh_identificador) && !depois.is_some_and(eh_identificador)
@@ -2314,5 +2396,213 @@ mod tests {
         assert!(sql.starts_with("-- Script gerado pelo my-gui"), "{sql}");
         assert!(sql.contains("-- AVISO: na tabela `t`, a coluna `antigo` pode ser a coluna `novo` renomeada"), "{sql}");
         assert_eq!(ativo(&sql), "ALTER TABLE `t`\n  ADD COLUMN `novo` varchar(80) NULL AFTER `id`;", "{sql}");
+    }
+
+    #[test]
+    fn view_em_ciclo_mantem_a_ordem_original_das_restantes() {
+        let view = |nome: &str, corpo: &str| Codigo {
+            tipo: TipoCodigo::View,
+            nome: nome.into(),
+            definicao: format!("CREATE VIEW `{nome}` AS {corpo}"),
+        };
+        let mut origem = banco(vec![]);
+        origem.codigo = vec![view("a", "SELECT * FROM b"), view("b", "SELECT * FROM a"), view("c", "SELECT 1")];
+        let sql = gera(&origem, &banco(vec![]));
+        let p = posicoes(&sql, &["CREATE VIEW `c`", "CREATE VIEW `a`", "CREATE VIEW `b`"]);
+        assert!(p[0] < p[1] && p[1] < p[2], "{sql}");
+    }
+
+    #[test]
+    fn saida_do_diff_e_do_script_nao_muda() {
+        let mut origem_pedidos = tabela(
+            "pedidos",
+            vec![
+                coluna("id", "int"),
+                coluna("cliente_id", "bigint"),
+                coluna("status", "varchar(30)"),
+                coluna("novo", "int"),
+            ],
+        );
+        origem_pedidos.indices = vec![indice("PRIMARY", true, &["id"]), indice("ix_status", false, &["status", "id"])];
+        origem_pedidos.chaves_estrangeiras =
+            vec![chave("fk_cli", &["cliente_id"], "clientes", &["id"]), chave("fk_nova", &["novo"], "nova", &["id"])];
+        origem_pedidos.chaves_estrangeiras[0].on_delete = "CASCADE".into();
+
+        let mut origem_clientes = tabela("clientes", vec![coluna("id", "bigint"), coluna("nome", "varchar(80)")]);
+        origem_clientes.colunas[0].nulo = false;
+        origem_clientes.indices = vec![indice("PRIMARY", true, &["id"])];
+
+        let mut origem_itens = tabela("itens", vec![coluna("id", "int"), coluna("preco_novo", "decimal(10,2)")]);
+        origem_itens.indices = vec![indice("PRIMARY", true, &["id"])];
+
+        let mut nova = tabela("nova", vec![coluna("id", "int"), coluna("cliente_id", "bigint")]);
+        nova.indices = vec![indice("PRIMARY", true, &["id"])];
+        nova.chaves_estrangeiras = vec![chave("fk_nova_cli", &["cliente_id"], "clientes", &["id"])];
+
+        let mut ciclo_a = tabela("ciclo_a", vec![coluna("id", "int"), coluna("b_id", "int")]);
+        ciclo_a.indices = vec![indice("PRIMARY", true, &["id"])];
+        ciclo_a.chaves_estrangeiras = vec![chave("fk_ciclo_a_b", &["b_id"], "ciclo_b", &["id"])];
+        let mut ciclo_b = tabela("ciclo_b", vec![coluna("id", "int"), coluna("a_id", "int")]);
+        ciclo_b.indices = vec![indice("PRIMARY", true, &["id"])];
+        ciclo_b.chaves_estrangeiras = vec![chave("fk_ciclo_b_a", &["a_id"], "ciclo_a", &["id"])];
+
+        let renomeada = tabela("renomeada", vec![coluna("id", "int"), coluna("x", "int"), coluna("y", "varchar(10)")]);
+
+        let mut origem = banco(vec![origem_clientes, origem_pedidos, origem_itens, nova, ciclo_a, ciclo_b, renomeada]);
+        origem.codigo = vec![
+            Codigo {
+                tipo: TipoCodigo::View,
+                nome: "v_alterada".into(),
+                definicao: "CREATE VIEW `v_alterada` AS SELECT `id` FROM `clientes`".into(),
+            },
+            Codigo {
+                tipo: TipoCodigo::Function,
+                nome: "f_nova".into(),
+                definicao: "CREATE FUNCTION `f_nova`() RETURNS INT RETURN 1".into(),
+            },
+        ];
+
+        let mut destino_clientes = tabela("clientes", vec![coluna("id", "int"), coluna("nome", "varchar(60)")]);
+        destino_clientes.colunas[0].nulo = false;
+        destino_clientes.indices = vec![indice("PRIMARY", true, &["id"])];
+
+        let mut destino_pedidos = tabela(
+            "pedidos",
+            vec![
+                coluna("id", "int"),
+                coluna("cliente_id", "int"),
+                coluna("status", "varchar(20)"),
+                coluna("antigo", "int"),
+            ],
+        );
+        destino_pedidos.indices = vec![indice("PRIMARY", true, &["id"]), indice("ix_status", false, &["status"])];
+        destino_pedidos.chaves_estrangeiras = vec![chave("fk_cli", &["cliente_id"], "clientes", &["id"])];
+
+        let mut destino_itens = tabela("itens", vec![coluna("id", "int"), coluna("preco_antigo", "decimal(10,2)")]);
+        destino_itens.indices = vec![indice("PRIMARY", true, &["id"])];
+
+        let antiga = tabela("antiga", vec![coluna("id", "int"), coluna("x", "int"), coluna("y", "varchar(10)")]);
+
+        let mut velha_a = tabela("velha_a", vec![coluna("id", "int"), coluna("b_id", "int")]);
+        velha_a.chaves_estrangeiras = vec![
+            chave("fk_velha_a_b", &["b_id"], "velha_b", &["id"]),
+            chave("fk_velha_a_cli", &["id"], "clientes", &["id"]),
+        ];
+        let mut velha_b = tabela("velha_b", vec![coluna("id", "int"), coluna("a_id", "int")]);
+        velha_b.chaves_estrangeiras = vec![chave("fk_velha_b_a", &["a_id"], "velha_a", &["id"])];
+
+        let mut destino = banco(vec![destino_clientes, destino_pedidos, destino_itens, antiga, velha_a, velha_b]);
+        destino.codigo = vec![
+            Codigo {
+                tipo: TipoCodigo::View,
+                nome: "v_alterada".into(),
+                definicao: "CREATE VIEW `v_alterada` AS SELECT 1 AS `n`;".into(),
+            },
+            Codigo {
+                tipo: TipoCodigo::Procedure,
+                nome: "p_velha".into(),
+                definicao: "CREATE PROCEDURE `p_velha`() SELECT 1".into(),
+            },
+        ];
+
+        let dif = diff(&origem, &destino);
+        let mut resumo = String::from("TABELAS:\n");
+        for t in &dif.tabelas {
+            match t {
+                Delta::Criado(t) => resumo.push_str(&format!("  criada {}\n", t.nome)),
+                Delta::Removido { item, .. } => resumo.push_str(&format!("  removida {}\n", item.nome)),
+                Delta::Alterado { depois, .. } => {
+                    resumo.push_str(&format!("  alterada {}\n", depois.nome));
+                }
+            }
+        }
+        resumo.push_str("CODIGO:\n");
+        for c in &dif.codigo {
+            match c {
+                Delta::Criado(c) => resumo.push_str(&format!("  criado {} {}\n", c.tipo.palavra(), c.nome)),
+                Delta::Removido { item, .. } => {
+                    resumo.push_str(&format!("  removido {} {}\n", item.tipo.palavra(), item.nome));
+                }
+                Delta::Alterado { antes, depois, .. } => resumo.push_str(&format!(
+                    "  alterado {} {} -> {} {}\n",
+                    antes.tipo.palavra(),
+                    antes.nome,
+                    depois.tipo.palavra(),
+                    depois.nome
+                )),
+            }
+        }
+        resumo.push_str("AVISOS:\n");
+        for a in &dif.avisos {
+            resumo.push_str(&format!("  {a}\n"));
+        }
+        resumo.push_str("SCRIPT:\n");
+        resumo.push_str(&script(&dif));
+        // Saída gerada pelo código antes da otimização (#37): ordem, avisos e SQL com FKs,
+        // tabelas criadas/removidas/alteradas e ciclo de FK.
+        assert_eq!(resumo, include_str!("saida_esperada.txt"));
+    }
+
+    #[test]
+    fn escala_com_3000_tabelas_de_cada_lado_fica_rapida() {
+        use std::time::{Duration, Instant};
+        fn cenario(n: usize) -> (Banco, Banco) {
+            let mut origem = Vec::with_capacity(n);
+            let mut destino = Vec::with_capacity(n);
+            let metade = n / 2;
+            let unicas = n - metade;
+            for i in 0..metade {
+                let mut o = tabela(
+                    &format!("t_{i:04}"),
+                    vec![coluna("id", "int"), coluna("pai_id", "int"), coluna("valor", "varchar(30)")],
+                );
+                let mut d = o.clone();
+                o.colunas[2].tipo = "varchar(40)".into();
+                o.colunas[2].comentario = "alterado".into();
+                o.indices = vec![indice("idx_pai", false, &["pai_id"])];
+                if i % 4 == 0 {
+                    o.indices.push(indice("idx_valor", false, &["valor"]));
+                }
+                if i > 0 && i % 3 == 0 {
+                    let pai = format!("t_{:04}", i - 1);
+                    o.chaves_estrangeiras = vec![chave(&format!("fk_{i}"), &["pai_id"], &pai, &["id"])];
+                    d.chaves_estrangeiras = o.chaves_estrangeiras.clone();
+                }
+                origem.push(o);
+                destino.push(d);
+            }
+            for i in 0..unicas {
+                let mut o = tabela(&format!("nova_{i:04}"), vec![coluna("id", "int")]);
+                for k in 0..(i % 5) {
+                    o.colunas.push(coluna(&format!("c_{k}"), "int"));
+                }
+                o.chaves_estrangeiras = vec![chave(&format!("fk_n_{i}"), &["id"], "t_0000", &["id"])];
+                let mut d = tabela(&format!("velha_{i:04}"), vec![coluna("id", "int")]);
+                for k in 0..((i + 2) % 5) {
+                    d.colunas.push(coluna(&format!("d_{k}"), "varchar(10)"));
+                }
+                d.chaves_estrangeiras = vec![chave(&format!("fk_v_{i}"), &["id"], "t_0000", &["id"])];
+                origem.push(o);
+                destino.push(d);
+            }
+            (banco(origem), banco(destino))
+        }
+
+        let (origem, destino) = cenario(3000);
+        assert_eq!(origem.tabelas.len(), 3000);
+        assert_eq!(destino.tabelas.len(), 3000);
+        let inicio = Instant::now();
+        let dif = diff(&origem, &destino);
+        let sql = script(&dif);
+        let decorrido = inicio.elapsed();
+        assert_eq!(dif.tabelas.len(), 4500, "{decorrido:?}");
+        assert!(dif.avisos.is_empty());
+        let alteradas = dif.tabelas.iter().filter(|t| matches!(t, Delta::Alterado { .. })).count();
+        assert_eq!(alteradas, 1500);
+        assert!(sql.contains("ALTER TABLE `t_0000`"));
+        assert!(
+            decorrido < Duration::from_secs(20),
+            "3000+3000 tabelas levou {decorrido:?} (esperado menos de 20 s em debug)"
+        );
     }
 }

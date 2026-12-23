@@ -393,6 +393,7 @@ impl MainWindow {
     /// Abre a tela com a conexão e o banco da aba nos dois lados.
     pub fn open_compare(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.map = None;
+        self.close_server_panel(cx);
         self.fechar_comparacao(cx);
         let conn = self.active_connection(cx);
         let info = conn.read(cx).info.clone();
