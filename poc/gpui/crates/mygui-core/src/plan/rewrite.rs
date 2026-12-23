@@ -650,7 +650,12 @@ pub fn advice(sql: &str, plan: &Plan, aliases: &Aliases) -> Vec<Insight> {
         }
     }
     // ORDER BY … LIMIT com filesort numa tabela só: índice com o WHERE e o ORDER BY
-    let tables: Vec<&Node> = nodes.iter().filter(|(n, _)| n.kind == Kind::Table).map(|(n, _)| *n).collect();
+    // o destino de um INSERT … SELECT não é lido: não conta como a tabela da consulta (#46)
+    let tables: Vec<&Node> = nodes
+        .iter()
+        .filter(|(n, _)| n.kind == Kind::Table && !n.flags.iter().any(|f| f == "destino do INSERT"))
+        .map(|(n, _)| *n)
+        .collect();
     let sort = nodes.iter().position(|(n, _)| {
         n.kind == Kind::Op && n.title.as_deref() == Some("ORDER BY") && n.flags.iter().any(|f| f == "filesort")
     });
