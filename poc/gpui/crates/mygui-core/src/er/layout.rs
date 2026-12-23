@@ -21,7 +21,8 @@ pub const CARD_ROW_HEIGHT: u32 = 20;
 const CHAR_WIDTH: u32 = 9;
 const CARD_PADDING: u32 = 12;
 const MIN_CARD_WIDTH: u32 = 140;
-/// Caracteres reservados à direita do texto da coluna, para os marcadores `PK` e `FK`.
+/// Caracteres reservados à direita do texto da coluna, para os marcadores `PK` e `FK` (no SVG; na
+/// tela o marcador `PK`/`IX` fica à esquerda, dentro dessa mesma folga).
 const KEY_MARKERS: u32 = 8;
 /// Espaço entre colunas de cartões.
 const GAP_X: u32 = 64;
@@ -314,6 +315,15 @@ mod tests {
         assert!(card.width >= title + 2 * CARD_PADDING);
         assert_eq!(card.height, CARD_HEADER_HEIGHT + CARD_ROW_HEIGHT + CARD_PADDING);
         assert_eq!((l.width, l.height), (card.width, card.height));
+    }
+
+    #[test]
+    fn tipo_longo_nao_alarga_o_cartao() {
+        // a tela desenha o tipo base: `enum(...)` longo ocupa a mesma largura que `enum`
+        let curto = vec![table("pedidos", vec![col("status", "enum")])];
+        let longo =
+            vec![table("pedidos", vec![col("status", "enum('pendente','em_andamento','concluido','cancelado')")])];
+        assert_eq!(layout(&curto, &[]).cards[0].width, layout(&longo, &[]).cards[0].width);
     }
 
     #[test]

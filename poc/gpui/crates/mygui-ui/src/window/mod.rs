@@ -8,6 +8,7 @@ mod connections;
 mod consultas;
 mod consultas_dialog;
 mod datagrip;
+mod er_map;
 mod goto;
 mod header;
 pub use header::MACOS_TRAFFIC_LIGHTS;
@@ -91,6 +92,8 @@ pub(crate) fn sidebar_extent(cx: &App) -> f32 {
 }
 
 pub(crate) fn bind_keys(cx: &mut App) {
+    // execução (F5, Ctrl+Enter, Ctrl+E, Ctrl+Shift+Enter) não fica na janela: valeria para o filtro
+    // da lateral. Quem executa é a aba (`tab::key_bindings`); o mapa só revela o editor.
     cx.bind_keys([
         KeyBinding::new(secondary!("t"), NewTab, None),
         KeyBinding::new("alt-n", NewTab, None),
@@ -202,6 +205,7 @@ pub struct MainWindow {
     _save: Task<()>,
     /// Leitura do mapa do banco (◫ na lateral); um novo clique substitui o anterior.
     _er_map: Task<()>,
+    map: Option<er_map::OpenMap>,
     /// Leituras de definição de objetos em andamento (#35), uma por pedido; cada uma sai ao
     /// terminar, e fechar a janela cancela todas.
     definitions: HashMap<objects::DefinitionKey, Task<()>>,
@@ -282,6 +286,7 @@ impl MainWindow {
             close_prompt: false,
             _save: Task::ready(()),
             _er_map: Task::ready(()),
+            map: None,
             definitions: HashMap::new(),
             collapsed_groups: HashSet::new(),
             consultas,
@@ -441,6 +446,7 @@ impl MainWindow {
     }
 
     fn open_query_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.revelar_aba(window, cx);
         let origin = self.active_tab().clone();
         let conn = origin.read(cx).connection().clone();
         let paths = cx.prompt_for_paths(gpui_kit::PathPromptOptions {
@@ -686,6 +692,7 @@ impl MainWindow {
     }
 
     pub fn activate(&mut self, i: usize, window: &mut Window, cx: &mut Context<Self>) {
+        self.revelar_aba(window, cx);
         self.tabs.ativar(i);
         self.sync_sidebar_target(cx);
         self.prompt_if_needed(cx);
@@ -875,7 +882,7 @@ impl MainWindow {
 
     /// ▶ Executar do cabeçalho: roda na aba ativa, onde quer que esteja o foco.
     pub fn run_active(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.active_tab().clone().update(cx, |t, cx| t.run(false, window, cx));
+        self.executar_aba(window, cx, |t, window, cx| t.run(false, window, cx));
     }
 
     /// ■ Cancelar do cabeçalho: cancela a consulta da aba ativa.
@@ -883,7 +890,15 @@ impl MainWindow {
         self.active_tab().clone().update(cx, |t, cx| t.cancel(window, cx));
     }
 
-    /// Fecha a aba `i`; com alterações pendentes na grade, pergunta antes.
+    /// Ctrl+W: com o mapa aberto, fecha só o mapa; sem ele, fecha a aba ativa.
+    fn close_ativa(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.revelar_aba(window, cx) {
+            self.close(self.tabs.ativa(), window, cx);
+        }
+    }
+
+    /// Fecha a aba `i`; com alterações pendentes na grade, pergunta antes. O mapa não sai aqui:
+    /// só sai quando a aba dele fecha de verdade (`close_now`).
     pub fn close(&mut self, i: usize, window: &mut Window, cx: &mut Context<Self>) {
         let Some(tab) = self.tabs.get(i) else { return };
         let transaction = tab.read(cx).has_managed_work();
@@ -920,6 +935,11 @@ impl MainWindow {
     /// Fechar a última aba abre uma vazia: a janela nunca fica sem editor. Uma consulta em
     /// andamento é cancelada no servidor (`KILL QUERY`) e as assinaturas da aba são soltas.
     fn close_now(&mut self, i: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(id) = self.tabs.get(i).map(|t| t.entity_id()) else { return };
+        // o mapa é da aba ativa: só sai se for a aba dele que fecha, e antes de a lista mudar
+        if self.map.as_ref().is_some_and(|m| m.tab == id) {
+            self.revelar_aba(window, cx);
+        }
         let Some(tab) = self.tabs.remover(i) else { return };
         self.tab_subs.remove(&tab.entity_id());
         // aba sem texto não vale reabrir (como na v1)
@@ -934,8 +954,11 @@ impl MainWindow {
         tab.read(cx).close_runner();
         if self.tabs.is_empty() {
             self.new_tab("", window, cx);
-        } else {
+        } else if self.map.is_none() {
             self.activate(self.tabs.ativa(), window, cx);
+        } else {
+            // com o mapa aberto, a aba ativa é a dele (que não fechou): `activate` o fecharia
+            cx.notify();
         }
         self.schedule_save(cx);
     }
@@ -1054,6 +1077,7 @@ impl MainWindow {
 
 impl Render for MainWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.check_map(cx);
         let p = Palette::of(cx);
         let width = f32::from(window.viewport_size().width);
         let header = header::render(self, &p, width, window.is_fullscreen(), cx);
@@ -1088,7 +1112,7 @@ impl Render for MainWindow {
         div()
             .key_context("MainWindow")
             .on_action(cx.listener(|this, _: &NewTab, window, cx| _ = this.new_tab("", window, cx)))
-            .on_action(cx.listener(|this, _: &CloseTab, window, cx| this.close(this.tabs.ativa(), window, cx)))
+            .on_action(cx.listener(|this, _: &CloseTab, window, cx| this.close_ativa(window, cx)))
             .on_action(cx.listener(|this, _: &NextTab, window, cx| this.cycle(1, window, cx)))
             .on_action(cx.listener(|this, _: &PrevTab, window, cx| this.cycle(-1, window, cx)))
             .on_action(cx.listener(|this, _: &OpenHistory, window, cx| this.open_history(window, cx)))
@@ -1126,17 +1150,14 @@ impl Render for MainWindow {
             .font_family(Palette::ui(cx))
             .text_size(px(14.))
             .child(header)
-            .child(
-                div().flex().flex_1().min_h_0().children(sidebar).child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .flex_1()
-                        .min_w_0()
-                        .child(tab_bar)
-                        .child(div().flex_1().min_h_0().child(self.active_tab().clone())),
-                ),
-            )
+            .child(div().flex().flex_1().min_h_0().children(sidebar).child(
+                div().flex().flex_col().flex_1().min_w_0().child(tab_bar).child(div().flex_1().min_h_0().child(
+                    match &self.map {
+                        Some(map) => map.view.clone().into_any_element(),
+                        None => self.active_tab().clone().into_any_element(),
+                    },
+                )),
+            ))
     }
 }
 
@@ -1186,6 +1207,7 @@ impl MainWindow {
             close_prompt: false,
             _save: Task::ready(()),
             _er_map: Task::ready(()),
+            map: None,
             definitions: HashMap::new(),
             collapsed_groups: HashSet::new(),
             consultas: consultas::Painel::novo(None, window, cx),

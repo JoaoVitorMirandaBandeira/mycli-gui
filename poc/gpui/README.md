@@ -5,7 +5,31 @@ Esta é a POC da casca nativa do my-gui. Ela traz:
 - editor SQL com destaque, autocomplete e recolhimento;
 - grade virtualizada;
 - consulta real com cancelamento;
-- diagrama do plano de execução com zoom e arrastar.
+- diagrama do plano de execução com zoom e arrastar;
+- mapa visual do banco pela paleta **Mapa do banco** ou pelo menu da conexão.
+
+O Mapa lê os metadados somente ao abrir e organiza os cartões em segundo plano. PK e IX
+marcam chaves primárias e colunas indexadas; linhas cheias são FKs declaradas, tracejadas
+são deduções pelo nome. Selecione uma ligação para ver colunas e confiança, gerar JOIN ou
+preparar uma FK (o servidor pode recusá-la por tipos, MyISAM ou valores órfãos).
+
+O cartão mostra o tipo base de cada coluna (`enum(...)` aparece como `enum`) e corta com
+reticências o que não cabe. O tipo completo aparece ao passar o mouse sobre a linha; com uma
+tabela selecionada, a faixa de detalhes lista todos os tipos completos.
+
+Busque tabelas pelo nome e clique num resultado para centralizá-lo. Ctrl+clique combina tabelas
+para gerar SELECT pelo caminho mais curto. Foco de 1 ou 2 saltos recorta os vizinhos; Esc
+volta ao mapa inteiro e depois fecha. Arraste para navegar, use a roda ou +/− para zoom,
+F para ajustar e o minimapa para saltar. SVG e PNG exportam o recorte inteiro; o PNG reduz
+mapas acima de 16 milhões de pixels ou 8192 px por lado. Também é possível copiar Mermaid.
+
+Todo SQL gerado abre em **nova aba, sem executar**, no destino do mapa. Mudar de aba,
+conexão ou banco fecha o mapa e descarta resultados atrasados, preservando o editor original.
+Trocar o servidor, o túnel SSH ou o banco da conexão também fecha o mapa; digitar a senha não.
+Se a leitura falhar, "Tentar de novo" usa a conexão atual, já com a senha digitada.
+Com o mapa aberto, Ctrl+Enter, F5, Ctrl+E e Ctrl+Shift+Enter só levam ao editor, sem executar;
+a próxima tecla executa. Ctrl+W fecha só o mapa. Fechar a aba do mapa fecha o mapa; fechar outra
+aba não. Fora do mapa, o filtro da lateral não executa SQL.
 
 A organização já é a da v2: as regras ficam separadas da interface e são verificadas pelas mesmas fixtures da v1 (`tests/spec/`).
 
@@ -115,6 +139,8 @@ Limites: renomear, mover e apagar valem só para arquivos, não para pastas. A l
 arquivo não sobrevive a reiniciar o app (o texto volta, sem o vínculo). Em FAT e exFAT, mover copia
 o arquivo antes de remover o original.
 
+**Parâmetros:** `:cliente_id`, `${data}` e `?` na consulta abrem um formulário antes de executar (Ctrl+Enter, F5, Ctrl+E ou script). Os últimos valores ficam só na memória do app, nunca no `state.json`; o histórico guarda o SQL com os marcadores.
+
 **Atalhos**
 
 | Atalho | Ação |
@@ -122,7 +148,7 @@ o arquivo antes de remover o original.
 | Ctrl+Enter ou F5 | executa a seleção ou a instrução sob o cursor |
 | Ctrl+E | mostra o plano |
 | Esc | cancela (`KILL QUERY` por outra conexão) |
-| Ctrl+T / Ctrl+W | abre / fecha aba |
+| Ctrl+T / Ctrl+W | abre / fecha aba (com o mapa aberto, Ctrl+W fecha só o mapa) |
 | Ctrl+Tab | troca de aba |
 | Alt+Insert | inclui linha nova na grade |
 | Ctrl+S | grava alterações da grade ou a linha nova |

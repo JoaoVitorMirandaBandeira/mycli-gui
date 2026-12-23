@@ -9,6 +9,7 @@ mod index;
 mod inspector;
 pub mod output;
 mod paging;
+mod params;
 pub(crate) mod protection;
 mod query_map;
 mod record;
@@ -19,6 +20,8 @@ mod transfer;
 
 use std::rc::Rc;
 use std::time::Instant;
+
+use params::{Prepared, Then};
 
 use gpui_kit::StatefulInteractiveElement as _;
 use gpui_kit::component::input::{Editor, EditorState, FoldRange, InputEvent, InputState, ShowCompletions};
@@ -100,6 +103,7 @@ struct Shown {
     active: usize,
     last_sql: SharedString,
     last_raw: String,
+    last_source: String,
     grid_subs: Vec<Subscription>,
     fk_tasks: Vec<Task<()>>,
 }
@@ -161,9 +165,13 @@ pub struct Tab {
     output: Output,
     chart: Option<chart::Chart>,
     saved_chart: Option<chart::SavedChart>,
-    /// SQL da última execução: achatado para a barra do resultado, e como foi escrito.
+    /// SQL da última execução: achatado para a barra do resultado, e o que foi ao servidor (com os
+    /// valores dos parâmetros).
     last_sql: SharedString,
     last_raw: String,
+    /// Como o usuário escreveu a última execução (com os marcadores `:nome`, `?`…): é o que vai ao
+    /// editor, ao histórico, ao gráfico salvo e à IA. Igual a `last_raw` sem parâmetros.
+    last_source: String,
     /// Texto do editor antes de cada navegação por FK, para o "← Voltar".
     back: Vec<BackEntry>,
     /// Rolagem e linha a devolver à grade quando o resultado do "← Voltar" chegar.
@@ -270,6 +278,7 @@ impl Tab {
             saved_chart: None,
             last_sql: SharedString::default(),
             last_raw: String::new(),
+            last_source: String::new(),
             back: Vec::new(),
             restore_view: None,
             toast: None,
@@ -452,26 +461,46 @@ impl Tab {
         self.execute(sql, explain, window, cx);
     }
 
-    /// Executa `sql` na sessão da aba. Com alterações pendentes na grade, pergunta antes.
+    /// Executa `sql` na sessão da aba. Com parâmetros, o formulário pede os valores antes. Com
+    /// alterações pendentes na grade, pergunta antes.
     pub fn execute(&mut self, sql: String, explain: bool, window: &mut Window, cx: &mut Context<Self>) {
         if self.is_running() {
             return;
         }
+        let then: Then = Rc::new(move |t, prepared, window, cx| t.execute_prepared(prepared, explain, window, cx));
+        if self.ask_params(&sql, then, window, cx) {
+            return;
+        }
+        self.execute_prepared(Prepared::plain(sql), explain, window, cx);
+    }
+
+    /// `execute` com o SQL já substituído (ou sem parâmetros). As proteções veem o SQL que vai ao
+    /// servidor; o formulário não se abre de novo.
+    fn execute_prepared(&mut self, prepared: Prepared, explain: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_running() {
+            return;
+        }
+        let sql = prepared.sql.clone();
         if !explain && self.is_production(cx) && script::is_script(&sql) {
-            self.execute_script(sql, window, cx);
+            self.execute_script_prepared(prepared, window, cx);
             return;
         }
         if !explain && self.refuse_write(&sql, cx) {
             return;
         }
         if self.has_pending_edits(cx) {
-            self.confirm_discard(move |t, window, cx| t.execute(sql.clone(), explain, window, cx), window, cx);
+            let again = prepared.clone();
+            self.confirm_discard(
+                move |t, window, cx| t.execute_prepared(again.clone(), explain, window, cx),
+                window,
+                cx,
+            );
             return;
         }
         // `sql` é uma instrução só (já escolhida pelo cursor ou pela seleção): o texto inteiro vale,
         // sem dividir de novo (o corpo de uma rotina não se divide sem o `DELIMITER` dela)
         if !explain && self.is_production(cx) {
-            let to_run = sql.clone();
+            let to_run = prepared.clone();
             if self.confirm_production(
                 std::slice::from_ref(&sql),
                 move |t, window, cx| {
@@ -484,7 +513,7 @@ impl Tab {
             }
         }
         if !explain && let Some(reason) = danger_reason(&sql) {
-            let to_run = sql.clone();
+            let to_run = prepared.clone();
             self.confirm_danger(
                 reason,
                 &sql,
@@ -494,11 +523,18 @@ impl Tab {
             );
             return;
         }
-        self.start(sql, explain, window, cx);
+        self.start(prepared, explain, window, cx);
     }
 
-    /// Manda `sql` ao servidor: tudo já foi perguntado (alterações pendentes, comando perigoso).
-    fn start(&mut self, sql: String, explain: bool, window: &mut Window, cx: &mut Context<Self>) {
+    /// Repete a última execução com o SQL que já foi ao servidor: sem abrir o formulário de novo.
+    pub(super) fn execute_again(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let prepared = Prepared { sql: self.last_raw.clone(), source: self.last_source.clone() };
+        self.execute_prepared(prepared, false, window, cx);
+    }
+
+    /// Manda o SQL ao servidor: tudo já foi perguntado (alterações pendentes, comando perigoso).
+    fn start(&mut self, prepared: Prepared, explain: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let sql = prepared.sql.clone();
         if self.is_running() || !self.sync_runner(cx) || (!explain && self.refuse_write(&sql, cx)) {
             return;
         }
@@ -507,11 +543,11 @@ impl Tab {
             && mygui_db::paging::can_page(&sql)
             && !self.runner.policy().1
         {
-            self.start_paged(sql, window, cx);
+            self.start_paged(prepared, window, cx);
             return;
         }
-        self.begin_execution(&sql, cx);
-        cx.emit(TabEvent::Ran { sql: sql.clone() });
+        self.begin_execution(&prepared, cx);
+        cx.emit(TabEvent::Ran { sql: prepared.source.clone() });
         let limit = self.query_limit();
         let request = if explain { Request::Explain { sql } } else { Request::Query { sql, limit } };
         let run_id = self.runner.begin_run();
@@ -529,15 +565,16 @@ impl Tab {
 
     /// O que toda execução faz antes de mandar ao servidor: guarda o SQL (para a barra do
     /// resultado, o "Gravar" e as FKs) e confere se a sessão ainda é da conexão atual.
-    pub(super) fn begin_execution(&mut self, sql: &str, cx: &mut Context<Self>) {
+    fn begin_execution(&mut self, prepared: &Prepared, cx: &mut Context<Self>) {
         self.remember_chart();
         self.show_query_map = false;
         if !self.grid_rerun {
             self.pending_grid_state = None;
         }
         self.stop_grid_paging(cx);
-        self.last_sql = sql.split_whitespace().collect::<Vec<_>>().join(" ").into();
-        self.last_raw = sql.to_string();
+        self.last_sql = prepared.sql.split_whitespace().collect::<Vec<_>>().join(" ").into();
+        self.last_raw = prepared.sql.clone();
+        self.last_source = prepared.source.clone();
         self.inspector = None;
         self.results.clear();
         self.active = 0;
@@ -629,14 +666,17 @@ impl Tab {
     }
 
     fn show(&mut self, answer: DbResult<Answer>, started: Instant, window: &mut Window, cx: &mut Context<Self>) {
+        // um `USE` com parâmetro não troca a aba: o nome do banco vem do formulário e não vai ao estado
         if answer.is_ok()
-            && let Some(db) = use_database(&self.last_raw)
+            && self.last_raw == self.last_source
+            && let Some(db) = use_database(&self.last_source)
         {
             cx.emit(TabEvent::UseDb { db });
         }
         let ms = started.elapsed().as_secs_f64() * 1000.0;
         if let Some(outcome) = history_outcome(&answer, ms) {
-            cx.emit(TabEvent::Finished { sql: self.last_raw.clone(), outcome });
+            let outcome = history_error(outcome, self.last_raw != self.last_source);
+            cx.emit(TabEvent::Finished { sql: self.last_source.clone(), outcome });
         }
         self.show_with(answer, ms, window, cx);
     }
@@ -672,6 +712,7 @@ impl Tab {
                 active: self.active,
                 last_sql: self.last_sql.clone(),
                 last_raw: self.last_raw.clone(),
+                last_source: self.last_source.clone(),
                 grid_subs: std::mem::take(&mut self._grid_subs),
                 fk_tasks: std::mem::take(&mut self._fk_tasks),
             }),
@@ -715,6 +756,7 @@ impl Tab {
         self.active = shown.active;
         self.last_sql = shown.last_sql;
         self.last_raw = shown.last_raw;
+        self.last_source = shown.last_source;
         self.restore_saved_chart(cx);
         self._grid_subs = shown.grid_subs;
         self._fk_tasks = shown.fk_tasks;
@@ -821,6 +863,7 @@ impl Tab {
             sql: "grade sintética".into(),
             statement_result: 0,
             base_sql: String::new(),
+            base_source: String::new(),
             tail: format!(" × {cols} colunas").into(),
             warn: None,
             find_open: false,
@@ -847,6 +890,18 @@ fn begin_cancel(output: &mut Output, runner: &Runner) -> Option<(Instant, Cancel
     }
     *cancelling = true;
     Some((*started, runner.request_cancel()))
+}
+
+/// Com parâmetros, a mensagem de erro não vai ao histórico: o servidor pode citar os valores digitados
+/// de formas que não se reconhecem no texto (aspas dobradas, hexadecimal, cortados). O histórico
+/// guarda uma frase fixa; a mensagem completa continua na tela.
+fn history_error(outcome: mygui_core::history::Outcome, holds_values: bool) -> mygui_core::history::Outcome {
+    match outcome {
+        mygui_core::history::Outcome::Error(_) if holds_values => {
+            mygui_core::history::Outcome::Error("Erro numa consulta com parâmetros (detalhes só na tela)".into())
+        }
+        other => other,
+    }
 }
 
 /// O trecho a formatar (a seleção ou o documento) e o texto novo; `None` se nada muda.
@@ -1084,7 +1139,8 @@ mod tests {
     use super::*;
     use gpui_kit::test::TestWindowExt as _;
     use gpui_kit::{
-        Bounds, KeyContext, Keymap, Keystroke, Pixels, TestAppContext, WindowBounds, WindowOptions, point, size,
+        AnyWindowHandle, Bounds, KeyContext, Keymap, Keystroke, Pixels, TestAppContext, WindowBounds, WindowOptions,
+        point, size,
     };
 
     struct TestTabs {
@@ -1179,6 +1235,345 @@ mod tests {
             history_outcome(&Err(DbError::EmptyPlan), 5.0),
             Some(Outcome::Error(DbError::EmptyPlan.to_string()))
         );
+    }
+
+    #[gpui_kit::test]
+    fn parametros_cancelados_nao_executam_nada(cx: &mut TestAppContext) {
+        use gpui_kit::component::WindowExt as _;
+        let options = WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(Bounds::new(point(px(0.), px(0.)), size(px(900.), px(650.))))),
+            ..Default::default()
+        };
+        // conexão que nunca conecta (porta 1): se a consulta saísse, a aba mostraria erro de conexão
+        let (handle, tab) = cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::init(cx);
+            gpui_kit::open_window(options, cx, |window, cx| {
+                let info = mygui_db::ConnInfo::from_url("mysql://test@127.0.0.1:1/demo").unwrap();
+                let connection = cx.new(|cx| Connection::new(info, None, cx));
+                cx.new(|cx| Tab::new("SELECT 1", &connection, window, cx))
+            })
+            .unwrap()
+        });
+        let sql = "SELECT * FROM t WHERE id = :id";
+        cx.update_window(handle, |_, window, cx| {
+            tab.update(cx, |t, cx| t.execute(sql.into(), false, window, cx));
+        })
+        .unwrap();
+        let (running, empty, source) = cx.update(|cx| {
+            let t = tab.read(cx);
+            (t.is_running(), matches!(t.output, Output::Empty), t.last_source.clone())
+        });
+        assert!(!running && empty && source.is_empty(), "o formulário abre antes de qualquer envio");
+
+        // Cancelar (ou Esc) só fecha o diálogo: nada vai ao servidor nem ao histórico
+        cx.update_window(handle, |_, window, cx| window.close_dialog(cx)).unwrap();
+        let (running, empty, source) = cx.update(|cx| {
+            let t = tab.read(cx);
+            (t.is_running(), matches!(t.output, Output::Empty), t.last_source.clone())
+        });
+        assert!(!running && empty && source.is_empty(), "cancelar não executa");
+    }
+
+    #[gpui_kit::test]
+    fn seguir_fk_com_valor_de_barra_executa_sem_formulario(cx: &mut TestAppContext) {
+        let options = WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(Bounds::new(point(px(0.), px(0.)), size(px(900.), px(650.))))),
+            ..Default::default()
+        };
+        // conexão que nunca conecta (porta 1): a execução começa, e a aba registra o texto enviado
+        let (handle, tab) = cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::init(cx);
+            gpui_kit::open_window(options, cx, |window, cx| {
+                let info = mygui_db::ConnInfo::from_url("mysql://test@127.0.0.1:1/demo").unwrap();
+                let connection = cx.new(|cx| Connection::new(info, None, cx));
+                cx.new(|cx| Tab::new("SELECT 1", &connection, window, cx))
+            })
+            .unwrap()
+        });
+        // o ↗ monta o SQL com o valor já em literal: a barra e `:x ?` são texto, não parâmetro
+        let fk = mygui_db::ForeignKey {
+            name: "fk_pais".into(),
+            columns: vec!["pais".into()],
+            ref_db: "demo".into(),
+            ref_table: "paises".into(),
+            ref_columns: vec!["codigo".into()],
+            on_delete: "RESTRICT".into(),
+            on_update: "RESTRICT".into(),
+            kind: mygui_db::LinkKind::Declared,
+        };
+        let sql = fk.lookup_sql(&[("a\\'b :x ?", false)]).unwrap();
+        cx.update_window(handle, |_, window, cx| {
+            tab.update(cx, |t, cx| t.follow(sql.clone(), false, window, cx));
+        })
+        .unwrap();
+        let source = cx.update(|cx| tab.read(cx).last_source.clone());
+        assert_eq!(source, sql.trim_end_matches(';'), "o ↗ não abre formulário nem recusa o SQL");
+    }
+
+    #[gpui_kit::test]
+    fn somente_leitura_recusa_o_sql_ja_substituido(cx: &mut TestAppContext) {
+        let options = WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(Bounds::new(point(px(0.), px(0.)), size(px(900.), px(650.))))),
+            ..Default::default()
+        };
+        let (handle, tab) = cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::init(cx);
+            gpui_kit::open_window(options, cx, |window, cx| {
+                let info = mygui_db::ConnInfo::from_url("mysql://test@127.0.0.1:1/demo").unwrap();
+                let connection = cx.new(|cx| Connection::new(info, None, cx));
+                cx.new(|cx| Tab::new("UPDATE t SET a = 1 WHERE id = 1", &connection, window, cx))
+            })
+            .unwrap()
+        });
+        let connection = cx.update(|cx| tab.read(cx).connection().clone());
+        cx.update(|cx| connection.update(cx, |c, _| c.read_only = true));
+        let prepared = Prepared {
+            sql: "UPDATE t SET a = 'x' WHERE id = 1".into(),
+            source: "UPDATE t SET a = :v WHERE id = 1".into(),
+        };
+        cx.update_window(handle, |_, window, cx| {
+            tab.update(cx, |t, cx| t.execute_prepared(prepared, false, window, cx));
+        })
+        .unwrap();
+        let (running, error, source) = cx.update(|cx| {
+            let t = tab.read(cx);
+            (t.is_running(), matches!(t.output, Output::Error(_)), t.last_source.clone())
+        });
+        assert!(!running && error, "a proteção recusa a escrita do SQL que iria ao servidor");
+        assert!(source.is_empty(), "a recusa não chega a registrar a execução");
+    }
+
+    /// Uma aba numa janela, com a conexão só de leitura: uma escrita é recusada antes de ir ao servidor.
+    fn aba_so_leitura(cx: &mut TestAppContext, sql: &str) -> (AnyWindowHandle, Entity<Tab>) {
+        let options = WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(Bounds::new(point(px(0.), px(0.)), size(px(900.), px(650.))))),
+            ..Default::default()
+        };
+        let sql = sql.to_string();
+        let (handle, tab) = cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::init(cx);
+            gpui_kit::open_window(options, cx, |window, cx| {
+                let info = mygui_db::ConnInfo::from_url("mysql://test@127.0.0.1:1/demo").unwrap();
+                let connection = cx.new(|cx| Connection::new(info, None, cx));
+                connection.update(cx, |c, _| c.read_only = true);
+                cx.new(|cx| Tab::new(&sql, &connection, window, cx))
+            })
+            .unwrap()
+        });
+        (handle, tab)
+    }
+
+    /// Executa `sql` pela aba, que abre o formulário, e deixa a janela desenhar o diálogo.
+    fn pede_parametros(cx: &mut TestAppContext, handle: AnyWindowHandle, tab: &Entity<Tab>, sql: &str) {
+        cx.update_window(handle, |_, window, cx| {
+            tab.update(cx, |t, cx| t.execute(sql.into(), false, window, cx));
+            window.render_frame(cx);
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn parametros_enter_confirma_o_formulario(cx: &mut TestAppContext) {
+        let sql = "UPDATE t SET a = :v WHERE id = 1";
+        let (handle, tab) = aba_so_leitura(cx, sql);
+        pede_parametros(cx, handle, &tab, sql);
+        cx.simulate_input(handle, "7");
+        cx.simulate_keystrokes(handle, "enter");
+        let (running, error, remembered) = cx.update(|cx| {
+            let t = tab.read(cx);
+            let value = cx.try_global::<params::Remembered>().and_then(|m| m.0.get("v").cloned());
+            (t.is_running(), matches!(t.output, Output::Error(_)), value)
+        });
+        assert_eq!(remembered, Some(mygui_core::sql::ParamValue::Text("7".into())), "Enter confirma e lembra o valor");
+        assert!(!running && error, "depois do Enter a consulta segue e a leitura recusa a escrita");
+    }
+
+    #[gpui_kit::test]
+    fn parametros_esc_fecha_sem_executar(cx: &mut TestAppContext) {
+        let sql = "UPDATE t SET a = :v WHERE id = 1";
+        let (handle, tab) = aba_so_leitura(cx, sql);
+        pede_parametros(cx, handle, &tab, sql);
+        cx.simulate_input(handle, "7");
+        cx.simulate_keystrokes(handle, "escape");
+        // se o diálogo ainda estivesse aberto, este Enter o confirmaria (e a leitura recusaria a escrita)
+        cx.simulate_keystrokes(handle, "enter");
+        let (running, empty, remembered) = cx.update(|cx| {
+            let t = tab.read(cx);
+            let value = cx.try_global::<params::Remembered>().and_then(|m| m.0.get("v").cloned());
+            (t.is_running(), matches!(t.output, Output::Empty), value)
+        });
+        assert!(!running && empty, "Esc fecha o diálogo sem executar nada");
+        assert!(remembered.is_none(), "Esc não lembra os valores");
+    }
+
+    #[gpui_kit::test]
+    fn parametros_null_sem_campo_de_texto_mantem_o_teclado(cx: &mut TestAppContext) {
+        let sql = "UPDATE t SET a = :v WHERE id = 1";
+        let (handle, tab) = aba_so_leitura(cx, sql);
+        // o valor lembrado é NULL: o campo não tem `Input` na tela, então o foco vai ao formulário
+        cx.update(|cx| {
+            let memory = params::Remembered(std::collections::BTreeMap::from([(
+                "v".to_string(),
+                mygui_core::sql::ParamValue::Null,
+            )]));
+            cx.set_global(memory);
+        });
+        pede_parametros(cx, handle, &tab, sql);
+        cx.simulate_keystrokes(handle, "enter");
+        let (running, error) = cx.update(|cx| {
+            let t = tab.read(cx);
+            (t.is_running(), matches!(t.output, Output::Error(_)))
+        });
+        assert!(!running && error, "Enter chega ao diálogo mesmo sem campo de texto focado");
+    }
+
+    #[gpui_kit::test]
+    fn parametros_tab_vai_ao_campo_seguinte(cx: &mut TestAppContext) {
+        let sql = "UPDATE t SET a = :a, b = :b WHERE id = 1";
+        let (handle, tab) = aba_so_leitura(cx, sql);
+        pede_parametros(cx, handle, &tab, sql);
+        cx.simulate_input(handle, "1");
+        cx.simulate_keystrokes(handle, "tab");
+        cx.simulate_input(handle, "x");
+        cx.simulate_keystrokes(handle, "enter");
+        let (a, b) = cx.update(|cx| {
+            let memory = cx.try_global::<params::Remembered>();
+            (memory.and_then(|m| m.0.get("a").cloned()), memory.and_then(|m| m.0.get("b").cloned()))
+        });
+        assert_eq!(
+            a,
+            Some(mygui_core::sql::ParamValue::Text("1".into())),
+            "o primeiro campo recebe o que foi digitado antes do Tab"
+        );
+        assert_eq!(b, Some(mygui_core::sql::ParamValue::Text("x".into())), "o Tab leva o foco ao segundo campo");
+    }
+
+    /// Foca o botão do tipo pelo Tab a partir do primeiro campo de texto.
+    fn foca_botao_do_tipo(cx: &mut TestAppContext, handle: AnyWindowHandle) {
+        cx.simulate_keystrokes(handle, "tab");
+        let focused = cx
+            .update_window(handle, |_, window, cx| {
+                window.render_frame(cx);
+                window.find(("param-kind", 0usize)).focused()
+            })
+            .unwrap();
+        assert_eq!(focused, Some(true), "o botão de tipo recebe o foco pelo Tab");
+    }
+
+    #[gpui_kit::test]
+    fn parametros_botao_de_tipo_muda_com_espaco(cx: &mut TestAppContext) {
+        let sql = "UPDATE t SET a = :v WHERE id = 1";
+        let (handle, tab) = aba_so_leitura(cx, sql);
+        pede_parametros(cx, handle, &tab, sql);
+        foca_botao_do_tipo(cx, handle);
+        cx.simulate_keystrokes(handle, "space");
+        cx.simulate_keystrokes(handle, "shift-tab");
+        cx.simulate_input(handle, "7");
+        cx.simulate_keystrokes(handle, "enter");
+        let (value, running, error) = cx.update(|cx| {
+            let t = tab.read(cx);
+            let value = cx.try_global::<params::Remembered>().and_then(|m| m.0.get("v").cloned());
+            (value, t.is_running(), matches!(t.output, Output::Error(_)))
+        });
+        assert_eq!(
+            value,
+            Some(mygui_core::sql::ParamValue::Number("7".into())),
+            "Espaço no botão de tipo troca texto por número"
+        );
+        assert!(!running && error, "depois o Enter no campo confirma e a leitura recusa a escrita");
+    }
+
+    #[gpui_kit::test]
+    fn parametros_botao_de_tipo_muda_com_enter_sem_enviar(cx: &mut TestAppContext) {
+        let sql = "UPDATE t SET a = :v WHERE id = 1";
+        let (handle, tab) = aba_so_leitura(cx, sql);
+        pede_parametros(cx, handle, &tab, sql);
+        foca_botao_do_tipo(cx, handle);
+        cx.simulate_keystrokes(handle, "enter");
+        let (focused, empty, remembered) = cx
+            .update_window(handle, |_, window, cx| {
+                window.render_frame(cx);
+                let focused = window.find(("param-kind", 0usize)).focused();
+                let t = tab.read(cx);
+                let remembered = cx.try_global::<params::Remembered>().is_some();
+                (focused, matches!(t.output, Output::Empty), remembered)
+            })
+            .unwrap();
+        assert_eq!(focused, Some(true), "o foco fica no botão e continua visível");
+        assert!(empty && !remembered, "Enter no botão não envia nem lembra o formulário");
+
+        // o tipo mudou para Número: o campo recebe 7 e o envio seguinte vai como número
+        cx.simulate_keystrokes(handle, "shift-tab");
+        cx.simulate_input(handle, "7");
+        cx.simulate_keystrokes(handle, "enter");
+        let value = cx.update(|cx| cx.try_global::<params::Remembered>().and_then(|m| m.0.get("v").cloned()));
+        assert_eq!(value, Some(mygui_core::sql::ParamValue::Number("7".into())));
+    }
+
+    /// A recusa de comentário perigoso com parâmetro mostra o erro, não abre o formulário nem executa.
+    fn confere_recusa_de_diretiva(cx: &mut TestAppContext, handle: AnyWindowHandle, tab: &Entity<Tab>) {
+        let (error, running, source, form) = cx
+            .update_window(handle, |_, window, cx| {
+                window.render_frame(cx);
+                let t = tab.read(cx);
+                let error = match &t.output {
+                    Output::Error(e) => e.to_string(),
+                    _ => String::new(),
+                };
+                (error, t.is_running(), t.last_source.clone(), window.try_find("param-form").is_some())
+            })
+            .unwrap();
+        assert!(error.to_lowercase().contains("comentário"), "mensagem clara: {error:?}");
+        assert!(!running, "nada foi executado");
+        assert!(source.is_empty(), "nada foi registrado como executado");
+        assert!(!form, "o formulário não abre");
+    }
+
+    #[gpui_kit::test]
+    fn parametros_com_comentario_perigoso_recusam_no_executar_e_no_ctrl_e(cx: &mut TestAppContext) {
+        let sql = "UPDATE t SET a = :x WHERE (/*! '*/' ':x' */)";
+        let (handle, tab) = aba_so_leitura(cx, sql);
+        cx.update_window(handle, |_, window, cx| {
+            tab.update(cx, |t, cx| t.execute(sql.into(), false, window, cx));
+        })
+        .unwrap();
+        confere_recusa_de_diretiva(cx, handle, &tab);
+
+        // Ctrl+E (plano) usa o mesmo caminho
+        let (handle_e, tab_e) = aba_so_leitura(cx, sql);
+        cx.update_window(handle_e, |_, window, cx| {
+            tab_e.update(cx, |t, cx| t.run(true, window, cx));
+        })
+        .unwrap();
+        confere_recusa_de_diretiva(cx, handle_e, &tab_e);
+    }
+
+    #[gpui_kit::test]
+    fn parametros_com_comentario_perigoso_recusam_no_script_inteiro(cx: &mut TestAppContext) {
+        let sql = "UPDATE t SET a = :x WHERE (/*! '*/' ':x' */);\nSELECT 1";
+        let (handle, tab) = aba_so_leitura(cx, sql);
+        cx.update_window(handle, |_, window, cx| {
+            tab.update(cx, |t, cx| t.run_script(window, cx));
+        })
+        .unwrap();
+        confere_recusa_de_diretiva(cx, handle, &tab);
+    }
+
+    #[test]
+    fn erro_do_historico_nao_leva_os_valores_digitados() {
+        use mygui_core::history::Outcome;
+        // o servidor pode citar o valor de formas que um replace no texto não pega (aspas dobradas,
+        // hexadecimal, zeros à esquerda cortados): por isso o histórico recebe uma frase fixa
+        let message = "Duplicate entry 'O''Brien' for key 'nome' near X'4F5C42'";
+        let with_params = history_error(Outcome::Error(message.into()), true);
+        assert_eq!(with_params, Outcome::Error("Erro numa consulta com parâmetros (detalhes só na tela)".into()));
+        assert_eq!(history_error(Outcome::Error(message.into()), false), Outcome::Error(message.into()));
+        let ok = Outcome::Ok { ms: 3, rows: Some(1) };
+        assert_eq!(history_error(ok.clone(), true), ok);
     }
 
     #[test]

@@ -135,7 +135,7 @@ impl Tab {
     }
 
     fn current_chart_settings(&self, config: Config) -> SavedChart {
-        SavedChart { sql: self.last_raw.clone(), settings: Settings { result: self.chart_result_index(), config } }
+        SavedChart { sql: self.last_source.clone(), settings: Settings { result: self.chart_result_index(), config } }
     }
 
     fn chart_result_index(&self) -> usize {
@@ -147,7 +147,7 @@ impl Tab {
 
     pub(super) fn restore_saved_chart(&mut self, cx: &mut Context<Self>) {
         self.chart = None;
-        if self.saved_chart.as_ref().is_some_and(|saved| saved.matches(&self.last_raw, self.chart_result_index())) {
+        if self.saved_chart.as_ref().is_some_and(|saved| saved.matches(&self.last_source, self.chart_result_index())) {
             self.show_chart(cx);
         }
     }
@@ -164,7 +164,7 @@ impl Tab {
         let config = self
             .saved_chart
             .as_ref()
-            .filter(|saved| saved.matches(&self.last_raw, self.chart_result_index()))
+            .filter(|saved| saved.matches(&self.last_source, self.chart_result_index()))
             .and_then(|saved| saved.settings.config.clone().resolve(&set));
         self.show_query_map = false;
         self.inspector = None;
@@ -535,7 +535,7 @@ mod tests {
             let connection = cx.new(|cx| crate::connection::Connection::new(info, None, cx));
             let sql = "SELECT 'A' AS grupo, 2 AS valor";
             let mut tab = Tab::new(sql, &connection, window, cx);
-            tab.begin_execution(sql, cx);
+            tab.begin_execution(&super::super::params::Prepared::plain(sql.to_string()), cx);
             let set = data::tests::result(&[(Some("A"), Some("2")), (Some("B"), Some("3"))]);
             tab.show_with(Ok(super::super::Answer::Sets(vec![set], Default::default())), 0., window, cx);
             tab

@@ -477,6 +477,7 @@ impl MainWindow {
         cx: &mut Context<Self>,
     ) {
         if matches!(how, Pick::Insert) {
+            self.revelar_aba(window, cx);
             let active = self.active_connection(cx);
             let same_server = &active.read(cx).alias == alias;
             let current_db = active.read(cx).info.db.as_deref();
