@@ -18,6 +18,7 @@ mod plan;
 mod protection;
 pub mod saved;
 mod schema;
+pub mod server_panel;
 mod session;
 pub mod state_file;
 pub mod transfer;
