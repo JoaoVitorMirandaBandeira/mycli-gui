@@ -41,7 +41,7 @@ use mygui_core::history::HistEntry;
 use mygui_core::session::{Session, TabState};
 use mygui_core::tabs::{Abas, Fechadas, aba_do_atalho};
 use mygui_core::target::resolve_alias;
-use mygui_db::{ConnInfo, SavedConnection, state_file};
+use mygui_db::{ConnInfo, SavedConnection, definition_history, state_file};
 
 use gpui_kit::component::WindowExt as _;
 
@@ -203,6 +203,8 @@ pub struct MainWindow {
     contributors: Option<Entity<help::Contributors>>,
     /// `state.json` da sessão; `None` sem `HOME`.
     state_path: Option<PathBuf>,
+    /// Última definição vista de cada objeto (`ddl_seen.json`), na mesma pasta do `state.json`.
+    definition_history: Option<PathBuf>,
     /// O aviso de fechar a janela com edições pendentes já está na tela.
     close_prompt: bool,
     /// Gravação pendente: cada mudança substitui a anterior (debounce).
@@ -293,6 +295,7 @@ impl MainWindow {
             updater,
             contributors: None,
             state_path,
+            definition_history: definition_history::path(),
             close_prompt: false,
             _save: Task::ready(()),
             _er_map: Task::ready(()),
@@ -1284,6 +1287,7 @@ impl MainWindow {
             updater,
             contributors: None,
             state_path: None,
+            definition_history: None,
             close_prompt: false,
             _save: Task::ready(()),
             _er_map: Task::ready(()),

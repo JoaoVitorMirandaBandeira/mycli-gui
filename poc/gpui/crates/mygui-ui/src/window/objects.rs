@@ -1,6 +1,13 @@
 //! Objetos do banco na lateral (#35): a definição (`SHOW CREATE`) numa aba nova, sem executar.
-//! O texto vai para o editor como `editor_text` o monta; quem executa é o usuário.
+//! O texto vai para o editor como `editor_text` o monta; quem executa é o usuário. Se o objeto
+//! mudou desde a última vez que foi visto, a aba abre com um bloco de comentários de diff antes
+//! do DDL; ler, comparar e gravar a última definição acontece em segundo plano.
+use std::path::{Path, PathBuf};
+
+use chrono::{DateTime, Local, Utc};
 use gpui_kit::{AppContext as _, Context, Entity, EntityId, Window};
+use mygui_core::ddl_diff;
+use mygui_db::definition_history;
 use mygui_db::objects::{ObjectKind, editor_text};
 use mygui_db::{ConnInfo, DbResult, Session};
 
@@ -8,10 +15,49 @@ use super::MainWindow;
 use super::sidebar::Group;
 use crate::connection::Connection;
 
-/// `SHOW CREATE` do objeto, numa conexão própria, já no formato do editor.
-fn ler_definicao(info: &ConnInfo, db: &str, kind: ObjectKind, name: &str) -> DbResult<String> {
+/// Data e hora locais de `visto_em` (ms desde 1970), para o cabeçalho do diff.
+fn data_hora_local(visto_em: u64) -> String {
+    DateTime::<Utc>::from_timestamp_millis(i64::try_from(visto_em).unwrap_or(i64::MAX))
+        .map(|dt| dt.with_timezone(&Local).format("%d/%m/%Y %H:%M:%S").to_string())
+        .unwrap_or_else(|| "data desconhecida".into())
+}
+
+/// Compara a definição recém-lida com a última guardada, monta o texto da aba (com o bloco de
+/// comentários antes do DDL, se mudou) e grava a atual no histórico. Falha de disco não impede
+/// abrir a definição: só não há diff na próxima vez.
+fn texto_da_definicao(
+    info: &ConnInfo,
+    db: &str,
+    kind: ObjectKind,
+    name: &str,
+    definicao: &str,
+    historico: Option<&Path>,
+) -> String {
+    let ddl = editor_text(kind, definicao);
+    let Some(caminho) = historico else { return ddl };
+    let chave = definition_history::chave(info, db, kind, name);
+    let bloco = definition_history::obter(caminho, &chave).and_then(|anterior| {
+        ddl_diff::bloco_comentario(&anterior.definicao, definicao, &data_hora_local(anterior.visto_em))
+    });
+    let agora = crate::window::history::now_ms();
+    let _ = definition_history::registrar(caminho, &chave, definicao, agora);
+    match bloco {
+        Some(bloco) => format!("{bloco}\n\n{ddl}"),
+        None => ddl,
+    }
+}
+
+/// `SHOW CREATE` do objeto, numa conexão própria, já no formato do editor e com o diff da
+/// última definição vista, se mudou.
+fn ler_definicao(
+    info: &ConnInfo,
+    db: &str,
+    kind: ObjectKind,
+    name: &str,
+    historico: Option<&Path>,
+) -> DbResult<String> {
     let definicao = Session::connect(info)?.object_definition(db, kind, name)?;
-    Ok(editor_text(kind, &definicao))
+    Ok(texto_da_definicao(info, db, kind, name, &definicao, historico))
 }
 
 /// A definição lida ainda cabe na conexão atual? Não, se ela caiu, ou trocou de servidor ou de
@@ -47,7 +93,10 @@ impl MainWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.pedir_definicao(conn, kind, name, window, cx, ler_definicao);
+        let historico: Option<PathBuf> = self.definition_history.clone();
+        self.pedir_definicao(conn, kind, name, window, cx, move |info, db, kind, name| {
+            ler_definicao(info, db, kind, name, historico.as_deref())
+        });
     }
 
     /// Agenda a leitura de uma definição. Cada pedido fica guardado até terminar, quando sai da
@@ -296,6 +345,83 @@ mod tests {
             view.update(cx, |win, _| {
                 assert!(win.definitions.is_empty());
                 assert_eq!(win.tabs.itens().len(), 4);
+            });
+        })
+        .unwrap();
+    }
+    /// Abre a mesma definição duas vezes com uma mudança no meio: a primeira aba fica só com o
+    /// DDL; a segunda ganha o bloco de comentários do diff antes do mesmo DDL, e nada é executado.
+    #[gpui_kit::test]
+    fn definicao_abre_duas_vezes_com_diff_e_sem_executar(cx: &mut TestAppContext) {
+        let _dir = tempfile::tempdir().unwrap();
+        let arquivo = _dir.path().join("ddl_seen.json");
+        let old = "CREATE TABLE `t` (\n  `id` int NOT NULL,\n  PRIMARY KEY (`id`)\n) ENGINE=InnoDB AUTO_INCREMENT=1 DEFAULT CHARSET=utf8mb4";
+        let new = "CREATE TABLE `t` (\n  `id` int NOT NULL,\n  `nome` varchar(20) DEFAULT NULL,\n  PRIMARY KEY (`id`)\n) ENGINE=InnoDB AUTO_INCREMENT=2 DEFAULT CHARSET=utf8mb4";
+        let options = WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(Bounds::new(point(px(0.), px(0.)), size(px(900.), px(650.))))),
+            ..Default::default()
+        };
+        let (handle, view) = cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::init(cx);
+            gpui_kit::open_window(options, cx, |window, cx| {
+                let info_a = ConnInfo::from_url("mysql://test@127.0.0.1:1/db_a").unwrap();
+                let saved = vec![SavedConnection { alias: "a".into(), info: info_a.clone() }];
+                let home = Home { alias: Some("a".into()), info: info_a };
+                cx.new(|cx| MainWindow::for_test(home, saved, true, "SELECT 1", window, cx))
+            })
+            .unwrap()
+        });
+
+        cx.update_window(handle, |_, window, cx| {
+            view.update(cx, |win, cx| {
+                let conn = win.tabs.itens()[0].read(cx).connection().clone();
+                conn.update(cx, |c, _| Arc::make_mut(&mut c.schema).db = "db_a".into());
+
+                let caminho = arquivo.clone();
+                win.pedir_definicao(&conn, ObjectKind::Table, "t", window, cx, move |info, db, kind, name| {
+                    Ok(texto_da_definicao(info, db, kind, name, old, Some(&caminho)))
+                });
+            });
+        })
+        .unwrap();
+        cx.run_until_parked();
+
+        cx.update_window(handle, |_, window, cx| {
+            view.update(cx, |win, cx| {
+                let conn = win.tabs.itens()[0].read(cx).connection().clone();
+                assert_eq!(win.tabs.itens().len(), 2);
+                let primeira = win.tabs.itens()[1].read(cx);
+                assert_eq!(primeira.editor.read(cx).value(), editor_text(ObjectKind::Table, old));
+                assert!(!primeira.is_running());
+                assert!(win.hist.is_empty(), "abrir a definição não pode executar SQL");
+
+                let caminho = arquivo.clone();
+                win.pedir_definicao(&conn, ObjectKind::Table, "t", window, cx, move |info, db, kind, name| {
+                    Ok(texto_da_definicao(info, db, kind, name, new, Some(&caminho)))
+                });
+            });
+        })
+        .unwrap();
+        cx.run_until_parked();
+
+        cx.update_window(handle, |_, _, cx| {
+            view.update(cx, |win, cx| {
+                assert_eq!(win.tabs.itens().len(), 3);
+                let segunda = win.tabs.itens()[2].read(cx);
+                let texto = segunda.editor.read(cx).value().to_string();
+                let esperado_ddl = editor_text(ObjectKind::Table, new);
+                assert!(texto.starts_with("-- Mudou desde "), "{texto}");
+                assert!(texto.contains(":\n-- +   `nome` varchar(20) DEFAULT NULL,\n\n"), "{texto}");
+                assert!(!texto.contains("AUTO_INCREMENT=1"), "mudança só de AUTO_INCREMENT não entra no diff");
+                assert!(!texto.contains("-- - "), "só a coluna nova mudou");
+                assert!(texto.ends_with(&format!("\n\n{esperado_ddl}")), "{texto}");
+                let bloco = texto.split("\n\n").next().unwrap();
+                for linha in bloco.lines() {
+                    assert!(linha.starts_with("-- "), "linha do bloco sem comentário: {linha:?}");
+                }
+                assert!(!segunda.is_running());
+                assert!(win.hist.is_empty(), "abrir a definição não pode executar SQL");
             });
         })
         .unwrap();

@@ -34,6 +34,18 @@ impl ObjectKind {
         }
     }
 
+    /// Nome estável usado na chave da última definição vista (`definition_history`).
+    pub fn tag(self) -> &'static str {
+        match self {
+            Self::Table => "table",
+            Self::View => "view",
+            Self::Procedure => "procedure",
+            Self::Function => "function",
+            Self::Trigger => "trigger",
+            Self::Event => "event",
+        }
+    }
+
     /// Posição (0-based) da definição no resultado do `SHOW CREATE`: na tabela e na view, depois
     /// do nome; em procedure, function e trigger, depois de `sql_mode`; em event, depois de
     /// `sql_mode` e `time_zone`.
