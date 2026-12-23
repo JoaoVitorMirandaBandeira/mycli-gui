@@ -10,7 +10,7 @@ use gpui_kit::{
     App, AppContext as _, Context, Entity, Focusable as _, IntoElement, ParentElement, Render, SharedString,
     StatefulInteractiveElement as _, Styled, Task, WeakEntity, Window, div, px,
 };
-use mygui_db::{ConnDraft, ConnInfo, SavedConnection, SslMode, beekeeper, dbeaver, saved, state_file, vault};
+use mygui_db::{ConnDraft, SavedConnection, SslMode, beekeeper, dbeaver, saved, state_file, vault};
 
 use super::MainWindow;
 use super::vault::{forget_secret, read_secret, unavailable, write_secret};
@@ -51,6 +51,8 @@ pub struct ConnectionForm {
     _probe: Task<()>,
     /// Gravando (o cofre responde em segundo plano): um segundo "Salvar" espera este.
     saving: bool,
+    /// Nome já gravado por este formulário; permite repetir após falha do fallback.
+    saved_alias: Option<String>,
     _save: Task<()>,
     /// Leitura da senha guardada no cofre, ao editar.
     _vault: Task<()>,
@@ -146,6 +148,7 @@ impl ConnectionForm {
             error: None,
             _probe: Task::ready(()),
             saving: false,
+            saved_alias: None,
             _save: Task::ready(()),
             lookup: if vault.is_some() { vault::Lookup::Loading } else { vault::Lookup::NotNeeded },
             save_queued: false,
@@ -199,8 +202,7 @@ impl ConnectionForm {
         cx.notify();
     }
 
-    /// "Salvar": valida, guarda a senha no cofre do sistema (#22), grava o `~/.myclirc` (sem a
-    /// senha, se o cofre aceitou) e avisa a janela para recarregar o seletor.
+    /// "Salvar": valida e ocupa o nome no arquivo antes de guardar a senha no cofre (#22).
     fn save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.saving {
             return;
@@ -209,10 +211,24 @@ impl ConnectionForm {
             self.save_queued = true;
             return;
         }
-        let existing = self.win.read_with(cx, |w, _| w.saved().to_vec()).unwrap_or_default();
-        let old = self.editing.as_ref().map(|s| s.alias.as_str());
+        let Some(path) = saved::myclirc_path() else {
+            self.error = Some("Não achei a pasta pessoal (HOME) para gravar o ~/.myclirc.".into());
+            cx.notify();
+            return;
+        };
+        // os nomes ocupados vêm do arquivo agora, legíveis ou não: um alias que o app não lê também
+        // não pode ser tomado em silêncio (e, se o arquivo não se lê, nada é gravado)
+        let taken = match saved::read_taken_aliases(&path) {
+            Ok(taken) => taken,
+            Err(e) => {
+                self.error = Some(format!("Não deu para ler {}: {e}", path.display()).into());
+                cx.notify();
+                return;
+            }
+        };
+        let old = self.saved_alias.as_deref().or_else(|| self.editing.as_ref().map(|s| s.alias.as_str()));
         let draft = self.draft(cx);
-        let (name, mut info) = match draft.validate(self.editing.as_ref().map(|s| &s.info), &existing, old) {
+        let (name, mut info) = match draft.validate(self.editing.as_ref().map(|s| &s.info), &taken, old) {
             Ok(ok) => ok,
             Err(e) => {
                 self.error = Some(e.into());
@@ -220,11 +236,6 @@ impl ConnectionForm {
                 return;
             }
         };
-        if saved::myclirc_path().is_none() {
-            self.error = Some("Não achei a pasta pessoal (HOME) para gravar o ~/.myclirc.".into());
-            cx.notify();
-            return;
-        }
         let action =
             vault::on_save(&info, self.lookup, !draft.password.is_empty(), draft.ask_password && self.ask_touched);
         if action == vault::OnSave::Keep {
@@ -238,41 +249,43 @@ impl ConnectionForm {
             }
             info.password = None;
         }
-        // o que sai do cofre (nome antigo, "perguntar ao conectar") só sai em `finish_save`, depois
-        // de o `~/.myclirc` gravado: se a gravação falhar, nada se perde
-        let write = (action == vault::OnSave::Write).then(|| write_secret(&name, &info, cx));
+        let gravacao = match vault::Gravacao::iniciar(&path, old, name, info, action) {
+            Ok(gravacao) => gravacao,
+            Err(e) => {
+                self.error = Some(erro_gravacao(&e).into());
+                cx.notify();
+                return;
+            }
+        };
+        self.saved_alias = Some(gravacao.nome.clone());
+        let write = (action == vault::OnSave::Write).then(|| write_secret(&gravacao.nome, &gravacao.info, cx));
         self.saving = true;
         self._save = cx.spawn_in(window, async move |this, cx| {
             let stored = match write {
                 Some(w) => w.await.map(|()| true),
                 None => Ok(false),
             };
-            _ = this.update_in(cx, |f, window, cx| f.finish_save(name, info, action, stored, window, cx));
+            _ = this.update_in(cx, |f, window, cx| f.finish_save(gravacao, stored, window, cx));
         });
+        cx.notify();
     }
 
-    /// Grava o `~/.myclirc` depois do cofre: com a senha no cofre, a linha fica `usuário@host`;
-    /// sem cofre, a senha vai para o arquivo como antes e a janela avisa.
+    /// Conclui o arquivo; só depois retira senhas antigas e fecha o formulário.
     fn finish_save(
         &mut self,
-        name: String,
-        info: ConnInfo,
-        action: vault::OnSave,
+        gravacao: vault::Gravacao,
         stored: Result<bool, String>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         self.saving = false;
-        let old = self.editing.as_ref().map(|s| s.alias.as_str());
-        let file_info = if stored == Ok(true) { vault::without_secret(&info) } else { info.clone() };
-        let written = saved::myclirc_path().ok_or_else(|| "sem HOME".to_string()).and_then(|path| {
-            saved::save(&path, old, &name, &file_info).map_err(|e| format!("{}: {e}", path.display()))
-        });
-        if let Err(e) = written {
-            self.error = Some(format!("Não deu para gravar {e}").into());
+        if let Err(e) = gravacao.concluir(stored == Ok(true)) {
+            self.error = Some(erro_gravacao(&e).into());
             cx.notify();
             return;
         }
+        let vault::Gravacao { nome: name, info, acao: action, .. } = gravacao;
+        let old = self.editing.as_ref().map(|s| s.alias.as_str());
         // gravado: renomeada, a senha do nome antigo sai do cofre (e da memória); sem senha a
         // guardar ("perguntar ao conectar" ou senha vazia), a do nome atual também
         let renamed = old.filter(|o| *o != name).map(str::to_string);
@@ -314,6 +327,13 @@ impl ConnectionForm {
             }
         });
         window.close_dialog(cx);
+    }
+}
+
+fn erro_gravacao(e: &std::io::Error) -> String {
+    match e.kind() {
+        std::io::ErrorKind::AlreadyExists => e.to_string(),
+        _ => format!("Não deu para gravar o ~/.myclirc: {e}"),
     }
 }
 
@@ -386,7 +406,7 @@ impl Render for ConnectionForm {
             .flex()
             .flex_col()
             .gap(px(10.))
-            .child(row("Nome", &p, Input::new(&self.name)))
+            .child(row("Nome", &p, Input::new(&self.name).disabled(self.saved_alias.is_some())))
             .child(
                 div()
                     .flex()
