@@ -50,12 +50,34 @@ pub enum AskError {
     SemEspaco,
 }
 
-/// O pedido montado e a contagem dele: `sent` linhas de `total` que passam no filtro.
+const MOTIVO_LINHAS: &str = "limite de 200 linhas";
+const MOTIVO_BYTES: &str = "limite de 32 KB de texto";
+const MOTIVO_JA_CORTADO: &str = "o resultado já veio cortado pelo limite de linhas do app";
+
+/// O pedido montado e a contagem dele: `sent` linhas de `total` que passam no filtro. `corte` é o motivo
+/// de nem todas as linhas irem (200 linhas, 32 KB, ou o resultado que já veio cortado), se houve.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AskPrompt {
     pub prompt: Prompt,
     pub sent: usize,
     pub total: usize,
+    pub corte: Option<&'static str>,
+}
+
+impl AskPrompt {
+    /// O que a tela diz antes do envio (prévia e permissão): o que vai sair, sem afirmar que saiu.
+    pub fn nota_antes(&self) -> String {
+        format!("Serão enviadas {} de {} linhas{}", self.sent, self.total, self.sufixo_corte())
+    }
+
+    /// O que a tela diz depois que o envio começou.
+    pub fn nota_depois(&self) -> String {
+        format!("Linhas enviadas: {} de {}{}", self.sent, self.total, self.sufixo_corte())
+    }
+
+    fn sufixo_corte(&self) -> String {
+        self.corte.map(|motivo| format!(" ({motivo})")).unwrap_or_default()
+    }
 }
 
 /// A pergunta sobre as linhas da grade. A contagem da mensagem é a que foi enviada, depois dos cortes.
@@ -78,21 +100,24 @@ pub fn ask_result(pergunta: &str, sample: &ResultSample) -> Result<AskPrompt, As
         return Err(AskError::SemEspaco);
     }
     let total = sample.total.max(sent);
-    let nota = if sent < sample.rows.len() {
-        let motivo = if sent == MAX_ASK_ROWS { "limite de 200 linhas" } else { "limite de 32 KB de texto" };
-        format!(" ({motivo})")
+    // a grade já entrega no máximo `MAX_ASK_ROWS` linhas: quando o total passa delas, o corte é de linhas
+    let corte = if sent < sample.rows.len() {
+        Some(if sent == MAX_ASK_ROWS { MOTIVO_LINHAS } else { MOTIVO_BYTES })
+    } else if sent == MAX_ASK_ROWS && total > sent {
+        Some(MOTIVO_LINHAS)
     } else if sample.truncated {
-        " (o resultado já veio cortado pelo limite de linhas do app)".into()
+        Some(MOTIVO_JA_CORTADO)
     } else {
-        String::new()
+        None
     };
+    let nota = corte.map(|motivo| format!(" ({motivo})")).unwrap_or_default();
     let contagem = format!("Linhas enviadas: {sent} de {total}{nota}");
     let prompt = data_prompt_com(
         SYSTEM_PERGUNTA,
         REGRA_LINHAS,
         &[("Pergunta", pergunta.trim()), (contagem.as_str(), table.as_str())],
     );
-    Ok(AskPrompt { prompt, sent, total })
+    Ok(AskPrompt { prompt, sent, total, corte })
 }
 
 fn cell_text(cell: &AskCell) -> String {
@@ -238,5 +263,41 @@ mod tests {
         s.truncated = true;
         let p = ask_result("x", &s).unwrap();
         assert!(p.prompt.user.contains("Linhas enviadas: 1 de 5000 (o resultado já veio cortado"));
+    }
+
+    #[test]
+    fn grade_ja_limitada_a_200_linhas_diz_o_motivo() {
+        // a grade entrega no máximo 200 linhas (`ask_sample`), e o total passa delas: o corte é de linhas
+        let linhas = (0..200).map(|i| vec![texto(&i.to_string()), texto("x")]).collect();
+        let p = ask_result("Quantas?", &amostra(linhas, 250)).unwrap();
+        assert_eq!((p.sent, p.total, p.corte), (200, 250, Some(MOTIVO_LINHAS)));
+        assert_eq!(p.nota_antes(), "Serão enviadas 200 de 250 linhas (limite de 200 linhas)");
+        assert_eq!(p.nota_depois(), "Linhas enviadas: 200 de 250 (limite de 200 linhas)");
+    }
+
+    #[test]
+    fn nota_antes_nao_afirma_envio_e_sem_corte_nao_tem_motivo() {
+        let p = ask_result("x", &amostra(vec![vec![texto("1"), texto("a")], vec![texto("2"), texto("b")]], 2)).unwrap();
+        assert_eq!(p.corte, None);
+        assert_eq!(p.nota_antes(), "Serão enviadas 2 de 2 linhas");
+        assert_eq!(p.nota_depois(), "Linhas enviadas: 2 de 2");
+    }
+
+    #[test]
+    fn total_maior_sem_corte_do_app_nao_afirma_corte() {
+        // 50 linhas carregadas de 80 que passam no filtro, sem corte do app: o total é dito, o motivo não
+        let linhas = (0..50).map(|i| vec![texto(&i.to_string()), texto("x")]).collect();
+        let p = ask_result("x", &amostra(linhas, 80)).unwrap();
+        assert_eq!((p.sent, p.total, p.corte), (50, 80, None));
+        assert_eq!(p.nota_antes(), "Serão enviadas 50 de 80 linhas");
+    }
+
+    #[test]
+    fn corte_de_bytes_e_o_motivo_da_nota() {
+        let grande = "a".repeat(200);
+        let linhas: Vec<Vec<AskCell>> = (0..300).map(|_| vec![texto(&grande), texto(&grande)]).collect();
+        let p = ask_result("Resuma", &amostra(linhas, 300)).unwrap();
+        assert_eq!(p.corte, Some(MOTIVO_BYTES));
+        assert!(p.nota_antes().ends_with("linhas (limite de 32 KB de texto)"), "{}", p.nota_antes());
     }
 }

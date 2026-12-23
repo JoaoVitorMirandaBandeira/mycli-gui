@@ -786,7 +786,9 @@ impl ResultGrid {
             return Some("Perguntar ao resultado precisa de um resultado de consulta.".into());
         }
         if self.paged.is_some() {
-            return Some("Este resultado é sob demanda: aumente o limite de linhas para perguntar sobre ele.".into());
+            return Some(
+                "Este resultado é sob demanda: escolha um número em “linhas máx.” e execute a consulta de novo.".into(),
+            );
         }
         None
     }

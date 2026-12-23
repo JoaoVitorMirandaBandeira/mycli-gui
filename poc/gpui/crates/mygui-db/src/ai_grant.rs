@@ -4,8 +4,11 @@
 //! não vale mais). Conexão sem alias: vale só nesta sessão (o chamador guarda o `HashSet` de donos).
 //!
 //! [`decide`] é a trava: lê o `state.json` e o `~/.myclirc` de caminhos recebidos, e recusa quando não
-//! consegue ler, como o MCP faz para as conexões de Produção.
+//! consegue ler, como o MCP faz para as conexões de Produção. Produção também vale pelo servidor: quem
+//! aponta para o `host:porta` de uma conexão salva marcada como Produção é recusado, qualquer que seja o
+//! usuário e mesmo sem alias.
 use std::collections::HashSet;
+use std::fs;
 use std::io;
 use std::path::Path;
 
@@ -14,16 +17,19 @@ use serde_json::{Value, json};
 use crate::state_file::{self, Environment, StateError};
 use crate::{ConnInfo, saved, vault};
 
-/// A conexão de onde veio o resultado: o alias (`None` se não é salva) e o dono `usuário@host:porta`.
+/// A conexão de onde veio o resultado: o alias (`None` se não é salva), o dono `usuário@host:porta` e o
+/// servidor (`host` e `porta`), para a trava de Produção pelo servidor.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AskOrigin {
     pub alias: Option<String>,
     pub owner: String,
+    pub host: String,
+    pub port: u16,
 }
 
 impl AskOrigin {
     pub fn new(alias: Option<String>, info: &ConnInfo) -> Self {
-        Self { alias, owner: vault::account(info) }
+        Self { alias, owner: vault::account(info), host: info.host.clone(), port: info.port }
     }
 }
 
@@ -88,8 +94,31 @@ fn edit(path: &Path, change: impl FnOnce(&mut Vec<Grant>)) -> Result<(), StateEr
     Ok(())
 }
 
-/// A decisão de acesso com o que está no disco agora. `Err` é recusa: o `state.json` não lê, ou o alias
-/// da origem não existe mais no `~/.myclirc` com o mesmo dono (renomeado, apagado ou repontado).
+/// As conexões salvas do `~/.myclirc`, com leitura estrita: sem o arquivo (ou sem HOME) é lista vazia;
+/// arquivo que existe e não lê (permissão, não UTF-8, pasta no lugar) recusa.
+fn conexoes_salvas(myclirc: Option<&Path>) -> Result<Vec<saved::SavedConnection>, String> {
+    let Some(path) = myclirc else { return Ok(Vec::new()) };
+    match fs::read_to_string(path) {
+        Ok(text) => Ok(saved::parse(&text)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(e) => Err(format!("não consegui ler o ~/.myclirc ({e}), então não envio linhas")),
+    }
+}
+
+/// `localhost` e `127.0.0.1` são o mesmo servidor; o resto compara sem diferenciar maiúsculas.
+fn normaliza_host(host: &str) -> String {
+    let host = host.trim().to_ascii_lowercase();
+    if host == "localhost" { "127.0.0.1".into() } else { host }
+}
+
+/// A conexão `info` aponta para o mesmo `host:porta` da origem (qualquer usuário).
+fn mesmo_servidor(info: &ConnInfo, origem: &AskOrigin) -> bool {
+    info.port == origem.port && normaliza_host(&info.host) == normaliza_host(&origem.host)
+}
+
+/// A decisão de acesso com o que está no disco agora. `Err` é recusa: o `state.json` ou o `~/.myclirc`
+/// não lê, ou o alias da origem não existe mais no `~/.myclirc` com o mesmo dono (renomeado, apagado ou
+/// repontado).
 pub fn decide(
     state: &Path,
     myclirc: Option<&Path>,
@@ -98,14 +127,23 @@ pub fn decide(
 ) -> Result<Acesso, String> {
     let doc = state_file::load_checked(state)
         .map_err(|e| format!("não consegui ler o state.json ({e}), então não envio linhas"))?;
+    let salvas = conexoes_salvas(myclirc)?;
+    let marcadas = state_file::environments(&doc);
+    // Produção pelo servidor: a origem sem alias (ou com outro alias) no `host:porta` de uma conexão de
+    // Produção é recusada, e nada da sessão vence isso
+    let producao_no_servidor = salvas
+        .iter()
+        .any(|s| marcadas.get(&s.alias) == Some(&Environment::Production) && mesmo_servidor(&s.info, origin));
+    if producao_no_servidor {
+        return Ok(Acesso::Producao);
+    }
     let Some(alias) = &origin.alias else {
         return Ok(if session.contains(&origin.owner) { Acesso::Permitida } else { Acesso::Pedir });
     };
-    if state_file::environments(&doc).get(alias).copied().unwrap_or_default() == Environment::Production {
+    if marcadas.get(alias).copied().unwrap_or_default() == Environment::Production {
         return Ok(Acesso::Producao);
     }
-    let saved = myclirc.map(saved::load).unwrap_or_default();
-    if !saved.iter().any(|s| &s.alias == alias && vault::account(&s.info) == origin.owner) {
+    if !salvas.iter().any(|s| &s.alias == alias && vault::account(&s.info) == origin.owner) {
         return Err(format!("a conexão “{alias}” mudou ou não está mais no ~/.myclirc: execute a consulta de novo"));
     }
     let permitida = grants(&doc).iter().any(|g| &g.alias == alias && g.owner == origin.owner);
@@ -114,7 +152,6 @@ pub fn decide(
 
 #[cfg(test)]
 mod tests {
-    use std::fs;
     use std::path::PathBuf;
 
     use super::*;
@@ -134,8 +171,14 @@ mod tests {
         p
     }
 
-    fn origem(alias: &str, owner: &str) -> AskOrigin {
-        AskOrigin { alias: Some(alias.into()), owner: owner.into() }
+    /// Uma origem a partir de uma URL sintética, com o alias dado (`None`: sem alias).
+    fn origem(alias: Option<&str>, url: &str) -> AskOrigin {
+        AskOrigin::new(alias.map(String::from), &ConnInfo::from_url(url).unwrap())
+    }
+
+    /// `state.json` com a conexão `alias` marcada como Produção (dado sintético).
+    fn marca_producao(state: &Path, alias: &str) {
+        fs::write(state, format!(r#"{{"connections":{{"{alias}":{{"environment":"production"}}}}}}"#)).unwrap();
     }
 
     #[test]
@@ -145,13 +188,15 @@ mod tests {
         let rc = myclirc(&d, "root:segredo@127.0.0.1:3398/demo");
         let dono = "root@127.0.0.1:3398";
         let none = HashSet::new();
-        assert_eq!(decide(&state, Some(&rc), &origem("local", dono), &none), Ok(Acesso::Pedir));
+        let local = origem(Some("local"), "mysql://root@127.0.0.1:3398");
+        assert_eq!(decide(&state, Some(&rc), &local, &none), Ok(Acesso::Pedir));
         grant(&state, "local", dono).unwrap();
-        assert_eq!(decide(&state, Some(&rc), &origem("local", dono), &none), Ok(Acesso::Permitida));
+        assert_eq!(decide(&state, Some(&rc), &local, &none), Ok(Acesso::Permitida));
         // outro dono no mesmo alias: o ~/.myclirc não tem esse dono, então recusa (não pede)
-        assert!(decide(&state, Some(&rc), &origem("local", "outro@127.0.0.1:3398"), &none).is_err());
+        let outro = origem(Some("local"), "mysql://outro@127.0.0.1:3398");
+        assert!(decide(&state, Some(&rc), &outro, &none).is_err());
         revoke(&state, "local", dono).unwrap();
-        assert_eq!(decide(&state, Some(&rc), &origem("local", dono), &none), Ok(Acesso::Pedir));
+        assert_eq!(decide(&state, Some(&rc), &local, &none), Ok(Acesso::Pedir));
     }
 
     #[test]
@@ -160,14 +205,16 @@ mod tests {
         let state = d.join("state.json");
         let dono = "root@127.0.0.1:3398";
         grant(&state, "local", dono).unwrap();
+        let local = origem(Some("local"), "mysql://root@127.0.0.1:3398");
         // o alias agora aponta para outro usuário: recusa, e não aproveita a permissão antiga
         let rc = myclirc(&d, "outro:segredo@127.0.0.1:3398/demo");
-        assert!(decide(&state, Some(&rc), &origem("local", dono), &HashSet::new()).is_err());
+        assert!(decide(&state, Some(&rc), &local, &HashSet::new()).is_err());
         // alias apagado do ~/.myclirc: recusa
         let rc = myclirc(&d, "root:segredo@127.0.0.1:3398/demo");
-        assert!(decide(&state, Some(&rc), &origem("sumiu", dono), &HashSet::new()).is_err());
+        let sumiu = origem(Some("sumiu"), "mysql://root@127.0.0.1:3398");
+        assert!(decide(&state, Some(&rc), &sumiu, &HashSet::new()).is_err());
         // sem ~/.myclirc (sem HOME): recusa
-        assert!(decide(&state, None, &origem("local", dono), &HashSet::new()).is_err());
+        assert!(decide(&state, None, &local, &HashSet::new()).is_err());
     }
 
     #[test]
@@ -182,7 +229,74 @@ mod tests {
             "ai": { "result_grants": [{ "alias": "local", "owner": dono }] }
         });
         state_file::save(&state, &doc).unwrap();
-        assert_eq!(decide(&state, Some(&rc), &origem("local", dono), &HashSet::new()), Ok(Acesso::Producao));
+        let local = origem(Some("local"), "mysql://root@127.0.0.1:3398");
+        assert_eq!(decide(&state, Some(&rc), &local, &HashSet::new()), Ok(Acesso::Producao));
+    }
+
+    #[test]
+    fn producao_pelo_servidor_recusa_sem_alias_e_qualquer_usuario() {
+        let d = dir("servidor");
+        let state = d.join("state.json");
+        let rc = myclirc(&d, "root:segredo@127.0.0.1:3398/demo");
+        marca_producao(&state, "prod");
+        // o servidor de `prod` (db.exemplo:3306), com outro usuário e em maiúsculas: recusa
+        let outro_usuario = origem(None, "mysql://ana@DB.Exemplo:3306/outro");
+        assert_eq!(decide(&state, Some(&rc), &outro_usuario, &HashSet::new()), Ok(Acesso::Producao));
+        // a permissão de sessão para o dono não vence Produção
+        let mut sessao = HashSet::new();
+        sessao.insert(outro_usuario.owner.clone());
+        assert_eq!(decide(&state, Some(&rc), &outro_usuario, &sessao), Ok(Acesso::Producao));
+        // sem ~/.myclirc (sem conexões salvas), não há servidor de Produção para comparar: segue
+        assert_eq!(decide(&state, None, &outro_usuario, &HashSet::new()), Ok(Acesso::Pedir));
+    }
+
+    #[test]
+    fn producao_pelo_servidor_compara_localhost_e_a_porta() {
+        let d = dir("servidor-porta");
+        let state = d.join("state.json");
+        // `local` é a conexão de Produção, em localhost:3398
+        let rc = d.join("myclirc");
+        fs::write(&rc, "[alias_dsn]\nlocal = mysql://root:segredo@localhost:3398/demo\n").unwrap();
+        marca_producao(&state, "local");
+        // 127.0.0.1 é o mesmo servidor que localhost: recusa
+        let ip = origem(None, "mysql://ana@127.0.0.1:3398/x");
+        assert_eq!(decide(&state, Some(&rc), &ip, &HashSet::new()), Ok(Acesso::Producao));
+        // outra porta no mesmo host é outro servidor: segue (pede a permissão)
+        let outra_porta = origem(None, "mysql://ana@127.0.0.1:3399/x");
+        assert_eq!(decide(&state, Some(&rc), &outra_porta, &HashSet::new()), Ok(Acesso::Pedir));
+    }
+
+    #[test]
+    fn alias_irmao_no_servidor_de_producao_recusa() {
+        let d = dir("irmao");
+        let state = d.join("state.json");
+        // `local` não é de Produção, mas está no mesmo host:porta de `prod`, que é
+        let rc = d.join("myclirc");
+        fs::write(
+            &rc,
+            "[alias_dsn]\nlocal = mysql://root:segredo@127.0.0.1:3398/demo\nprod = mysql://app@127.0.0.1:3398/vendas\n",
+        )
+        .unwrap();
+        marca_producao(&state, "prod");
+        let local = origem(Some("local"), "mysql://root@127.0.0.1:3398");
+        grant(&state, "local", "root@127.0.0.1:3398").unwrap();
+        assert_eq!(decide(&state, Some(&rc), &local, &HashSet::new()), Ok(Acesso::Producao));
+    }
+
+    #[test]
+    fn myclirc_ilegivel_recusa_e_ausente_segue() {
+        let d = dir("myclirc-ilegivel");
+        let state = d.join("state.json");
+        let sem_alias = origem(None, "mysql://ana@10.0.0.9:3306");
+        // ausente: segue (pede a permissão)
+        let ausente = d.join("nao-existe");
+        assert_eq!(decide(&state, Some(&ausente), &sem_alias, &HashSet::new()), Ok(Acesso::Pedir));
+        // não UTF-8: existe e não lê, então recusa
+        let bruto = d.join("bruto");
+        fs::write(&bruto, [0xff, 0xfe, b'a']).unwrap();
+        assert!(decide(&state, Some(&bruto), &sem_alias, &HashSet::new()).is_err());
+        // pasta no lugar do arquivo: também não lê, recusa
+        assert!(decide(&state, Some(&d), &sem_alias, &HashSet::new()).is_err());
     }
 
     #[test]
@@ -191,7 +305,9 @@ mod tests {
         let state = d.join("state.json");
         fs::write(&state, "{ truncado").unwrap();
         let rc = myclirc(&d, "root:segredo@127.0.0.1:3398/demo");
-        assert!(decide(&state, Some(&rc), &origem("local", "root@127.0.0.1:3398"), &HashSet::new()).is_err());
+        assert!(
+            decide(&state, Some(&rc), &origem(Some("local"), "mysql://root@127.0.0.1:3398"), &HashSet::new()).is_err()
+        );
     }
 
     #[test]
@@ -199,7 +315,7 @@ mod tests {
         let d = dir("sessao");
         let state = d.join("state.json");
         let mut sessao = HashSet::new();
-        let sem_alias = AskOrigin { alias: None, owner: "ana@10.0.0.9:3306".into() };
+        let sem_alias = origem(None, "mysql://ana@10.0.0.9:3306");
         assert_eq!(decide(&state, None, &sem_alias, &sessao), Ok(Acesso::Pedir));
         sessao.insert("ana@10.0.0.9:3306".into());
         assert_eq!(decide(&state, None, &sem_alias, &sessao), Ok(Acesso::Permitida));

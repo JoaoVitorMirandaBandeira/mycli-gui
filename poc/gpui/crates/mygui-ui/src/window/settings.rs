@@ -30,7 +30,7 @@ use super::settings_mcp::McpPart;
 use super::vault::{delete_ai_secret, read_ai_secret, write_ai_secret};
 use crate::connection::{LIMITS, limit_label};
 use crate::editor::{ACCEPT_WITH_TAB, AUTO_ALIAS, AliasStyle, HIGH_CONTRAST, Preferences};
-use crate::tab::AskSession;
+use crate::tab::{AskSession, tirar_permissao};
 use crate::theme::{Palette, set_editor_contrast};
 use crate::widgets::{MenuTrigger, button, primary, segmented, select_box};
 
@@ -1228,16 +1228,10 @@ impl SettingsDialog {
     /// "Remover": tira a permissão (salva ou desta sessão). A próxima pergunta dessa conexão pede de novo.
     fn remover_permissao(&mut self, indice: usize, cx: &mut Context<Self>) {
         let Some(linha) = self.permissoes.get(indice).cloned() else { return };
-        match (&linha.alias, state_file::path()) {
-            (Some(alias), Some(path)) => {
-                if let Err(e) = ai_grant::revoke(&path, alias, &linha.owner) {
-                    self.error = Some(format!("Não deu para tirar a permissão: {e}").into());
-                }
-            }
-            (Some(_), None) => self.error = Some("Sem pasta pessoal: não sei onde fica a permissão.".into()),
-            (None, _) => {
-                cx.default_global::<AskSession>().0.remove(&linha.owner);
-            }
+        let state = state_file::path();
+        let sessao = &mut cx.default_global::<AskSession>().0;
+        if let Err(e) = tirar_permissao(sessao, state.as_deref(), linha.alias.as_deref(), &linha.owner) {
+            self.error = Some(e.into());
         }
         self.permissoes = permissoes_salvas(cx);
         cx.notify();
