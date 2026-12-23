@@ -55,22 +55,9 @@ impl fmt::Debug for Relaunch {
 /// está de pé e quem chamou deve encerrar. Em qualquer falha antes da troca, nada muda; se o
 /// processo novo não se mantiver de pé, a versão anterior volta sozinha (`.bak`).
 pub fn install(pkg: &Package, current_exe: &Path, relaunch: &Relaunch) -> Result<(), Error> {
-    if is_dev_build(current_exe) {
-        return Err(Error::Install(
-            "esta cópia parece um build de desenvolvimento; atualize pelo git, não por aqui".into(),
-        ));
-    }
-    if is_store_package(current_exe) {
-        return Err(Error::Install(
-            "esta cópia veio de uma loja (Snap Store ou Flatpak), que a atualiza sozinha".into(),
-        ));
-    }
-    if is_system_package(current_exe) {
-        return Err(Error::Install(
-            "esta cópia foi instalada por pacote do sistema; atualize com sudo apt upgrade ou instalando o .deb novo"
-                .into(),
-        ));
-    }
+    let appimage = std::env::var_os("APPIMAGE").map(PathBuf::from);
+    let appdir = std::env::var_os("APPDIR").map(PathBuf::from);
+    check_install_target(current_exe, appimage.as_deref(), appdir.as_deref())?;
     let work = WorkDir::new()?;
     let archive = work.path().join(&pkg.archive.name);
     let checksum = net::fetch_text(&pkg.checksum.url, net::MAX_CHECKSUM)?;
@@ -114,6 +101,41 @@ pub fn is_store_package(exe: &Path) -> bool {
     exe.starts_with("/snap/") || exe.starts_with("/app/")
 }
 
+/// Rodando de dentro de um AppImage montado (pasta somente leitura): o executável está dentro
+/// de `$APPDIR` e o arquivo que o usuário baixou é `$APPIMAGE`. Como no `mcp_program`, só vale
+/// quando o executável está dentro de `$APPDIR`, para não pegar variável herdada de outro app.
+/// A atualização é baixar o AppImage novo da release, nunca trocar o arquivo montado.
+pub fn is_appimage(exe: &Path, appimage: Option<&Path>, appdir: Option<&Path>) -> bool {
+    matches!((appimage, appdir), (Some(_), Some(dir)) if exe.starts_with(dir))
+}
+
+/// Recusa trocar o executável quando ele vem de build de desenvolvimento, loja, AppImage ou
+/// pacote do sistema; nesses casos a atualização é outro caminho (git, loja, release ou apt).
+fn check_install_target(exe: &Path, appimage: Option<&Path>, appdir: Option<&Path>) -> Result<(), Error> {
+    if is_store_package(exe) {
+        return Err(Error::Install(
+            "esta cópia veio de uma loja (Snap Store ou Flatpak), que a atualiza sozinha".into(),
+        ));
+    }
+    if is_appimage(exe, appimage, appdir) {
+        return Err(Error::Install(
+            "esta cópia está rodando como AppImage; baixe o AppImage novo da página da release".into(),
+        ));
+    }
+    if is_dev_build(exe) {
+        return Err(Error::Install(
+            "esta cópia parece um build de desenvolvimento; atualize pelo git, não por aqui".into(),
+        ));
+    }
+    if is_system_package(exe) {
+        return Err(Error::Install(
+            "esta cópia foi instalada por pacote do sistema; atualize com sudo apt upgrade ou instalando o .deb novo"
+                .into(),
+        ));
+    }
+    Ok(())
+}
+
 /// O app de loja que roda dentro de uma sandbox (Snap ou Flatpak), pelo nome que o usuário vê. Nessa
 /// sandbox, o app não alcança o `claude` (que fica fora dela): a conexão com o Claude Code só pode ser copiada.
 pub fn sandboxed_package(exe: &Path) -> Option<&'static str> {
@@ -142,8 +164,8 @@ pub fn mcp_program(exe: &Path, appimage: Option<&Path>, appdir: Option<&Path>) -
     if exe.starts_with("/app/") {
         return vec!["flatpak".into(), "run".into(), FLATPAK_ID.into()];
     }
-    if let (Some(image), Some(dir)) = (appimage, appdir)
-        && exe.starts_with(dir)
+    if let Some(image) = appimage
+        && is_appimage(exe, Some(image), appdir)
     {
         return vec![image.to_string_lossy().into_owned()];
     }
@@ -239,8 +261,8 @@ mod tests {
     use std::path::Path;
 
     use super::{
-        Error, FLATPAK_ID, Package, Relaunch, Version, install, is_apt_managed, is_dev_build, is_store_package,
-        is_system_package, mcp_program, sandboxed_package, testutil::scratch,
+        Error, FLATPAK_ID, Package, Relaunch, Version, check_install_target, install, is_appimage, is_apt_managed,
+        is_dev_build, is_store_package, is_system_package, mcp_program, sandboxed_package, testutil::scratch,
     };
     use crate::release::Asset;
 
@@ -350,6 +372,25 @@ mod tests {
         assert_eq!(mcp_program(Path::new("/usr/bin/my-gui (deleted)"), none, none), ["/usr/bin/my-gui"]);
         // caminho com espaço vai inteiro, sem quebrar em partes
         assert_eq!(mcp_program(Path::new("/opt/My Apps/my-gui"), none, none), ["/opt/My Apps/my-gui"]);
+    }
+
+    #[test]
+    fn appimage_nao_se_autoatualiza_e_manda_para_a_release() {
+        let image = Path::new("/home/u/Apps/my-gui.AppImage");
+        let dir = Path::new("/tmp/.mount_myguiX");
+        let exe = Path::new("/tmp/.mount_myguiX/usr/bin/my-gui");
+        assert!(is_appimage(exe, Some(image), Some(dir)));
+        assert!(!is_appimage(Path::new("/usr/bin/my-gui"), Some(image), Some(dir)));
+        assert!(!is_appimage(exe, None, Some(dir)));
+        assert!(!is_appimage(exe, Some(image), None));
+
+        let err = check_install_target(exe, Some(image), Some(dir)).unwrap_err();
+        assert!(matches!(err, Error::Install(_)), "esperado Error::Install, veio: {err:?}");
+        assert!(err.to_string().contains("AppImage"), "{err}");
+        assert!(
+            check_install_target(Path::new("/home/u/bin/my-gui"), Some(image), Some(dir)).is_ok(),
+            "fora do APPDIR a variável APPIMAGE herdada não bloqueia a instalação manual"
+        );
     }
 
     #[test]

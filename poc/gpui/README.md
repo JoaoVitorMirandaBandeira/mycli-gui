@@ -332,6 +332,10 @@ tools/make-linux-deb.sh            # gera dist/my-gui-vX.Y.Z-linux-amd64.deb + .
 - Só precisa do `dpkg-deb` (já vem no Debian/Ubuntu). O workflow `prerelease-v2.yml` gera e publica o `.deb` + `.sha256` junto com o `.tar.xz`.
 - Cópias instaladas em `/usr/bin` não se autossubstituem pelo atualizador interno: para atualizar, instale o `.deb` novo (`sudo apt install ./my-gui-v...deb`).
 
+## Pacote para Linux (.AppImage)
+
+`tools/make-linux-appimage.sh` gera `dist/my-gui-vX.Y.Z-linux-x86_64.AppImage` + `.sha256` com `AppRun` apontando direto para o binário, `.desktop`, ícone SVG e licenças; dentro do AppImage o botão de atualização abre a página da release em vez de se autossubstituir.
+
 ## SSL/TLS nas conexões (#23, #174)
 
 O formulário oferece os cinco modos do `--ssl-mode` do MySQL. Conexão nova abre em **PREFERRED** (criptografa quando o servidor tem TLS e segue sem quando não tem); uma URL sem `ssl` nem `ssl_mode` continua **DISABLED**, como no mycli. Só **VERIFY_IDENTITY** protege contra intermediário (MITM): PREFERRED e REQUIRED aceitam qualquer certificado, e o formulário avisa disso. O cabeçalho mostra `🔒 <cifra>` (com `⚠ certificado não validado` nos modos que não validam), `🔓 sem TLS` quando PREFERRED caiu para sem TLS e `❔ TLS não confirmado` quando não deu para ler `Ssl_cipher`.

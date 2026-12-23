@@ -54,6 +54,8 @@ A chave só vale para este repositório (`Signed-By`). Para remover, rode `sudo 
 
 Prefere sem repositório? Cada [release](https://github.com/JoaoVitorMirandaBandeira/mycli-gui/releases/latest) traz o `my-gui-vX.Y.Z-linux-amd64.deb` (`sudo apt install ./my-gui-vX.Y.Z-linux-amd64.deb`), mas aí as atualizações não chegam pelo `apt upgrade`.
 
+Para um arquivo único, a mesma release traz o `my-gui-vX.Y.Z-linux-x86_64.AppImage`: deixe executável (`chmod +x`) e abra direto; como ele não se autoatualiza, o botão de atualização abre a página da release.
+
 ## Usar
 
 **1. Abra a janela:**

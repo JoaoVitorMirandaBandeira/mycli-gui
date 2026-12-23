@@ -122,6 +122,18 @@ jobs:
       - name: Empacotar o instalador Debian
         run: MYGUI_BIN=poc/gpui/target/dist/my-gui tools/make-linux-deb.sh dist
 
+      - name: Empacotar o AppImage (Linux x86_64)
+        run: MYGUI_BIN=poc/gpui/target/dist/my-gui tools/make-linux-appimage.sh dist
+
+      - name: Testar o AppImage montado
+        env:
+          VER: ${{ needs.version.outputs.ver }}
+        run: |
+          appimage="my-gui-v${VER}-linux-x86_64.AppImage"
+          (cd dist && sha256sum -c "$appimage.sha256")
+          actual="$(dist/$appimage --appimage-extract-and-run --version)"
+          test "$actual" = "my-gui $VER"
+
       - name: Montar a versão ponte (.tar.gz da v1 + .sha256)
         env:
           VER: ${{ needs.version.outputs.ver }}
@@ -240,11 +252,12 @@ jobs:
         run: |
           native="my-gui-${TAG}-linux-x86_64.tar.xz"
           deb="my-gui-${TAG}-linux-amd64.deb"
+          appimage="my-gui-${TAG}-linux-x86_64.AppImage"
           bridge="my-gui-${VER}.tar.gz"
           dmg="my-gui-${TAG}-macos-arm64.dmg"
           msi="my-gui-${TAG}-windows-x64.msi"
-          checksums=("dist/$native.sha256" "dist/$deb.sha256" "dist/$bridge.sha256" "dist/$dmg.sha256" "dist/$msi.sha256")
-          (cd dist && sha256sum -c "$native.sha256" "$deb.sha256" "$bridge.sha256" "$dmg.sha256" "$msi.sha256")
+          checksums=("dist/$native.sha256" "dist/$deb.sha256" "dist/$appimage.sha256" "dist/$bridge.sha256" "dist/$dmg.sha256" "dist/$msi.sha256")
+          (cd dist && sha256sum -c "$native.sha256" "$deb.sha256" "$appimage.sha256" "$bridge.sha256" "$dmg.sha256" "$msi.sha256")
           bash tools/sign-release.sh "${checksums[@]}"
       - name: Criar rascunho e enviar arquivos
         env:
@@ -258,12 +271,14 @@ jobs:
         run: |
           notes_file="$(mktemp)"
           trap 'rm -f "$notes_file"' EXIT
+          appimage="my-gui-${TAG}-linux-x86_64.AppImage"
           printf '%s\n' \
             "my-gui ${VER} (versão estável)" \
             "" \
             "No Linux, quem usa a v1 pode migrar pelo botão **Atualizar**. A ponte preserva abas, SQL, histórico e conexões." \
             "" \
-            "Pacotes para Linux x86_64 (.deb e .tar.xz), macOS Apple Silicon (.dmg) e Windows x64 (.msi)." \
+            "Pacotes para Linux x86_64 (.deb, .tar.xz e .AppImage), macOS Apple Silicon (.dmg) e Windows x64 (.msi)." \
+            "O AppImage roda direto depois de deixar executável: \`chmod +x ${appimage} && ./${appimage}\`." \
             "Cada pacote tem um manifesto SHA-256 e assinatura Ed25519." \
             > "$notes_file"
           if [[ "$NOTARIZE_MACOS" != true ]]; then
