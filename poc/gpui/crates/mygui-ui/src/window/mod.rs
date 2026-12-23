@@ -1458,6 +1458,38 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    fn comparar_sem_resultado_pela_paleta_nao_prende_a_aba(cx: &mut TestAppContext) {
+        use gpui_kit::test::TestWindowExt as _;
+
+        let (handle, view, _) = janela_com_duas_abas(cx);
+        // a aba nova não tem resultado em grade e vira a ativa
+        let vazia = cx
+            .update_window(handle, |_, window, cx| view.update(cx, |win, cx| win.new_tab("SELECT 3", window, cx)))
+            .unwrap();
+        cx.run_until_parked();
+        cx.update_window(handle, |_, window, cx| {
+            view.update(cx, |win, cx| {
+                let (_, _, comparar) = *commands::COMMANDS
+                    .iter()
+                    .find(|(nome, _, _)| *nome == "Comparar resultado com outra aba…")
+                    .expect("comando na paleta");
+                comparar(win, window, cx);
+            });
+            window.render_frame(cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        // o diálogo abre com a explicação (o botão Fechar está na tela), mas sem prender a aba
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("diff-fechar").is_some(), "a paleta explica por que não há o que comparar");
+        })
+        .unwrap();
+        assert!(cx.read(|cx| view.read(cx).active_tab().entity_id() == vazia.entity_id()), "a aba vazia é a ativa");
+        assert!(!cx.read(|cx| vazia.read(cx).comparing()), "sem resultado, a paleta não prende a aba");
+    }
+
+    #[gpui_kit::test]
     fn comparar_abas_pela_paleta_nao_executa_e_fechar_devolve_o_foco(cx: &mut TestAppContext) {
         use gpui_kit::Focusable as _;
         use gpui_kit::test::TestWindowExt as _;

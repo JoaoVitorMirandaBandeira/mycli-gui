@@ -222,6 +222,8 @@ pub struct Tab {
     _width_save_task: Task<()>,
     /// A comparação de resultados aberta a partir desta aba (#37), enquanto estiver na tela.
     compare: Option<gpui_kit::WeakEntity<crate::result_diff_view::ResultDiffView>>,
+    /// Um salvar terminou com a comparação aberta: a releitura da grade espera a comparação fechar.
+    releitura_pendente: bool,
 }
 
 impl Tab {
@@ -308,6 +310,7 @@ impl Tab {
             grid_rerun: false,
             _width_save_task: Task::ready(()),
             compare: None,
+            releitura_pendente: false,
         };
         tab.apply_folds(cx);
         tab
@@ -474,7 +477,7 @@ impl Tab {
     /// `execute` com o SQL já substituído (ou sem parâmetros). As proteções veem o SQL que vai ao
     /// servidor; o formulário não se abre de novo.
     fn execute_prepared(&mut self, prepared: Prepared, explain: bool, window: &mut Window, cx: &mut Context<Self>) {
-        if self.is_running() {
+        if self.is_running() || self.comparing() {
             return;
         }
         let sql = prepared.sql.clone();
@@ -524,7 +527,13 @@ impl Tab {
     }
 
     /// Repete a última execução com o SQL que já foi ao servidor: sem abrir o formulário de novo.
+    /// Com a comparação na tela, a repetição fica pendente e roda quando ela fecha (ver `compare.rs`):
+    /// a grade não muda enquanto a pessoa compara, e a releitura não se perde.
     pub(super) fn execute_again(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.comparing() {
+            self.releitura_pendente = true;
+            return;
+        }
         let prepared = Prepared { sql: self.last_raw.clone(), source: self.last_source.clone() };
         self.execute_prepared(prepared, false, window, cx);
     }
@@ -532,7 +541,7 @@ impl Tab {
     /// Manda o SQL ao servidor: tudo já foi perguntado (alterações pendentes, comando perigoso).
     fn start(&mut self, prepared: Prepared, explain: bool, window: &mut Window, cx: &mut Context<Self>) {
         let sql = prepared.sql.clone();
-        if self.is_running() || !self.sync_runner(cx) || (!explain && self.refuse_write(&sql, cx)) {
+        if self.is_running() || self.comparing() || !self.sync_runner(cx) || (!explain && self.refuse_write(&sql, cx)) {
             return;
         }
         if !explain
@@ -563,6 +572,8 @@ impl Tab {
     /// O que toda execução faz antes de mandar ao servidor: guarda o SQL (para a barra do
     /// resultado, o "Gravar" e as FKs) e confere se a sessão ainda é da conexão atual.
     fn begin_execution(&mut self, prepared: &Prepared, cx: &mut Context<Self>) {
+        // uma execução nova substitui a releitura que ficou esperando a comparação
+        self.releitura_pendente = false;
         self.remember_chart();
         self.show_query_map = false;
         if !self.grid_rerun {
@@ -869,6 +880,7 @@ impl Tab {
             col_filter_op: mygui_core::column_filter::FilterOp::Eq,
             col_filter_val,
             col_filter_end,
+            quando: crate::window::history::now_ms(),
         }));
         cx.notify();
         table

@@ -84,7 +84,7 @@ impl Tab {
     /// Como `execute_script`, com o SQL já substituído. Pergunta antes se há alterações pendentes na
     /// grade ou comando perigoso; as proteções veem o SQL que vai ao servidor.
     pub(super) fn execute_script_prepared(&mut self, prepared: Prepared, window: &mut Window, cx: &mut Context<Self>) {
-        if self.is_running() {
+        if self.is_running() || self.comparing() {
             return;
         }
         let sql = prepared.sql.clone();
@@ -142,8 +142,12 @@ impl Tab {
     }
 
     /// Manda as instruções, uma de cada vez, em segundo plano: a interface nunca espera o banco.
-    fn start_script(&mut self, items: Vec<Prepared>, window: &mut Window, cx: &mut Context<Self>) {
-        if self.is_running() || !self.sync_runner(cx) || items.iter().any(|p| self.refuse_write(&p.sql, cx)) {
+    pub(super) fn start_script(&mut self, items: Vec<Prepared>, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_running()
+            || self.comparing()
+            || !self.sync_runner(cx)
+            || items.iter().any(|p| self.refuse_write(&p.sql, cx))
+        {
             return;
         }
         if items.len() > 1 && self.runner.policy().1 && items.iter().any(|p| use_database(&p.sql).is_some()) {

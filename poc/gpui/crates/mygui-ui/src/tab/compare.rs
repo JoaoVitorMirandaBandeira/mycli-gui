@@ -2,12 +2,11 @@
 //! que a comparação está aberta. Com ela na tela, a aba não executa (ver `Tab::run`).
 use std::sync::Arc;
 
-use gpui_kit::{App, WeakEntity};
+use gpui_kit::{App, Context, WeakEntity, Window};
 
 use super::Tab;
 use super::output::Output;
 use crate::result_diff_view::{Copia, Origem, ResultDiffView};
-use crate::window::history::now_ms;
 
 impl Tab {
     /// Cópia do resultado em grade desta aba, para comparar. `None` se a aba não mostra uma grade
@@ -39,9 +38,10 @@ impl Tab {
         };
         Some(Copia {
             titulo: self.title.clone(),
+            aba: None,
             conexao: g.origin.label(),
             banco: g.origin.db.clone().unwrap_or_default(),
-            quando: now_ms(),
+            quando: g.quando,
             pk,
             pendentes,
             cortado,
@@ -62,6 +62,14 @@ impl Tab {
     pub(crate) fn detach_compare(&mut self) {
         self.compare = None;
     }
+
+    /// Roda a releitura que um salvar deixou pendente com a comparação aberta. Chamado depois que a
+    /// comparação saiu da tela; sem pendência não faz nada, então é seguro chamar mais de uma vez.
+    pub(crate) fn retomar_releitura(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if std::mem::take(&mut self.releitura_pendente) {
+            self.execute_again(window, cx);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -70,8 +78,8 @@ impl Tab {
     pub(crate) fn show_result_for_test(
         &mut self,
         set: mygui_db::ResultSet,
-        window: &mut gpui_kit::Window,
-        cx: &mut gpui_kit::Context<Self>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
     ) {
         self.show_result_editable_for_test(set, None, window, cx);
     }
@@ -81,8 +89,8 @@ impl Tab {
         &mut self,
         set: mygui_db::ResultSet,
         table: Option<mygui_db::edit::TableEdit>,
-        window: &mut gpui_kit::Window,
-        cx: &mut gpui_kit::Context<Self>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
     ) {
         let editable = super::runner::Editable { table, ..Default::default() };
         let answer = super::runner::Answer::Sets(vec![set], editable);
@@ -92,5 +100,38 @@ impl Tab {
     /// A grade continua na tela e nada está rodando.
     pub(crate) fn resultado_em_grade_para_teste(&self) -> bool {
         matches!(self.output, Output::Grid(_)) && !self.is_running()
+    }
+
+    /// A releitura de um salvar ficou esperando a comparação fechar.
+    pub(crate) fn releitura_pendente_para_teste(&self) -> bool {
+        self.releitura_pendente
+    }
+
+    /// O último SQL que foi ao servidor (o que a releitura repete).
+    pub(crate) fn definir_ultimo_sql_para_teste(&mut self, sql: &str) {
+        self.last_raw = sql.to_string();
+        self.last_source = sql.to_string();
+    }
+
+    /// Fixa quando a grade na tela chegou (a idade que a comparação mostra).
+    pub(crate) fn definir_chegada_para_teste(&mut self, quando: u64) {
+        if let Output::Grid(g) = &mut self.output {
+            g.quando = quando;
+        }
+    }
+
+    /// Chama, direto, cada caminho que manda SQL ao servidor (sem passar por `run`, que já confere a
+    /// comparação). Com a comparação aberta, nenhum deve sair da grade.
+    pub(crate) fn executar_por_todos_os_caminhos_para_teste(
+        &mut self,
+        sql: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use super::params::Prepared;
+        self.execute_prepared(Prepared::plain(sql.to_string()), false, window, cx);
+        self.execute_script_prepared(Prepared::plain(sql.to_string()), window, cx);
+        self.start(Prepared::plain(sql.to_string()), false, window, cx);
+        self.start_script(vec![Prepared::plain(sql.to_string())], window, cx);
     }
 }

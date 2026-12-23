@@ -40,10 +40,13 @@ pub(crate) fn bind_keys(cx: &mut App) {
 #[derive(Clone)]
 pub(crate) struct Copia {
     pub titulo: SharedString,
+    /// Posição da aba na barra (a partir de 1), só quando o título se repete entre as abas listadas.
+    pub aba: Option<usize>,
     /// `usuário@host:porta/banco`, sem senha (o rótulo do cabeçalho da janela).
     pub conexao: String,
     pub banco: String,
-    /// Quando a cópia foi feita (ms desde 1970, como o histórico): a tela diz "há N min".
+    /// Quando o resultado chegou (ms desde 1970, como o histórico): a tela diz "há N min". Essa idade
+    /// decide qual é o "antes".
     pub quando: u64,
     /// Chave primária que a grade conhece, pelo nome das colunas (vazia se não conhece).
     pub pk: Vec<String>,
@@ -65,6 +68,14 @@ pub(crate) enum Origem {
 }
 
 impl Copia {
+    /// O título na tela: `título (aba N)` quando o título se repete entre as abas.
+    fn rotulo(&self) -> String {
+        match self.aba {
+            Some(posicao) => format!("{} (aba {posicao})", self.titulo),
+            None => self.titulo.to_string(),
+        }
+    }
+
     /// As linhas desta cópia. Na grade paginada, lê o arquivo (pode demorar: chame em segundo plano)
     /// e leva só o que já estava carregado.
     fn ler(&self) -> Result<Arc<ResultSet>, String> {
@@ -105,17 +116,35 @@ fn calcular(antes: Arc<ResultSet>, depois: Arc<ResultSet>, chave: &[String]) -> 
     Ok(Comparacao { contagens: Contagens::de(&diff), colunas: lista::colunas(&diff), diff, antes, depois })
 }
 
+/// A aba atual é o "antes" quando o resultado dela é mais antigo. No empate, é o "depois".
+fn minha_e_antes(minha: u64, outra: u64) -> bool {
+    minha < outra
+}
+
+/// Para cada aba listada (título e posição na barra, a partir de 1), a posição a mostrar: só quando o
+/// título se repete entre as listadas. Assim duas abas com o mesmo título não ficam iguais na tela.
+fn posicoes_de_repetidos(abas: &[(SharedString, usize)]) -> Vec<Option<usize>> {
+    abas.iter()
+        .map(|(titulo, posicao)| {
+            let repetido = abas.iter().filter(|(outro, _)| outro == titulo).count() > 1;
+            repetido.then_some(*posicao)
+        })
+        .collect()
+}
+
 /// O diálogo da comparação: escolhe a outra aba, a chave, e mostra o resultado.
 pub struct ResultDiffView {
     origem: WeakEntity<Tab>,
-    /// A aba de onde o diálogo saiu (o "antes"); `None` se ela não mostra uma grade.
+    /// A aba de onde o diálogo saiu; `None` se ela não mostra uma grade.
     mine: Option<Copia>,
     /// As outras abas com resultado em grade, na ordem das abas.
     outras: Vec<Copia>,
     escolhida: Option<usize>,
-    /// As linhas já lidas de cada lado. A desta aba fica guardada para trocar a outra sem reler.
-    antes: Option<Arc<ResultSet>>,
-    depois: Option<Arc<ResultSet>>,
+    /// As linhas já lidas de cada aba. A desta aba fica guardada para trocar a outra sem reler.
+    lida_minha: Option<Arc<ResultSet>>,
+    lida_outra: Option<Arc<ResultSet>>,
+    /// A aba atual é o "antes" (ver `minha_e_antes`); "⇄ Trocar lados" inverte.
+    minha_antes: bool,
     comuns: Vec<String>,
     chave: Vec<String>,
     comparacao: Option<Rc<Comparacao>>,
@@ -148,8 +177,9 @@ impl ResultDiffView {
             mine,
             outras,
             escolhida: None,
-            antes: None,
-            depois: None,
+            lida_minha: None,
+            lida_outra: None,
+            minha_antes: true,
             comuns: Vec::new(),
             chave: Vec::new(),
             comparacao: None,
@@ -164,8 +194,9 @@ impl ResultDiffView {
         }
     }
 
-    /// Abre o diálogo a partir de `origem`: a aba atual é o "antes" e `outras` são as opções. A aba
-    /// fica marcada como "com comparação aberta" enquanto o diálogo existir (ver `Tab::comparing`).
+    /// Abre o diálogo a partir de `origem`: a aba atual é uma das duas comparadas e `outras` são as
+    /// opções. Com resultado, a aba fica marcada como "com comparação aberta" enquanto o diálogo existir
+    /// (ver `Tab::comparing`). Sem resultado, o diálogo só explica e a aba segue livre.
     pub(crate) fn abrir(
         origem: &Entity<Tab>,
         mine: Option<Copia>,
@@ -173,8 +204,11 @@ impl ResultDiffView {
         window: &mut Window,
         cx: &mut App,
     ) {
+        let com_resultado = mine.is_some();
         let view = cx.new(|cx| Self::new(origem.downgrade(), mine, outras, cx));
-        origem.update(cx, |tab, _| tab.attach_compare(view.downgrade()));
+        if com_resultado {
+            origem.update(cx, |tab, _| tab.attach_compare(view.downgrade()));
+        }
         let focus = view.read(cx).focus.clone();
         window.open_dialog(cx, {
             let view = view.clone();
@@ -197,25 +231,44 @@ impl ResultDiffView {
         window.focus(&focus, cx);
     }
 
+    /// As duas leituras na ordem da comparação, `(antes, depois)`. `None` antes de ler as duas.
+    fn pares(&self) -> Option<(Arc<ResultSet>, Arc<ResultSet>)> {
+        let minha = self.lida_minha.clone()?;
+        let outra = self.lida_outra.clone()?;
+        Some(self.na_ordem(minha, outra))
+    }
+
+    /// Põe o valor desta aba e o da outra na ordem da comparação: `(antes, depois)`.
+    fn na_ordem<T>(&self, minha: T, outra: T) -> (T, T) {
+        if self.minha_antes { (minha, outra) } else { (outra, minha) }
+    }
+
+    /// As cópias na ordem da comparação, `(antes, depois)`. A outra só existe depois de escolhida.
+    fn copias_na_ordem(&self) -> (Option<&Copia>, Option<&Copia>) {
+        let outra = self.escolhida.and_then(|i| self.outras.get(i));
+        self.na_ordem(self.mine.as_ref(), outra)
+    }
+
     /// Escolheu uma aba: lê as duas em segundo plano (a desta aba só na primeira vez) e compara com a
-    /// chave que já vem marcada, se houver.
+    /// chave que já vem marcada, se houver. A ordem (antes/depois) sai da hora de cada resultado.
     fn escolher(&mut self, i: usize, cx: &mut Context<Self>) {
         let (Some(mine), Some(outra)) = (self.mine.clone(), self.outras.get(i).cloned()) else { return };
         self.escolhida = Some(i);
+        self.minha_antes = minha_e_antes(mine.quando, outra.quando);
         self.comparacao = None;
         self.visiveis = Rc::from(Vec::<Visivel>::new());
         self.erro = None;
         self.aviso = None;
         self.andamento = Some("Lendo as linhas…");
-        let ja_lida = self.antes.clone();
+        let ja_lida = self.lida_minha.clone();
         self.task = cx.spawn(async move |this, cx| {
             let lidas = cx
                 .background_spawn(async move {
-                    let antes = match ja_lida {
+                    let minha = match ja_lida {
                         Some(set) => Ok(set),
                         None => mine.ler(),
                     };
-                    (antes, outra.ler())
+                    (minha, outra.ler())
                 })
                 .await;
             _ = this.update(cx, |view, cx| view.recebeu_leitura(lidas, cx));
@@ -230,17 +283,19 @@ impl ResultDiffView {
     ) {
         self.andamento = None;
         match lidas {
-            (Ok(antes), Ok(depois)) => {
-                let outra_pk = self.escolhida.and_then(|i| self.outras.get(i)).map(|c| c.pk.as_slice()).unwrap_or(&[]);
+            (Ok(minha), Ok(outra)) => {
                 let mine_pk = self.mine.as_ref().map(|c| c.pk.as_slice()).unwrap_or(&[]);
-                let chave = regras::chave_inicial(mine_pk, outra_pk, &antes.columns, &depois.columns);
+                let outra_pk = self.escolhida.and_then(|i| self.outras.get(i)).map(|c| c.pk.as_slice()).unwrap_or(&[]);
+                let (pk_antes, pk_depois) = self.na_ordem(mine_pk, outra_pk);
+                let (antes, depois) = self.na_ordem(minha.clone(), outra.clone());
+                let chave = regras::chave_inicial(pk_antes, pk_depois, &antes.columns, &depois.columns);
                 self.comuns = regras::colunas_em_comum(&antes.columns, &depois.columns);
                 // a chave pré-marcada só entra se a pessoa ainda não escolheu uma (pode ter marcado antes da leitura acabar)
                 if self.chave.is_empty() {
                     self.chave = chave;
                 }
-                self.antes = Some(antes);
-                self.depois = Some(depois);
+                self.lida_minha = Some(minha);
+                self.lida_outra = Some(outra);
                 self.comparar(cx);
             }
             (Err(erro), _) | (_, Err(erro)) => {
@@ -250,13 +305,13 @@ impl ResultDiffView {
         }
     }
 
-    /// Compara com a chave atual. Sem chave não compara: a tela pede a chave.
+    /// Compara com a chave atual, na ordem antes/depois. Sem chave não compara: a tela pede a chave.
     fn comparar(&mut self, cx: &mut Context<Self>) {
         self.comparacao = None;
         self.visiveis = Rc::from(Vec::<Visivel>::new());
         self.erro = None;
         self.aviso = None;
-        let (Some(antes), Some(depois)) = (self.antes.clone(), self.depois.clone()) else {
+        let Some((antes, depois)) = self.pares() else {
             cx.notify();
             return;
         };
@@ -305,10 +360,17 @@ impl ResultDiffView {
         self.comparar(cx);
     }
 
+    /// "⇄ Trocar lados": a aba atual passa para o outro lado (antes ↔ depois). As leituras ficam, então
+    /// a comparação roda de novo com a mesma chave e contagens, símbolos e cópia acompanham a troca.
+    fn trocar_lados(&mut self, cx: &mut Context<Self>) {
+        self.minha_antes = !self.minha_antes;
+        self.comparar(cx);
+    }
+
     /// Volta à escolha da outra aba (o resultado desta aba continua lido).
     fn trocar(&mut self, cx: &mut Context<Self>) {
         self.escolhida = None;
-        self.depois = None;
+        self.lida_outra = None;
         self.comuns.clear();
         self.chave.clear();
         self.comparacao = None;
@@ -353,11 +415,17 @@ impl ResultDiffView {
             origem.update(cx, |tab, _| tab.detach_compare());
             let editor = origem.read(cx).editor.clone();
             window.focus(&editor.focus_handle(cx), cx);
+            // a releitura que um salvar deixou pendente roda depois que o diálogo sai (abrir outra
+            // confirmação enquanto ele ainda está na tela não funciona)
+            let tab = origem.downgrade();
+            window.defer(cx, move |window, cx| {
+                _ = tab.update(cx, |tab, cx| tab.retomar_releitura(window, cx));
+            });
         }
     }
 
     fn resumo(&self, p: &Palette) -> impl IntoElement {
-        let linha = |rotulo: &str, copia: Option<&Copia>, escolha: &str| {
+        let linha = |rotulo: &str, copia: Option<&Copia>, vazio: &str| {
             let texto = match copia {
                 Some(c) => {
                     let banco = if c.banco.is_empty() { "sem banco".to_string() } else { format!("banco {}", c.banco) };
@@ -365,25 +433,34 @@ impl ResultDiffView {
                     let pendentes = if c.pendentes { " · edições não gravadas ficam de fora" } else { "" };
                     format!(
                         "{rotulo}: {} · {} · {banco} · capturado {}{cortado}{pendentes}",
-                        c.titulo,
+                        c.rotulo(),
                         c.conexao,
                         age_label(now_ms(), c.quando)
                     )
                 }
-                None => format!("{rotulo}: {escolha}"),
+                None => format!("{rotulo}: {vazio}"),
             };
             div().text_size(px(12.5)).text_color(p.mut_).child(texto)
         };
-        let depois = self.escolhida.and_then(|i| self.outras.get(i));
-        let mut bloco = div()
-            .flex()
-            .flex_col()
-            .gap_1()
-            .child(linha("Antes", self.mine.as_ref(), "esta aba não tem resultado em grade"))
-            .child(linha("Depois", depois, "escolha a outra aba"));
+        let (antes, depois) = self.copias_na_ordem();
+        let mut bloco = div().flex().flex_col().gap_1();
+        if self.escolhida.is_none() {
+            // antes de escolher, ainda não há par: a ordem antes/depois não existe
+            bloco = bloco.child(linha("Esta aba", self.mine.as_ref(), "sem resultado em grade")).child(linha(
+                "Outra aba",
+                None,
+                "escolha abaixo",
+            ));
+        } else {
+            bloco = bloco.child(linha("Antes", antes, "esta aba não tem resultado em grade")).child(linha(
+                "Depois",
+                depois,
+                "escolha a outra aba",
+            ));
+        }
         // o aviso de corte vale com a comparação na tela: é ele que diz que "removida" pode faltar
         if self.comparacao.is_some() {
-            let antes_cortado = self.mine.as_ref().is_some_and(|c| c.cortado);
+            let antes_cortado = antes.is_some_and(|c| c.cortado);
             let depois_cortado = depois.is_some_and(|c| c.cortado);
             if let Some(aviso) = regras::aviso_corte(antes_cortado, depois_cortado) {
                 bloco = bloco.child(
@@ -417,7 +494,7 @@ impl ResultDiffView {
                     .on_click(cx.listener(move |this, _, _, cx| this.escolher(i, cx)))
                     .child(format!(
                         "{} · {} · {banco} · {}{cortado}",
-                        copia.titulo,
+                        copia.rotulo(),
                         copia.conexao,
                         age_label(now_ms(), copia.quando)
                     ))
@@ -526,6 +603,14 @@ impl ResultDiffView {
                 button("diff-trocar", p).on_click(cx.listener(|this, _, _, cx| this.trocar(cx))).child("Trocar aba"),
             );
         }
+        if self.pares().is_some() {
+            linha = linha.child(
+                button("diff-lados", p)
+                    .on_click(cx.listener(|this, _, _, cx| this.trocar_lados(cx)))
+                    .child("⇄ Trocar lados")
+                    .test_support(),
+            );
+        }
         if self.comparacao.is_some() {
             linha = linha.child(
                 button("diff-copiar", p)
@@ -558,20 +643,32 @@ impl Render for ResultDiffView {
 }
 
 impl MainWindow {
-    /// "Comparar resultado com outra aba…" (paleta) e o botão da barra de resultado: a aba `origem` é o
-    /// "antes"; cada outra aba com resultado em grade é uma opção. Nada é executado.
+    /// "Comparar resultado com outra aba…" (paleta) e o botão da barra de resultado: a aba `origem` é
+    /// uma das duas comparadas (a ordem sai da hora de cada resultado); cada outra aba com resultado em
+    /// grade é uma opção. Nada é executado.
     pub(crate) fn compare_tabs(&mut self, origem: &Entity<Tab>, window: &mut Window, cx: &mut Context<Self>) {
         // já há uma comparação aberta nesta aba: abrir outra trocaria a view que a aba conhece
         if origem.read(cx).comparing() {
             return;
         }
-        let mine = origem.read(cx).comparable_copy(cx);
-        let outras: Vec<Copia> = self
-            .tabs()
-            .iter()
-            .filter(|tab| tab.entity_id() != origem.entity_id())
-            .filter_map(|tab| tab.read(cx).comparable_copy(cx))
-            .collect();
+        // as abas com resultado em grade, com a posição na barra (para título repetido)
+        let mut listadas = Vec::new();
+        for (i, tab) in self.tabs().iter().enumerate() {
+            if let Some(copia) = tab.read(cx).comparable_copy(cx) {
+                listadas.push((i, tab.entity_id() == origem.entity_id(), copia));
+            }
+        }
+        let titulos: Vec<(SharedString, usize)> = listadas.iter().map(|(i, _, c)| (c.titulo.clone(), i + 1)).collect();
+        let mut mine = None;
+        let mut outras = Vec::new();
+        for ((_, e_origem, mut copia), aba) in listadas.into_iter().zip(posicoes_de_repetidos(&titulos)) {
+            copia.aba = aba;
+            if e_origem {
+                mine = Some(copia);
+            } else {
+                outras.push(copia);
+            }
+        }
         ResultDiffView::abrir(origem, mine, outras, window, cx);
     }
 
@@ -584,10 +681,13 @@ impl MainWindow {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::Cell;
+
     use gpui_kit::test::TestWindowExt as _;
-    use gpui_kit::{Bounds, TestAppContext, WindowBounds, WindowOptions, point, size};
+    use gpui_kit::{Bounds, Subscription, TestAppContext, WindowBounds, WindowOptions, point, size};
 
     use crate::connection::Connection;
+    use crate::tab::TabEvent;
 
     /// Duas abas e, opcionalmente, o diálogo renderizado (para o Esc chegar nele).
     struct Janela {
@@ -680,7 +780,7 @@ mod tests {
         cx.update_window(handle, |_, _, cx| vista.update(cx, |v, cx| v.escolher(0, cx))).unwrap();
         cx.run_until_parked();
         assert!(cx.read(|cx| vista.read(cx).comparacao.is_none()), "sem chave não compara");
-        assert!(cx.read(|cx| vista.read(cx).antes.is_some() && vista.read(cx).depois.is_some()));
+        assert!(cx.read(|cx| vista.read(cx).pares().is_some()), "as duas leituras ficaram prontas");
 
         // marcar a chave compara; contagens e filtro seguem o núcleo
         cx.update_window(handle, |_, _, cx| vista.update(cx, |v, cx| v.alternar_chave("id", cx))).unwrap();
@@ -799,19 +899,68 @@ mod tests {
         assert_eq!(depois_troca.contagens.novas, 1);
     }
 
-    /// A view com a aba 0 como "antes" e a 1 como opção, ainda sem estar no diálogo.
+    /// A view com a aba 0 como "esta aba" e a 1 como opção, ainda sem estar no diálogo. A aba 0 foi
+    /// capturada antes, então é o "antes": as datas fixas evitam que dois `now_ms` empatem.
     fn vista_entre(
         cx: &mut TestAppContext,
         handle: gpui_kit::AnyWindowHandle,
         janela: &Entity<Janela>,
     ) -> Entity<ResultDiffView> {
+        vista_com_datas(cx, handle, janela, 1, 2)
+    }
+
+    /// Como `vista_entre`, com a data de captura de cada aba. A mais antiga vira o "antes".
+    fn vista_com_datas(
+        cx: &mut TestAppContext,
+        handle: gpui_kit::AnyWindowHandle,
+        janela: &Entity<Janela>,
+        quando_mine: u64,
+        quando_outra: u64,
+    ) -> Entity<ResultDiffView> {
         cx.update_window(handle, |_, _, cx| {
             let [a, b] = janela.read(cx).abas.clone();
+            // a hora de chegada da grade (não a da comparação) é o que a cópia leva
+            a.update(cx, |t, _| t.definir_chegada_para_teste(quando_mine));
+            b.update(cx, |t, _| t.definir_chegada_para_teste(quando_outra));
             let mine = a.read(cx).comparable_copy(cx);
-            let outras = vec![b.read(cx).comparable_copy(cx).expect("aba com grade")];
-            cx.new(|cx| ResultDiffView::new(a.downgrade(), mine, outras, cx))
+            let outra = b.read(cx).comparable_copy(cx).expect("aba com grade");
+            cx.new(|cx| ResultDiffView::new(a.downgrade(), mine, vec![outra], cx))
         })
         .unwrap()
+    }
+
+    /// Uma cópia sintética, para o que não precisa da tela (título, posição e idade).
+    fn copia(titulo: &str, quando: u64) -> Copia {
+        Copia {
+            titulo: titulo.into(),
+            aba: None,
+            conexao: "usuario@localhost:3306".into(),
+            banco: "loja".into(),
+            quando,
+            pk: Vec::new(),
+            pendentes: false,
+            cortado: false,
+            origem: Origem::Pronta(Arc::new(antes())),
+        }
+    }
+
+    #[test]
+    fn a_aba_mais_antiga_e_o_antes_e_no_empate_a_atual_e_o_depois() {
+        assert!(minha_e_antes(1, 2), "a atual capturada primeiro é o antes");
+        assert!(!minha_e_antes(2, 1), "a atual mais nova é o depois");
+        assert!(!minha_e_antes(5, 5), "no empate, a aba atual é o depois");
+    }
+
+    #[test]
+    fn titulo_repetido_mostra_a_posicao_da_aba() {
+        let abas: Vec<(SharedString, usize)> =
+            vec![("SELECT 1".into(), 1), ("SELECT 2".into(), 2), ("SELECT 1".into(), 3)];
+        assert_eq!(posicoes_de_repetidos(&abas), vec![Some(1), None, Some(3)]);
+
+        let mut c = copia("SELECT 1", 0);
+        assert_eq!(c.rotulo(), "SELECT 1");
+        c.aba = Some(3);
+        assert_eq!(c.rotulo(), "SELECT 1 (aba 3)");
     }
 
     /// Mostra os dois resultados nas abas (com a tabela, se houver) e espera o quadro.
@@ -926,5 +1075,155 @@ mod tests {
         cx.run_until_parked();
         assert!(cx.read(|cx| vista.read(cx).comparacao.is_none()), "chave repetida não compara");
         assert_eq!(cx.read(|cx| vista.read(cx).erro.as_ref().map(|e| e.to_string())), Some(esperado));
+    }
+
+    /// Conta as execuções que a aba anuncia (`TabEvent::Ran`): é assim que se vê se alguma SQL saiu.
+    fn contar_execucoes(aba: &Entity<Tab>, contador: &Rc<Cell<usize>>, cx: &mut App) -> Subscription {
+        let contador = contador.clone();
+        cx.subscribe(aba, move |_, evento: &TabEvent, _| {
+            if matches!(evento, TabEvent::Ran { .. }) {
+                contador.set(contador.get() + 1);
+            }
+        })
+    }
+
+    #[gpui_kit::test]
+    fn salvar_com_a_comparacao_aberta_so_rele_a_grade_ao_fechar(cx: &mut TestAppContext) {
+        let (handle, janela) = abrir_janela(cx);
+        mostrar(cx, handle, &janela, None);
+        let vista = vista_entre(cx, handle, &janela);
+        let a = cx.read(|cx| janela.read(cx).abas[0].clone());
+        let ran = Rc::new(Cell::new(0));
+        let _contagem = cx.update_window(handle, |_, _, cx| contar_execucoes(&a, &ran, cx)).unwrap();
+        cx.update_window(handle, |_, _, cx| {
+            a.update(cx, |t, _| {
+                t.attach_compare(vista.downgrade());
+                t.definir_ultimo_sql_para_teste("SELECT 1");
+            });
+        })
+        .unwrap();
+
+        // o salvar termina com a comparação na tela: a releitura espera e nada sai atrás do diálogo
+        cx.update_window(handle, |_, window, cx| {
+            a.update(cx, |t, cx| t.execute_again(window, cx));
+            assert!(a.read(cx).releitura_pendente_para_teste(), "a releitura ficou pendente");
+        })
+        .unwrap();
+        quadro(cx, handle);
+        assert_eq!(ran.get(), 0, "nenhuma consulta saiu com o diálogo aberto");
+        assert!(cx.read(|cx| a.read(cx).resultado_em_grade_para_teste()), "a grade continua a mesma");
+
+        // fechar solta a aba e roda a releitura uma vez; o segundo fechamento (o on_close) não repete
+        cx.update_window(handle, |_, window, cx| {
+            vista.update(cx, |v, cx| {
+                v.soltar(window, cx);
+                v.soltar(window, cx);
+            });
+        })
+        .unwrap();
+        quadro(cx, handle);
+        assert_eq!(ran.get(), 1, "a releitura roda uma vez, ao fechar");
+        assert!(!cx.read(|cx| a.read(cx).releitura_pendente_para_teste()), "a releitura saiu da fila");
+        assert!(!cx.read(|cx| a.read(cx).comparing()), "a aba está livre");
+    }
+
+    #[gpui_kit::test]
+    fn com_a_comparacao_aberta_nenhum_caminho_manda_sql(cx: &mut TestAppContext) {
+        let (handle, janela) = abrir_janela(cx);
+        mostrar(cx, handle, &janela, None);
+        let vista = vista_entre(cx, handle, &janela);
+        let a = cx.read(|cx| janela.read(cx).abas[0].clone());
+        let ran = Rc::new(Cell::new(0));
+        let _contagem = cx.update_window(handle, |_, _, cx| contar_execucoes(&a, &ran, cx)).unwrap();
+        cx.update_window(handle, |_, _, cx| a.update(cx, |t, _| t.attach_compare(vista.downgrade()))).unwrap();
+
+        // cada caminho que manda SQL é chamado direto, sem a conferência de `run`
+        cx.update_window(handle, |_, window, cx| {
+            a.update(cx, |t, cx| t.executar_por_todos_os_caminhos_para_teste("SELECT 1", window, cx));
+        })
+        .unwrap();
+        quadro(cx, handle);
+        assert_eq!(ran.get(), 0, "execute_prepared, script, start e start_script recusam");
+        assert!(cx.read(|cx| a.read(cx).resultado_em_grade_para_teste()), "a grade continua a mesma");
+    }
+
+    #[gpui_kit::test]
+    fn trocar_lados_inverte_antes_e_depois_e_a_comparacao_acompanha(cx: &mut TestAppContext) {
+        let (handle, janela) = abrir_janela(cx);
+        let tres = conjunto(&["id"], &[&[Some("1")], &[Some("2")], &[Some("3")]]);
+        let cinco = conjunto(&["id"], &[&[Some("1")], &[Some("2")], &[Some("3")], &[Some("4")], &[Some("5")]]);
+        cx.update_window(handle, |_, window, cx| {
+            let [a, b] = janela.read(cx).abas.clone();
+            a.update(cx, |t, cx| t.show_result_for_test(tres, window, cx));
+            b.update(cx, |t, cx| t.show_result_for_test(cinco, window, cx));
+        })
+        .unwrap();
+        quadro(cx, handle);
+
+        // esta aba (3 linhas) é mais nova que a outra (5 linhas): a outra é o "antes"
+        let vista = vista_com_datas(cx, handle, &janela, 2000, 1000);
+        cx.update_window(handle, |_, _, cx| {
+            vista.update(cx, |v, cx| {
+                v.escolher(0, cx);
+                v.alternar_chave("id", cx);
+            });
+        })
+        .unwrap();
+        cx.run_until_parked();
+        let ordem = |cx: &App| {
+            let v = vista.read(cx);
+            let (antes, depois) = v.copias_na_ordem();
+            (antes.map(|c| c.quando), depois.map(|c| c.quando))
+        };
+        assert_eq!(cx.read(ordem), (Some(1000), Some(2000)), "a mais antiga é o antes");
+        let c = cx.read(|cx| vista.read(cx).comparacao.clone()).expect("comparação pronta");
+        assert_eq!((c.contagens.removidas, c.contagens.novas), (2, 0), "o antes tem 4 e 5 a mais");
+        assert_eq!(c.antes.rows.len(), 5);
+
+        // o botão aparece com a comparação e inverte os lados pela tela
+        janela.update(cx, |j, cx| {
+            j.vista = Some(vista.clone());
+            cx.notify();
+        });
+        quadro(cx, handle);
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("diff-lados", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+
+        assert_eq!(cx.read(ordem), (Some(2000), Some(1000)), "trocados os lados, a atual é o antes");
+        let c = cx.read(|cx| vista.read(cx).comparacao.clone()).expect("comparação continua");
+        assert_eq!((c.contagens.removidas, c.contagens.novas), (0, 2), "as que sobram agora são novas");
+        assert_eq!(c.antes.rows.len(), 3, "o resultado da aba atual virou o antes");
+        // "Copiar diferenças" copia o texto já na ordem nova
+        cx.update_window(handle, |_, _, cx| vista.update(cx, |v, cx| v.copiar(cx))).unwrap();
+        let copiado = cx.read(|cx| cx.read_from_clipboard()).and_then(|item| item.text()).unwrap_or_default();
+        assert!(copiado.contains("Iguais: 3 · alteradas: 0 · removidas: 0 · novas: 2"), "{copiado}");
+    }
+
+    #[gpui_kit::test]
+    fn o_botao_comparar_so_aparece_com_resultado_comparavel(cx: &mut TestAppContext) {
+        let (handle, janela) = abrir_janela(cx);
+        // a grade sintética (a da medição de rolagem) não vem do servidor: não tem o que comparar
+        cx.update_window(handle, |_, window, cx| {
+            let a = janela.read(cx).abas[0].clone();
+            a.update(cx, |t, cx| t.show_synthetic(3, 2, window, cx));
+        })
+        .unwrap();
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("compare").is_none(), "a grade sintética não oferece Comparar");
+        })
+        .unwrap();
+
+        // com um resultado do servidor (colunas e linhas), o botão aparece
+        mostrar(cx, handle, &janela, None);
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("compare").is_some(), "a grade com colunas oferece Comparar");
+        })
+        .unwrap();
     }
 }
