@@ -1,6 +1,7 @@
 //! Parte "Claude (MCP)" das Configurações (#41): conecta o my-gui ao Claude Code com `claude mcp add`
 //! (e tira com `claude mcp remove`), sempre depois de confirmação, e mostra a atividade do MCP lida do
-//! log. Achar o `claude` e checar a entrada rodam em segundo plano, só quando a seção é aberta.
+//! log. Achar o `claude` e checar a entrada rodam em segundo plano, só quando a seção é aberta, e
+//! nunca em Snap/Flatpak (lá a seção só copia o comando).
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -135,6 +136,24 @@ impl McpPart {
         self._log = None;
     }
 
+    /// Pacote de loja com sandbox (Snap ou Flatpak): dentro dele o app não alcança o `claude`, então a
+    /// seção só copia o comando.
+    fn sandboxed(&self) -> bool {
+        self.launch.as_ref().is_ok_and(|l| l.sandbox.is_some())
+    }
+
+    /// Se ao abrir a seção vale checar o `claude` e a entrada: ainda não foi checado e não é sandbox.
+    fn needs_check(&self) -> bool {
+        self.check == Check::Idle && !self.sandboxed()
+    }
+
+    /// Se "Verificar de novo" aparece: não se sabe se o `claude` existe ou se a entrada está certa.
+    /// Em sandbox a checagem nunca roda, então o botão não aparece.
+    fn can_recheck(&self) -> bool {
+        !self.sandboxed()
+            && matches!(self.check, Check::NoCli | Check::Found { registration: Registration::Unknown(_), .. })
+    }
+
     /// O `claude` e o programa, se dá para conectar daqui: a entrada não existe, o pacote não é de
     /// loja com sandbox e o executável está no lugar.
     fn connectable(&self) -> Option<(PathBuf, Vec<String>)> {
@@ -147,7 +166,7 @@ impl McpPart {
     /// O `claude`, se a entrada existe e pode ser tirada. Em pacote de loja com sandbox, a seção só
     /// copia o comando, então nada é tirado daqui.
     fn disconnectable(&self) -> Option<PathBuf> {
-        if self.launch.as_ref().is_ok_and(|l| l.sandbox.is_some()) {
+        if self.sandboxed() {
             return None;
         }
         match &self.check {
@@ -200,10 +219,11 @@ fn hora_local(stamp: &str) -> String {
 }
 
 impl SettingsDialog {
-    /// Abre ou fecha a seção. Na primeira abertura, acha o `claude` e checa a entrada, em segundo plano.
+    /// Abre ou fecha a seção. Na primeira abertura (fora de Snap/Flatpak), acha o `claude` e checa a
+    /// entrada, em segundo plano.
     pub(super) fn toggle_mcp(&mut self, cx: &mut Context<Self>) {
         self.mcp.open = !self.mcp.open;
-        if self.mcp.open && self.mcp.check == Check::Idle {
+        if self.mcp.open && self.mcp.needs_check() {
             self.check_mcp(cx);
         }
         cx.notify();
@@ -326,7 +346,10 @@ impl SettingsDialog {
 
     fn render_mcp_body(&self, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
         let mut col = div().flex().flex_col().gap(px(8.));
-        col = col.child(self.mcp_status_line(p));
+        // em sandbox não há checagem: sem a linha, ela não fica em "Verificando…" para sempre
+        if !self.mcp.sandboxed() {
+            col = col.child(self.mcp_status_line(p));
+        }
         match &self.mcp.launch {
             Err(error) => col = col.child(text_line(error.clone(), p.err)),
             Ok(launch) => {
@@ -407,8 +430,7 @@ impl SettingsDialog {
             );
         }
         // sem saber se o `claude` existe ou se a entrada está certa, a checagem pode ser refeita
-        if !busy && matches!(self.mcp.check, Check::NoCli | Check::Found { registration: Registration::Unknown(_), .. })
-        {
+        if !busy && self.mcp.can_recheck() {
             row = row.child(
                 button("settings-mcp-recheck", p)
                     .py(px(2.))
@@ -573,13 +595,16 @@ impl SettingsDialog {
                 (line, "Copiar")
             }
         };
+        // o botão fica na linha dele: sem isso, a coluna da lista o estica até a largura toda
         row = row.child(
-            button(("settings-mcp-copy-item", i), p)
-                .py(px(2.))
-                .px(px(8.))
-                .text_size(px(12.))
-                .on_click(move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(copied.clone())))
-                .child(label),
+            div().flex().child(
+                button(("settings-mcp-copy-item", i), p)
+                    .py(px(2.))
+                    .px(px(8.))
+                    .text_size(px(12.))
+                    .on_click(move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(copied.clone())))
+                    .child(label),
+            ),
         );
         row.into_any_element()
     }
@@ -623,6 +648,24 @@ mod tests {
         // em Snap/Flatpak a seção só copia o comando: nada é tirado daqui
         let registered = Check::Found { cli, registration: Registration::Registered };
         assert_eq!(part(registered, Some("Flatpak")).disconnectable(), None);
+    }
+
+    #[test]
+    fn snap_e_flatpak_nao_checam_nem_oferecem_verificar_de_novo() {
+        let cli = PathBuf::from("/usr/bin/claude");
+        // fora de sandbox, a primeira abertura checa; em Snap/Flatpak não checa
+        assert!(part(Check::Idle, None).needs_check());
+        assert!(!part(Check::Idle, Some("Snap Store")).needs_check());
+        assert!(!part(Check::Idle, Some("Flatpak")).needs_check());
+        // já checado: não checa de novo sozinho
+        let absent = Check::Found { cli: cli.clone(), registration: Registration::Absent };
+        assert!(!part(absent, None).needs_check());
+        // o botão "Verificar de novo" só aparece fora de sandbox, quando a checagem não deu certeza
+        let unknown = Check::Found { cli, registration: Registration::Unknown("x".into()) };
+        assert!(part(unknown.clone(), None).can_recheck());
+        assert!(!part(unknown, Some("Flatpak")).can_recheck());
+        assert!(part(Check::NoCli, None).can_recheck());
+        assert!(!part(Check::NoCli, Some("Snap Store")).can_recheck());
     }
 
     #[test]

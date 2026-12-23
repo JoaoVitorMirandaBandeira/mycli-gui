@@ -32,14 +32,15 @@ const DRAIN_WAIT: Duration = Duration::from_millis(500);
 /// Falha de uma chamada ao `claude`. A mensagem é a do próprio Claude Code, sem senha.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum ClaudeMcpError {
-    #[error("não consegui iniciar o Claude Code em “{0}”")]
-    Spawn(String),
+    /// `cause`: o erro do sistema (`io::Error`), como texto (o tipo não é `Clone`/`Eq`).
+    #[error("não consegui iniciar o Claude Code em “{cli}”: {cause}")]
+    Spawn { cli: String, cause: String },
     #[error("o Claude Code não respondeu a tempo e foi encerrado")]
     Timeout,
     #[error("cancelado")]
     Cancelled,
-    /// `summary`: a primeira linha útil, para mostrar. `output`: a saída inteira, para classificar
-    /// (as duas já passaram por `redact`, antes de qualquer corte).
+    /// `summary`: a linha que vai para a tela (a de erro, ou a última). `output`: a saída inteira, para
+    /// classificar (as duas já passaram por `redact`, antes de qualquer corte).
     #[error("{summary}")]
     Failed { summary: String, output: String },
 }
@@ -145,7 +146,7 @@ pub fn run(cli: &Path, args: &[String], timeout: Duration, cancel: &Cancel) -> R
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .map_err(|_| ClaudeMcpError::Spawn(cli.display().to_string()))?;
+        .map_err(|e| ClaudeMcpError::Spawn { cli: cli.display().to_string(), cause: e.to_string() })?;
     let stdout = drain(child.stdout.take());
     let stderr = drain(child.stderr.take());
 
@@ -196,12 +197,24 @@ pub fn run(cli: &Path, args: &[String], timeout: Duration, cancel: &Cancel) -> R
     Err(failed(&combined))
 }
 
-/// Uma falha com o texto do `claude` sem senha: a saída passa por `redact` antes de qualquer corte,
-/// para a URL nunca ser cortada no meio (e a parte da senha vazar).
+/// Uma falha com o texto do `claude` sem senha: o texto passa por `redact` inteiro antes de qualquer
+/// corte, para a URL nunca ser cortada no meio (e a parte da senha vazar).
 fn failed(text: &str) -> ClaudeMcpError {
-    let output: String = redact(text).chars().take(OUTPUT_CHARS).collect();
-    let summary = first_line(&output).unwrap_or_else(|| "o Claude Code falhou sem mensagem".to_string());
+    let safe = redact(text);
+    let summary = resumo(&safe).unwrap_or_else(|| "o Claude Code falhou sem mensagem".to_string());
+    let output: String = safe.chars().take(OUTPUT_CHARS).collect();
     ClaudeMcpError::Failed { summary, output }
+}
+
+/// A linha que vai para a tela: a que começa com `Error` ou `error:` (a mensagem do Claude Code, que
+/// pode vir depois de um aviso); sem ela, a última linha não vazia. Até 300 caracteres.
+fn resumo(text: &str) -> Option<String> {
+    let linhas: Vec<&str> = text.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+    linhas
+        .iter()
+        .find(|l| l.starts_with("Error") || l.starts_with("error:"))
+        .or_else(|| linhas.last())
+        .map(|l| l.chars().take(300).collect())
 }
 
 /// Lê um cano em segundo plano: guarda até `MAX_OUTPUT` e segue lendo até o fim, para o filho nunca
@@ -212,6 +225,9 @@ fn drain<R: io::Read + Send + 'static>(pipe: Option<R>) -> Receiver<Vec<u8>> {
         let mut buf = Vec::new();
         if let Some(mut pipe) = pipe {
             _ = (&mut pipe).take(MAX_OUTPUT).read_to_end(&mut buf);
+            if buf.len() as u64 >= MAX_OUTPUT {
+                sem_linha_cortada(&mut buf);
+            }
             _ = io::copy(&mut pipe, &mut io::sink());
         }
         _ = tx.send(buf);
@@ -219,13 +235,15 @@ fn drain<R: io::Read + Send + 'static>(pipe: Option<R>) -> Receiver<Vec<u8>> {
     rx
 }
 
-fn receive(rx: &Receiver<Vec<u8>>) -> Vec<u8> {
-    rx.recv_timeout(DRAIN_WAIT).unwrap_or_default()
+/// Saída que encheu o teto pode ter parado no meio de uma linha (uma URL com senha, por exemplo):
+/// fica só o que termina em quebra de linha.
+fn sem_linha_cortada(buf: &mut Vec<u8>) {
+    let fim = buf.iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1);
+    buf.truncate(fim);
 }
 
-/// A primeira linha não vazia, com no máximo 300 caracteres.
-fn first_line(text: &str) -> Option<String> {
-    text.lines().map(str::trim).find(|l| !l.is_empty()).map(|l| l.chars().take(300).collect())
+fn receive(rx: &Receiver<Vec<u8>>) -> Vec<u8> {
+    rx.recv_timeout(DRAIN_WAIT).unwrap_or_default()
 }
 
 /// A pasta pessoal, onde o `claude` roda (sem `.mcp.json` de projeto por perto).
@@ -267,6 +285,67 @@ mod tests {
         assert_eq!(shell_quote(""), "''");
     }
 
+    #[test]
+    fn resumo_pega_a_linha_error_ou_a_ultima() {
+        // com aviso antes e linha de erro depois
+        assert_eq!(resumo("aviso: antigo\nError: sem acesso\ndica: entre de novo").unwrap(), "Error: sem acesso");
+        assert_eq!(resumo("aviso\nerror: minúsculo").unwrap(), "error: minúsculo");
+        // sem linha de erro: a última não vazia, com as linhas vazias do fim ignoradas
+        assert_eq!(resumo("primeira\n\nsegunda\n\n  \n").unwrap(), "segunda");
+        assert!(resumo(" \n\n").is_none());
+        // “Erro:” em português não é o prefixo que o Claude Code usa: cai na última linha
+        assert_eq!(resumo("Erro: x\naviso final").unwrap(), "aviso final");
+    }
+
+    #[test]
+    fn resumo_mede_no_maximo_300_caracteres() {
+        let longa = "x".repeat(500);
+        assert_eq!(resumo(&format!("Error: {longa}")).unwrap().chars().count(), 300);
+    }
+
+    #[test]
+    fn erro_com_senha_na_linha_de_erro_sai_redigido() {
+        let ClaudeMcpError::Failed { summary, output } = failed("aviso\nError: falhou em mysql://u:segredo@h/db")
+        else {
+            panic!("esperado erro com mensagem");
+        };
+        assert!(!summary.contains("segredo") && !output.contains("segredo"), "{summary}");
+        assert_eq!(summary, "Error: falhou em mysql://u:***@h/db");
+    }
+
+    #[test]
+    fn saida_que_enche_o_teto_nao_deixa_linha_pela_metade() {
+        let mut cheio = b"linha um\nmysql://u:seg".to_vec();
+        sem_linha_cortada(&mut cheio);
+        assert_eq!(cheio, b"linha um\n");
+        let mut sem_quebra = b"tudo numa linha so".to_vec();
+        sem_linha_cortada(&mut sem_quebra);
+        assert!(sem_quebra.is_empty());
+    }
+
+    #[test]
+    fn saida_cortada_no_teto_descarta_a_url_pela_metade() {
+        // o teto cai logo depois de `mysql://u:seg`: sem o `@`, o `redact` não reconheceria a senha
+        let mut dados = vec![b'a'; MAX_OUTPUT as usize - "\nmysql://u:seg".len()];
+        dados.push(b'\n');
+        let inteiras = dados.clone();
+        dados.extend_from_slice(b"mysql://u:segredo@h/db\n");
+        let guardado = receive(&drain(Some(io::Cursor::new(dados))));
+        assert!(guardado == inteiras, "guardou {} bytes", guardado.len());
+    }
+
+    #[test]
+    fn resumo_sai_do_texto_inteiro_nao_do_corte_da_saida() {
+        // a linha de erro fica depois de 6000 caracteres: com a saída já cortada, ela se perderia
+        let ClaudeMcpError::Failed { summary, output } =
+            failed(&format!("{}Error: sem acesso", "aviso\n".repeat(1000)))
+        else {
+            panic!("esperado erro com mensagem");
+        };
+        assert_eq!(summary, "Error: sem acesso");
+        assert_eq!(output.chars().count(), OUTPUT_CHARS);
+    }
+
     #[cfg(unix)]
     mod com_executavel_falso {
         use std::os::unix::fs::PermissionsExt as _;
@@ -276,11 +355,28 @@ mod tests {
         // mesma trava dos testes do `cli`: o `ETXTBSY` aparece se um teste fizer fork enquanto outro escreve o script
         use crate::cli::CLI_TEST_LOCK;
 
-        fn pasta(nome: &str) -> PathBuf {
+        /// Pasta de teste: some do `/tmp` quando o teste acaba, mesmo se falhar.
+        struct Pasta(PathBuf);
+
+        impl std::ops::Deref for Pasta {
+            type Target = Path;
+
+            fn deref(&self) -> &Path {
+                &self.0
+            }
+        }
+
+        impl Drop for Pasta {
+            fn drop(&mut self) {
+                _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        fn pasta(nome: &str) -> Pasta {
             let dir = std::env::temp_dir().join(format!("mygui-claude-{nome}-{}", std::process::id()));
             _ = std::fs::remove_dir_all(&dir);
             std::fs::create_dir_all(&dir).unwrap();
-            dir
+            Pasta(dir)
         }
 
         /// Um `claude` de mentira: um script `sh` com o corpo dado.
@@ -298,14 +394,16 @@ mod tests {
         #[test]
         fn saida_de_sucesso_volta_sem_as_bordas() {
             let _g = CLI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-            let cli = falso(&pasta("sucesso"), "printf ' ok \\n'");
+            let dir = pasta("sucesso");
+            let cli = falso(&dir, "printf ' ok \\n'");
             assert_eq!(run(&cli, &get_args(), TIMEOUT, &sem_cancelamento()), Ok("ok".to_string()));
         }
 
         #[test]
         fn erro_mostra_a_mensagem_do_claude() {
             let _g = CLI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-            let cli = falso(&pasta("erro"), "echo 'Erro: sem permissão' >&2\nexit 1");
+            let dir = pasta("erro");
+            let cli = falso(&dir, "echo 'Erro: sem permissão' >&2\nexit 1");
             let Err(ClaudeMcpError::Failed { summary, output }) =
                 run(&cli, &add_args(&program()), TIMEOUT, &sem_cancelamento())
             else {
@@ -316,9 +414,25 @@ mod tests {
         }
 
         #[test]
+        fn erro_prefere_a_linha_error_ao_aviso_antes_dela() {
+            let _g = CLI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let dir = pasta("aviso_erro");
+            let cli = falso(
+                &dir,
+                "echo 'aviso: versão antiga' >&2\necho 'Error: sem permissão' >&2\necho 'dica: rode o login' >&2\nexit 1",
+            );
+            let Err(ClaudeMcpError::Failed { summary, .. }) = run(&cli, &get_args(), TIMEOUT, &sem_cancelamento())
+            else {
+                panic!("esperado erro do claude");
+            };
+            assert_eq!(summary, "Error: sem permissão");
+        }
+
+        #[test]
         fn erro_sem_mensagem_diz_o_codigo() {
             let _g = CLI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-            let cli = falso(&pasta("mudo"), "exit 3");
+            let dir = pasta("mudo");
+            let cli = falso(&dir, "exit 3");
             let Err(ClaudeMcpError::Failed { summary, .. }) = run(&cli, &get_args(), TIMEOUT, &sem_cancelamento())
             else {
                 panic!("esperado erro sem mensagem");
@@ -329,8 +443,9 @@ mod tests {
         #[test]
         fn aviso_antes_da_mensagem_de_ausente_ainda_conta_como_ausente() {
             let _g = CLI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let dir = pasta("aviso");
             let cli = falso(
-                &pasta("aviso"),
+                &dir,
                 "echo 'aviso: versão antiga' >&2\necho 'No MCP server found with name: my-gui' >&2\nexit 1",
             );
             assert_eq!(status(&cli, TIMEOUT, &sem_cancelamento()), Registration::Absent);
@@ -339,11 +454,9 @@ mod tests {
         #[test]
         fn senha_some_antes_do_corte_da_mensagem() {
             let _g = CLI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let dir = pasta("senha");
             // a URL começa perto do 300º caractere: cortar antes de redigir deixaria `mysql://u:seg` na tela
-            let cli = falso(
-                &pasta("senha"),
-                "head -c 290 /dev/zero | tr '\\0' a >&2\necho ' mysql://u:segredo@h/' >&2\nexit 1",
-            );
+            let cli = falso(&dir, "head -c 290 /dev/zero | tr '\\0' a >&2\necho ' mysql://u:segredo@h/' >&2\nexit 1");
             let Err(ClaudeMcpError::Failed { summary, output }) = run(&cli, &get_args(), TIMEOUT, &sem_cancelamento())
             else {
                 panic!("esperado erro do claude");
@@ -355,7 +468,8 @@ mod tests {
         #[test]
         fn saida_grande_nao_trava_o_filho() {
             let _g = CLI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-            let cli = falso(&pasta("grande"), "head -c 1000000 /dev/zero\nexit 0");
+            let dir = pasta("grande");
+            let cli = falso(&dir, "head -c 1000000 /dev/zero\nexit 0");
             let out = run(&cli, &get_args(), TIMEOUT, &sem_cancelamento()).unwrap();
             assert!(out.len() <= MAX_OUTPUT as usize, "{}", out.len());
         }
@@ -441,7 +555,8 @@ mod tests {
         #[test]
         fn cancelar_encerra_o_filho_na_hora() {
             let _g = CLI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-            let cli = falso(&pasta("cancela"), "exec sleep 30");
+            let dir = pasta("cancela");
+            let cli = falso(&dir, "exec sleep 30");
             let cancel = Arc::new(Cancel::new());
             let outro = cancel.clone();
             thread::spawn(move || {
@@ -455,8 +570,19 @@ mod tests {
 
         #[test]
         fn executavel_que_nao_existe_da_erro_de_inicio() {
+            let _g = CLI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
             let cli = Path::new("/caminho/que/nao/existe/claude");
-            assert!(matches!(run(cli, &get_args(), TIMEOUT, &sem_cancelamento()), Err(ClaudeMcpError::Spawn(_))));
+            assert!(matches!(run(cli, &get_args(), TIMEOUT, &sem_cancelamento()), Err(ClaudeMcpError::Spawn { .. })));
+        }
+
+        #[test]
+        fn erro_de_inicio_mostra_a_causa_do_sistema() {
+            let _g = CLI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let cli = Path::new("/caminho/que/nao/existe/claude");
+            let err = run(cli, &get_args(), TIMEOUT, &sem_cancelamento()).unwrap_err();
+            // “(os error 2)” é o ENOENT, que o Rust põe no fim de toda falha do sistema
+            let text = err.to_string();
+            assert!(text.contains("/caminho/que/nao/existe/claude") && text.contains("(os error 2)"), "{text}");
         }
     }
 }
