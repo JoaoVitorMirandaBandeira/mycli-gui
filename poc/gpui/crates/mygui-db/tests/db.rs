@@ -992,36 +992,57 @@ fn ssl_cipher_reflects_the_session() {
     assert!(badge.starts_with("🔒 ") || badge == "🔓 sem TLS", "{badge}");
 }
 
+/// Apaga os bancos do teste mesmo quando uma asserção ou o teste falha (panic).
+struct LimpezaDeBancos {
+    info: db::ConnInfo,
+    nomes: Vec<&'static str>,
+}
+
+impl LimpezaDeBancos {
+    fn nova(s: &db::Session, nomes: &[&'static str]) -> Self {
+        Self { info: s.info().clone(), nomes: nomes.to_vec() }
+    }
+}
+
+impl Drop for LimpezaDeBancos {
+    fn drop(&mut self) {
+        let Ok(mut s) = db::Session::connect(&self.info) else { return };
+        for nome in &self.nomes {
+            let _ = s.query(&format!("DROP DATABASE IF EXISTS {nome}"), 0);
+        }
+    }
+}
+
+fn aplicar_script(base: &db::Session, banco: &str, roteiro: &str) -> db::DbResult<()> {
+    let instrucoes = mygui_core::sql::statements(roteiro).map_err(|e| db::DbError::Edit(e.to_string()))?;
+    let info = db::ConnInfo { db: Some(banco.to_string()), ..base.info().clone() };
+    let mut alvo = db::Session::connect(&info)?;
+    for instr in &instrucoes {
+        alvo.query(&roteiro[instr.from..instr.body_end], 0)?;
+    }
+    Ok(())
+}
+
 #[test]
 fn schema_read_de_dois_bancos_iguais_da_diff_vazio() {
     let Some(mut s) = session() else { return };
     let a = "_mygui_diff_37_igual_a";
     let b = "_mygui_diff_37_igual_b";
+    let _limpeza = LimpezaDeBancos::nova(&s, &[a, b]);
     let resultado = (|| -> db::DbResult<(db::Leitura, db::Leitura)> {
         for db in [a, b] {
             s.query(&format!("DROP DATABASE IF EXISTS {db}"), 0)?;
             s.query(&format!("CREATE DATABASE {db}"), 0)?;
             s.query(
-                &format!(
-                    r"CREATE TABLE {db}.cliente (id INT PRIMARY KEY, nome VARCHAR(30) NOT NULL COMMENT 'nome d''água \\ fim') \
-                       ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='d''água \\ fim'"
-                ),
+                &format!("CREATE TABLE {db}.cliente (id INT PRIMARY KEY, nome VARCHAR(30) NOT NULL COMMENT 'nome d''água \\\\ fim') ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='d''água \\\\ fim'"),
                 0,
             )?;
             s.query(
-                &format!(
-                    r"CREATE TABLE {db}.conta (id INT PRIMARY KEY, a INT NOT NULL, b INT NOT NULL, \
-                       soma INT GENERATED ALWAYS AS (a + b) STORED, \
-                       criado_em TIMESTAMP NULL DEFAULT CURRENT_TIMESTAMP) ENGINE=InnoDB"
-                ),
+                &format!("CREATE TABLE {db}.conta (id INT PRIMARY KEY, a INT NOT NULL, b INT NOT NULL, soma INT GENERATED ALWAYS AS (a + b) STORED, criado_em TIMESTAMP NULL DEFAULT CURRENT_TIMESTAMP) ENGINE=InnoDB"),
                 0,
             )?;
             s.query(
-                &format!(
-                    r"CREATE TABLE {db}.pedido (id INT PRIMARY KEY, cliente_id INT NOT NULL, status INT NOT NULL, \
-                       INDEX ix_ped_cli (cliente_id, status), \
-                       CONSTRAINT fk_ped_cli FOREIGN KEY (cliente_id) REFERENCES {db}.cliente (id)) ENGINE=InnoDB"
-                ),
+                &format!("CREATE TABLE {db}.pedido (id INT PRIMARY KEY, cliente_id INT NOT NULL, status INT NOT NULL, INDEX ix_ped_cli (cliente_id, status), CONSTRAINT fk_ped_cli FOREIGN KEY (cliente_id) REFERENCES {db}.cliente (id)) ENGINE=InnoDB"),
                 0,
             )?;
             s.query(&format!("CREATE VIEW {db}.v_base AS SELECT id, nome FROM {db}.cliente"), 0)?;
@@ -1035,8 +1056,6 @@ fn schema_read_de_dois_bancos_iguais_da_diff_vazio() {
         let leitura_b = s.ler_banco(b)?;
         Ok((leitura_a, leitura_b))
     })();
-    s.query(&format!("DROP DATABASE IF EXISTS {a}"), 0).unwrap();
-    s.query(&format!("DROP DATABASE IF EXISTS {b}"), 0).unwrap();
     let (leitura_a, leitura_b) = resultado.unwrap();
 
     assert_eq!(leitura_a.banco.tabelas.len(), 3);
@@ -1066,73 +1085,44 @@ fn schema_read_script_ativo_no_destino_deixa_so_o_comentado() {
     let Some(mut s) = session() else { return };
     let src = "_mygui_diff_37_src";
     let dest = "_mygui_diff_37_dest";
-    let resultado =
-        (|| -> db::DbResult<(db::Leitura, db::Leitura, db::Leitura, mygui_core::schema_diff::Diferencas)> {
+    let _limpeza = LimpezaDeBancos::nova(&s, &[src, dest]);
+    let resultado = (|| -> db::DbResult<(
+        db::Leitura,
+        db::Leitura,
+        db::Leitura,
+        mygui_core::schema_diff::Diferencas,
+        db::Leitura,
+        mygui_core::schema_diff::Diferencas,
+    )> {
             for db in [src, dest] {
                 s.query(&format!("DROP DATABASE IF EXISTS {db}"), 0)?;
                 s.query(&format!("CREATE DATABASE {db}"), 0)?;
             }
 
             for sql in [
-                format!(
-                    r"CREATE TABLE {dest}.cliente (id INT PRIMARY KEY, nome VARCHAR(20) NOT NULL COMMENT 'antes', \
-                   ativo TINYINT(1) NULL) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='antes'"
-                ),
-                format!(
-                    r"CREATE TABLE {dest}.conta (id INT PRIMARY KEY, a INT NOT NULL, b INT NOT NULL, \
-                   criado_em TIMESTAMP NULL) ENGINE=InnoDB"
-                ),
-                format!(
-                    r"CREATE TABLE {dest}.item (id INT PRIMARY KEY, a INT NOT NULL, b INT NOT NULL, c INT NOT NULL, \
-                   INDEX ix_muda (a)) ENGINE=InnoDB"
-                ),
-                format!(
-                    r"CREATE TABLE {dest}.pedido (id INT PRIMARY KEY, cliente_id INT NOT NULL, \
-                   status INT NOT NULL) ENGINE=InnoDB"
-                ),
-                format!(
-                    r"CREATE TABLE {dest}.ciclo_a (id INT PRIMARY KEY, b_id INT NULL, \
-                   INDEX ix_ciclo_a_b (b_id)) ENGINE=InnoDB"
-                ),
-                format!(
-                    r"CREATE TABLE {dest}.ciclo_b (id INT PRIMARY KEY, a_id INT NULL, \
-                   INDEX ix_ciclo_b_a (a_id)) ENGINE=InnoDB"
-                ),
-                format!(r"CREATE TABLE {dest}.sobra (id INT PRIMARY KEY) ENGINE=InnoDB"),
+                format!("CREATE TABLE {dest}.cliente (id INT PRIMARY KEY, nome VARCHAR(20) NOT NULL COMMENT 'antes', ativo TINYINT(1) NULL) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='antes'"),
+                format!("CREATE TABLE {dest}.conta (id INT PRIMARY KEY, a INT NOT NULL, b INT NOT NULL, criado_em TIMESTAMP NULL) ENGINE=InnoDB"),
+                format!("CREATE TABLE {dest}.item (id INT PRIMARY KEY, a INT NOT NULL, b INT NOT NULL, c INT NOT NULL, INDEX ix_muda (a)) ENGINE=InnoDB"),
+                format!("CREATE TABLE {dest}.pedido (id INT PRIMARY KEY, cliente_id INT NOT NULL, status INT NOT NULL) ENGINE=InnoDB"),
+                format!("CREATE TABLE {dest}.ciclo_a (id INT PRIMARY KEY, b_id INT NULL, INDEX ix_ciclo_a_b (b_id)) ENGINE=InnoDB"),
+                format!("CREATE TABLE {dest}.ciclo_b (id INT PRIMARY KEY, a_id INT NULL, INDEX ix_ciclo_b_a (a_id)) ENGINE=InnoDB"),
+                format!("CREATE TABLE {dest}.sobra (id INT PRIMARY KEY) ENGINE=InnoDB"),
             ] {
                 s.query(&sql, 0)?;
             }
+            s.query(&format!("CREATE VIEW {dest}.v_so_destino AS SELECT id FROM {dest}.cliente"), 0)?;
+            s.query(
+                &format!("CREATE PROCEDURE {dest}.p_so_destino() BEGIN SELECT COUNT(*) FROM {dest}.cliente; END"),
+                0,
+            )?;
 
             for sql in [
-                format!(
-                    r"CREATE TABLE {src}.cliente (id INT PRIMARY KEY, \
-                   nome VARCHAR(80) NOT NULL COMMENT 'd''água \\ fim', \
-                   ativo TINYINT(1) NULL, novo_campo INT NULL) \
-                   ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='d''água \\ fim'"
-                ),
-                format!(
-                    r"CREATE TABLE {src}.conta (id INT PRIMARY KEY, a INT NOT NULL, b INT NOT NULL, \
-                   criado_em TIMESTAMP NULL DEFAULT CURRENT_TIMESTAMP, \
-                   soma INT GENERATED ALWAYS AS (a + b) STORED) ENGINE=InnoDB"
-                ),
-                format!(
-                    r"CREATE TABLE {src}.item (id INT PRIMARY KEY, a INT NOT NULL, b INT NOT NULL, c INT NOT NULL, \
-                   INDEX ix_muda (a, b), INDEX ix_novo (c)) ENGINE=InnoDB"
-                ),
-                format!(
-                    r"CREATE TABLE {src}.pedido (id INT PRIMARY KEY, cliente_id INT NOT NULL, status INT NOT NULL, \
-                   INDEX ix_ped_cli (cliente_id, status), \
-                   CONSTRAINT fk_ped_cli FOREIGN KEY (cliente_id) REFERENCES {src}.cliente (id) \
-                     ON DELETE CASCADE ON UPDATE RESTRICT) ENGINE=InnoDB"
-                ),
-                format!(
-                    r"CREATE TABLE {src}.ciclo_a (id INT PRIMARY KEY, b_id INT NULL, \
-                   INDEX ix_ciclo_a_b (b_id)) ENGINE=InnoDB"
-                ),
-                format!(
-                    r"CREATE TABLE {src}.ciclo_b (id INT PRIMARY KEY, a_id INT NULL, \
-                   INDEX ix_ciclo_b_a (a_id)) ENGINE=InnoDB"
-                ),
+                format!("CREATE TABLE {src}.cliente (id INT PRIMARY KEY, nome VARCHAR(80) NOT NULL COMMENT 'd''água \\\\ fim', ativo TINYINT(1) NULL, novo_campo INT NULL) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='d''água \\\\ fim'"),
+                format!("CREATE TABLE {src}.conta (id INT PRIMARY KEY, a INT NOT NULL, b INT NOT NULL, criado_em TIMESTAMP NULL DEFAULT CURRENT_TIMESTAMP, soma INT GENERATED ALWAYS AS (a + b) STORED) ENGINE=InnoDB"),
+                format!("CREATE TABLE {src}.item (id INT PRIMARY KEY, a INT NOT NULL, b INT NOT NULL, c INT NOT NULL, INDEX ix_muda (a, b), INDEX ix_novo (c)) ENGINE=InnoDB"),
+                format!("CREATE TABLE {src}.pedido (id INT PRIMARY KEY, cliente_id INT NOT NULL, status INT NOT NULL, INDEX ix_ped_cli (cliente_id, status), CONSTRAINT fk_ped_cli FOREIGN KEY (cliente_id) REFERENCES {src}.cliente (id) ON DELETE CASCADE ON UPDATE RESTRICT) ENGINE=InnoDB"),
+                format!("CREATE TABLE {src}.ciclo_a (id INT PRIMARY KEY, b_id INT NULL, INDEX ix_ciclo_a_b (b_id)) ENGINE=InnoDB"),
+                format!("CREATE TABLE {src}.ciclo_b (id INT PRIMARY KEY, a_id INT NULL, INDEX ix_ciclo_b_a (a_id)) ENGINE=InnoDB"),
                 format!(
                     "ALTER TABLE {src}.ciclo_a ADD CONSTRAINT fk_a_b FOREIGN KEY (b_id) \
                  REFERENCES {src}.ciclo_b (id) ON DELETE SET NULL ON UPDATE CASCADE"
@@ -1157,22 +1147,18 @@ fn schema_read_script_ativo_no_destino_deixa_so_o_comentado() {
             let antes = s.ler_banco(dest)?;
             let dif = mygui_core::schema_diff::diff(&origem.banco, &antes.banco);
             let roteiro = mygui_core::schema_diff::script(&dif);
-            let instrucoes = mygui_core::sql::statements(&roteiro).map_err(|e| db::DbError::Edit(e.to_string()))?;
-            let info_destino = db::ConnInfo { db: Some(dest.to_string()), ..s.info().clone() };
-            let mut alvo = db::Session::connect(&info_destino)?;
-            for instr in &instrucoes {
-                let sql = &roteiro[instr.from..instr.body_end];
-                alvo.query(sql, 0)?;
-            }
-            drop(alvo);
+            aplicar_script(&s, dest, &roteiro)?;
 
             let depois = s.ler_banco(dest)?;
             let novo = mygui_core::schema_diff::diff(&origem.banco, &depois.banco);
-            Ok((origem, antes, depois, novo))
+            let roteiro_novo = mygui_core::schema_diff::script(&novo);
+            aplicar_script(&s, dest, &roteiro_novo)?;
+
+            let depois2 = s.ler_banco(dest)?;
+            let novo2 = mygui_core::schema_diff::diff(&origem.banco, &depois2.banco);
+            Ok((origem, antes, depois, novo, depois2, novo2))
         })();
-    s.query(&format!("DROP DATABASE IF EXISTS {src}"), 0).unwrap();
-    s.query(&format!("DROP DATABASE IF EXISTS {dest}"), 0).unwrap();
-    let (origem, antes, _depois, novo) = resultado.unwrap();
+    let (origem, antes, depois, novo, depois2, novo2) = resultado.unwrap();
 
     let cliente = origem.banco.tabelas.iter().find(|t| t.nome == "cliente").unwrap();
     assert_eq!(cliente.comentario, "d'água \\ fim");
@@ -1196,6 +1182,26 @@ fn schema_read_script_ativo_no_destino_deixa_so_o_comentado() {
     );
     assert!(origem.avisos.iter().any(|aviso| aviso.contains("DEFINER")), "avisos: {:?}", origem.avisos);
 
+    for leitura in [&depois, &depois2] {
+        assert!(leitura.banco.tabelas.iter().any(|t| t.nome == "sobra"), "tabela só do destino sumiu");
+        assert!(
+            leitura
+                .banco
+                .codigo
+                .iter()
+                .any(|c| c.nome == "v_so_destino" && c.tipo == mygui_core::schema_diff::TipoCodigo::View),
+            "view só do destino sumiu"
+        );
+        assert!(
+            leitura
+                .banco
+                .codigo
+                .iter()
+                .any(|c| c.nome == "p_so_destino" && c.tipo == mygui_core::schema_diff::TipoCodigo::Procedure),
+            "procedure só do destino sumiu"
+        );
+    }
+
     let dif = mygui_core::schema_diff::diff(&origem.banco, &antes.banco);
     assert!(!dif.vazia(), "os bancos deveriam diferir antes do script");
     let roteiro = mygui_core::schema_diff::script(&dif);
@@ -1207,4 +1213,16 @@ fn schema_read_script_ativo_no_destino_deixa_so_o_comentado() {
     let sobrou_ativo = mygui_core::sql::statements(&restante).unwrap();
     assert!(sobrou_ativo.is_empty(), "sobrou instrução ativa depois de rodar o script:\n{restante}");
     assert!(restante.contains("DESTRUTIVO") || restante.contains("PENDENTE"), "esperava bloco comentado:\n{restante}");
+
+    let restante2 = mygui_core::schema_diff::script(&novo2);
+    let sobrou_ativo2 = mygui_core::sql::statements(&restante2).unwrap();
+    assert!(sobrou_ativo2.is_empty(), "sobrou instrução ativa depois de rodar o script de novo:\n{restante2}");
+    assert!(
+        restante2.contains("DESTRUTIVO") || restante2.contains("PENDENTE"),
+        "esperava bloco comentado no diff seguinte:\n{restante2}"
+    );
+    for nome in ["sobra", "v_so_destino", "p_so_destino"] {
+        assert!(restante.contains(nome), "faltou {nome} no bloco comentado:\n{restante}");
+        assert!(restante2.contains(nome), "faltou {nome} no bloco comentado seguinte:\n{restante2}");
+    }
 }
