@@ -58,6 +58,8 @@ poc/gpui/
     │   ├── editor/       recolhimento pela especificação · autocomplete
     │   ├── grid/         grade virtualizada · edit (edição na grade, linha nova, exclusão)
     │   ├── plan_view/    transform (zoom/arrastar) · scene (arestas, losangos) · node (cartões)
+    │   ├── result_diff_view/ comparar dois resultados (#37): diálogo · regras (chave, filtro, cortes) · lista virtualizada
+    │   ├── server_view/  painel do servidor (#36): regras puras (filtro, alvo do KILL, sparkline, árvore) · tela · leitura de 2 s
     │   ├── tab/          estado da aba · runner (sessão própria) · output · edit (ações, salvar, Vertical, CSV) · inspector (painel lateral da célula)
     │   └── window/       janela · header · sidebar · objects (definição dos objetos) · tab_bar · connections (nova/editar/apagar/testar conexão) · settings_mcp (Claude (MCP) em Configurações, #41)
     └── mygui/            o binário `my-gui`: main.rs, medições (measure.rs) e roteiro de cenas (script.rs)
@@ -120,6 +122,33 @@ Use **Exportar SVG**, **Exportar PNG** ou **Copiar imagem** para compartilhar o 
 **Salvar consulta…** grava o SQL executado e a configuração do gráfico em um arquivo `.sql`.
 Na paleta de comandos, use **Abrir consulta SQL…** e execute a consulta para restaurar o gráfico.
 
+**Consultas salvas (#34).** Na lateral, o seletor **Tabelas | Consultas** mostra as consultas
+salvas: arquivos `.sql` em pastas, numa pasta que você escolhe em **Escolher pasta…** (fica em
+`prefs.consultasPasta` do `state.json`). Essa pasta pode ir para o git. A lista mostra as consultas
+da conexão e do banco atuais e as globais; **Todas** mostra as demais. Clicar abre a consulta numa
+aba nova, **sem executar**. Se ela é de outra conexão ou banco, a aba fica na conexão atual com um
+aviso na faixa do arquivo. O app nunca troca de conexão sozinho.
+
+**Ctrl+Shift+S** grava a aba no próprio arquivo; a faixa mostra o nome e "alterações não salvas". Em
+aba sem arquivo, pede nome, pasta e se vale para **esta conexão**, **este banco** ou **todas**.
+Nada é sobrescrito: se o arquivo mudou no disco, o app pergunta entre recarregar, salvar com outro
+nome ou cancelar. Renomear (✎) e mover (⇄) ficam nos botões de cada linha; **＋ pasta** cria pasta no
+topo da lista; apagar (✕) pede confirmação com o nome do arquivo e Enter não confirma. Pastas não
+são renomeadas, movidas nem apagadas pela lateral. A lista relê a pasta ao abrir a lateral, ao
+voltar o foco para a janela e no ⟳.
+
+O vínculo aba–arquivo vale só enquanto a aba está aberta: ao reabrir o app, ou ao reabrir uma aba
+com Ctrl+Shift+T, a consulta volta como texto sem arquivo e precisa ser salva de novo ou aberta pela
+lista.
+
+Na primeira linha do arquivo fica `-- my-gui: conexao=… banco=…`, só com o nome da conexão salva e do
+banco (nunca host, usuário ou senha). O cabeçalho de gráfico de **Salvar consulta…** é preservado,
+então o arquivo abre nos dois lados. Os nomes aceitam letras, números e `_ . - $`.
+
+Limites: renomear, mover e apagar valem só para arquivos, não para pastas. A ligação da aba com o
+arquivo não sobrevive a reiniciar o app (o texto volta, sem o vínculo). Em FAT e exFAT, mover copia
+o arquivo antes de remover o original.
+
 **Parâmetros:** `:cliente_id`, `${data}` e `?` na consulta abrem um formulário antes de executar (Ctrl+Enter, F5, Ctrl+E ou script). Os últimos valores ficam só na memória do app, nunca no `state.json`; o histórico guarda o SQL com os marcadores.
 
 **Atalhos**
@@ -134,6 +163,7 @@ Na paleta de comandos, use **Abrir consulta SQL…** e execute a consulta para r
 | Ctrl+Tab | troca de aba |
 | Alt+Insert | inclui linha nova na grade |
 | Ctrl+S | grava alterações da grade ou a linha nova |
+| Ctrl+Shift+S | grava a aba na consulta salva (ou pede nome, pasta e escopo) |
 | Ctrl+C (na grade) | copia o valor da célula selecionada |
 | Delete (na grade) | marca ou desmarca a linha para excluir |
 | Duplo clique (na célula) | edita a célula (ou copia se não editável) |
@@ -143,12 +173,25 @@ Na paleta de comandos, use **Abrir consulta SQL…** e execute a consulta para r
 
 **Snippets no autocomplete (#34).** Digite `sel*`, `selc`, `ins`, `upd`, `del`, `join`, `ljoin`, `cte`, `grp` ou `ord` e aceite no menu: Tab/Shift+Tab percorrem os marcadores (`upd` e `del` sempre trazem `WHERE`) e Ctrl+Z desfaz a inserção inteira.
 
+**Comparar resultados (#37).** Na barra da grade, **Comparar…** (ou, na paleta, **Comparar resultado com outra aba…**) compara o resultado desta aba com o de outra aba que já tenha resultado em grade. Nada é executado: a comparação usa o que já está na tela das duas abas, como estava ao abrir, e trocar ou fechar a outra aba depois não muda a comparação aberta (a tela diz de quando ela é). A chave primária vem marcada quando a grade a conhece; senão escolha uma ou mais colunas comuns. Sem chave, não compara. A lista mostra novas, removidas, alteradas e indeterminadas, com a linha dos dois lados e as células que mudaram (fundo forte e `≠`). Colunas que só existem de um lado aparecem à parte. Resultado cortado pelo limite de linhas ou com páginas por buscar é avisado: uma linha "removida" pode ser só uma linha não carregada. Em resultado paginado, a comparação lê as linhas já carregadas. **Copiar diferenças** usa o mesmo texto da exportação. O "antes" é o resultado capturado há mais tempo (no empate, a aba atual é o "depois"); **⇄ Trocar lados** inverte os dois, e as contagens e o texto acompanham. Título repetido entre as abas mostra a posição (`(aba 2)`). Enquanto a comparação estiver aberta, a aba não executa: um salvar que termina nesse meio tempo relê a grade quando a comparação fecha. Esc fecha e devolve o foco ao editor.
+
 ## Exportação, importação e backup
 
 - Na grade, **Copiar como** e **Exportar** oferecem CSV, TSV, JSON, NDJSON, Markdown, `INSERT`, `UPDATE` por chave primária e lista `IN` da coluna ativa. Use **Shift+clique** para selecionar um intervalo de linhas. O `INSERT` pede o nome da tabela. O `UPDATE` exige que o resultado contenha a chave primária completa e colunas atualizáveis de uma única tabela InnoDB.
 - **Exportar → Consulta inteira** executa novamente uma consulta de leitura na conexão de origem e grava o resultado conforme as linhas chegam. O SQL mantém o `LIMIT` explícito, se houver. A barra mostra quantas linhas foram lidas e permite cancelar. O destino é substituído ao concluir com sucesso.
 - Na **Paleta de comandos** (`Ctrl+Shift+P`), **Importar CSV para tabela** abre um arquivo, permite escolher separador, cabeçalho e tabela e mostra até 20 linhas para mapear as colunas. Campos vazios entram como texto vazio e `\N` entra como `NULL`. A importação usa lotes em uma transação. Se houver erros, o app reverte a importação e mostra um relatório com as linhas afetadas.
 - Na mesma paleta, **Gerar backup SQL do banco** e **Restaurar backup SQL no banco** usam `mysqldump` e `mysql` do `PATH`, com `mariadb-dump` e `mariadb` como alternativas. A restauração pede confirmação e o cancelamento interrompe o cliente. Comandos que o servidor já aplicou podem permanecer.
+
+## Painel do servidor (#36)
+
+Abre pela paleta de comandos (“Painel do servidor”) ou pelo menu da conexão (▦). Mostra, para a conexão ativa, as seções **Processos**, **Bloqueios** (quem trava quem, ciclos e o último deadlock), **Pulsação** (consultas e conexões por segundo, threads, acerto do buffer pool, atraso da réplica), **Top consultas** e **Variáveis/Status**.
+
+- Só a seção à vista é lida, a cada 2 s, por uma sessão própria que fica aberta enquanto o painel estiver aberto. Uma leitura por vez: servidor lento não acumula pedidos. Pausar e retomar fica no cabeçalho. Variáveis e status são lidos uma vez, ao entrar na seção, e de novo só com “Reler”.
+- A janela só lê se desenhou desde a leitura anterior, então com a janela oculta nada é consultado. Essa detecção não foi testada em janela oculta de verdade em cada sistema.
+- Fechar o painel, trocar de aba, trocar o destino da aba ativa (outra conexão ou banco), editar a conexão ou desconectar encerra a leitura, a sessão e a consulta do painel em curso (`KILL QUERY` na própria conexão do painel). Fechar o app faz o mesmo. O painel cobre a lateral e a área das abas; só o cabeçalho segue acessível, e nada por baixo recebe clique.
+- **KILL** e **KILL QUERY** sempre pedem confirmação, com o id, o usuário, a conexão, o SQL cortado e o comando exato. Em produção a confirmação avisa em vermelho. Antes de executar, o servidor é consultado de novo: se o id já não existir ou mudou de usuário ou host, nada é encerrado. Em conexão somente leitura, os botões ficam desligados com o motivo. O próprio processo do painel não pode ser encerrado.
+- “Abrir no editor” (Top consultas) cria uma aba nova com o texto normalizado (digest), sem executar.
+- Erro de conexão mostra o motivo e o botão “Tentar de novo”; o painel não repete sozinho.
 
 ## Testar
 

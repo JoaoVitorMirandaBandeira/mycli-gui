@@ -12,6 +12,8 @@ pub mod editor;
 mod er_view;
 pub mod grid;
 pub mod plan_view;
+pub mod result_diff_view;
+mod server_view;
 pub mod tab;
 pub mod theme;
 pub mod update;
@@ -25,6 +27,8 @@ pub fn init(cx: &mut App) {
     theme::init(cx);
     tab::bind_keys(cx);
     plan_view::bind_keys(cx);
+    result_diff_view::bind_keys(cx);
     er_view::bind_keys(cx);
     window::bind_keys(cx);
+    server_view::bind_keys(cx);
 }

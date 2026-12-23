@@ -1,7 +1,8 @@
 //! Lateral da v1: filtro, ⟳ (relê o schema), tabelas em mono com ≡ para ver as colunas e a
 //! contagem no rodapé. Clique no nome abre `SELECT` numa aba nova e executa. Abaixo das tabelas,
 //! os objetos do banco (#35) em grupos recolhíveis: clique abre a definição numa aba nova, sem
-//! executar; "DDL" de tabela e view faz o mesmo.
+//! executar; "DDL" de tabela e view faz o mesmo. No topo, o seletor "Tabelas | Consultas" troca
+//! para a lista de consultas salvas (`consultas.rs`, #34).
 use std::collections::HashSet;
 use std::sync::Arc;
 
@@ -16,10 +17,11 @@ use mygui_db::DbResult;
 use mygui_db::Schema;
 use mygui_db::objects::{DbObjects, ObjectKind};
 
+use super::consultas::Modo;
 use super::{AiRuntime, MainWindow};
 use crate::connection::{Connection, ObjectsRead};
 use crate::theme::Palette;
-use crate::widgets::button;
+use crate::widgets::{button, segmented};
 
 /// Altura de toda linha da lista (a da v1): o `uniform_list` mede só a primeira.
 const ROW_H: f32 = 29.;
@@ -196,6 +198,43 @@ fn rows(
     (out, shown)
 }
 
+/// O seletor "Tabelas | Consultas" no topo da lateral (o `segmented` da v1). Trocar de modo pela
+/// janela, que relê as consultas quando é o caso.
+pub(super) fn selector(modo: Modo, win: Entity<MainWindow>, p: &Palette) -> AnyElement {
+    // o padding fica no pai: o segmented ocupa a largura da lateral sem estourar a borda
+    div()
+        .p_2()
+        .child(segmented(
+            "sidebar-modo",
+            &[(Modo::Tabelas, "Tabelas"), (Modo::Consultas, "Consultas")],
+            modo,
+            p,
+            move |m, window, cx| win.update(cx, |w, cx| w.set_modo(m, window, cx)),
+        ))
+        .into_any_element()
+}
+
+/// A alça de arrasto da largura, na borda direita da lateral (as duas telas usam a mesma).
+pub(super) fn resize_handle(p: &Palette, cx: &mut Context<MainWindow>) -> AnyElement {
+    div()
+        .id("sidebar-resize")
+        .absolute()
+        .top_0()
+        .bottom_0()
+        .right(px(-3.))
+        .w(px(6.))
+        .cursor_col_resize()
+        .hover(|s| s.bg(p.acc.opacity(0.35)))
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|this, _, _, cx| {
+                this.resizing_sidebar = true;
+                cx.stop_propagation();
+            }),
+        )
+        .into_any_element()
+}
+
 pub(super) fn render(
     filter: &Entity<InputState>,
     schema: &Schema,
@@ -205,6 +244,8 @@ pub(super) fn render(
     p: &Palette,
     cx: &mut Context<MainWindow>,
 ) -> AnyElement {
+    // esta lateral é só a de tabelas: o seletor de modo é montado aqui
+    let selector = selector(Modo::Tabelas, cx.entity(), p);
     let needle = filter.read(cx).value().trim().to_lowercase();
     let (list, shown) = rows(schema, &needle, open, objects.read.as_deref(), &objects.collapsed);
     let count = format!("{shown}/{} tabelas", schema.tables.len());
@@ -437,7 +478,6 @@ pub(super) fn render(
         }),
     )
     .flex_1();
-    let accent = p.acc;
     div()
         .relative()
         .flex()
@@ -448,6 +488,7 @@ pub(super) fn render(
         .bg(p.bg2)
         .border_r_1()
         .border_color(p.line)
+        .child(selector)
         .child(
             div()
                 .flex()
@@ -470,25 +511,7 @@ pub(super) fn render(
         .child(
             div().px(px(10.)).py_1().text_size(px(12.)).text_color(mut_).border_t_1().border_color(p.line).child(count),
         )
-        // alça de arrasto na borda direita
-        .child(
-            div()
-                .id("sidebar-resize")
-                .absolute()
-                .top_0()
-                .bottom_0()
-                .right(px(-3.))
-                .w(px(6.))
-                .cursor_col_resize()
-                .hover(|s| s.bg(accent.opacity(0.35)))
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|this, _, _, cx| {
-                        this.resizing_sidebar = true;
-                        cx.stop_propagation();
-                    }),
-                ),
-        )
+        .child(resize_handle(p, cx))
         .into_any_element()
 }
 
