@@ -1,0 +1,125 @@
+TABELAS:
+  alterada clientes
+  alterada pedidos
+  alterada itens
+  criada nova
+  criada ciclo_a
+  criada ciclo_b
+  criada renomeada
+  removida antiga
+  removida velha_a
+  removida velha_b
+CODIGO:
+  alterado VIEW v_alterada -> VIEW v_alterada
+  criado FUNCTION f_nova
+  removido PROCEDURE p_velha
+AVISOS:
+  a tabela `antiga` pode ser a tabela `renomeada` renomeada: o diff a trata como remover + criar
+  na tabela `pedidos`, a coluna `antigo` pode ser a coluna `novo` renomeada: o diff a trata como remover + criar
+  na tabela `itens`, a coluna `preco_antigo` pode ser a coluna `preco_novo` renomeada: o diff a trata como remover + criar
+SCRIPT:
+-- Script gerado pelo my-gui para deixar o destino igual à origem.
+-- Revise antes de executar: nada foi executado. Blocos DESTRUTIVO estão comentados;
+-- descomente um a um só se quiser aplicá-los. Um bloco PENDENTE depende de alteração
+-- comentada: descomente-o junto com o DESTRUTIVO de que depende.
+-- Índices e chaves estrangeiras que só existem no destino são removidos: o DROP INDEX e o
+-- DROP FOREIGN KEY deste script ficam ativos, salvo quando o bloco for PENDENTE.
+-- AVISO: a tabela `antiga` pode ser a tabela `renomeada` renomeada: o diff a trata como remover + criar
+-- AVISO: na tabela `pedidos`, a coluna `antigo` pode ser a coluna `novo` renomeada: o diff a trata como remover + criar
+-- AVISO: na tabela `itens`, a coluna `preco_antigo` pode ser a coluna `preco_novo` renomeada: o diff a trata como remover + criar
+
+-- DESTRUTIVO: remove a PROCEDURE `p_velha` e a definição dela
+-- DROP PROCEDURE IF EXISTS `p_velha`;
+-- -- CREATE PROCEDURE `p_velha`() SELECT 1
+
+-- PENDENTE: depende de alteração comentada
+-- ALTER TABLE `pedidos`
+--   DROP FOREIGN KEY `fk_cli`;
+
+-- DESTRUTIVO: remove as tabelas `antiga`, `velha_a`, `velha_b` e todos os dados nelas
+-- ALTER TABLE `velha_a`
+--   DROP FOREIGN KEY `fk_velha_a_b`;
+-- ALTER TABLE `velha_a`
+--   DROP FOREIGN KEY `fk_velha_a_cli`;
+-- ALTER TABLE `velha_b`
+--   DROP FOREIGN KEY `fk_velha_b_a`;
+-- DROP TABLE `antiga`;
+-- DROP TABLE `velha_a`;
+-- DROP TABLE `velha_b`;
+
+CREATE TABLE `nova` (
+  `id` int NULL,
+  `cliente_id` bigint NULL,
+  PRIMARY KEY (`id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci;
+
+CREATE TABLE `ciclo_a` (
+  `id` int NULL,
+  `b_id` int NULL,
+  PRIMARY KEY (`id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci;
+
+CREATE TABLE `ciclo_b` (
+  `id` int NULL,
+  `a_id` int NULL,
+  PRIMARY KEY (`id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci;
+
+CREATE TABLE `renomeada` (
+  `id` int NULL,
+  `x` int NULL,
+  `y` varchar(10) NULL
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci;
+
+ALTER TABLE `clientes`
+  MODIFY COLUMN `nome` varchar(80) NULL;
+
+-- PENDENTE: depende de alteração comentada
+-- ALTER TABLE `clientes`
+--   MODIFY COLUMN `id` bigint NOT NULL;
+
+ALTER TABLE `pedidos`
+  DROP INDEX `ix_status`,
+  MODIFY COLUMN `status` varchar(30) NULL,
+  ADD COLUMN `novo` int NULL AFTER `status`,
+  ADD INDEX `ix_status` (`status`, `id`);
+
+-- DESTRUTIVO: remove a coluna `pedidos`.`antigo` e os dados nela
+-- ALTER TABLE `pedidos`
+--   DROP COLUMN `antigo`;
+
+-- PENDENTE: depende de alteração comentada
+-- ALTER TABLE `pedidos`
+--   MODIFY COLUMN `cliente_id` bigint NULL;
+
+ALTER TABLE `itens`
+  ADD COLUMN `preco_novo` decimal(10,2) NULL AFTER `id`;
+
+-- DESTRUTIVO: remove a coluna `itens`.`preco_antigo` e os dados nela
+-- ALTER TABLE `itens`
+--   DROP COLUMN `preco_antigo`;
+
+ALTER TABLE `pedidos`
+  ADD CONSTRAINT `fk_nova` FOREIGN KEY (`novo`) REFERENCES `nova` (`id`) ON DELETE RESTRICT ON UPDATE RESTRICT;
+
+-- PENDENTE: depende de alteração comentada
+-- ALTER TABLE `pedidos`
+--   ADD CONSTRAINT `fk_cli` FOREIGN KEY (`cliente_id`) REFERENCES `clientes` (`id`) ON DELETE CASCADE ON UPDATE RESTRICT;
+
+-- PENDENTE: depende de alteração comentada
+-- ALTER TABLE `nova`
+--   ADD CONSTRAINT `fk_nova_cli` FOREIGN KEY (`cliente_id`) REFERENCES `clientes` (`id`) ON DELETE RESTRICT ON UPDATE RESTRICT;
+
+ALTER TABLE `ciclo_a`
+  ADD CONSTRAINT `fk_ciclo_a_b` FOREIGN KEY (`b_id`) REFERENCES `ciclo_b` (`id`) ON DELETE RESTRICT ON UPDATE RESTRICT;
+
+ALTER TABLE `ciclo_b`
+  ADD CONSTRAINT `fk_ciclo_b_a` FOREIGN KEY (`a_id`) REFERENCES `ciclo_a` (`id`) ON DELETE RESTRICT ON UPDATE RESTRICT;
+
+DELIMITER $$
+CREATE FUNCTION `f_nova`() RETURNS INT RETURN 1
+$$
+DELIMITER ;
+
+-- PENDENTE: cita a tabela `clientes`, que tem coluna pendente
+-- CREATE OR REPLACE VIEW `v_alterada` AS SELECT `id` FROM `clientes`;
