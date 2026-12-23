@@ -88,6 +88,7 @@ fn kind(k: ItemKind) -> CompletionItemKind {
         ItemKind::Db => CompletionItemKind::MODULE,
         ItemKind::Kw => CompletionItemKind::KEYWORD,
         ItemKind::Fn => CompletionItemKind::FUNCTION,
+        ItemKind::Snippet => CompletionItemKind::SNIPPET,
     }
 }
 
@@ -159,7 +160,7 @@ impl CompletionProvider for SqlCompletion {
     }
 
     fn is_completion_trigger(&self, _: usize, new_text: &str, _: &mut App) -> bool {
-        new_text.chars().last().is_some_and(|c| c.is_alphanumeric() || c == '_' || c == '.')
+        new_text.chars().last().is_some_and(|c| c.is_alphanumeric() || c == '_' || c == '.' || c == '*')
     }
 }
 
@@ -321,6 +322,32 @@ mod tests {
         assert_eq!(labels("SELECT * FROM clientes c WHERE \u{a0}c.", AUTO), vec!["id", "nome"]);
         assert_eq!(labels("SELECT * FROM clientes c WHERE “c.n", AUTO), vec!["nome"]);
         assert!(labels("SELECT 'ação' FROM clientes c WHERE c.", AUTO).contains(&"nome".to_string()));
+    }
+
+    #[test]
+    fn snippet_item_tem_descricao_e_texto_expandido() {
+        let items = run("del", AUTO);
+        assert_eq!(items[0].label, "delete");
+        assert_eq!(items[0].kind, Some(CompletionItemKind::KEYWORD));
+        let snippet = &items[1];
+        assert_eq!(snippet.label, "del");
+        assert_eq!(snippet.detail.as_deref(), Some("Apagar linhas (com WHERE)"));
+        assert_eq!(snippet.kind, Some(CompletionItemKind::SNIPPET));
+        assert!(matches!(
+            &snippet.text_edit,
+            Some(CompletionTextEdit::Edit(edit)) if edit.new_text == "DELETE FROM tabela WHERE condicao;"
+        ));
+    }
+
+    #[test]
+    fn join_vira_trecho_no_meio_da_instrucao() {
+        let items = run("SELECT * FROM clientes join", AUTO);
+        let snippet = items.iter().find(|i| i.kind == Some(CompletionItemKind::SNIPPET)).expect("snippet join");
+        assert!(matches!(
+            &snippet.text_edit,
+            Some(CompletionTextEdit::Edit(edit)) if edit.new_text == "JOIN tabela ON condicao"
+        ));
+        assert!(items.iter().all(|i| i.kind != Some(CompletionItemKind::SNIPPET) || i.label == "join"));
     }
 
     #[test]

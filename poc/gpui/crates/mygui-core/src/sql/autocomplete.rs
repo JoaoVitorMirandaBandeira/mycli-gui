@@ -9,7 +9,8 @@ use regex::Regex;
 use super::MAX_AUTO_SQL;
 use super::document::{Document, js_len};
 use super::format::{Token, TokenKind, lex};
-use super::lexer::trim_js;
+use super::lexer::{is_js_space, trim_js};
+use super::snippets::{SNIPPETS, Snippet, expanded_for};
 
 /// Tabela de um banco: nome e tipo (`BASE TABLE`, `VIEW`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -60,6 +61,7 @@ pub enum ItemKind {
     Db,
     Kw,
     Fn,
+    Snippet,
 }
 
 impl ItemKind {
@@ -70,6 +72,7 @@ impl ItemKind {
             Self::Db => "db",
             Self::Kw => "kw",
             Self::Fn => "fn",
+            Self::Snippet => "snippet",
         }
     }
     fn order(self) -> u8 {
@@ -94,6 +97,7 @@ impl Item {
         match self.kind {
             ItemKind::Kw => cased(&self.label),
             ItemKind::Fn => cased(&self.label) + "(",
+            ItemKind::Snippet => expanded_for(&self.label).map_or_else(|| self.label.clone(), |s| s.text),
             _ => {
                 let mut chars = self.label.chars();
                 let simple = chars.next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
@@ -449,6 +453,51 @@ fn db_items(catalog: &Catalog) -> impl Iterator<Item = Item> + '_ {
     catalog.dbs.iter().map(|d| item(ItemKind::Db, d, ""))
 }
 
+/// Instruções inteiras só no começo da instrução; as que começam com SELECT também logo depois
+/// de `(`. Os trechos de JOIN só entram no meio de uma instrução.
+fn snippet_allowed(snippet: &Snippet, prefix: &str) -> bool {
+    let trimmed = trim_js(prefix);
+    if matches!(snippet.trigger, "join" | "ljoin") {
+        return !trimmed.is_empty();
+    }
+    trimmed.is_empty() || (snippet.template.starts_with("SELECT") && trimmed.ends_with('('))
+}
+
+/// Gatilho de snippet terminando no cursor, fora de texto, comentário e depois de `.`.
+fn snippet_at(before_cursor: &str) -> Option<(&'static Snippet, usize)> {
+    let tokens = lex(before_cursor);
+    if let Some(last) = tokens.last().filter(|t| t.pos + t.text.len() == before_cursor.len()) {
+        let quoted_id = last.kind == TokenKind::Id && last.text.starts_with('`');
+        if matches!(last.kind, TokenKind::Comment | TokenKind::Str) || quoted_id {
+            return None;
+        }
+    }
+    for snippet in SNIPPETS {
+        let len = snippet.trigger.len();
+        if before_cursor.len() < len {
+            continue;
+        }
+        let start = before_cursor.len() - len;
+        if !before_cursor.is_char_boundary(start) || !before_cursor[start..].eq_ignore_ascii_case(snippet.trigger) {
+            continue;
+        }
+        let prefix = &before_cursor[..start];
+        if prefix.trim_end_matches(is_js_space).ends_with('.') {
+            continue;
+        }
+        if let Some(prev) = prefix.chars().next_back()
+            && (prev.is_ascii_alphanumeric() || matches!(prev, '_' | '$' | '`'))
+        {
+            continue;
+        }
+        if !snippet_allowed(snippet, prefix) {
+            continue;
+        }
+        return Some((snippet, start));
+    }
+    None
+}
+
 /// As sugestões para o cursor em `pos` (byte). `force` é o Ctrl+Espaço. `None` quando a lista não
 /// abre: documento grande demais ou com erro de leitura, ou nada digitado sem `force`.
 pub fn complete(catalog: &Catalog, text: &str, pos: usize, force: bool) -> Option<Completion> {
@@ -472,11 +521,26 @@ pub fn complete(catalog: &Catalog, text: &str, pos: usize, force: bool) -> Optio
     let before_cursor = &text[a..pos];
     let word = before_cursor.trim_end_matches(|c: char| c.is_ascii_alphanumeric() || c == '_' || c == '$');
     let prefix_start = if word.ends_with('`') { word.len() - 1 } else { word.len() };
-    let prefix = &before_cursor[prefix_start..];
-    let start = pos - prefix.len();
-    let (stmt, st_before) = (&text[a..b], &text[a..start]);
-    let q = prefix.strip_prefix('`').unwrap_or(prefix).to_lowercase();
-    let done = |items: Vec<Item>| Some(Completion { start, prefix: prefix.to_string(), items: rank(items, &q) });
+    let raw_prefix = &before_cursor[prefix_start..];
+    let raw_start = pos - raw_prefix.len();
+    let raw_q = raw_prefix.strip_prefix('`').unwrap_or(raw_prefix).to_lowercase();
+    let snippet = snippet_at(before_cursor);
+    let (start, prefix) = match snippet {
+        Some((s, rel_start)) if !raw_prefix.eq_ignore_ascii_case(s.trigger) => {
+            (a + rel_start, &before_cursor[rel_start..])
+        }
+        _ => (raw_start, raw_prefix),
+    };
+    let (stmt, st_before) = (&text[a..b], &text[a..raw_start]);
+    let snippet_item = snippet.map(|(s, _)| item(ItemKind::Snippet, s.trigger, s.description));
+    let done = |items: Vec<Item>| {
+        let mut ranked = rank(items, &raw_q);
+        if let Some(snippet) = snippet_item.clone() {
+            let after_first = usize::from(!ranked.is_empty());
+            ranked.insert(after_first, snippet);
+        }
+        Some(Completion { start, prefix: prefix.to_string(), items: ranked })
+    };
 
     let qualifier = re(&QUALIFIER, || format!(r"(`[^`]+`|[A-Za-z0-9_$]+)[{WS}]*\.[{WS}]*$"));
     if let Some(m) = qualifier.captures(st_before) {
@@ -505,8 +569,8 @@ pub fn complete(catalog: &Catalog, text: &str, pos: usize, force: bool) -> Optio
         }
         return done(items);
     }
-    if !force && q.is_empty() {
-        return None;
+    if !force && raw_q.is_empty() {
+        return if snippet_item.is_some() { done(Vec::new()) } else { None };
     }
     let tokens = re(&TOKENS, || format!(r"`[^`]*`|[A-Za-z0-9_$]+|[^{WS}A-Za-z0-9_]"));
     let cleaned = noise().replace_all(st_before, " ");
@@ -593,6 +657,98 @@ mod tests {
 
     fn item(kind: ItemKind, label: &str) -> Item {
         Item { kind, label: label.into(), detail: String::new() }
+    }
+
+    fn snippet_index(text: &str, trigger: &str) -> Option<usize> {
+        let c = Catalog::default();
+        complete(&c, text, text.len(), false)
+            .and_then(|r| r.items.iter().position(|i| i.kind == ItemKind::Snippet && i.label == trigger))
+    }
+
+    #[test]
+    fn gatilho_de_snippet_aparece_depois_da_primeira_sugestao() {
+        let c = Catalog::default();
+        let del = complete(&c, "del", 3, false).expect("sugestões");
+        assert_eq!(del.items[0].kind, ItemKind::Kw);
+        assert_eq!(del.items[0].label, "delete");
+        let snippet = &del.items[1];
+        assert_eq!((snippet.kind, snippet.label.as_str()), (ItemKind::Snippet, "del"));
+        assert_eq!(snippet.detail, "Apagar linhas (com WHERE)");
+        assert_eq!(snippet.insert_text("del"), "DELETE FROM tabela WHERE condicao;");
+
+        let sel = complete(&c, "sel*", 4, false).expect("snippet sel*");
+        assert_eq!(sel.start, 0);
+        assert_eq!(sel.prefix, "sel*");
+        assert_eq!(sel.items.len(), 1);
+        assert_eq!(sel.items[0].kind, ItemKind::Snippet);
+        assert_eq!(sel.items[0].label, "sel*");
+        assert_eq!(sel.items[0].insert_text("sel*"), "SELECT * FROM tabela LIMIT 100;");
+        assert_eq!(snippet_index("SELECT (sel*", "sel*"), Some(0));
+    }
+
+    #[test]
+    fn ordem_das_sugestoes_e_preservada_com_join_no_meio() {
+        let c = Catalog::default();
+        let before = complete(&c, "join", 4, false).expect("sugestões sem snippet");
+        let after = complete(&c, "SELECT * FROM a join", 20, false).expect("sugestões com snippet");
+        assert_eq!(before.items.first(), after.items.first());
+        let snippet_at = after.items.iter().position(|i| i.kind == ItemKind::Snippet).expect("snippet");
+        assert_eq!(snippet_at, 1);
+        assert_eq!(after.items[1].label, "join");
+        assert_eq!(after.items[1].insert_text("join"), "JOIN tabela ON condicao");
+        let old_rest: Vec<_> = before.items.iter().skip(1).collect();
+        let new_rest: Vec<_> = after.items.iter().skip(2).collect();
+        assert_eq!(old_rest, new_rest);
+        assert_eq!(after.items[0].kind, ItemKind::Kw);
+        assert_eq!(after.items[0].label, "straight_join");
+    }
+
+    #[test]
+    fn ljoin_vira_trecho_e_so_entra_no_meio_da_instrucao() {
+        let c = Catalog::default();
+        let found = complete(&c, "SELECT * FROM a ljoin", 21, false).expect("sugestões");
+        let item =
+            found.items.iter().find(|i| i.kind == ItemKind::Snippet && i.label == "ljoin").expect("snippet ljoin");
+        assert_eq!(item.kind, ItemKind::Snippet);
+        assert_eq!(item.insert_text("ljoin"), "LEFT JOIN tabela ON condicao");
+        assert_eq!(snippet_index("ljoin", "ljoin"), None);
+        assert_eq!(snippet_index("SELECT * FROM a join", "join"), Some(1));
+    }
+
+    #[test]
+    fn instrucoes_inteiras_so_no_comeco_e_select_apos_parentese() {
+        for trigger in ["sel*", "selc", "ins", "upd", "del", "cte", "grp", "ord"] {
+            assert!(snippet_index(trigger, trigger).is_some(), "{trigger}");
+            assert_eq!(snippet_index(&format!("SELECT {trigger}"), trigger), None, "{trigger}");
+            assert_eq!(snippet_index(&format!("SELECT\n{trigger}"), trigger), None, "{trigger}");
+        }
+        for trigger in ["sel*", "selc", "grp", "ord"] {
+            assert!(snippet_index(&format!("SELECT ({trigger}"), trigger).is_some(), "{trigger}");
+        }
+        for trigger in ["ins", "upd", "del", "cte"] {
+            assert_eq!(snippet_index(&format!("SELECT ({trigger}"), trigger), None, "{trigger}");
+        }
+    }
+
+    #[test]
+    fn snippet_nao_aparece_em_texto_comentario_ou_depois_de_ponto() {
+        assert!(snippet_index("SELECT * FROM a join", "join").is_some());
+        assert_eq!(snippet_index("SELECT xjoin", "join"), None);
+        assert_eq!(snippet_index("SELECT 'join", "join"), None);
+        assert_eq!(snippet_index("SELECT \"join", "join"), None);
+        assert_eq!(snippet_index("SELECT `join", "join"), None);
+        assert_eq!(snippet_index("SELECT * FROM a -- join", "join"), None);
+        assert_eq!(snippet_index("SELECT * FROM a # join", "join"), None);
+        assert_eq!(snippet_index("SELECT * FROM a /* join", "join"), None);
+        assert_eq!(snippet_index("SELECT * FROM a t.join", "join"), None);
+        assert_eq!(snippet_index("SELECT * FROM a t. join", "join"), None);
+    }
+
+    #[test]
+    fn snippet_desliga_com_o_limite_do_autocomplete() {
+        let c = Catalog::default();
+        let text = format!("SELECT '{}'", "x".repeat(MAX_AUTO_SQL));
+        assert!(complete(&c, &format!("{text} del"), text.len() + 4, false).is_none());
     }
 
     #[test]
