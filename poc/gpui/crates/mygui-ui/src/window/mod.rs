@@ -42,7 +42,7 @@ use mygui_core::history::HistEntry;
 use mygui_core::session::{Session, TabState};
 use mygui_core::tabs::{Abas, Fechadas, aba_do_atalho};
 use mygui_core::target::resolve_alias;
-use mygui_db::{ConnInfo, SavedConnection, state_file};
+use mygui_db::{ConnInfo, SavedConnection, definition_history, state_file};
 
 use gpui_kit::component::WindowExt as _;
 
@@ -241,6 +241,11 @@ pub struct MainWindow {
     contributors: Option<Entity<help::Contributors>>,
     /// `state.json` da sessão; `None` sem `HOME`.
     state_path: Option<PathBuf>,
+    /// Última definição vista de cada objeto (`ddl_seen.json`), na mesma pasta do `state.json`.
+    definition_history: Option<PathBuf>,
+    /// Definição devolvida no lugar do `SHOW CREATE` nos testes que passam por `open_definition`.
+    #[cfg(test)]
+    definition_for_test: Option<String>,
     /// O aviso de fechar a janela com edições pendentes já está na tela.
     close_prompt: bool,
     /// O alerta da pendência de recuperação do `state.json` (#274) está na tela: não se abre outro por cima.
@@ -342,6 +347,9 @@ impl MainWindow {
             updater,
             contributors: None,
             state_path,
+            definition_history: definition_history::path(),
+            #[cfg(test)]
+            definition_for_test: None,
             close_prompt: false,
             aviso_aberto: false,
             aviso_ao_fechar: false,
@@ -1576,6 +1584,9 @@ impl MainWindow {
             updater,
             contributors: None,
             state_path: None,
+            definition_history: None,
+            #[cfg(test)]
+            definition_for_test: None,
             close_prompt: false,
             aviso_aberto: false,
             aviso_ao_fechar: false,

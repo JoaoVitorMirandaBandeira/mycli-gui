@@ -10,6 +10,7 @@ mod conn_form;
 mod conn_info;
 pub mod datagrip;
 pub mod dbeaver;
+pub mod definition_history;
 pub mod edit;
 mod error;
 mod fk;

@@ -5,6 +5,7 @@
 pub mod cell;
 pub mod column_filter;
 pub mod consultas;
+pub mod ddl_diff;
 pub mod deadlock;
 pub mod er;
 pub mod export;
