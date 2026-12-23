@@ -9,6 +9,7 @@ mod datagrip;
 mod er_map;
 mod goto;
 mod header;
+mod tabela_editor;
 pub use header::MACOS_TRAFFIC_LIGHTS;
 mod help;
 mod history;
@@ -203,6 +204,8 @@ pub struct MainWindow {
     /// Leitura do mapa do banco (◫ na lateral); um novo clique substitui o anterior.
     _er_map: Task<()>,
     map: Option<er_map::OpenMap>,
+    /// Editor de tabela (#35) aberto no lugar da aba ativa.
+    editor_tabela: Option<tabela_editor::OpenTableEditor>,
     /// Leituras de definição de objetos em andamento (#35), uma por pedido; cada uma sai ao
     /// terminar, e fechar a janela cancela todas.
     definitions: HashMap<objects::DefinitionKey, Task<()>>,
@@ -280,6 +283,7 @@ impl MainWindow {
             _save: Task::ready(()),
             _er_map: Task::ready(()),
             map: None,
+            editor_tabela: None,
             definitions: HashMap::new(),
             collapsed_groups: HashSet::new(),
             _subs: subs,
@@ -874,6 +878,11 @@ impl MainWindow {
 
     /// Ctrl+W: com o mapa aberto, fecha só o mapa; sem ele, fecha a aba ativa.
     fn close_ativa(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // com o editor de tabela na frente, Ctrl+W fecha a tela (pedindo antes, se houver rascunho)
+        if self.editor_na_aba_ativa() {
+            self.pedir_fechar_editor(window, cx);
+            return;
+        }
         if !self.revelar_aba(window, cx) {
             self.close(self.tabs.ativa(), window, cx);
         }
@@ -883,6 +892,10 @@ impl MainWindow {
     /// só sai quando a aba dele fecha de verdade (`close_now`).
     pub fn close(&mut self, i: usize, window: &mut Window, cx: &mut Context<Self>) {
         let Some(tab) = self.tabs.get(i) else { return };
+        if self.editor_tabela.as_ref().is_some_and(|e| e.tab == tab.entity_id()) {
+            self.pedir_fechar_editor(window, cx);
+            return;
+        }
         let transaction = tab.read(cx).has_managed_work();
         if !transaction && !tab.read(cx).has_pending_edits(cx) {
             self.close_now(i, window, cx);
@@ -922,6 +935,11 @@ impl MainWindow {
         if self.map.as_ref().is_some_and(|m| m.tab == id) {
             self.revelar_aba(window, cx);
         }
+        // o editor de tabela é desta aba: a aba não fecha com ele aberto (a tela pede antes de sair)
+        if self.editor_tabela.as_ref().is_some_and(|e| e.tab == id) {
+            self.pedir_fechar_editor(window, cx);
+            return;
+        }
         let Some(tab) = self.tabs.remover(i) else { return };
         self.tab_subs.remove(&tab.entity_id());
         // aba sem texto não vale reabrir (como na v1)
@@ -958,7 +976,14 @@ impl MainWindow {
                 tab.has_pending_edits(cx) || tab.has_managed_work()
             })
             .count();
-        if pending == 0 {
+        // rascunho não aplicado do editor de tabela também pede confirmação
+        // uma aplicação de tabela em andamento também pede confirmação
+        let (rascunho, aplicando) = self
+            .editor_tabela
+            .as_ref()
+            .map(|e| (e.view.read(cx).sujo(), e.view.read(cx).aplicando()))
+            .unwrap_or((false, false));
+        if pending == 0 && !rascunho && !aplicando {
             for t in self.tabs.itens().to_vec() {
                 t.update(cx, |t, cx| t.cancel_ai(cx));
             }
@@ -969,6 +994,24 @@ impl MainWindow {
         if self.close_prompt {
             return false;
         }
+        let mut frases = Vec::new();
+        if pending > 0 {
+            frases.push(format!("{pending} aba(s) têm edições na grade ou transações em andamento."));
+        }
+        if rascunho {
+            frases.push("Há um rascunho não aplicado no editor de tabela.".to_string());
+        }
+        if aplicando {
+            // o ALTER já foi enviado: fechar o app não o cancela, o servidor pode concluí-lo
+            frases.push(
+                "Uma alteração de tabela está em andamento; o servidor pode concluí-la mesmo com o app fechado."
+                    .to_string(),
+            );
+        }
+        if pending > 0 || rascunho {
+            frases.push("As alterações pendentes serão descartadas ao fechar.".to_string());
+        }
+        let descricao = frases.join(" ");
         self.close_prompt = true;
         let this = cx.entity().downgrade();
         let on_close = this.clone();
@@ -976,9 +1019,7 @@ impl MainWindow {
             let (this, on_close) = (this.clone(), on_close.clone());
             alert
                 .title("Fechar o my-gui e descartar as alterações pendentes?")
-                .description(format!(
-                    "{pending} aba(s) têm edições na grade ou transações em andamento. As alterações pendentes serão descartadas ao fechar."
-                ))
+                .description(descricao.clone())
                 .ok_text("Descartar e fechar")
                 .cancel_text("Voltar")
                 .show_cancel(true)
@@ -1130,9 +1171,10 @@ impl Render for MainWindow {
             .child(header)
             .child(div().flex().flex_1().min_h_0().children(sidebar).child(
                 div().flex().flex_col().flex_1().min_w_0().child(tab_bar).child(div().flex_1().min_h_0().child(
-                    match &self.map {
-                        Some(map) => map.view.clone().into_any_element(),
-                        None => self.active_tab().clone().into_any_element(),
+                    match (&self.map, &self.editor_tabela) {
+                        (Some(map), _) => map.view.clone().into_any_element(),
+                        (None, Some(editor)) if self.editor_na_aba_ativa() => editor.view.clone().into_any_element(),
+                        _ => self.active_tab().clone().into_any_element(),
                     },
                 )),
             ))
@@ -1186,6 +1228,7 @@ impl MainWindow {
             _save: Task::ready(()),
             _er_map: Task::ready(()),
             map: None,
+            editor_tabela: None,
             definitions: HashMap::new(),
             collapsed_groups: HashSet::new(),
             _subs: Vec::new(),

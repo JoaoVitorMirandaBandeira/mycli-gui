@@ -48,6 +48,10 @@ impl MainWindow {
         cx: &mut Context<Self>,
         executar: impl FnOnce(&mut crate::tab::Tab, &mut Window, &mut Context<crate::tab::Tab>),
     ) {
+        // com o editor de tabela cobrindo a aba ativa, nenhuma consulta dela roda (F5, Ctrl+Enter...)
+        if self.editor_na_aba_ativa() {
+            return;
+        }
         if !self.revelar_aba(window, cx) {
             self.active_tab().update(cx, |t, cx| executar(t, window, cx));
         }

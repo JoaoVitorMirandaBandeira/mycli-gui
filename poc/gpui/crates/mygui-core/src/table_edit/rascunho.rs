@@ -2,7 +2,7 @@
 //! qual item original veio (`origem`, pelo nome original; `None` quando é novo). Índices e FKs citam
 //! colunas pelo `id` da coluna no rascunho, e não pelo nome: renomear não muda a quem o índice
 //! aponta, e trocar dois nomes não funde referências.
-use crate::schema_diff::{ChaveEstrangeira, Coluna, Indice, Tabela};
+use crate::schema_diff::{ChaveEstrangeira, Coluna, Indice, Tabela, chave_nome};
 
 /// Tabela em edição. Os campos são públicos para a interface editar; os `id`s novos saem de
 /// `adicionar_coluna`, que nunca reaproveita um `id` já usado.
@@ -149,6 +149,24 @@ impl Rascunho {
         self.coluna(id).map_or_else(String::new, |c| c.coluna.nome.clone())
     }
 
+    /// Depois de aplicar parte do `ALTER`, o original é a tabela lida de novo: cada coluna, índice
+    /// e FK do rascunho passa a apontar para o item de mesmo nome nela. O que não existe mais vira
+    /// item novo, para o próximo `ALTER` criá-lo. Os `id`s e as edições ficam como estão.
+    pub fn rebasear(&mut self, nova: &Tabela) {
+        let colunas: Vec<String> = nova.colunas.iter().map(|c| c.nome.clone()).collect();
+        for c in &mut self.colunas {
+            c.origem = origem_em(&colunas, c.origem.as_deref(), &c.coluna.nome);
+        }
+        let indices: Vec<String> = nova.indices.iter().map(|i| i.nome.clone()).collect();
+        for ix in &mut self.indices {
+            ix.origem = origem_em(&indices, ix.origem.as_deref(), &ix.nome);
+        }
+        let chaves: Vec<String> = nova.chaves_estrangeiras.iter().map(|f| f.nome.clone()).collect();
+        for f in &mut self.chaves {
+            f.origem = origem_em(&chaves, f.origem.as_deref(), &f.nome);
+        }
+    }
+
     fn novo_id(&mut self) -> usize {
         let id = self.proximo_id;
         self.proximo_id += 1;
@@ -201,6 +219,28 @@ pub(super) fn tem_auto_increment(extra: &str) -> bool {
     extra.split_whitespace().any(|t| t.eq_ignore_ascii_case("auto_increment"))
 }
 
+/// `extra` com AUTO_INCREMENT ligado ou desligado. Os outros atributos (`ON UPDATE…`) ficam como
+/// estavam, na mesma ordem.
+pub fn com_auto_increment(extra: &str, ligado: bool) -> String {
+    let mut partes: Vec<&str> =
+        extra.split_whitespace().filter(|t| !t.eq_ignore_ascii_case("auto_increment")).collect();
+    if ligado {
+        partes.push("auto_increment");
+    }
+    partes.join(" ")
+}
+
+/// Origem que um item do rascunho tem na tabela `nova`: o próprio nome original se ainda existe
+/// nela, senão o nome atual se a tabela já o tem (a mudança foi aplicada), senão nada (item novo).
+fn origem_em(nova: &[String], origem: Option<&str>, nome_atual: &str) -> Option<String> {
+    let existe = |n: &str| nova.iter().any(|x| chave_nome(x) == chave_nome(n));
+    match origem {
+        Some(o) if existe(o) => Some(o.to_string()),
+        _ if existe(nome_atual) => nova.iter().find(|x| chave_nome(x) == chave_nome(nome_atual)).cloned(),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -233,5 +273,53 @@ mod tests {
         let novo = r.adicionar_coluna(coluna("b", "int"));
         assert_ne!(novo, id_a);
         assert_eq!(r.coluna(novo).map(|c| c.origem.clone()), Some(None));
+    }
+
+    #[test]
+    fn auto_increment_liga_e_desliga_sem_mexer_no_resto() {
+        assert_eq!(com_auto_increment("", true), "auto_increment");
+        assert_eq!(
+            com_auto_increment("on update current_timestamp()", true),
+            "on update current_timestamp() auto_increment"
+        );
+        assert_eq!(com_auto_increment("AUTO_INCREMENT on update now()", false), "on update now()");
+        assert_eq!(com_auto_increment("auto_increment", true), "auto_increment");
+    }
+
+    #[test]
+    fn rebasear_acompanha_o_que_ja_foi_aplicado() {
+        let mut r = Rascunho::de(&tabela("t", vec![coluna("a", "int"), coluna("b", "int")]));
+        r.indices.push(IndiceRascunho {
+            origem: None,
+            nome: "ix_a".into(),
+            unico: false,
+            tipo: String::new(),
+            colunas: vec![],
+        });
+        r.chaves.push(ChaveRascunho {
+            origem: None,
+            nome: "fk_b".into(),
+            colunas: vec![],
+            tabela_ref: "o".into(),
+            colunas_ref: vec![],
+            on_delete: String::new(),
+            on_update: String::new(),
+        });
+        r.colunas[0].coluna.nome = "x".into();
+        // 1ª instrução aplicou: `a` virou `x`, `ix_a` e `fk_b` existem agora.
+        let mut nova = tabela("t", vec![coluna("x", "int"), coluna("b", "int")]);
+        nova.indices = vec![indice("ix_a", false, &[])];
+        nova.chaves_estrangeiras = vec![chave("fk_b", &["b"], "o", &["id"])];
+        r.rebasear(&nova);
+        assert_eq!(r.colunas[0].origem.as_deref(), Some("x"));
+        assert_eq!(r.colunas[1].origem.as_deref(), Some("b"));
+        assert_eq!(r.indices[0].origem.as_deref(), Some("ix_a"));
+        assert_eq!(r.chaves[0].origem.as_deref(), Some("fk_b"));
+        // Nada na tabela nova com esse nome: continua item novo.
+        let mut vazia = tabela("t", vec![coluna("b", "int")]);
+        vazia.indices.clear();
+        r.rebasear(&vazia);
+        assert_eq!(r.colunas[0].origem, None);
+        assert_eq!(r.indices[0].origem, None);
     }
 }

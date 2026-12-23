@@ -1077,6 +1077,49 @@ fn schema_read_de_dois_bancos_iguais_da_diff_vazio() {
     assert!(soma.gerada.as_ref().is_some_and(|g| g.armazenada), "gerada: {:?}", soma.gerada);
 }
 
+/// `ler_tabela` (editor de tabela, #35) lê só a tabela pedida, com colunas, índice, chave
+/// estrangeira e o aviso de CHECK; tabela inexistente vira `None`, não erro. Vale para MySQL 8.0/8.4
+/// e MariaDB 10.11/11.4 (o `CHECK` é aceito por todos).
+#[test]
+fn ler_tabela_le_so_a_pedida_e_some_quando_nao_existe() {
+    let Some(mut s) = session() else { return };
+    let banco = "_mygui_editor_35_tabela";
+    let _limpeza = LimpezaDeBancos::nova(&s, &[banco]);
+    let resultado =
+        (|| -> db::DbResult<(Option<db::LeituraTabela>, Option<db::LeituraTabela>, Option<db::LeituraTabela>)> {
+            s.query(&format!("DROP DATABASE IF EXISTS {banco}"), 0)?;
+            s.query(&format!("CREATE DATABASE {banco}"), 0)?;
+            s.query(&format!("CREATE TABLE {banco}.cliente (id INT PRIMARY KEY) ENGINE=InnoDB"), 0)?;
+            s.query(
+            &format!(
+                "CREATE TABLE {banco}.pedido (id INT PRIMARY KEY, cliente_id INT NOT NULL, total INT NOT NULL DEFAULT 0, \
+                 INDEX ix_ped_total (total), CONSTRAINT fk_ped_cli FOREIGN KEY (cliente_id) REFERENCES {banco}.cliente (id)) ENGINE=InnoDB"
+            ),
+            0,
+        )?;
+            s.query(
+            &format!("CREATE TABLE {banco}.limite (id INT PRIMARY KEY, valor INT, CONSTRAINT ck_valor CHECK (valor >= 0)) ENGINE=InnoDB"),
+            0,
+        )?;
+            Ok((s.ler_tabela(banco, "pedido")?, s.ler_tabela(banco, "nao_existe")?, s.ler_tabela(banco, "limite")?))
+        })();
+    let (pedido, ausente, limite) = resultado.unwrap();
+
+    let pedido = pedido.expect("pedido existe");
+    let nomes: Vec<&str> = pedido.tabela.colunas.iter().map(|c| c.nome.as_str()).collect();
+    assert_eq!(nomes, ["id", "cliente_id", "total"]);
+    assert!(pedido.tabela.indices.iter().any(|ix| ix.nome == "ix_ped_total"), "indices: {:?}", pedido.tabela.indices);
+    assert!(
+        pedido.tabela.chaves_estrangeiras.iter().any(|f| f.nome == "fk_ped_cli"),
+        "chaves: {:?}",
+        pedido.tabela.chaves_estrangeiras
+    );
+    assert!(pedido.avisos.is_empty(), "avisos: {:?}", pedido.avisos);
+    assert!(ausente.is_none());
+    let limite = limite.expect("limite existe");
+    assert!(limite.avisos.iter().any(|a| a.contains("ck_valor")), "avisos: {:?}", limite.avisos);
+}
+
 #[test]
 fn schema_read_script_ativo_no_destino_deixa_so_o_comentado() {
     let Some(mut s) = session() else { return };

@@ -238,10 +238,48 @@ type FkRow = (
 type TriplaRow = (Option<String>, Option<String>, Option<String>);
 type ParRow = (Option<String>, Option<String>);
 
+/// Uma tabela lida para o editor de tabela (#35): o modelo dela, o que ficou de fora (bloqueia
+/// alterar) e os nomes dos triggers (só avisam, o `ALTER` não os apaga).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LeituraTabela {
+    pub tabela: Tabela,
+    pub avisos: Vec<String>,
+    pub gatilhos: Vec<String>,
+}
+
+/// Modelo lido com o filtro (`somente`) aplicado, e os nomes dos triggers das tabelas lidas.
+struct Modelo {
+    leitura: Leitura,
+    gatilhos: Vec<String>,
+}
+
+/// Parâmetros das consultas: o banco duas vezes (o `=` e o `BINARY`), e a tabela se houver filtro.
+fn parametros(db: &str, somente: Option<&str>) -> Vec<mysql::Value> {
+    let mut out: Vec<mysql::Value> = vec![db.into(), db.into()];
+    if let Some(tabela) = somente {
+        out.push(tabela.into());
+    }
+    out
+}
+
 impl Session {
     /// Lê um banco inteiro para o modelo de comparação (`mygui_core::schema_diff`). Só consulta;
     /// banco inexistente ou sem permissão é erro, não um banco vazio.
     pub fn ler_banco(&mut self, db: &str) -> DbResult<Leitura> {
+        Ok(self.ler_modelo(db, None)?.leitura)
+    }
+
+    /// Lê uma tabela base de `db` pelas mesmas consultas de `ler_banco`, filtradas pela tabela (sem
+    /// views, rotinas nem events). `None` quando a tabela não existe. Sem permissão no banco é erro.
+    pub fn ler_tabela(&mut self, db: &str, tabela: &str) -> DbResult<Option<LeituraTabela>> {
+        let modelo = self.ler_modelo(db, Some(tabela))?;
+        let achada = modelo.leitura.banco.tabelas.into_iter().find(|t| t.nome == tabela);
+        Ok(achada.map(|tabela| LeituraTabela { tabela, avisos: modelo.leitura.avisos, gatilhos: modelo.gatilhos }))
+    }
+
+    fn ler_modelo(&mut self, db: &str, somente: Option<&str>) -> DbResult<Modelo> {
+        // Com filtro, cada consulta acrescenta `AND BINARY coluna = ?` na coluna da tabela.
+        let filtro = |coluna: &str| somente.map_or_else(String::new, |_| format!(" AND BINARY {coluna} = ?"));
         if db.is_empty() || db.contains('\0') {
             return Err(DbError::Edit("Nome de banco inválido.".into()));
         }
@@ -263,11 +301,14 @@ impl Session {
         }
 
         let rows: Vec<TabelaRow> = conn.exec(
-            "SELECT table_schema, table_name, table_type, engine, table_collation, table_comment \
+            format!(
+                "SELECT table_schema, table_name, table_type, engine, table_collation, table_comment \
                  FROM information_schema.tables \
-                 WHERE table_schema = ? AND BINARY table_schema = ? \
+                 WHERE table_schema = ? AND BINARY table_schema = ?{} \
                  ORDER BY table_name, BINARY table_name",
-            (db, db),
+                filtro("table_name")
+            ),
+            parametros(db, somente),
         )?;
         let tabelas: Vec<TabelaBruta> = rows
             .into_iter()
@@ -297,10 +338,11 @@ impl Session {
             "SELECT table_schema, table_name, column_name, column_type, is_nullable, column_default, \
                     extra, column_comment, collation_name, {geracao} \
              FROM information_schema.columns \
-             WHERE table_schema = ? AND BINARY table_schema = ? \
-             ORDER BY table_name, BINARY table_name, ordinal_position"
+             WHERE table_schema = ? AND BINARY table_schema = ?{} \
+             ORDER BY table_name, BINARY table_name, ordinal_position",
+            filtro("table_name")
         );
-        let rows: Vec<ColunaRow> = conn.exec(&sql, (db, db))?;
+        let rows: Vec<ColunaRow> = conn.exec(&sql, parametros(db, somente))?;
         let colunas: Vec<ColunaBruta> = rows
             .into_iter()
             .filter_map(|(schema, tabela, nome, tipo, is_nullable, padrao, extra, comentario, collation, geracao)| {
@@ -361,10 +403,11 @@ impl Session {
             "SELECT table_schema, table_name, index_name, non_unique, seq_in_index, column_name, \
                     collation, sub_part, index_type, {expressao}, {estado_indice} \
              FROM information_schema.statistics \
-             WHERE table_schema = ? AND BINARY table_schema = ? \
-             ORDER BY table_name, BINARY table_name, index_name, BINARY index_name, seq_in_index"
+             WHERE table_schema = ? AND BINARY table_schema = ?{} \
+             ORDER BY table_name, BINARY table_name, index_name, BINARY index_name, seq_in_index",
+            filtro("table_name")
         );
-        let rows: Vec<IndiceRow> = conn.exec(&sql, (db, db))?;
+        let rows: Vec<IndiceRow> = conn.exec(&sql, parametros(db, somente))?;
         let indices: Vec<IndiceBruto> = rows
             .into_iter()
             .filter_map(
@@ -406,18 +449,21 @@ impl Session {
             .collect();
 
         let rows: Vec<FkRow> = conn.exec(
-            "SELECT k.table_schema, k.table_name, k.constraint_name, k.column_name, k.ordinal_position, \
-                    k.referenced_table_schema, k.referenced_table_name, k.referenced_column_name, \
-                    r.delete_rule, r.update_rule \
-             FROM information_schema.key_column_usage k \
-             LEFT JOIN information_schema.referential_constraints r \
-               ON r.constraint_schema = k.constraint_schema \
-              AND r.constraint_name = k.constraint_name \
-              AND r.table_name = k.table_name \
-             WHERE k.table_schema = ? AND BINARY k.table_schema = ? AND k.referenced_table_name IS NOT NULL \
-             ORDER BY k.table_name, BINARY k.table_name, k.constraint_name, BINARY k.constraint_name, \
-                      k.ordinal_position",
-            (db, db),
+            format!(
+                "SELECT k.table_schema, k.table_name, k.constraint_name, k.column_name, k.ordinal_position, \
+                        k.referenced_table_schema, k.referenced_table_name, k.referenced_column_name, \
+                        r.delete_rule, r.update_rule \
+                 FROM information_schema.key_column_usage k \
+                 LEFT JOIN information_schema.referential_constraints r \
+                   ON r.constraint_schema = k.constraint_schema \
+                  AND r.constraint_name = k.constraint_name \
+                  AND r.table_name = k.table_name \
+                 WHERE k.table_schema = ? AND BINARY k.table_schema = ? AND k.referenced_table_name IS NOT NULL{} \
+                 ORDER BY k.table_name, BINARY k.table_name, k.constraint_name, BINARY k.constraint_name, \
+                          k.ordinal_position",
+                filtro("k.table_name")
+            ),
+            parametros(db, somente),
         )?;
         let chaves: Vec<FkBruta> = rows
             .into_iter()
@@ -440,10 +486,13 @@ impl Session {
             .collect();
 
         let rows: Vec<ParRow> = conn.exec(
-            "SELECT DISTINCT table_schema, table_name FROM information_schema.partitions \
-             WHERE table_schema = ? AND BINARY table_schema = ? AND partition_name IS NOT NULL \
-             ORDER BY table_name",
-            (db, db),
+            format!(
+                "SELECT DISTINCT table_schema, table_name FROM information_schema.partitions \
+                 WHERE table_schema = ? AND BINARY table_schema = ? AND partition_name IS NOT NULL{} \
+                 ORDER BY table_name",
+                filtro("table_name")
+            ),
+            parametros(db, somente),
         )?;
         let particoes: Vec<ParticaoBruta> = rows
             .into_iter()
@@ -451,10 +500,13 @@ impl Session {
             .collect();
 
         let rows: Vec<TriplaRow> = conn.exec(
-            "SELECT table_schema, table_name, constraint_name FROM information_schema.table_constraints \
-             WHERE table_schema = ? AND BINARY table_schema = ? AND constraint_type = 'CHECK' \
-             ORDER BY table_name, BINARY table_name, constraint_name, BINARY constraint_name",
-            (db, db),
+            format!(
+                "SELECT table_schema, table_name, constraint_name FROM information_schema.table_constraints \
+                 WHERE table_schema = ? AND BINARY table_schema = ? AND constraint_type = 'CHECK'{} \
+                 ORDER BY table_name, BINARY table_name, constraint_name, BINARY constraint_name",
+                filtro("table_name")
+            ),
+            parametros(db, somente),
         )?;
         let checks: Vec<CheckBruto> = rows
             .into_iter()
@@ -462,22 +514,33 @@ impl Session {
             .collect();
 
         let rows: Vec<TriplaRow> = conn.exec(
-            "SELECT trigger_schema, event_object_table, trigger_name FROM information_schema.triggers \
-             WHERE trigger_schema = ? AND BINARY trigger_schema = ? \
-             ORDER BY event_object_table, BINARY event_object_table, trigger_name, BINARY trigger_name",
-            (db, db),
+            format!(
+                "SELECT trigger_schema, event_object_table, trigger_name FROM information_schema.triggers \
+                 WHERE trigger_schema = ? AND BINARY trigger_schema = ?{} \
+                 ORDER BY event_object_table, BINARY event_object_table, trigger_name, BINARY trigger_name",
+                filtro("event_object_table")
+            ),
+            parametros(db, somente),
         )?;
         let triggers: Vec<TriggerBruto> = rows
             .into_iter()
             .filter_map(|(schema, tabela, nome)| Some(TriggerBruto { schema: schema?, tabela: tabela?, nome: nome? }))
             .collect();
+        // Com filtro, os triggers saem do aviso (não bloqueiam) e viram só a lista de nomes.
+        let gatilhos: Vec<String> = triggers.iter().map(|t| t.nome.clone()).collect();
+        let triggers = if somente.is_some() { Vec::new() } else { triggers };
 
-        let rows: Vec<ParRow> = conn.exec(
-            "SELECT event_schema, event_name FROM information_schema.events \
-             WHERE event_schema = ? AND BINARY event_schema = ? \
-             ORDER BY event_name, BINARY event_name",
-            (db, db),
-        )?;
+        // Events são do banco inteiro: com filtro de tabela não são lidos.
+        let rows: Vec<ParRow> = if somente.is_some() {
+            Vec::new()
+        } else {
+            conn.exec(
+                "SELECT event_schema, event_name FROM information_schema.events \
+                 WHERE event_schema = ? AND BINARY event_schema = ? \
+                 ORDER BY event_name, BINARY event_name",
+                (db, db),
+            )?
+        };
         let eventos: Vec<EventoBruto> =
             rows.into_iter().filter_map(|(schema, nome)| Some(EventoBruto { schema: schema?, nome: nome? })).collect();
 
@@ -486,13 +549,18 @@ impl Session {
             let resultado = ler_definicao(conn, db, TipoCodigo::View, &nome)?;
             definicoes.push(DefinicaoBruta { tipo: TipoCodigo::View, nome, resultado });
         }
-        let rows: Vec<TriplaRow> = conn.exec(
-            "SELECT routine_schema, routine_name, routine_type FROM information_schema.routines \
-             WHERE routine_schema = ? AND BINARY routine_schema = ? \
-               AND routine_type IN ('PROCEDURE', 'FUNCTION') \
-             ORDER BY routine_name, BINARY routine_name, routine_type",
-            (db, db),
-        )?;
+        // Rotinas são do banco inteiro: com filtro de tabela não são lidas.
+        let rows: Vec<TriplaRow> = if somente.is_some() {
+            Vec::new()
+        } else {
+            conn.exec(
+                "SELECT routine_schema, routine_name, routine_type FROM information_schema.routines \
+                 WHERE routine_schema = ? AND BINARY routine_schema = ? \
+                   AND routine_type IN ('PROCEDURE', 'FUNCTION') \
+                 ORDER BY routine_name, BINARY routine_name, routine_type",
+                (db, db),
+            )?
+        };
         for (schema, nome, tipo) in rows {
             let (Some(schema), Some(nome), Some(tipo)) = (schema, nome, tipo) else { continue };
             if schema != db || banco_de_sistema(&schema) {
@@ -521,7 +589,7 @@ impl Session {
             definicoes,
             expressoes,
         };
-        Ok(montar_banco(db, mariadb, dados))
+        Ok(Modelo { leitura: montar_banco(db, mariadb, dados), gatilhos })
     }
 }
 

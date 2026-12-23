@@ -1,11 +1,25 @@
-//! Validação do rascunho antes de gerar SQL. Cada problema diz o campo e a mensagem em português,
-//! para a interface mostrar ao lado do campo. `alterar` e `criar` recusam rascunho com problema.
+//! Validação do rascunho antes de gerar SQL. Cada problema diz onde está (`Onde`, para a interface
+//! pôr a mensagem ao lado do campo), o campo e a mensagem em português. `alterar` e `criar` recusam
+//! rascunho com problema.
 use super::rascunho::{Alvo, Rascunho, tem_auto_increment};
 use crate::schema_diff::{Padrao, chave_nome};
 use crate::sql::{TokenKind, lex};
 
+/// Onde o problema está. Coluna pelo `id`; índice e FK pela posição no rascunho (a validação roda
+/// de novo a cada mudança, então a posição vale para a lista mostrada).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Onde {
+    Tabela,
+    Coluna(usize),
+    Indice(usize),
+    Chave(usize),
+    /// Regra que vale para o conjunto de colunas (uma só AUTO_INCREMENT).
+    Colunas,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Problema {
+    pub onde: Onde,
     pub campo: String,
     pub mensagem: String,
 }
@@ -23,23 +37,23 @@ pub fn validar(r: &Rascunho) -> Vec<Problema> {
     out
 }
 
-fn problema(out: &mut Vec<Problema>, campo: impl Into<String>, mensagem: impl Into<String>) {
-    out.push(Problema { campo: campo.into(), mensagem: mensagem.into() });
+fn problema(out: &mut Vec<Problema>, onde: Onde, campo: impl Into<String>, mensagem: impl Into<String>) {
+    out.push(Problema { onde, campo: campo.into(), mensagem: mensagem.into() });
 }
 
 /// Nome vazio, com espaço nas pontas ou acima do limite. `true` quando o nome serve.
-fn nome_ok(nome: &str, campo: &str, out: &mut Vec<Problema>) -> bool {
+fn nome_ok(nome: &str, onde: Onde, campo: &str, out: &mut Vec<Problema>) -> bool {
     if nome.trim().is_empty() {
-        problema(out, campo, "o nome está vazio");
+        problema(out, onde, campo, "o nome está vazio");
         return false;
     }
     if nome.trim() != nome {
-        problema(out, campo, "o nome não pode começar nem terminar com espaço");
+        problema(out, onde, campo, "o nome não pode começar nem terminar com espaço");
         return false;
     }
     let tamanho = nome.chars().count();
     if tamanho > LIMITE_NOME {
-        problema(out, campo, format!("o nome tem {tamanho} caracteres; o limite é {LIMITE_NOME}"));
+        problema(out, onde, campo, format!("o nome tem {tamanho} caracteres; o limite é {LIMITE_NOME}"));
         return false;
     }
     true
@@ -53,7 +67,7 @@ fn palavra_simples(texto: &str) -> bool {
 /// Motivo pelo qual `texto` não pode entrar cru numa definição de SQL, ou `None` se pode. Texto
 /// cru é tipo, padrão como expressão, expressão gerada e atributos extras: o que o usuário digita
 /// vai direto para o SQL, então não pode fechar a instrução, comentar o resto nem desbalancear.
-fn texto_cru(texto: &str) -> Option<&'static str> {
+pub(super) fn texto_cru(texto: &str) -> Option<&'static str> {
     let mut profundidade: i32 = 0;
     for token in lex(texto) {
         match token.kind {
@@ -94,13 +108,13 @@ fn texto_cru(texto: &str) -> Option<&'static str> {
 }
 
 fn validar_tabela(r: &Rascunho, out: &mut Vec<Problema>) {
-    nome_ok(&r.nome, "tabela", out);
+    nome_ok(&r.nome, Onde::Tabela, "tabela", out);
     if r.colunas.is_empty() {
-        problema(out, "tabela", "a tabela precisa de pelo menos uma coluna");
+        problema(out, Onde::Tabela, "tabela", "a tabela precisa de pelo menos uma coluna");
     }
     for (campo, valor) in [("motor", &r.engine), ("conjunto de caracteres", &r.charset), ("collation", &r.collation)] {
         if !valor.is_empty() && !palavra_simples(valor) {
-            problema(out, campo, format!("`{valor}` só pode ter letras, números e `_`"));
+            problema(out, Onde::Tabela, campo, format!("`{valor}` só pode ter letras, números e `_`"));
         }
     }
 }
@@ -116,61 +130,73 @@ fn validar_colunas(r: &Rascunho, out: &mut Vec<Problema>) {
     let mut nomes: Vec<String> = Vec::new();
     let mut com_auto_increment = Vec::new();
     for c in &r.colunas {
+        let onde = Onde::Coluna(c.id);
         let campo = if c.coluna.nome.trim().is_empty() {
             "coluna sem nome".to_string()
         } else {
             format!("coluna `{}`", c.coluna.nome)
         };
-        if nome_ok(&c.coluna.nome, &campo, out) {
+        if nome_ok(&c.coluna.nome, onde, &campo, out) {
             let chave = chave_nome(&c.coluna.nome);
             if nomes.contains(&chave) {
-                problema(out, &campo, "outra coluna já tem este nome (sem diferença de maiúsculas)");
+                problema(out, onde, &campo, "outra coluna já tem este nome (sem diferença de maiúsculas)");
             }
             nomes.push(chave);
         }
         if c.coluna.tipo.trim().is_empty() {
-            problema(out, &campo, "o tipo está vazio");
+            problema(out, onde, &campo, "o tipo está vazio");
         } else if let Some(motivo) = texto_cru(&c.coluna.tipo) {
-            problema(out, &campo, format!("o tipo {motivo}"));
+            problema(out, onde, &campo, format!("o tipo {motivo}"));
         }
         if let Some(Padrao::Expressao(expressao)) = &c.coluna.padrao
             && let Some(motivo) = texto_cru(expressao)
         {
-            problema(out, &campo, format!("o padrão como expressão {motivo}"));
+            problema(out, onde, &campo, format!("o padrão como expressão {motivo}"));
         }
         if let Some(g) = &c.coluna.gerada {
             if g.expressao.trim().is_empty() {
-                problema(out, &campo, "a expressão da coluna gerada está vazia");
+                problema(out, onde, &campo, "a expressão da coluna gerada está vazia");
             } else if let Some(motivo) = texto_cru(&g.expressao) {
-                problema(out, &campo, format!("a expressão gerada {motivo}"));
+                problema(out, onde, &campo, format!("a expressão gerada {motivo}"));
             }
             if c.coluna.padrao.is_some() {
-                problema(out, &campo, "coluna gerada não pode ter padrão");
+                problema(out, onde, &campo, "coluna gerada não pode ter padrão");
             }
         }
         if let Some(motivo) = texto_cru(&c.coluna.extra) {
-            problema(out, &campo, format!("os atributos extras {motivo}"));
+            problema(out, onde, &campo, format!("os atributos extras {motivo}"));
         }
         if let Some(collation) = &c.coluna.collation
             && !palavra_simples(collation)
         {
-            problema(out, &campo, format!("a collation `{collation}` só pode ter letras, números e `_`"));
+            problema(out, onde, &campo, format!("a collation `{collation}` só pode ter letras, números e `_`"));
         }
         if tem_auto_increment(&c.coluna.extra) {
             com_auto_increment.push((c.id, campo));
         }
     }
     if com_auto_increment.len() > 1 {
-        problema(out, "colunas", format!("só uma coluna pode ter AUTO_INCREMENT (há {})", com_auto_increment.len()));
+        problema(
+            out,
+            Onde::Colunas,
+            "colunas",
+            format!("só uma coluna pode ter AUTO_INCREMENT (há {})", com_auto_increment.len()),
+        );
     }
     for (id, campo) in com_auto_increment {
+        let onde = Onde::Coluna(id);
         let Some(c) = r.coluna(id) else { continue };
         if !tipo_aceita_auto_increment(&c.coluna.tipo) {
-            problema(out, &campo, "AUTO_INCREMENT só vale para coluna inteira ou de ponto flutuante");
+            problema(out, onde, &campo, "AUTO_INCREMENT só vale para coluna inteira ou de ponto flutuante");
         }
         // InnoDB: a coluna AUTO_INCREMENT precisa começar alguma chave (índice ou PRIMARY).
         if !r.indices.iter().any(|ix| ix.colunas.first().is_some_and(|f| f.coluna == id)) {
-            problema(out, &campo, "AUTO_INCREMENT precisa ser a primeira coluna de uma chave (índice ou PRIMARY)");
+            problema(
+                out,
+                onde,
+                &campo,
+                "AUTO_INCREMENT precisa ser a primeira coluna de uma chave (índice ou PRIMARY)",
+            );
         }
     }
 }
@@ -180,68 +206,74 @@ const ACOES_DE_CHAVE: [&str; 5] = ["CASCADE", "SET NULL", "RESTRICT", "NO ACTION
 
 fn validar_indices(r: &Rascunho, out: &mut Vec<Problema>) {
     let mut nomes: Vec<String> = Vec::new();
-    for ix in &r.indices {
+    for (i, ix) in r.indices.iter().enumerate() {
+        let onde = Onde::Indice(i);
         let campo =
             if ix.nome.trim().is_empty() { "índice sem nome".to_string() } else { format!("índice `{}`", ix.nome) };
         // PRIMARY é o nome reservado da chave primária: só a grafia exata vale.
         if chave_nome(&ix.nome) == "primary" && ix.nome != "PRIMARY" {
-            problema(out, &campo, "o nome PRIMARY é reservado à chave primária, com esta grafia");
-        } else if nome_ok(&ix.nome, &campo, out) {
+            problema(out, onde, &campo, "o nome PRIMARY é reservado à chave primária, com esta grafia");
+        } else if nome_ok(&ix.nome, onde, &campo, out) {
             let chave = chave_nome(&ix.nome);
             if nomes.contains(&chave) {
-                problema(out, &campo, "outro índice já tem este nome (sem diferença de maiúsculas)");
+                problema(out, onde, &campo, "outro índice já tem este nome (sem diferença de maiúsculas)");
             }
             nomes.push(chave);
         }
         if ix.colunas.is_empty() {
-            problema(out, &campo, "o índice não tem coluna");
+            problema(out, onde, &campo, "o índice não tem coluna");
         }
         let mut vistas: Vec<usize> = Vec::new();
         for c in &ix.colunas {
             match r.coluna(c.coluna) {
-                None => problema(out, &campo, "aponta para uma coluna que não existe mais no rascunho"),
-                Some(_) if vistas.contains(&c.coluna) => {
-                    problema(out, &campo, format!("a coluna `{}` aparece mais de uma vez", r.nome_coluna(c.coluna)))
-                }
+                None => problema(out, onde, &campo, "aponta para uma coluna que não existe mais no rascunho"),
+                Some(_) if vistas.contains(&c.coluna) => problema(
+                    out,
+                    onde,
+                    &campo,
+                    format!("a coluna `{}` aparece mais de uma vez", r.nome_coluna(c.coluna)),
+                ),
                 Some(_) => vistas.push(c.coluna),
             }
         }
         if !ix.tipo.is_empty() && !TIPOS_DE_INDICE.contains(&ix.tipo.to_ascii_uppercase().as_str()) {
-            problema(out, &campo, format!("tipo de índice desconhecido: `{}`", ix.tipo));
+            problema(out, onde, &campo, format!("tipo de índice desconhecido: `{}`", ix.tipo));
         }
     }
 }
 
 fn validar_chaves(r: &Rascunho, out: &mut Vec<Problema>) {
     let mut nomes: Vec<String> = Vec::new();
-    for f in &r.chaves {
+    for (i, f) in r.chaves.iter().enumerate() {
+        let onde = Onde::Chave(i);
         let campo = if f.nome.trim().is_empty() {
             "chave estrangeira sem nome".to_string()
         } else {
             format!("chave estrangeira `{}`", f.nome)
         };
-        if nome_ok(&f.nome, &campo, out) {
+        if nome_ok(&f.nome, onde, &campo, out) {
             let chave = chave_nome(&f.nome);
             if nomes.contains(&chave) {
-                problema(out, &campo, "outra chave já tem este nome (sem diferença de maiúsculas)");
+                problema(out, onde, &campo, "outra chave já tem este nome (sem diferença de maiúsculas)");
             }
             nomes.push(chave);
         }
         if f.colunas.is_empty() {
-            problema(out, &campo, "a chave não tem coluna local");
+            problema(out, onde, &campo, "a chave não tem coluna local");
         }
         for &id in &f.colunas {
             if r.coluna(id).is_none() {
-                problema(out, &campo, "aponta para uma coluna local que não existe mais no rascunho");
+                problema(out, onde, &campo, "aponta para uma coluna local que não existe mais no rascunho");
             }
         }
-        nome_ok(&f.tabela_ref, &campo, out);
+        nome_ok(&f.tabela_ref, onde, &campo, out);
         if f.colunas_ref.is_empty() {
-            problema(out, &campo, "a chave não diz as colunas referenciadas");
+            problema(out, onde, &campo, "a chave não diz as colunas referenciadas");
         }
         if f.colunas.len() != f.colunas_ref.len() {
             problema(
                 out,
+                onde,
                 &campo,
                 format!(
                     "tem {} coluna(s) local(is) e {} referenciada(s); precisam ser iguais",
@@ -253,18 +285,18 @@ fn validar_chaves(r: &Rascunho, out: &mut Vec<Problema>) {
         for alvo in &f.colunas_ref {
             match alvo {
                 Alvo::Propria(id) if r.coluna(*id).is_none() => {
-                    problema(out, &campo, "aponta para uma coluna da própria tabela que não existe mais")
+                    problema(out, onde, &campo, "aponta para uma coluna da própria tabela que não existe mais")
                 }
                 Alvo::Propria(_) => {}
                 Alvo::Externa(nome) => {
-                    nome_ok(nome, &campo, out);
+                    nome_ok(nome, onde, &campo, out);
                 }
             }
         }
         for (acao, valor) in [("ON DELETE", &f.on_delete), ("ON UPDATE", &f.on_update)] {
             let normalizada = valor.split_whitespace().collect::<Vec<_>>().join(" ").to_ascii_uppercase();
             if !normalizada.is_empty() && !ACOES_DE_CHAVE.contains(&normalizada.as_str()) {
-                problema(out, &campo, format!("{acao} `{valor}` não é uma ação conhecida"));
+                problema(out, onde, &campo, format!("{acao} `{valor}` não é uma ação conhecida"));
             }
         }
     }
@@ -447,6 +479,23 @@ mod tests {
         });
         r.colunas.clear();
         assert!(tem(&r, "coluna local que não existe mais"));
+    }
+
+    #[test]
+    fn problema_diz_onde_esta() {
+        let mut r = com_colunas(&[("a", "int"), ("b", "  ")]);
+        let b = r.colunas[1].id;
+        r.indices.push(IndiceRascunho {
+            origem: None,
+            nome: "".into(),
+            unico: false,
+            tipo: String::new(),
+            colunas: vec![],
+        });
+        let ondes: Vec<Onde> = validar(&r).iter().map(|p| p.onde).collect();
+        assert!(ondes.contains(&Onde::Coluna(b)), "{ondes:?}");
+        assert!(ondes.contains(&Onde::Indice(0)), "{ondes:?}");
+        assert!(!ondes.contains(&Onde::Tabela));
     }
 
     #[test]

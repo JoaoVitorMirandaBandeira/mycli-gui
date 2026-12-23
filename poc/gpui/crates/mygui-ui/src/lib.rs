@@ -13,6 +13,7 @@ mod er_view;
 pub mod grid;
 pub mod plan_view;
 pub mod tab;
+mod table_editor;
 pub mod theme;
 pub mod update;
 pub mod widgets;

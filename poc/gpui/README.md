@@ -31,6 +31,18 @@ Com o mapa aberto, Ctrl+Enter, F5, Ctrl+E e Ctrl+Shift+Enter só levam ao editor
 a próxima tecla executa. Ctrl+W fecha só o mapa. Fechar a aba do mapa fecha o mapa; fechar outra
 aba não. Fora do mapa, o filtro da lateral não executa SQL.
 
+## Editor de tabela (#35)
+
+- **Editar estrutura…** (✎ na linha da tabela na lateral) abre o editor da tabela; **＋** na lateral e **Criar tabela…** na paleta criam uma tabela nova pelo mesmo editor. A tela ocupa a aba ativa, como o mapa.
+- Abas **Colunas** (tipo, NULL, AUTO_INCREMENT, padrão, comentário; adicionar, remover, mover, desfazer), **Índices** (colunas na ordem, único) e **Chaves estrangeiras** (colunas, tabela e colunas referenciadas, `ON DELETE`/`ON UPDATE`).
+- O `ALTER TABLE` se atualiza enquanto você edita; o painel mostra bloqueios, avisos, a lista de mudanças e o algoritmo. Aviso de cópia da tabela quando o servidor não faz `ALGORITHM=INSTANT`.
+- Nada roda sem ver o SQL inteiro e confirmar. Mudança que apaga ou converte dados pede uma segunda confirmação. Em **Produção**, a confirmação pede o nome da tabela digitado.
+- Conexão somente leitura: só **Copiar SQL**. Tabela mudada por fora desde a leitura: nada é executado e o rascunho fica na tela. **Recarregar** descarta o rascunho, depois de confirmação, e lê o estado atual.
+- A execução roda em segundo plano, em conexão própria, com **Cancelar execução** (`KILL QUERY`). Se parar no meio, o painel diz o que já ficou aplicado, relê a tabela e mantém o rascunho. Cada instrução aplicada vai para o histórico.
+- Recursos que o modelo não representa aparecem como aviso. Partições, CHECK e índice invisível ou de expressão bloqueiam a aplicação da tabela afetada. Triggers só avisam.
+- Com a tela aberta, F5 e Ctrl+Enter não executam a aba de baixo; fechar a aba de origem (botão ou Ctrl+W) fecha antes a tela, pedindo confirmação se houver rascunho; fechar a janela com rascunho pede confirmação; **Fechar** também pede confirmação.
+- Limites: índice com COMMENT e `FULLTEXT WITH PARSER` não são lidos pelo modelo; a navegação por Tab entre os campos da tela não foi testada; 500 colunas com a lista virtualizada não foram renderizadas em teste; MariaDB 10.11/11.4 e MySQL 8.0/8.4 não foram exercitados contra servidor nesta versão (o teste `ler_tabela` de `tests/db.rs` pede `MYGUI_TEST_DSN` e, sem ele, passa sem checar nada).
+
 A organização já é a da v2: as regras ficam separadas da interface e são verificadas pelas mesmas fixtures da v1 (`tests/spec/`).
 
 ## Organização

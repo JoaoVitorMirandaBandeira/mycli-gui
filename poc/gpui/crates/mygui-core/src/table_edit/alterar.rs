@@ -98,10 +98,13 @@ pub enum Tipo {
     Trocado,
 }
 
-/// SQL gerado e as mudanças que ele faz. `sql` vazio quando o rascunho não muda nada.
+/// SQL gerado e as mudanças que ele faz. `sql` vazio quando o rascunho não muda nada. `instrucoes`
+/// são as mesmas instruções, uma por item, para executar sem separar o texto de novo (um COMMENT
+/// com linha em branco não pode virar duas instruções).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Alteracao {
     pub sql: String,
+    pub instrucoes: Vec<String>,
     pub mudancas: Vec<Mudanca>,
 }
 
@@ -133,15 +136,15 @@ pub fn alterar(original: &Tabela, rascunho: &Rascunho, versao: Versao) -> Result
     // Opções antes das FKs: a troca de motor ou de conjunto também conta para copiar a tabela.
     g.opcoes();
     g.chaves()?;
-    let sql = g.sql();
-    if sql.contains("\n\n") {
+    let instrucoes = g.instrucoes();
+    if instrucoes.len() > 1 {
         for m in &mut g.mudancas {
             m.descricao.push_str(
                 " (aplicada em duas instruções; a segunda pode falhar depois de a primeira já ter sido aplicada)",
             );
         }
     }
-    Ok(Alteracao { sql, mudancas: g.mudancas })
+    Ok(Alteracao { sql: instrucoes.join("\n\n"), instrucoes, mudancas: g.mudancas })
 }
 
 /// `CREATE TABLE` do rascunho, com índices e FKs na própria definição. Rascunho inválido não gera SQL.
@@ -697,7 +700,7 @@ impl<'a> Gerador<'a> {
     /// As cláusulas em duas instruções. A segunda existe quando há FK solta e FK nova (ou coluna
     /// e índice recriados), ou quando há `RENAME TO` e FK nova: a FK nova cita o nome novo da
     /// tabela, que só existe depois do `RENAME`.
-    fn sql(&self) -> String {
+    fn instrucoes(&self) -> Vec<String> {
         let mut primeira: Vec<String> = Vec::new();
         primeira.extend(self.solta_fk.iter().cloned());
         primeira.extend(self.solta_indice.iter().cloned());
@@ -726,7 +729,7 @@ impl<'a> Gerador<'a> {
         if !segunda.is_empty() {
             partes.push(alter(&self.r.nome, &segunda));
         }
-        partes.join("\n\n")
+        partes
     }
 }
 

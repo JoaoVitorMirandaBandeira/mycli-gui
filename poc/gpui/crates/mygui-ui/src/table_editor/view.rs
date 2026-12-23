@@ -1,0 +1,1629 @@
+//! Tela do editor de tabela (#35): as abas Colunas, Índices e Chaves, o formulário do item
+//! selecionado, o SQL que se atualiza enquanto a pessoa edita e as ações. As regras vêm de
+//! `modelo` e de `mygui_core::table_edit`; aqui só desenha e encaminha.
+use std::rc::Rc;
+use std::sync::Arc;
+use std::time::Instant;
+
+use gpui_kit::component::WindowExt as _;
+use gpui_kit::component::checkbox::Checkbox;
+use gpui_kit::component::input::{Input, InputState};
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::{
+    AnyElement, App, AppContext as _, ClipboardItem, Context, Entity, EventEmitter, FocusHandle, FontWeight,
+    InteractiveElement as _, IntoElement, KeyDownEvent, ParentElement, Render, SharedString,
+    StatefulInteractiveElement as _, Styled, Subscription, Task, Window, div, px, uniform_list,
+};
+use mygui_core::history::Outcome;
+use mygui_core::table_edit::{Alvo, Escolha, Nivel, Onde, Rascunho};
+use mygui_db::alteracao::Cancelamento;
+use mygui_db::{ConnInfo, LeituraTabela, Session};
+
+use super::aplicar::{Desfecho, Servidor, aplicar};
+use super::modelo::{Aba, Edicao, Resumo, rotulo_algoritmo};
+use crate::connection::Connection;
+use crate::theme::Palette;
+use crate::widgets::{button, primary};
+
+/// Confere, para a aplicação, se a aba de origem está ocupada. `None` = livre.
+pub type Bloqueio = Rc<dyn Fn(&App) -> Option<&'static str>>;
+
+/// Colunas de um índice como `(id, nome)`, escolhidas ou disponíveis.
+type ListaColunas = Vec<(usize, String)>;
+
+/// Para a lateral e a janela: o que a tela pede ao dono.
+#[derive(Debug, Clone)]
+pub enum EditorEvent {
+    /// Uma instrução da aplicação terminou (com sucesso ou erro) e vai para o histórico.
+    Executou { sql: String, outcome: Outcome, alias: String, db: String },
+    /// SQL para abrir numa aba nova, sem executar (somente leitura, ou para revisar à mão).
+    Sql(String),
+    /// A pessoa fechou a tela (sem rascunho pendente, ou confirmou descartá-lo).
+    Fechar,
+}
+
+/// Carga inicial: lendo, pronto para editar, ou falhou com o motivo.
+enum Carga {
+    Lendo,
+    Pronta,
+    Falhou(String),
+}
+
+/// O que a confirmação mostrou. A execução roda exatamente isto, e só se nada mudou desde então.
+#[derive(Clone)]
+struct Plano {
+    instrucoes: Vec<String>,
+    /// A tabela como foi lida (`None` ao criar).
+    base: Option<LeituraTabela>,
+    /// Nome da tabela no servidor hoje (é o que a pessoa digita em Produção).
+    atual: String,
+}
+
+/// Campos de texto da tela. Cada um é observado: o que a pessoa digita vai para o rascunho.
+/// Clonar só copia as referências (`Entity`), então o render usa uma cópia sem emprestar `self`.
+#[derive(Clone)]
+struct Campos {
+    nome: Entity<InputState>,
+    motor: Entity<InputState>,
+    conjunto: Entity<InputState>,
+    collation: Entity<InputState>,
+    comentario: Entity<InputState>,
+    col_nome: Entity<InputState>,
+    col_tipo: Entity<InputState>,
+    col_padrao: Entity<InputState>,
+    col_comentario: Entity<InputState>,
+    ix_nome: Entity<InputState>,
+    fk_nome: Entity<InputState>,
+    fk_locais: Entity<InputState>,
+    fk_tabela: Entity<InputState>,
+    fk_refs: Entity<InputState>,
+}
+
+pub struct TabelaEditor {
+    info: Arc<ConnInfo>,
+    connection: Entity<Connection>,
+    db: String,
+    tabela: Option<String>,
+    /// Bloqueio de outra parte da janela (ex.: transação aberta na aba), checado ao aplicar.
+    bloqueio_externo: Bloqueio,
+    carga: Carga,
+    edicao: Option<Edicao>,
+    aba: Aba,
+    coluna: Option<usize>,
+    indice: Option<usize>,
+    chave: Option<usize>,
+    campos: Campos,
+    /// Erro do campo que a pessoa está editando (padrão recusado, chave inválida).
+    erro_campo: Option<String>,
+    mensagem: Option<(bool, SharedString)>,
+    aplicando: Option<Arc<Cancelamento>>,
+    /// A tabela mudou por fora: o botão Recarregar aparece.
+    recarregar_oferecido: bool,
+    foco: FocusHandle,
+    _tarefa: Task<()>,
+    _subs: Vec<Subscription>,
+}
+
+impl EventEmitter<EditorEvent> for TabelaEditor {}
+
+/// Se a coluna tem AUTO_INCREMENT no `extra` do servidor.
+fn tem_ai(extra: &str) -> bool {
+    extra.split_whitespace().any(|t| t.eq_ignore_ascii_case("auto_increment"))
+}
+
+/// Valores de uma chave como aparecem nos campos: nome, colunas locais, tabela e colunas referenciadas.
+fn valores_chave(r: &Rascunho, i: usize) -> Option<(String, String, String, String)> {
+    let f = r.chaves.get(i)?;
+    let locais = f.colunas.iter().map(|&id| r.nome_coluna(id)).collect::<Vec<_>>().join(", ");
+    let refs = f
+        .colunas_ref
+        .iter()
+        .map(|a| match a {
+            Alvo::Propria(id) => r.nome_coluna(*id),
+            Alvo::Externa(n) => n.clone(),
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    Some((f.nome.clone(), locais, f.tabela_ref.clone(), refs))
+}
+
+/// Mesmo servidor, banco e usuário (a senha não entra: digitá-la não muda o destino).
+fn mesmo_destino(a: &ConnInfo, b: &ConnInfo) -> bool {
+    a.host == b.host && a.port == b.port && a.user == b.user && a.db == b.db && a.ssh_host == b.ssh_host
+}
+
+impl TabelaEditor {
+    /// Editor para a tabela `tabela` (ou uma tabela nova, com `None`) no banco `db` do destino.
+    pub fn new(
+        info: ConnInfo,
+        connection: Entity<Connection>,
+        db: String,
+        tabela: Option<String>,
+        bloqueio_externo: Bloqueio,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let campo = |window: &mut Window, cx: &mut Context<Self>| cx.new(|cx| InputState::new(window, cx));
+        let campos = Campos {
+            nome: campo(window, cx),
+            motor: campo(window, cx),
+            conjunto: campo(window, cx),
+            collation: campo(window, cx),
+            comentario: campo(window, cx),
+            col_nome: campo(window, cx),
+            col_tipo: campo(window, cx),
+            col_padrao: campo(window, cx),
+            col_comentario: campo(window, cx),
+            ix_nome: campo(window, cx),
+            fk_nome: campo(window, cx),
+            fk_locais: campo(window, cx),
+            fk_tabela: campo(window, cx),
+            fk_refs: campo(window, cx),
+        };
+        let mut subs = Vec::new();
+        for input in [
+            &campos.nome,
+            &campos.motor,
+            &campos.conjunto,
+            &campos.collation,
+            &campos.comentario,
+            &campos.col_nome,
+            &campos.col_tipo,
+            &campos.col_padrao,
+            &campos.col_comentario,
+            &campos.ix_nome,
+            &campos.fk_nome,
+            &campos.fk_locais,
+            &campos.fk_tabela,
+            &campos.fk_refs,
+        ] {
+            subs.push(cx.observe(input, |this, _, cx| this.campo_mudou(cx)));
+        }
+        let mut this = TabelaEditor {
+            info: Arc::new(info),
+            connection,
+            db,
+            tabela,
+            bloqueio_externo,
+            carga: Carga::Lendo,
+            edicao: None,
+            aba: Aba::Colunas,
+            coluna: None,
+            indice: None,
+            chave: None,
+            campos,
+            erro_campo: None,
+            mensagem: None,
+            aplicando: None,
+            recarregar_oferecido: false,
+            foco: cx.focus_handle(),
+            _tarefa: Task::ready(()),
+            _subs: subs,
+        };
+        this.carregar(window, cx);
+        this
+    }
+
+    /// Lê a tabela (ou só a versão, ao criar) fora da thread da interface.
+    fn carregar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.carga = Carga::Lendo;
+        let info = self.info.clone();
+        let db = self.db.clone();
+        let tabela = self.tabela.clone();
+        let work = cx.background_spawn(async move {
+            let mut s = Session::connect(&info).map_err(|e| e.to_string())?;
+            let server = s.server_info().map_err(|e| e.to_string())?;
+            let versao = mygui_db::alteracao::versao_do_servidor(&server);
+            let lida = match &tabela {
+                Some(t) => Some(
+                    s.ler_tabela(&db, t)
+                        .map_err(|e| e.to_string())?
+                        .ok_or_else(|| format!("a tabela `{t}` não existe mais no banco `{db}`"))?,
+                ),
+                None => None,
+            };
+            Ok::<_, String>((versao, lida))
+        });
+        self._tarefa = cx.spawn_in(window, async move |this, cx| {
+            let r = work.await;
+            _ = this.update_in(cx, |this, window, cx| {
+                let db = this.db.clone();
+                match r {
+                    Ok((versao, Some(lida))) => {
+                        this.edicao = Some(Edicao::de(&db, lida, versao));
+                        this.carga = Carga::Pronta;
+                    }
+                    Ok((versao, None)) => {
+                        this.edicao = Some(Edicao::nova(&db, versao));
+                        this.carga = Carga::Pronta;
+                    }
+                    Err(e) => this.carga = Carga::Falhou(e),
+                }
+                this.carregar_campos_tabela(window, cx);
+                cx.notify();
+            });
+        });
+    }
+
+    /// Põe nos campos da tabela os valores do rascunho (ao abrir e depois de aplicar).
+    fn carregar_campos_tabela(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(e) = &self.edicao else { return };
+        let r = &e.rascunho;
+        let pares = [
+            (self.campos.nome.clone(), r.nome.clone()),
+            (self.campos.motor.clone(), r.engine.clone()),
+            (self.campos.conjunto.clone(), r.charset.clone()),
+            (self.campos.collation.clone(), r.collation.clone()),
+            (self.campos.comentario.clone(), r.comentario.clone()),
+        ];
+        for (input, valor) in pares {
+            input.update(cx, |s, cx| s.set_value(valor, window, cx));
+        }
+    }
+
+    /// Põe nos campos do item selecionado (coluna, índice, chave) os valores dele.
+    fn carregar_campos_item(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(e) = &self.edicao else { return };
+        let r = &e.rascunho;
+        let col = self.coluna.and_then(|id| r.coluna(id)).map(|c| {
+            let padrao = match &c.coluna.padrao {
+                Some(mygui_core::schema_diff::Padrao::Texto(t)) => t.clone(),
+                Some(mygui_core::schema_diff::Padrao::Expressao(x)) => x.clone(),
+                None => String::new(),
+            };
+            (c.coluna.nome.clone(), c.coluna.tipo.clone(), padrao, c.coluna.comentario.clone())
+        });
+        let ix = self.indice.and_then(|i| r.indices.get(i)).map(|ix| ix.nome.clone());
+        let fk = self.chave.and_then(|i| valores_chave(r, i));
+        let c = &self.campos;
+        if let Some((nome, tipo, padrao, comentario)) = col {
+            c.col_nome.update(cx, |s, cx| s.set_value(nome, window, cx));
+            c.col_tipo.update(cx, |s, cx| s.set_value(tipo, window, cx));
+            c.col_padrao.update(cx, |s, cx| s.set_value(padrao, window, cx));
+            c.col_comentario.update(cx, |s, cx| s.set_value(comentario, window, cx));
+        }
+        if let Some(nome) = ix {
+            c.ix_nome.update(cx, |s, cx| s.set_value(nome, window, cx));
+        }
+        if let Some((nome, locais, tabela, refs)) = fk {
+            c.fk_nome.update(cx, |s, cx| s.set_value(nome, window, cx));
+            c.fk_locais.update(cx, |s, cx| s.set_value(locais, window, cx));
+            c.fk_tabela.update(cx, |s, cx| s.set_value(tabela, window, cx));
+            c.fk_refs.update(cx, |s, cx| s.set_value(refs, window, cx));
+        }
+    }
+
+    /// Um campo mudou: copia para o rascunho o que é do item da aba ativa. Só grava o que é
+    /// diferente do que já está, para que abrir um item (que preenche os campos) não suje a edição.
+    fn campo_mudou(&mut self, cx: &mut Context<Self>) {
+        let Some(e) = &mut self.edicao else { return };
+        let c = &self.campos;
+        let text = |i: &Entity<InputState>| i.read(cx).value().to_string();
+        let (nome, motor, conjunto, collation, comentario) =
+            (text(&c.nome), text(&c.motor), text(&c.conjunto), text(&c.collation), text(&c.comentario));
+        let r = &e.rascunho;
+        if r.nome != nome
+            || r.engine != motor
+            || r.charset != conjunto
+            || r.collation != collation
+            || r.comentario != comentario
+        {
+            e.editar_campo(|r| {
+                r.nome = nome;
+                r.engine = motor;
+                r.charset = conjunto;
+                r.collation = collation;
+                r.comentario = comentario;
+            });
+        }
+        match self.aba {
+            Aba::Colunas => {
+                if let Some(id) = self.coluna {
+                    let (nome, tipo, padrao, comentario) =
+                        (text(&c.col_nome), text(&c.col_tipo), text(&c.col_padrao), text(&c.col_comentario));
+                    let atual = e
+                        .rascunho
+                        .coluna(id)
+                        .map(|x| (x.coluna.nome.clone(), x.coluna.tipo.clone(), x.coluna.comentario.clone()));
+                    if let Some((n, t, cm)) = atual {
+                        if n != nome {
+                            e.renomear_coluna(id, &nome);
+                        }
+                        if t != tipo || cm != comentario {
+                            e.editar_campo(|r| {
+                                if let Some(x) = r.colunas.iter_mut().find(|x| x.id == id) {
+                                    x.coluna.tipo = tipo.clone();
+                                    x.coluna.comentario = comentario.clone();
+                                }
+                            });
+                        }
+                    }
+                    // padrão: só o texto, e só quando é texto ou expressão e o texto mudou
+                    let mut erro = None;
+                    match e.rascunho.coluna(id).map(|x| Escolha::de(&x.coluna)) {
+                        Some(Escolha::Texto(atual)) if atual != padrao => {
+                            erro = e.definir_padrao_campo(id, &Escolha::Texto(padrao)).err().map(|e| e.to_string());
+                        }
+                        Some(Escolha::Expressao(atual)) if atual != padrao => {
+                            erro = e.definir_padrao_campo(id, &Escolha::Expressao(padrao)).err().map(|e| e.to_string());
+                        }
+                        _ => {}
+                    }
+                    self.erro_campo = erro;
+                }
+            }
+            Aba::Indices => {
+                if let Some(i) = self.indice {
+                    let nome = text(&c.ix_nome);
+                    let atual = e.rascunho.indices.get(i).map(|ix| ix.nome.clone());
+                    if atual.as_deref().is_some_and(|a| a != nome) {
+                        e.renomear_indice(i, &nome);
+                    }
+                }
+            }
+            Aba::Chaves => {
+                if let Some(i) = self.chave {
+                    let (nome, locais, tabela, refs) =
+                        (text(&c.fk_nome), text(&c.fk_locais), text(&c.fk_tabela), text(&c.fk_refs));
+                    let igual = valores_chave(&e.rascunho, i)
+                        == Some((nome.clone(), locais.clone(), tabela.clone(), refs.clone()));
+                    self.erro_campo =
+                        if igual { None } else { e.definir_chave(i, &nome, &locais, &tabela, &refs).err() };
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    fn selecionar_coluna(&mut self, id: usize, window: &mut Window, cx: &mut Context<Self>) {
+        self.coluna = Some(id);
+        self.erro_campo = None;
+        self.carregar_campos_item(window, cx);
+        cx.notify();
+    }
+
+    fn selecionar_indice(&mut self, i: usize, window: &mut Window, cx: &mut Context<Self>) {
+        self.indice = Some(i);
+        self.erro_campo = None;
+        self.carregar_campos_item(window, cx);
+        cx.notify();
+    }
+
+    fn selecionar_chave(&mut self, i: usize, window: &mut Window, cx: &mut Context<Self>) {
+        self.chave = Some(i);
+        self.erro_campo = None;
+        self.carregar_campos_item(window, cx);
+        cx.notify();
+    }
+
+    fn trocar_aba(&mut self, aba: Aba, window: &mut Window, cx: &mut Context<Self>) {
+        self.aba = aba;
+        self.erro_campo = None;
+        self.carregar_campos_item(window, cx);
+        cx.notify();
+    }
+
+    /// Escolhe o padrão da coluna selecionada.
+    fn escolher_padrao(&mut self, kind: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let texto = self.campos.col_padrao.read(cx).value().to_string();
+        let (Some(id), Some(e)) = (self.coluna, self.edicao.as_mut()) else { return };
+        let escolha = match kind {
+            "nenhum" => Escolha::Nenhum,
+            "nulo" => Escolha::Nulo,
+            "texto" => Escolha::Texto(texto),
+            _ => Escolha::Expressao(texto),
+        };
+        self.erro_campo = e.definir_padrao(id, &escolha).err().map(|e| e.to_string());
+        self.carregar_campos_item(window, cx);
+        cx.notify();
+    }
+
+    /// Mensagem de resultado para a barra de baixo. `erro` pinta de vermelho.
+    fn dizer(&mut self, erro: bool, texto: impl Into<SharedString>, cx: &mut Context<Self>) {
+        self.mensagem = Some((erro, texto.into()));
+        cx.notify();
+    }
+
+    fn alterar<T>(&mut self, f: impl FnOnce(&mut Edicao) -> T) -> Option<T> {
+        self.edicao.as_mut().map(f)
+    }
+
+    /// Resumo atual, ou `None` antes de a tabela carregar.
+    fn resumo(&self) -> Option<Resumo> {
+        self.edicao.as_ref().map(Edicao::resumo)
+    }
+
+    /// Motivo que impede aplicar agora, ou `None`. Checado ao abrir a confirmação, de novo ao
+    /// executar, e mostrado no rodapé.
+    pub fn motivo_de_nao_aplicar(&self, cx: &App) -> Option<String> {
+        if self.aplicando.is_some() {
+            return Some("Já há uma aplicação em andamento.".into());
+        }
+        let conexao = self.connection.read(cx);
+        if conexao.read_only {
+            return Some("Conexão somente leitura: use Copiar SQL ou Abrir numa aba. Nada é executado.".into());
+        }
+        if !mesmo_destino(&self.info, &conexao.info) {
+            return Some("A conexão mudou desde a abertura: feche e reabra o editor.".into());
+        }
+        if let Some(m) = (self.bloqueio_externo)(cx) {
+            return Some(m.into());
+        }
+        if let Some(e) = &self.erro_campo {
+            return Some(format!("Corrija o campo destacado: {e}"));
+        }
+        let Some(r) = self.resumo() else {
+            return Some("A tabela ainda não carregou.".into());
+        };
+        if let Some(b) = r.bloqueios.first() {
+            return Some(b.clone());
+        }
+        if r.instrucoes.is_empty() {
+            return Some("Nada para aplicar: não há mudanças.".into());
+        }
+        None
+    }
+
+    fn e_producao(&self, cx: &App) -> bool {
+        self.connection.read(cx).environment == mygui_db::state_file::Environment::Production
+    }
+
+    /// SQL inteiro, para copiar ou abrir numa aba. `None` sem instruções.
+    pub fn sql_completo(&self) -> Option<String> {
+        let r = self.resumo()?;
+        (!r.instrucoes.is_empty()).then(|| r.instrucoes.join("\n\n"))
+    }
+
+    /// Abre a confirmação. Mudança que perde dados pede uma confirmação própria antes.
+    fn pedir_aplicacao(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(motivo) = self.motivo_de_nao_aplicar(cx) {
+            self.dizer(true, motivo, cx);
+            return;
+        }
+        let Some(r) = self.resumo() else { return };
+        let Some(e) = &self.edicao else { return };
+        let plano = Plano { instrucoes: r.instrucoes.clone(), base: e.lida.clone(), atual: e.nome_atual().to_string() };
+        if r.perde_dados() {
+            let perdas: Vec<String> =
+                r.mudancas.iter().filter(|m| m.perde_dados).map(|m| m.descricao.clone()).collect();
+            let weak = cx.entity().downgrade();
+            window.open_dialog(cx, move |dialog, _, cx| {
+                let p = Palette::of(cx);
+                let (weak, perdas, plano) = (weak.clone(), perdas.clone(), plano.clone());
+                dialog
+                    .title("Esta mudança apaga ou converte dados")
+                    .w(px(520.))
+                    .on_ok(|_, _, _| false)
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_2()
+                            .children(perdas.into_iter().map(|t| div().text_color(p.err).child(t))),
+                    )
+                    .footer(
+                        div()
+                            .flex()
+                            .justify_end()
+                            .gap_2()
+                            .child(
+                                button("perda-cancel", &p)
+                                    .child("Cancelar")
+                                    .on_click(|_, window, cx| window.close_dialog(cx)),
+                            )
+                            .child(button("perda-ok", &p).child("Entendo, seguir").on_click(move |_, window, cx| {
+                                window.close_dialog(cx);
+                                let plano = plano.clone();
+                                _ = weak.update(cx, |t, cx| t.confirmar_sql(plano, window, cx));
+                            })),
+                    )
+            });
+        } else {
+            self.confirmar_sql(plano, window, cx);
+        }
+    }
+
+    /// Mostra o SQL inteiro e pede o clique em "Executar". Enter não confirma.
+    fn confirmar_sql(&mut self, plano: Plano, window: &mut Window, cx: &mut Context<Self>) {
+        let producao = self.e_producao(cx);
+        let typed = producao.then(|| cx.new(|cx| InputState::new(window, cx).placeholder("Nome da tabela")));
+        let weak = cx.entity().downgrade();
+        let sql = plano.instrucoes.join("\n\n");
+        let atual = plano.atual.clone();
+        window.open_dialog(cx, move |dialog, _, cx| {
+            let p = Palette::of(cx);
+            let (weak, sql, atual, typed, plano) =
+                (weak.clone(), sql.clone(), atual.clone(), typed.clone(), plano.clone());
+            let mut corpo = div().flex().flex_col().gap_2().child(
+                div()
+                    .id("sql-confirmacao")
+                    .max_h(px(260.))
+                    .overflow_y_scroll()
+                    .p_2()
+                    .rounded(px(6.))
+                    .border_1()
+                    .border_color(p.line)
+                    .bg(p.bg2)
+                    .font_family(Palette::mono(cx))
+                    .text_size(px(12.5))
+                    .child(sql),
+            );
+            if let Some(input) = &typed {
+                corpo = corpo
+                    .child(div().child(format!("Produção: digite exatamente `{atual}` para confirmar.")))
+                    .child(Input::new(input));
+            }
+            dialog
+                .title(format!("Aplicar alteração em {atual}?"))
+                .w(px(620.))
+                .on_ok(|_, _, _| false)
+                .child(corpo)
+                .footer(
+                    div()
+                        .flex()
+                        .justify_end()
+                        .gap_2()
+                        .child(
+                            button("sql-cancel", &p)
+                                .child("Cancelar")
+                                .on_click(|_, window, cx| window.close_dialog(cx)),
+                        )
+                        .child(primary("sql-run", &p).child("Executar").on_click(move |_, window, cx| {
+                            let digitado = typed.as_ref().map(|i| i.read(cx).value().to_string());
+                            if digitado.is_some_and(|d| d != atual) {
+                                let atual = atual.clone();
+                                _ = weak.update(cx, |t, cx| {
+                                    t.dizer(true, format!("Digite exatamente `{atual}` para confirmar."), cx)
+                                });
+                                return;
+                            }
+                            window.close_dialog(cx);
+                            let plano = plano.clone();
+                            _ = weak.update(cx, |t, cx| t.executar_confirmado(plano, window, cx));
+                        })),
+                )
+        });
+    }
+
+    /// Roda o plano confirmado. Confere de novo o destino e se o SQL ainda é o confirmado.
+    fn executar_confirmado(&mut self, plano: Plano, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(motivo) = self.motivo_de_nao_aplicar(cx) {
+            self.dizer(true, motivo, cx);
+            return;
+        }
+        let Some(e) = &self.edicao else { return };
+        let mudou = self.resumo().map(|r| r.instrucoes) != Some(plano.instrucoes.clone()) || e.lida != plano.base;
+        if mudou {
+            self.dizer(true, "O SQL mudou depois que a confirmação abriu. Confira de novo antes de aplicar.", cx);
+            return;
+        }
+        let nome_novo = e.rascunho.nome.clone();
+        let cancel = Arc::new(Cancelamento::default());
+        self.aplicando = Some(cancel.clone());
+        self.dizer(false, "Aplicando…", cx);
+        let destino = Servidor { info: (*self.info).clone(), db: self.db.clone(), cancel };
+        let work = cx.background_spawn(async move {
+            let mut destino = destino;
+            let inicio = Instant::now();
+            let d = aplicar(&mut destino, plano.base.as_ref(), &nome_novo, &plano.instrucoes);
+            (d, inicio.elapsed().as_millis() as u64, plano.instrucoes)
+        });
+        self._tarefa = cx.spawn_in(window, async move |this, cx| {
+            let (d, ms, instrucoes) = work.await;
+            _ = this.update_in(cx, |this, window, cx| this.concluir(d, ms, &instrucoes, window, cx));
+        });
+        cx.notify();
+    }
+
+    /// Cancela a aplicação em andamento: `KILL QUERY` na conexão de execução, fora da thread da interface.
+    fn cancelar_aplicacao(&mut self, cx: &mut Context<Self>) {
+        let Some(cancel) = self.aplicando.clone() else { return };
+        let info = self.info.clone();
+        cx.background_spawn(async move { cancel.cancelar(&info) }).detach();
+    }
+
+    fn concluir(&mut self, d: Desfecho, ms: u64, instrucoes: &[String], window: &mut Window, cx: &mut Context<Self>) {
+        self.aplicando = None;
+        let alias = self.connection.read(cx).alias.clone().unwrap_or_default();
+        let db = self.db.clone();
+        // criando e nada foi criado: a tabela de mesmo nome (se existir) não é desta edição
+        let criando = self.edicao.as_ref().is_some_and(|e| e.lida.is_none());
+        let mut executadas = 0usize;
+        match &d {
+            Desfecho::Aplicada { tabela } => {
+                executadas = instrucoes.len();
+                match tabela {
+                    Ok(Some(t)) => {
+                        if let Some(e) = &mut self.edicao {
+                            e.depois_de_aplicar(t.clone());
+                        }
+                        self.dizer(false, "Alteração aplicada. A tabela foi relida.", cx);
+                    }
+                    Ok(None) => self.dizer(true, "Aplicada, mas a tabela não foi encontrada ao relê-la.", cx),
+                    Err(e) => self.dizer(true, format!("Aplicada, mas não consegui reler a tabela: {e}"), cx),
+                }
+            }
+            Desfecho::MudouPorFora { atual } => {
+                self.recarregar_oferecido = atual.is_some();
+                let texto = if atual.is_some() {
+                    "A tabela mudou desde que foi aberta. Nada foi executado. Recarregar traz o estado atual (pede confirmação, porque descarta o rascunho)."
+                } else {
+                    "A tabela não existe mais. Nada foi executado."
+                };
+                self.dizer(true, texto, cx);
+            }
+            Desfecho::Parou { aplicadas, mensagem, cancelada, tabela } => {
+                executadas = *aplicadas + usize::from(!cancelada);
+                let total = instrucoes.len();
+                let quem = if *cancelada { "Cancelado" } else { "Parou com erro" };
+                if criando && *aplicadas == 0 {
+                    self.dizer(true, format!("{quem} na primeira instrução: a tabela não foi criada. {mensagem}"), cx);
+                } else {
+                    let texto = if *aplicadas == 0 {
+                        format!("{quem} na primeira instrução: nada foi aplicado. {mensagem}")
+                    } else {
+                        format!(
+                            "{quem} na instrução {} de {total}: as {aplicadas} anteriores já estão aplicadas. {mensagem}",
+                            aplicadas + 1
+                        )
+                    };
+                    match tabela {
+                        Ok(Some(t)) => {
+                            if let Some(e) = &mut self.edicao {
+                                e.depois_de_aplicar(t.clone());
+                            }
+                            self.dizer(true, format!("{texto} A tabela foi relida; o rascunho continua aberto."), cx);
+                        }
+                        Ok(None) => self.dizer(true, format!("{texto} A tabela não foi encontrada ao relê-la."), cx),
+                        Err(e) => self.dizer(
+                            true,
+                            format!("{texto} Não consegui reler a tabela ({e}): releia antes de continuar."),
+                            cx,
+                        ),
+                    }
+                }
+            }
+            Desfecho::NaoConferiu(e) => {
+                self.dizer(true, format!("Não consegui conferir a tabela, nada foi executado: {e}"), cx)
+            }
+        }
+        // histórico: as instruções que rodaram (ou a que falhou) entram como as outras execuções
+        for (i, sql) in instrucoes.iter().enumerate().take(executadas) {
+            let outcome = match &d {
+                Desfecho::Parou { aplicadas, mensagem, .. } if i == *aplicadas => Outcome::Error(mensagem.clone()),
+                _ => Outcome::Ok { ms, rows: None },
+            };
+            cx.emit(EditorEvent::Executou { sql: sql.clone(), outcome, alias: alias.clone(), db: db.clone() });
+        }
+        if matches!(d, Desfecho::Aplicada { .. } | Desfecho::Parou { .. }) {
+            self.connection.update(cx, |c, cx| c.reload(cx));
+        }
+        self.carregar_campos_tabela(window, cx);
+        self.carregar_campos_item(window, cx);
+    }
+
+    /// Recarregar. Com rascunho, pede confirmação: a tabela mudou por fora, e aplicar o rascunho
+    /// por cima apagaria o que foi acrescentado (o rascunho não sabe dessas colunas).
+    fn recarregar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.aplicando.is_some() {
+            self.dizer(true, "Espere a aplicação terminar.", cx);
+            return;
+        }
+        if !self.sujo() {
+            self.recarregar_sem_rascunho(window, cx);
+            return;
+        }
+        let weak = cx.entity().downgrade();
+        window.open_dialog(cx, move |dialog, _, cx| {
+            let p = Palette::of(cx);
+            let weak = weak.clone();
+            dialog
+                .title("Descartar o rascunho e recarregar a tabela?")
+                .w(px(480.))
+                .on_ok(|_, _, _| false)
+                .child(div().child(
+                    "A tabela mudou por fora. Recarregar descarta as mudanças do rascunho, para não aplicar por cima do que mudou.",
+                ))
+                .footer(
+                    div()
+                        .flex()
+                        .justify_end()
+                        .gap_2()
+                        .child(button("reload-manter", &p).child("Manter o rascunho").on_click(|_, window, cx| {
+                            window.close_dialog(cx)
+                        }))
+                        .child(button("reload-descartar", &p).child("Descartar e recarregar").on_click(
+                            move |_, window, cx| {
+                                window.close_dialog(cx);
+                                _ = weak.update(cx, |t, cx| t.recarregar_sem_rascunho(window, cx));
+                            },
+                        )),
+                )
+        });
+    }
+
+    /// Relê a tabela e começa um rascunho novo a partir dela.
+    fn recarregar_sem_rascunho(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((db, nome, versao)) = self
+            .edicao
+            .as_ref()
+            .filter(|e| e.lida.is_some())
+            .map(|e| (e.db.clone(), e.nome_atual().to_string(), e.versao))
+        else {
+            return;
+        };
+        let info = self.info.clone();
+        let work = cx.background_spawn(async move {
+            let mut s = Session::connect(&info).map_err(|e| e.to_string())?;
+            s.ler_tabela(&db, &nome).map_err(|e| e.to_string())
+        });
+        self._tarefa = cx.spawn_in(window, async move |this, cx| {
+            let r = work.await;
+            _ = this.update_in(cx, |this, window, cx| match r {
+                Ok(Some(lida)) => {
+                    let db = this.db.clone();
+                    this.edicao = Some(Edicao::de(&db, lida, versao));
+                    this.recarregar_oferecido = false;
+                    this.coluna = None;
+                    this.indice = None;
+                    this.chave = None;
+                    this.erro_campo = None;
+                    this.carregar_campos_tabela(window, cx);
+                    this.carregar_campos_item(window, cx);
+                    this.dizer(false, "Tabela recarregada. O rascunho anterior foi descartado.", cx);
+                }
+                Ok(None) => this.dizer(true, "A tabela não existe mais.", cx),
+                Err(e) => this.dizer(true, format!("Não consegui recarregar: {e}"), cx),
+            });
+        });
+    }
+
+    /// Foco da tela: quem abre a tela o usa para mandar o teclado para ela.
+    pub fn foco(&self) -> FocusHandle {
+        self.foco.clone()
+    }
+
+    /// Fechar (botão, Esc ou Ctrl+W). Com rascunho pendente, pergunta antes; com aplicação em
+    /// andamento, não fecha.
+    pub fn pedir_fechar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.aplicando.is_some() {
+            self.dizer(true, "Há uma aplicação em andamento: espere terminar ou cancele-a.", cx);
+            return;
+        }
+        if !self.sujo() {
+            cx.emit(EditorEvent::Fechar);
+            return;
+        }
+        let weak = cx.entity().downgrade();
+        window.open_dialog(cx, move |dialog, _, cx| {
+            let p = Palette::of(cx);
+            let weak = weak.clone();
+            dialog
+                .title("Descartar as alterações da tabela?")
+                .w(px(460.))
+                .on_ok(|_, _, _| false)
+                .child(div().child("O rascunho ainda não foi aplicado. Fechar agora descarta as mudanças."))
+                .footer(
+                    div()
+                        .flex()
+                        .justify_end()
+                        .gap_2()
+                        .child(
+                            button("fechar-seguir", &p)
+                                .child("Continuar editando")
+                                .on_click(|_, window, cx| window.close_dialog(cx)),
+                        )
+                        .child(button("fechar-descartar", &p).child("Descartar").on_click(move |_, window, cx| {
+                            window.close_dialog(cx);
+                            _ = weak.update(cx, |_, cx| cx.emit(EditorEvent::Fechar));
+                        })),
+                )
+        });
+    }
+
+    /// Abre o SQL atual numa aba nova, sem executar.
+    fn abrir_sql(&mut self, cx: &mut Context<Self>) {
+        if let Some(sql) = self.sql_completo() {
+            cx.emit(EditorEvent::Sql(sql));
+        }
+    }
+
+    pub fn sujo(&self) -> bool {
+        self.edicao.as_ref().is_some_and(|e| e.sujo())
+    }
+
+    /// Há uma aplicação rodando (a janela não deve fechar nem a tela sair).
+    pub fn aplicando(&self) -> bool {
+        self.aplicando.is_some()
+    }
+}
+
+impl Render for TabelaEditor {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = Palette::of(cx);
+        let db = self.edicao.as_ref().map_or(self.db.as_str(), |e| e.db.as_str());
+        let titulo = match &self.tabela {
+            Some(t) => format!("Editar estrutura · {db}.{t}"),
+            None => format!("Criar tabela · {db}"),
+        };
+        let pronta = matches!(self.carga, Carga::Pronta);
+        let falha = match &self.carga {
+            Carga::Falhou(e) => Some(e.clone()),
+            _ => None,
+        };
+        let corpo: AnyElement = if pronta {
+            self.corpo_pronto(&p, cx)
+        } else {
+            let texto = falha.clone().unwrap_or_else(|| "Lendo a tabela…".into());
+            let cor = if falha.is_some() { p.err } else { p.mut_ };
+            div().p_4().text_color(cor).child(texto).into_any_element()
+        };
+        let tentar = falha.is_some().then(|| {
+            button("tentar-de-novo", &p).child("Tentar de novo").on_click(cx.listener(|this, _, window, cx| {
+                this.info = this.connection.read(cx).info.clone();
+                this.carregar(window, cx);
+                cx.notify();
+            }))
+        });
+        div()
+            .id("editor-tabela")
+            .track_focus(&self.foco)
+            .size_full()
+            .flex()
+            .flex_col()
+            .bg(p.bg)
+            .text_color(p.fg)
+            .on_key_down(cx.listener(|this, e: &KeyDownEvent, window, cx| {
+                if e.keystroke.key == "escape" {
+                    this.pedir_fechar(window, cx);
+                }
+            }))
+            .child(
+                div()
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .justify_between()
+                    .px_3()
+                    .py_2()
+                    .border_b_1()
+                    .border_color(p.line)
+                    .child(div().font_weight(FontWeight::SEMIBOLD).child(titulo))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(div().text_color(p.mut_).child(self.estado_texto()))
+                            .children(tentar)
+                            .child(
+                                button("fechar-editor", &p)
+                                    .child("Fechar")
+                                    .on_click(cx.listener(|this, _, window, cx| this.pedir_fechar(window, cx))),
+                            ),
+                    ),
+            )
+            .child(corpo)
+    }
+}
+
+impl TabelaEditor {
+    fn estado_texto(&self) -> String {
+        match self.resumo() {
+            Some(r) if r.instrucoes.is_empty() => "sem mudanças".into(),
+            Some(r) => format!("{} instrução(ões) no ALTER", r.instrucoes.len()),
+            None => String::new(),
+        }
+    }
+
+    fn corpo_pronto(&mut self, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
+        let Some(resumo) = self.resumo() else { return div().into_any_element() };
+        let campos = self.campos.clone();
+        let tabs = div().flex().gap_1().px_3().py_1().children(
+            [(Aba::Colunas, "Colunas"), (Aba::Indices, "Índices"), (Aba::Chaves, "Chaves estrangeiras")]
+                .into_iter()
+                .enumerate()
+                .map(|(i, (aba, rotulo))| {
+                    let ativa = self.aba == aba;
+                    button(("aba", i), p)
+                        .px_2()
+                        .py_1()
+                        .when(ativa, |b| b.font_weight(FontWeight::SEMIBOLD).text_color(p.fg))
+                        .on_click(cx.listener(move |this, _, window, cx| this.trocar_aba(aba, window, cx)))
+                        .child(rotulo)
+                }),
+        );
+        let conteudo = match self.aba {
+            Aba::Colunas => self.aba_colunas(p, &campos, cx),
+            Aba::Indices => self.aba_indices(p, &campos, cx),
+            Aba::Chaves => self.aba_chaves(p, &campos, cx),
+        };
+        let campos_tabela = div()
+            .flex()
+            .flex_wrap()
+            .gap_2()
+            .px_3()
+            .py_2()
+            .child(campo_texto("Nome", &campos.nome, p))
+            .child(campo_texto("Motor", &campos.motor, p))
+            .child(campo_texto("Conjunto", &campos.conjunto, p))
+            .child(campo_texto("Collation", &campos.collation, p))
+            .child(campo_texto("Comentário", &campos.comentario, p));
+        let painel = self.painel_lateral(&resumo, p, cx);
+        let rodape = self.rodape(p, cx);
+        div()
+            .flex_1()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .child(campos_tabela)
+            .child(tabs)
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .flex()
+                    .gap_3()
+                    .px_3()
+                    .child(div().flex_1().min_w_0().min_h_0().flex().flex_col().child(conteudo))
+                    .child(painel),
+            )
+            .child(rodape)
+            .into_any_element()
+    }
+
+    fn aba_colunas(&mut self, p: &Palette, campos: &Campos, cx: &mut Context<Self>) -> AnyElement {
+        let Some(e) = &self.edicao else { return div().into_any_element() };
+        let linhas: Vec<(usize, String, String, bool, bool, bool)> = e
+            .rascunho
+            .colunas
+            .iter()
+            .map(|c| {
+                (
+                    c.id,
+                    c.coluna.nome.clone(),
+                    c.coluna.tipo.clone(),
+                    c.coluna.nulo,
+                    tem_ai(&c.coluna.extra),
+                    c.coluna.gerada.is_some(),
+                )
+            })
+            .collect();
+        let selecionada = self.coluna;
+        let total = linhas.len();
+        let lista = uniform_list(
+            "colunas-editor",
+            total,
+            cx.processor(move |_, range: std::ops::Range<usize>, _, cx| {
+                let p = Palette::of(cx);
+                range
+                    .map(|i| {
+                        let (id, nome, tipo, nulo, ai, gerada) = linhas[i].clone();
+                        let sel = selecionada == Some(id);
+                        div()
+                            .id(("col", i))
+                            .h(px(24.))
+                            .w_full()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .px_2()
+                            .cursor_pointer()
+                            .when(sel, |d| d.bg(p.bg3))
+                            .on_click(cx.listener(move |this, _, window, cx| this.selecionar_coluna(id, window, cx)))
+                            .child(div().flex_1().truncate().child(nome))
+                            .child(div().w(px(160.)).truncate().text_color(p.mut_).child(tipo))
+                            .child(div().w(px(56.)).text_color(p.mut_).child(if nulo { "NULL" } else { "NOT NULL" }))
+                            .children(ai.then(|| div().text_color(p.ok).child("AI")))
+                            .children(gerada.then(|| div().text_color(p.warn).child("gerada")))
+                            .into_any_element()
+                    })
+                    .collect::<Vec<_>>()
+            }),
+        )
+        .h(px(220.))
+        .border_1()
+        .border_color(p.line)
+        .rounded(px(6.));
+
+        let pode_desfazer = self.edicao.as_ref().is_some_and(|e| e.pode_desfazer());
+        let acoes = div()
+            .flex()
+            .gap_2()
+            .py_1()
+            .child(button("col-add", p).child("＋ Coluna").on_click(cx.listener(|this, _, window, cx| {
+                if let Some(id) = this.alterar(|e| e.adicionar_coluna()) {
+                    this.selecionar_coluna(id, window, cx);
+                }
+            })))
+            .child(button("col-up", p).child("↑").on_click(cx.listener(|this, _, window, cx| {
+                if let Some(id) = this.coluna {
+                    this.alterar(|e| e.mover_coluna(id, -1));
+                    this.carregar_campos_item(window, cx);
+                    cx.notify();
+                }
+            })))
+            .child(button("col-down", p).child("↓").on_click(cx.listener(|this, _, window, cx| {
+                if let Some(id) = this.coluna {
+                    this.alterar(|e| e.mover_coluna(id, 1));
+                    this.carregar_campos_item(window, cx);
+                    cx.notify();
+                }
+            })))
+            .child(button("col-remove", p).child("Remover").on_click(cx.listener(|this, _, window, cx| {
+                if let Some(id) = this.coluna.take() {
+                    this.alterar(|e| e.remover_coluna(id));
+                    this.carregar_campos_item(window, cx);
+                    cx.notify();
+                }
+            })))
+            .child(button("undo", p).when(!pode_desfazer, |b| b.opacity(0.5)).child("Desfazer").on_click(cx.listener(
+                |this, _, window, cx| {
+                    this.alterar(|e| e.desfazer());
+                    this.carregar_campos_tabela(window, cx);
+                    this.carregar_campos_item(window, cx);
+                    cx.notify();
+                },
+            )));
+
+        let formulario = self.formulario_coluna(p, campos, cx);
+        div().flex().flex_col().gap_2().child(acoes).child(lista).child(formulario).into_any_element()
+    }
+
+    fn formulario_coluna(&mut self, p: &Palette, campos: &Campos, cx: &mut Context<Self>) -> AnyElement {
+        let Some(id) = self.coluna else {
+            return div().text_color(p.mut_).child("Selecione uma coluna para editar.").into_any_element();
+        };
+        let Some(e) = &self.edicao else { return div().into_any_element() };
+        let Some(c) = e.rascunho.coluna(id) else {
+            return div().text_color(p.mut_).child("A coluna não existe mais.").into_any_element();
+        };
+        let escolha = Escolha::de(&c.coluna);
+        let nulo = c.coluna.nulo;
+        let ai = tem_ai(&c.coluna.extra);
+        let gerada = c.coluna.gerada.is_some();
+        let problemas: Vec<String> = e
+            .resumo()
+            .problemas
+            .iter()
+            .filter(|pr| pr.onde == Onde::Coluna(id))
+            .map(|pr| pr.mensagem.clone())
+            .collect();
+        let kind = |k: &'static str| {
+            matches!(
+                (k, &escolha),
+                ("nenhum", Escolha::Nenhum)
+                    | ("nulo", Escolha::Nulo)
+                    | ("texto", Escolha::Texto(_))
+                    | ("expr", Escolha::Expressao(_))
+            )
+        };
+        let padrao_botoes = div().flex().gap_1().children(
+            [("nenhum", "Nenhum"), ("nulo", "NULL"), ("texto", "Texto"), ("expr", "Expressão")].map(|(k, r)| {
+                button(k, p)
+                    .px_2()
+                    .when(kind(k), |b| b.font_weight(FontWeight::SEMIBOLD))
+                    .when(gerada, |b| b.opacity(0.5).cursor_default())
+                    .when(!gerada, |b| {
+                        b.on_click(cx.listener(move |this, _, window, cx| this.escolher_padrao(k, window, cx)))
+                    })
+                    .child(r)
+            }),
+        );
+        let erro = self.erro_campo.clone();
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .p_2()
+            .border_1()
+            .border_color(p.line)
+            .rounded(px(6.))
+            .child(campo_texto("Nome da coluna", &campos.col_nome, p))
+            .child(campo_texto("Tipo", &campos.col_tipo, p))
+            .child(
+                div()
+                    .flex()
+                    .gap_3()
+                    .items_center()
+                    .child(Checkbox::new("col-nulo").label("Aceita NULL").checked(nulo).on_click(cx.listener(
+                        |this, checked: &bool, _, cx| {
+                            if let Some(id) = this.coluna {
+                                this.alterar(|e| {
+                                    e.editar(|r| {
+                                        if let Some(c) = r.colunas.iter_mut().find(|c| c.id == id) {
+                                            c.coluna.nulo = *checked;
+                                        }
+                                    })
+                                });
+                                cx.notify();
+                            }
+                        },
+                    )))
+                    .child(Checkbox::new("col-ai").label("AUTO_INCREMENT").checked(ai).on_click(cx.listener(
+                        |this, checked: &bool, _, cx| {
+                            if let Some(id) = this.coluna {
+                                this.alterar(|e| e.definir_auto_increment(id, *checked));
+                                cx.notify();
+                            }
+                        },
+                    ))),
+            )
+            .child(div().flex().flex_col().gap_1().child(div().text_color(p.mut_).child("Padrão")).child(padrao_botoes))
+            .child(campo_texto("Valor do padrão (texto ou expressão)", &campos.col_padrao, p))
+            .child(campo_texto("Comentário", &campos.col_comentario, p))
+            .children(gerada.then(|| div().text_color(p.mut_).child("Coluna gerada: a expressão não é editada aqui.")))
+            .children(erro.map(|t| div().text_color(p.err).child(t)))
+            .children(problemas.into_iter().map(|t| div().text_color(p.err).child(t)))
+            .into_any_element()
+    }
+
+    fn aba_indices(&mut self, p: &Palette, campos: &Campos, cx: &mut Context<Self>) -> AnyElement {
+        let Some(e) = &self.edicao else { return div().into_any_element() };
+        let indices: Vec<(usize, String, usize)> =
+            e.rascunho.indices.iter().enumerate().map(|(i, ix)| (i, ix.nome.clone(), ix.colunas.len())).collect();
+        let lista = div().flex().flex_col().gap_1().children(indices.into_iter().map(|(i, nome, n)| {
+            let sel = self.indice == Some(i);
+            div()
+                .id(("ix", i))
+                .px_2()
+                .py_1()
+                .cursor_pointer()
+                .when(sel, |d| d.bg(p.bg3))
+                .on_click(cx.listener(move |this, _, window, cx| this.selecionar_indice(i, window, cx)))
+                .child(format!("{nome} ({n} coluna(s))"))
+        }));
+        let acoes = div()
+            .flex()
+            .gap_2()
+            .child(button("ix-add", p).child("＋ Índice").on_click(cx.listener(|this, _, window, cx| {
+                this.alterar(|e| e.adicionar_indice());
+                let n = this.edicao.as_ref().map_or(0, |e| e.rascunho.indices.len());
+                if n > 0 {
+                    this.selecionar_indice(n - 1, window, cx);
+                }
+            })))
+            .child(button("ix-remove", p).child("Remover").on_click(cx.listener(|this, _, window, cx| {
+                if let Some(i) = this.indice.take() {
+                    this.alterar(|e| e.remover_indice(i));
+                    this.carregar_campos_item(window, cx);
+                    cx.notify();
+                }
+            })));
+        let detalhe = match self
+            .indice
+            .and_then(|i| self.edicao.as_ref().and_then(|e| e.rascunho.indices.get(i).map(|ix| (i, ix.clone()))))
+        {
+            None => div().text_color(p.mut_).child("Selecione um índice.").into_any_element(),
+            Some((i, ix)) => {
+                let unico = ix.unico;
+                let (escolhidas, disponiveis): (ListaColunas, ListaColunas) = match &self.edicao {
+                    Some(e) => (
+                        ix.colunas.iter().map(|c| (c.coluna, e.rascunho.nome_coluna(c.coluna))).collect(),
+                        e.rascunho
+                            .colunas
+                            .iter()
+                            .filter(|c| !ix.colunas.iter().any(|x| x.coluna == c.id))
+                            .map(|c| (c.id, c.coluna.nome.clone()))
+                            .collect(),
+                    ),
+                    None => (Vec::new(), Vec::new()),
+                };
+                let total = escolhidas.len();
+                let ordem = div().flex().flex_col().gap_1().children(escolhidas.into_iter().enumerate().map(
+                    |(pos, (id, nome))| {
+                        div()
+                            .flex()
+                            .gap_2()
+                            .items_center()
+                            .child(div().flex_1().child(format!("{}. {nome}", pos + 1)))
+                            .child(
+                                button(("ixc-up", pos), p)
+                                    .px_1()
+                                    .when(pos == 0, |b| b.opacity(0.4))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.alterar(|e| e.mover_coluna_indice(i, pos, -1));
+                                        cx.notify();
+                                    }))
+                                    .child("↑"),
+                            )
+                            .child(
+                                button(("ixc-down", pos), p)
+                                    .px_1()
+                                    .when(pos + 1 == total, |b| b.opacity(0.4))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.alterar(|e| e.mover_coluna_indice(i, pos, 1));
+                                        cx.notify();
+                                    }))
+                                    .child("↓"),
+                            )
+                            .child(
+                                button(("ixc-rm", pos), p)
+                                    .px_1()
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.alterar(|e| e.alternar_coluna_indice(i, id));
+                                        cx.notify();
+                                    }))
+                                    .child("✕"),
+                            )
+                    },
+                ));
+                // colunas que ainda não estão no índice: lista virtualizada (a tabela pode ter 500)
+                let n_disp = disponiveis.len();
+                let picker = uniform_list(
+                    "ix-colunas",
+                    n_disp,
+                    cx.processor(move |_, range: std::ops::Range<usize>, _, cx| {
+                        let p = Palette::of(cx);
+                        range
+                            .map(|k| {
+                                let (id, nome) = disponiveis[k].clone();
+                                div()
+                                    .id(("ixp", k))
+                                    .h(px(22.))
+                                    .px_2()
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(p.bg3))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.alterar(|e| e.alternar_coluna_indice(i, id));
+                                        cx.notify();
+                                    }))
+                                    .child(format!("＋ {nome}"))
+                                    .into_any_element()
+                            })
+                            .collect::<Vec<_>>()
+                    }),
+                )
+                .h(px(140.))
+                .border_1()
+                .border_color(p.line)
+                .rounded(px(6.));
+                let problemas: Vec<String> = self
+                    .edicao
+                    .as_ref()
+                    .map(|e| {
+                        e.resumo()
+                            .problemas
+                            .into_iter()
+                            .filter(|pr| pr.onde == Onde::Indice(i))
+                            .map(|pr| pr.mensagem)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(campo_texto("Nome do índice", &campos.ix_nome, p))
+                    .child(Checkbox::new("ix-unico").label("Único").checked(unico).on_click(cx.listener(
+                        move |this, checked: &bool, _, cx| {
+                            this.alterar(|e| e.definir_unico(i, *checked));
+                            cx.notify();
+                        },
+                    )))
+                    .child(div().text_color(p.mut_).child("Ordem das colunas"))
+                    .child(ordem)
+                    .child(div().text_color(p.mut_).child("Adicionar coluna"))
+                    .child(picker)
+                    .children(self.erro_campo.clone().map(|t| div().text_color(p.err).child(t)))
+                    .children(problemas.into_iter().map(|t| div().text_color(p.err).child(t)))
+                    .into_any_element()
+            }
+        };
+        div().flex().flex_col().gap_2().child(acoes).child(lista).child(detalhe).into_any_element()
+    }
+
+    fn aba_chaves(&mut self, p: &Palette, campos: &Campos, cx: &mut Context<Self>) -> AnyElement {
+        let Some(e) = &self.edicao else { return div().into_any_element() };
+        let chaves: Vec<(usize, String)> =
+            e.rascunho.chaves.iter().enumerate().map(|(i, f)| (i, f.nome.clone())).collect();
+        let lista = div().flex().flex_col().gap_1().children(chaves.into_iter().map(|(i, nome)| {
+            let sel = self.chave == Some(i);
+            div()
+                .id(("fk", i))
+                .px_2()
+                .py_1()
+                .cursor_pointer()
+                .when(sel, |d| d.bg(p.bg3))
+                .on_click(cx.listener(move |this, _, window, cx| this.selecionar_chave(i, window, cx)))
+                .child(nome)
+        }));
+        let acoes = div()
+            .flex()
+            .gap_2()
+            .child(button("fk-add", p).child("＋ Chave").on_click(cx.listener(|this, _, window, cx| {
+                this.alterar(|e| e.adicionar_chave());
+                let n = this.edicao.as_ref().map_or(0, |e| e.rascunho.chaves.len());
+                if n > 0 {
+                    this.selecionar_chave(n - 1, window, cx);
+                }
+            })))
+            .child(button("fk-remove", p).child("Remover").on_click(cx.listener(|this, _, window, cx| {
+                if let Some(i) = this.chave.take() {
+                    this.alterar(|e| e.remover_chave(i));
+                    this.carregar_campos_item(window, cx);
+                    cx.notify();
+                }
+            })));
+        let detalhe = match self.chave {
+            Some(i) if i < e.rascunho.chaves.len() => {
+                let f = &e.rascunho.chaves[i];
+                let acao = |delete: bool, atual: &str| {
+                    let mut botoes = div().flex().gap_1();
+                    for (k, rotulo) in ["", "CASCADE", "SET NULL", "RESTRICT", "NO ACTION"].into_iter().enumerate() {
+                        let marcado = atual.eq_ignore_ascii_case(rotulo);
+                        botoes = botoes.child(
+                            button(("acao", (i * 2 + usize::from(delete)) * 10 + k), p)
+                                .px_1()
+                                .when(marcado, |b| b.font_weight(FontWeight::SEMIBOLD))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.alterar(|e| e.definir_acao_chave(i, delete, rotulo));
+                                    cx.notify();
+                                }))
+                                .child(if rotulo.is_empty() { "padrão" } else { rotulo }),
+                        );
+                    }
+                    botoes
+                };
+                let problemas: Vec<String> = e
+                    .resumo()
+                    .problemas
+                    .into_iter()
+                    .filter(|pr| pr.onde == Onde::Chave(i))
+                    .map(|pr| pr.mensagem)
+                    .collect();
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(campo_texto("Nome", &campos.fk_nome, p))
+                    .child(campo_texto("Colunas locais (separadas por vírgula)", &campos.fk_locais, p))
+                    .child(campo_texto("Tabela referenciada", &campos.fk_tabela, p))
+                    .child(campo_texto("Colunas referenciadas (separadas por vírgula)", &campos.fk_refs, p))
+                    .child(div().text_color(p.mut_).child("ON DELETE"))
+                    .child(acao(true, &f.on_delete))
+                    .child(div().text_color(p.mut_).child("ON UPDATE"))
+                    .child(acao(false, &f.on_update))
+                    .children(self.erro_campo.clone().map(|t| div().text_color(p.err).child(t)))
+                    .children(problemas.into_iter().map(|t| div().text_color(p.err).child(t)))
+                    .into_any_element()
+            }
+            _ => div().text_color(p.mut_).child("Selecione uma chave estrangeira.").into_any_element(),
+        };
+        div().flex().flex_col().gap_2().child(acoes).child(lista).child(detalhe).into_any_element()
+    }
+
+    /// Painel da direita: bloqueios, problemas, avisos, mudanças, algoritmo e o SQL.
+    fn painel_lateral(&self, r: &Resumo, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
+        let bloqueios = r.bloqueios.iter().map(|b| div().text_color(p.err).child(b.clone()));
+        let problemas = r.problemas.iter().map(|pr| div().text_color(p.err).child(pr.mensagem.clone()));
+        let avisos = r.avisos.iter().map(|a| div().text_color(p.warn).child(a.clone()));
+        let mudancas = r.mudancas.iter().map(|m| {
+            div().text_color(if m.perde_dados { p.err } else { p.fg }).child(format!(
+                "{}{}",
+                if m.perde_dados { "⚠ " } else { "" },
+                m.descricao
+            ))
+        });
+        let copia = r.copia_tabela().then(|| {
+            let motivo = r.algoritmo.as_ref().map(|a| a.motivo.clone()).unwrap_or_default();
+            div()
+                .text_color(p.warn)
+                .font_weight(FontWeight::SEMIBOLD)
+                .child(format!("Esta alteração vai copiar a tabela inteira (ALGORITHM=COPY): {motivo}"))
+        });
+        let algoritmo = r.algoritmo.as_ref().map(|a| {
+            if a.nivel == Nivel::Instantaneo {
+                div().text_color(p.ok).child(format!("{}: {}", rotulo_algoritmo(a), a.motivo))
+            } else {
+                div().text_color(p.warn).child(format!(
+                    "Não é ALGORITHM=INSTANT. {}: {}",
+                    rotulo_algoritmo(a),
+                    a.motivo
+                ))
+            }
+        });
+        let sql = r.instrucoes.join("\n\n");
+        div()
+            .id("painel-editor")
+            .w(px(360.))
+            .flex_none()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .overflow_y_scroll()
+            .children(bloqueios)
+            .children(problemas)
+            .children(copia)
+            .children(avisos)
+            .children(mudancas)
+            .children(algoritmo)
+            .child(
+                div()
+                    .id("sql-editor")
+                    .flex_1()
+                    .min_h(px(120.))
+                    .overflow_y_scroll()
+                    .p_2()
+                    .rounded(px(6.))
+                    .border_1()
+                    .border_color(p.line)
+                    .bg(p.bg2)
+                    .font_family(Palette::mono(cx))
+                    .text_size(px(12.5))
+                    .child(if sql.is_empty() { "-- sem mudanças".to_string() } else { sql }),
+            )
+            .into_any_element()
+    }
+
+    fn rodape(&mut self, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
+        let aplicando = self.aplicando.is_some();
+        let motivo = self.motivo_de_nao_aplicar(cx);
+        let pode = motivo.is_none();
+        let tem_sql = self.sql_completo().is_some();
+        let mensagem = self.mensagem.clone();
+        let recarregar = self.recarregar_oferecido && !aplicando;
+        div()
+            .flex()
+            .flex_none()
+            .flex_col()
+            .gap_2()
+            .px_3()
+            .py_2()
+            .border_t_1()
+            .border_color(p.line)
+            .children(mensagem.map(|(erro, t)| div().text_color(if erro { p.err } else { p.mut_ }).child(t)))
+            .children(motivo.filter(|_| !aplicando).map(|m| div().text_color(p.warn).child(m)))
+            .child(
+                div()
+                    .flex()
+                    .justify_end()
+                    .gap_2()
+                    .children(recarregar.then(|| {
+                        button("recarregar", p)
+                            .child("Recarregar")
+                            .on_click(cx.listener(|this, _, window, cx| this.recarregar(window, cx)))
+                    }))
+                    .children(aplicando.then(|| {
+                        button("cancelar-aplicacao", p)
+                            .child("Cancelar execução")
+                            .on_click(cx.listener(|this, _, _, cx| this.cancelar_aplicacao(cx)))
+                    }))
+                    .child(
+                        button("abrir-sql", p)
+                            .when(!tem_sql, |b| b.opacity(0.5))
+                            .child("Abrir numa aba")
+                            .on_click(cx.listener(|this, _, _, cx| this.abrir_sql(cx))),
+                    )
+                    .child(button("copiar-sql", p).child("Copiar SQL").when(!tem_sql, |b| b.opacity(0.5)).on_click(
+                        cx.listener(|this, _, _, cx| {
+                            if let Some(sql) = this.sql_completo() {
+                                cx.write_to_clipboard(ClipboardItem::new_string(sql));
+                            }
+                        }),
+                    ))
+                    .child(
+                        primary("aplicar-editor", p)
+                            .child("Aplicar…")
+                            .when(!pode || aplicando, |b| b.opacity(0.5).cursor_default())
+                            .when(pode && !aplicando, |b| {
+                                b.on_click(cx.listener(|this, _, window, cx| this.pedir_aplicacao(window, cx)))
+                            }),
+                    ),
+            )
+            .into_any_element()
+    }
+}
+
+/// Rótulo acima de um campo de texto.
+fn campo_texto(rotulo: &str, input: &Entity<InputState>, p: &Palette) -> AnyElement {
+    div()
+        .flex()
+        .flex_col()
+        .gap_1()
+        .min_w(px(160.))
+        .flex_1()
+        .child(div().text_size(px(12.5)).text_color(p.mut_).child(rotulo.to_string()))
+        .child(Input::new(input))
+        .into_any_element()
+}
+
+/// Gancho dos testes de janela: põe uma tabela lida (ou nenhuma, ao criar) sem falar com servidor.
+#[cfg(test)]
+impl TabelaEditor {
+    pub(crate) fn teste_injetar(&mut self, lida: Option<LeituraTabela>, window: &mut Window, cx: &mut Context<Self>) {
+        // a leitura real pode ainda estar em voo: solta a tarefa para não sobrescrever o teste
+        self._tarefa = Task::ready(());
+        let versao = mygui_core::table_edit::Versao::mysql(8, 0, 0);
+        let db = self.db.clone();
+        self.edicao = Some(match lida {
+            Some(l) => Edicao::de(&db, l, versao),
+            None => Edicao::nova(&db, versao),
+        });
+        self.carga = Carga::Pronta;
+        self.carregar_campos_tabela(window, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn teste_sql(&self) -> String {
+        self.sql_completo().unwrap_or_default()
+    }
+
+    pub(crate) fn teste_motivo(&self, cx: &App) -> Option<String> {
+        self.motivo_de_nao_aplicar(cx)
+    }
+
+    pub(crate) fn teste_selecionar_coluna(&mut self, id: usize, window: &mut Window, cx: &mut Context<Self>) {
+        self.selecionar_coluna(id, window, cx);
+    }
+
+    pub(crate) fn teste_adicionar_coluna(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(id) = self.alterar(|e| e.adicionar_coluna()) {
+            self.selecionar_coluna(id, window, cx);
+        }
+    }
+
+    /// Digita no campo "Nome" da tabela (passa pelo `InputState`, como a pessoa faz).
+    pub(crate) fn teste_digitar_nome(&mut self, texto: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.campos.nome.update(cx, |s, cx| s.set_value(texto.to_string(), window, cx));
+    }
+
+    /// Digita no "Nome da coluna" do item selecionado.
+    pub(crate) fn teste_digitar_coluna_nome(&mut self, texto: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.campos.col_nome.update(cx, |s, cx| s.set_value(texto.to_string(), window, cx));
+    }
+
+    /// Digita no "Tipo" da coluna selecionada.
+    pub(crate) fn teste_digitar_coluna_tipo(&mut self, texto: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.campos.col_tipo.update(cx, |s, cx| s.set_value(texto.to_string(), window, cx));
+    }
+
+    /// Liga ou desliga "somente leitura" na conexão da tela.
+    pub(crate) fn teste_somente_leitura(&self, ligado: bool, cx: &mut App) {
+        self.connection.update(cx, |c, _| c.read_only = ligado);
+    }
+
+    /// Remove a coluna `id` como o botão "Remover" faz (sem a seleção, que é do teste).
+    pub(crate) fn teste_remover_coluna(&mut self, id: usize, window: &mut Window, cx: &mut Context<Self>) {
+        self.alterar(|e| e.remover_coluna(id));
+        self.carregar_campos_item(window, cx);
+        cx.notify();
+    }
+
+    /// Clica em "Aplicar…".
+    pub(crate) fn teste_pedir_aplicacao(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.pedir_aplicacao(window, cx);
+    }
+
+    /// Clica em "Executar" no SQL já mostrado, sem passar pelo diálogo de perda.
+    pub(crate) fn teste_confirmar_sql(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(r) = self.resumo() else { return };
+        let Some(e) = &self.edicao else { return };
+        let plano = Plano { instrucoes: r.instrucoes.clone(), base: e.lida.clone(), atual: e.nome_atual().to_string() };
+        self.confirmar_sql(plano, window, cx);
+    }
+
+    /// Clica em "Recarregar".
+    pub(crate) fn teste_recarregar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.recarregar(window, cx);
+    }
+
+    /// Chega à conclusão com a tabela mudada por fora (`atual` é o estado que a tabela tem agora).
+    pub(crate) fn teste_concluir_mudou(
+        &mut self,
+        atual: Option<LeituraTabela>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let instrucoes = vec![self.teste_sql()];
+        self.concluir(Desfecho::MudouPorFora { atual }, 0, &instrucoes, window, cx);
+    }
+
+    pub(crate) fn teste_recarregar_oferecido(&self) -> bool {
+        self.recarregar_oferecido
+    }
+
+    pub(crate) fn teste_perde_dados(&self) -> bool {
+        self.resumo().is_some_and(|r| r.perde_dados())
+    }
+}
