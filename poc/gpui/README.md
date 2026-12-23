@@ -119,6 +119,33 @@ Use **Exportar SVG**, **Exportar PNG** ou **Copiar imagem** para compartilhar o 
 **Salvar consulta…** grava o SQL executado e a configuração do gráfico em um arquivo `.sql`.
 Na paleta de comandos, use **Abrir consulta SQL…** e execute a consulta para restaurar o gráfico.
 
+**Consultas salvas (#34).** Na lateral, o seletor **Tabelas | Consultas** mostra as consultas
+salvas: arquivos `.sql` em pastas, numa pasta que você escolhe em **Escolher pasta…** (fica em
+`prefs.consultasPasta` do `state.json`). Essa pasta pode ir para o git. A lista mostra as consultas
+da conexão e do banco atuais e as globais; **Todas** mostra as demais. Clicar abre a consulta numa
+aba nova, **sem executar**. Se ela é de outra conexão ou banco, a aba fica na conexão atual com um
+aviso na faixa do arquivo. O app nunca troca de conexão sozinho.
+
+**Ctrl+Shift+S** grava a aba no próprio arquivo; a faixa mostra o nome e "alterações não salvas". Em
+aba sem arquivo, pede nome, pasta e se vale para **esta conexão**, **este banco** ou **todas**.
+Nada é sobrescrito: se o arquivo mudou no disco, o app pergunta entre recarregar, salvar com outro
+nome ou cancelar. Renomear (✎) e mover (⇄) ficam nos botões de cada linha; **＋ pasta** cria pasta no
+topo da lista; apagar (✕) pede confirmação com o nome do arquivo e Enter não confirma. Pastas não
+são renomeadas, movidas nem apagadas pela lateral. A lista relê a pasta ao abrir a lateral, ao
+voltar o foco para a janela e no ⟳.
+
+O vínculo aba–arquivo vale só enquanto a aba está aberta: ao reabrir o app, ou ao reabrir uma aba
+com Ctrl+Shift+T, a consulta volta como texto sem arquivo e precisa ser salva de novo ou aberta pela
+lista.
+
+Na primeira linha do arquivo fica `-- my-gui: conexao=… banco=…`, só com o nome da conexão salva e do
+banco (nunca host, usuário ou senha). O cabeçalho de gráfico de **Salvar consulta…** é preservado,
+então o arquivo abre nos dois lados. Os nomes aceitam letras, números e `_ . - $`.
+
+Limites: renomear, mover e apagar valem só para arquivos, não para pastas. A ligação da aba com o
+arquivo não sobrevive a reiniciar o app (o texto volta, sem o vínculo). Em FAT e exFAT, mover copia
+o arquivo antes de remover o original.
+
 **Parâmetros:** `:cliente_id`, `${data}` e `?` na consulta abrem um formulário antes de executar (Ctrl+Enter, F5, Ctrl+E ou script). Os últimos valores ficam só na memória do app, nunca no `state.json`; o histórico guarda o SQL com os marcadores.
 
 **Atalhos**
@@ -132,6 +159,7 @@ Na paleta de comandos, use **Abrir consulta SQL…** e execute a consulta para r
 | Ctrl+Tab | troca de aba |
 | Alt+Insert | inclui linha nova na grade |
 | Ctrl+S | grava alterações da grade ou a linha nova |
+| Ctrl+Shift+S | grava a aba na consulta salva (ou pede nome, pasta e escopo) |
 | Ctrl+C (na grade) | copia o valor da célula selecionada |
 | Delete (na grade) | marca ou desmarca a linha para excluir |
 | Duplo clique (na célula) | edita a célula (ou copia se não editável) |
