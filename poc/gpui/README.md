@@ -106,6 +106,8 @@ Na paleta de comandos, use **Abrir consulta SQL…** e execute a consulta para r
 | Espaço (na grade) | abre ou fecha o painel lateral da célula (JSON / texto grande) |
 | F, + e − (no plano) | ajusta, aproxima e afasta |
 
+**Snippets no autocomplete (#34).** Digite `sel*`, `selc`, `ins`, `upd`, `del`, `join`, `ljoin`, `cte`, `grp` ou `ord` e aceite no menu: Tab/Shift+Tab percorrem os marcadores (`upd` e `del` sempre trazem `WHERE`) e Ctrl+Z desfaz a inserção inteira.
+
 ## Exportação, importação e backup
 
 - Na grade, **Copiar como** e **Exportar** oferecem CSV, TSV, JSON, NDJSON, Markdown, `INSERT`, `UPDATE` por chave primária e lista `IN` da coluna ativa. Use **Shift+clique** para selecionar um intervalo de linhas. O `INSERT` pede o nome da tabela. O `UPDATE` exige que o resultado contenha a chave primária completa e colunas atualizáveis de uma única tabela InnoDB.
