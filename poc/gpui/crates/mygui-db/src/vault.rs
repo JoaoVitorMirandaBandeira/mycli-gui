@@ -60,26 +60,27 @@ pub fn pode_guardar(salva: Option<&SavedConnection>, info: &ConnInfo) -> bool {
     salva.is_some_and(|s| s.info.password.is_none() && account(&s.info) == account(info))
 }
 
-/// O plano da importação para o cofre (#22). Para cada alias que a importação acabou de adicionar com
-/// senha, leva a conexão como o arquivo a lê agora (é dela que a senha sai depois). Alias que o arquivo
-/// não lê não tem como ter a senha tirada: fica na segunda lista, para o aviso dizer que a senha ficou nele.
-pub fn plano_do_cofre(
+/// A importação (#22) grava no `~/.myclirc` as conexões novas **sem a senha** e devolve o que entrou e as
+/// senhas que vão ao cofre. Cada uma leva a conexão como o arquivo a lê agora (é dela o dono da senha no
+/// cofre), com a senha da origem. Um alias que o arquivo não lê leva a `info` da origem; a tela o trata como
+/// senha não guardada, porque a linha não confere com ela.
+pub fn preparar_importacao(
+    path: &std::path::Path,
     found: &[SavedConnection],
-    lidas: &[SavedConnection],
-    added: &[String],
-) -> (Vec<SavedConnection>, Vec<String>) {
-    let (mut cofre, mut arquivo) = (Vec::new(), Vec::new());
-    for alias in added {
-        let Some(origem) = found.iter().find(|s| &s.alias == alias) else { continue };
-        if secret(&origem.info).is_none() {
-            continue;
-        }
-        match lidas.iter().find(|s| &s.alias == alias) {
-            Some(lida) if secret(&lida.info).is_some() => cofre.push(lida.clone()),
-            _ => arquivo.push(alias.clone()),
-        }
-    }
-    (cofre, arquivo)
+) -> std::io::Result<(crate::dbeaver::Merged, Vec<SavedConnection>)> {
+    let sem: Vec<SavedConnection> =
+        found.iter().map(|s| SavedConnection { alias: s.alias.clone(), info: without_secret(&s.info) }).collect();
+    let merged = crate::dbeaver::import_into(path, &sem)?;
+    let lidas = crate::saved::load(path);
+    let pendentes = found
+        .iter()
+        .filter(|s| merged.added.contains(&s.alias) && secret(&s.info).is_some())
+        .map(|s| {
+            let lida = lidas.iter().find(|l| l.alias == s.alias).map_or_else(|| s.info.clone(), |l| l.info.clone());
+            SavedConnection { alias: s.alias.clone(), info: ConnInfo { password: s.info.password.clone(), ..lida } }
+        })
+        .collect();
+    Ok((merged, pendentes))
 }
 
 /// O que se sabe da senha guardada no cofre quando o formulário "Editar" abre.
@@ -342,17 +343,17 @@ mod tests {
         }
     }
 
-    /// Importa `found` num `~/.myclirc` temporário e devolve (pasta, caminho, plano do cofre).
+    /// Importa `found` num `~/.myclirc` temporário, sem as senhas (como a importação faz), e devolve
+    /// (pasta, caminho, plano do cofre).
     fn importa(
         texto: &str,
         found: &[SavedConnection],
-    ) -> (tempfile::TempDir, std::path::PathBuf, (Vec<SavedConnection>, Vec<String>)) {
+    ) -> (tempfile::TempDir, std::path::PathBuf, Vec<SavedConnection>) {
         let pasta = tempfile::tempdir().unwrap();
         let caminho = pasta.path().join("myclirc");
         std::fs::write(&caminho, texto).unwrap();
-        let merged = crate::dbeaver::import_into(&caminho, found).unwrap();
-        let plano = plano_do_cofre(found, &crate::saved::load(&caminho), &merged.added);
-        (pasta, caminho, plano)
+        let (_merged, pendentes) = preparar_importacao(&caminho, found).unwrap();
+        (pasta, caminho, pendentes)
     }
 
     fn achadas() -> Vec<SavedConnection> {
@@ -364,50 +365,45 @@ mod tests {
     }
 
     #[test]
-    fn importacao_com_cofre_que_aceita_tira_a_senha_do_arquivo() {
+    fn importacao_grava_sem_senha_e_o_cofre_recebe_a_senha_inteira() {
         let found = achadas();
-        let (_pasta, caminho, (cofre, arquivo)) = importa("[alias_dsn]\nlocal = mysql://eu:x@localhost/\n", &found);
-        assert!(arquivo.is_empty());
+        let (_pasta, caminho, cofre) = importa("[alias_dsn]\nlocal = mysql://eu:x@localhost/\n", &found);
         assert_eq!(cofre.iter().map(|s| s.alias.as_str()).collect::<Vec<_>>(), ["nova"]);
-        // o cofre aceita: a senha sai do arquivo, e o resto da conexão (senha com caracteres especiais,
-        // certificado da chave do servidor) volta igual
-        let lidas = crate::saved::load(&caminho);
-        let esperado = &lidas.iter().find(|s| s.alias == "nova").unwrap().info;
-        let retirada = crate::saved::strip_passwords(&caminho, &[("nova", &cofre[0].info)]).unwrap();
-        assert_eq!(retirada, crate::saved::Retirada { feitas: vec!["nova".into()], sobram: vec![] });
+        // o arquivo nunca recebe a senha da importação; o resto da conexão (certificado da chave do
+        // servidor, parâmetros) fica igual, e a conexão sem senha e a existente não mudam
         let depois = crate::saved::load(&caminho);
         let nova = &depois.iter().find(|s| s.alias == "nova").unwrap().info;
         assert_eq!(nova.password, None);
-        assert_eq!(nova, &without_secret(esperado));
+        assert_eq!(nova, &without_secret(&cofre[0].info));
         assert_eq!(nova.server_key_path.as_deref(), Some(std::path::Path::new("/tmp/chave-sintetica.pem")));
         assert!(nova.allow_public_key_retrieval);
         assert_eq!(cofre[0].info.password.as_deref(), Some("p@ss:w/rd#1"));
-        // a conexão sem senha continua sem senha, e a existente não muda
         assert_eq!(depois.iter().find(|s| s.alias == "sem").unwrap().info.password, None);
         assert_eq!(depois.iter().find(|s| s.alias == "local").unwrap().info.password.as_deref(), Some("x"));
     }
 
     #[test]
-    fn importacao_com_cofre_que_falha_nao_perde_a_senha() {
+    fn importacao_recusada_devolve_a_senha_ao_arquivo() {
         let found = achadas();
-        let (pasta, caminho, (cofre, arquivo)) = importa("[alias_dsn]\nlocal = mysql://eu:x@localhost/\n", &found);
-        // o cofre falhou: nada é retirado, e a senha segue no arquivo (é o aviso que a tela mostra)
+        let (_pasta, caminho, cofre) = importa("[alias_dsn]\nlocal = mysql://eu:x@localhost/\n", &found);
+        // o cofre recusou: a linha segue como a importação gravou, e a devolução põe a senha de volta
         assert_eq!(cofre.len(), 1);
-        assert!(arquivo.is_empty());
+        let sem = without_secret(&cofre[0].info);
+        assert_eq!(crate::saved::devolve_senhas(&caminho, &[("nova", &sem, &cofre[0].info)]).unwrap(), ["nova"]);
         let lidas = crate::saved::load(&caminho);
         assert_eq!(lidas.iter().find(|s| s.alias == "nova").unwrap().info.password.as_deref(), Some("p@ss:w/rd#1"));
-        drop(pasta);
     }
 
     #[test]
-    fn falha_ao_regravar_depois_do_cofre_mantem_a_senha_no_arquivo() {
+    fn falha_ao_devolver_depois_do_cofre_recusar_deixa_o_arquivo_como_estava() {
         let found = achadas();
-        let (pasta, caminho, (cofre, _)) = importa("[alias_dsn]\nlocal = mysql://eu:x@localhost/\n", &found);
+        let (pasta, caminho, cofre) = importa("[alias_dsn]\nlocal = mysql://eu:x@localhost/\n", &found);
         let antes = std::fs::read_to_string(&caminho).unwrap();
-        // o cofre aceitou, mas o arquivo não pode ser regravado: a senha fica no arquivo, e o erro sai
+        // o cofre recusou, mas o arquivo não pode ser regravado: a senha não entra, e o erro sai
         let bloqueio = pasta.path().join("myclirc.tmp");
         std::fs::create_dir(&bloqueio).unwrap();
-        assert!(crate::saved::strip_passwords(&caminho, &[("nova", &cofre[0].info)]).is_err());
+        let sem = without_secret(&cofre[0].info);
+        assert!(crate::saved::devolve_senhas(&caminho, &[("nova", &sem, &cofre[0].info)]).is_err());
         assert_eq!(std::fs::read_to_string(&caminho).unwrap(), antes);
         std::fs::remove_dir(&bloqueio).unwrap();
     }
@@ -417,18 +413,53 @@ mod tests {
         // `local` já existe com senha: a importação não o adiciona, então nada vai ao cofre por ele
         let mut found = achadas();
         found.push(SavedConnection { alias: "local".into(), info: info("mysql://outro:nova@h/") });
-        let (_pasta, _caminho, (cofre, arquivo)) = importa("[alias_dsn]\nlocal = mysql://eu:x@localhost/\n", &found);
+        let (_pasta, _caminho, cofre) = importa("[alias_dsn]\nlocal = mysql://eu:x@localhost/\n", &found);
         assert!(cofre.iter().all(|s| s.alias != "local"), "{cofre:?}");
-        assert!(arquivo.is_empty());
     }
 
     #[test]
-    fn plano_do_cofre_avisa_alias_que_o_arquivo_nao_le() {
+    fn preparar_importacao_so_leva_alias_novo_com_senha() {
         let found = achadas();
-        // um alias adicionado com senha que o arquivo não lê fica no aviso (a senha não tem como sair)
-        let (cofre, arquivo) = plano_do_cofre(&found, &[], &["nova".to_string()]);
-        assert!(cofre.is_empty());
-        assert_eq!(arquivo, ["nova"]);
+        // `sem` entrou, mas não tem senha: não vai ao cofre; `local` já existia, então não é tocado
+        let (_pasta, caminho, cofre) = importa("[alias_dsn]\nlocal = mysql://eu:x@localhost/\n", &found);
+        assert_eq!(cofre.iter().map(|s| s.alias.as_str()).collect::<Vec<_>>(), ["nova"]);
+        // o cofre recebe a conexão como o arquivo a lê agora, com a senha da origem
+        let lida = &crate::saved::load(&caminho).into_iter().find(|s| s.alias == "nova").unwrap().info;
+        assert_eq!(cofre[0].info, ConnInfo { password: cofre[0].info.password.clone(), ..lida.clone() });
+    }
+
+    #[test]
+    fn devolucao_acha_a_linha_gravada_em_todo_modo_tls() {
+        // a devolução compara a linha com a que a importação gravou: tem que bater em todo modo TLS, com
+        // certificados e túnel SSH (senão a senha recusada não voltaria ao arquivo)
+        for modo in crate::conn_info::SslMode::ALL {
+            let origem = ConnInfo {
+                host: "db.exemplo".into(),
+                port: 3307,
+                user: "app".into(),
+                password: Some("s3nha-tls".into()),
+                db: Some("vendas".into()),
+                ssl_mode: modo,
+                ssl_ca: Some("ca-sintetica.pem".into()),
+                ssl_cert: Some("cert-sintetico.pem".into()),
+                ssl_key: Some("chave-sintetica.pem".into()),
+                ssh_host: Some("tunel-sintetico".into()),
+                allow_public_key_retrieval: false,
+                server_key_path: None,
+            };
+            let found = [SavedConnection { alias: "tls".into(), info: origem.clone() }];
+            let pasta = tempfile::tempdir().unwrap();
+            let caminho = pasta.path().join("myclirc");
+            std::fs::write(&caminho, "[alias_dsn]\n").unwrap();
+            let (_merged, pendentes) = preparar_importacao(&caminho, &found).unwrap();
+            assert_eq!(pendentes.len(), 1, "{modo:?}");
+            let sem = without_secret(&pendentes[0].info);
+            let feitas = crate::saved::devolve_senhas(&caminho, &[("tls", &sem, &pendentes[0].info)]).unwrap();
+            assert_eq!(feitas, ["tls"], "{modo:?}");
+            let volta = &crate::saved::load(&caminho)[0].info;
+            assert_eq!(volta.password.as_deref(), Some("s3nha-tls"), "{modo:?}");
+            assert_eq!(volta.to_url(), origem.to_url(), "{modo:?}");
+        }
     }
 
     #[test]

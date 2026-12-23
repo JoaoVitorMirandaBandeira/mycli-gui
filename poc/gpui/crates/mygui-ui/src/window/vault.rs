@@ -206,6 +206,14 @@ impl MainWindow {
     pub(super) fn forget_password(&mut self, alias: &str) {
         self.session_passwords.remove(alias);
         self.senhas_a_guardar.remove(alias);
+        // o cofre do nome antigo sai (renomear ou apagar): uma importação em andamento não o regrava (#22)
+        self.marca_senha_tocada(alias, None);
+    }
+
+    /// O usuário guardou (`Some`) ou apagou (`None`) a senha do cofre desta conexão: uma importação que espera o
+    /// cofre não grava por cima dela (#22).
+    pub(super) fn marca_senha_tocada(&self, alias: &str, senha: Option<ConnInfo>) {
+        self.senhas_tocadas.borrow_mut().insert(alias.to_string(), senha);
     }
 
     /// Conexões com a senha em texto puro no `~/.myclirc`.

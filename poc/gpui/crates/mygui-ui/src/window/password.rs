@@ -146,6 +146,17 @@ impl MainWindow {
     /// A senha digitada com "Guardar" (#22) vai ao cofre quando a conexão abre com ela; recusada, sai a
     /// pendência. Outras conexões, ou a mesma antes de abrir, não mexem nela.
     pub(super) fn senha_em_uso(&mut self, conn: &Entity<Connection>, cx: &mut Context<Self>) {
+        self.senha_em_uso_com(conn, cx, |w, alias, info, cx| w.gravar_senha(alias, info, cx));
+    }
+
+    /// `senha_em_uso` com o gravador como parâmetro: a janela passa `gravar_senha`; os testes passam um que
+    /// só anota a gravação, sem tocar no cofre do sistema.
+    pub(super) fn senha_em_uso_com(
+        &mut self,
+        conn: &Entity<Connection>,
+        cx: &mut Context<Self>,
+        gravar: impl FnOnce(&mut Self, &str, &ConnInfo, &mut Context<Self>),
+    ) {
         let c = conn.read(cx);
         let Some(alias) = c.alias.clone() else { return };
         let Some((quem, senha)) = self.senhas_a_guardar.get(&alias).cloned() else { return };
@@ -160,7 +171,7 @@ impl MainWindow {
                 // a senha do cofre que pertence à conexão salva
                 let pode = vault::pode_guardar(self.saved().iter().find(|s| s.alias == alias), &info);
                 if pode {
-                    self.gravar_senha(&alias, &info, cx);
+                    gravar(self, &alias, &info, cx);
                 }
             }
             Pendencia::Descartar => {
@@ -173,6 +184,7 @@ impl MainWindow {
     /// Grava no cofre a senha que a conexão acabou de abrir (#22). Sem cofre, avisa: a senha continua
     /// valendo só nesta sessão.
     fn gravar_senha(&mut self, alias: &str, info: &ConnInfo, cx: &mut Context<Self>) {
+        self.marca_senha_tocada(alias, Some(info.clone()));
         let gravacao = write_secret(alias, info, cx);
         cx.spawn(async move |this, cx| {
             if let Err(e) = gravacao.await {

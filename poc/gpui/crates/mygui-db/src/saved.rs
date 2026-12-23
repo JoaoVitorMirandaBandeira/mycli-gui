@@ -326,6 +326,30 @@ pub fn strip_passwords(path: &Path, entries: &[(&str, &ConnInfo)]) -> io::Result
     Ok(Retirada { feitas, sobram })
 }
 
+/// Devolve a senha às linhas que a importação gravou sem ela (#22), numa única escrita atômica. Cada
+/// `(alias, sem, com)` volta só se o alias tem uma única linha na seção e ela é, byte a byte, a forma
+/// `alias = sem` que a importação grava: linha editada pelo usuário (com comentário, parâmetro que
+/// `ConnInfo` não modela, aspas) ou repetida fica como está e não volta. Devolve os aliases que voltaram;
+/// um `Err` deixa o arquivo como estava.
+pub fn devolve_senhas(path: &Path, devolver: &[(&str, &ConnInfo, &ConnInfo)]) -> io::Result<Vec<String>> {
+    let mut text = read_for_edit(path)?;
+    let mut feitas = Vec::new();
+    for (alias, sem, com) in devolver {
+        let gravada = format!("{alias} = {}", sem.to_url());
+        let linhas = linhas_do_alias(&text, alias);
+        let [(_, raw)] = linhas.as_slice() else { continue };
+        if raw.trim() != gravada || valid_line(alias, com).is_err() {
+            continue;
+        }
+        text = edit_text(&text, alias, Some(&com.to_url()));
+        feitas.push(alias.to_string());
+    }
+    if !feitas.is_empty() {
+        write_atomic(path, &text)?;
+    }
+    Ok(feitas)
+}
+
 /// Apaga `alias` do arquivo; sem o alias, não mexe em nada.
 pub fn delete(path: &Path, alias: &str) -> io::Result<()> {
     let text = read_for_edit(path)?;
@@ -649,6 +673,88 @@ mod tests {
         let done = strip_passwords(&path, &[("a", &a)]).unwrap();
         assert_eq!(done, Retirada { feitas: vec!["a".into()], sobram: vec!["a".into()] });
         assert_eq!(fs::read_to_string(&path).unwrap(), "[alias_dsn]\na = mysql://u:outra@h/\na = mysql://u@h/\n");
+        _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn devolve_senha_so_na_linha_que_a_importacao_gravou() {
+        let d = dir("devolve-linha");
+        let path = d.join(".myclirc");
+        let sem = ConnInfo::from_url("mysql://u@h/").unwrap();
+        let com = ConnInfo::from_url("mysql://u:s3nha@h/").unwrap();
+        let gravada = sem.to_url();
+        // `a` é a linha gravada; `b` tem comentário no fim e `c` aparece duas vezes: nenhuma das duas volta
+        fs::write(&path, format!("[alias_dsn]\na = {gravada}\nb = {gravada} # nota\nc = {gravada}\nc = {gravada}\n"))
+            .unwrap();
+        let feitas = devolve_senhas(&path, &[("a", &sem, &com), ("b", &sem, &com), ("c", &sem, &com)]).unwrap();
+        assert_eq!(feitas, ["a"]);
+        let depois = load(&path);
+        assert_eq!(depois.iter().find(|s| s.alias == "a").unwrap().info.password.as_deref(), Some("s3nha"));
+        assert_eq!(depois.iter().find(|s| s.alias == "b").unwrap().info.password, None);
+        let texto = fs::read_to_string(&path).unwrap();
+        assert_eq!(texto.matches("c = ").count(), 2);
+        assert!(texto.contains(&format!("b = {gravada} # nota")));
+        _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn devolve_senha_nao_apaga_parametro_que_conninfo_nao_modela() {
+        let d = dir("devolve-parametro");
+        let path = d.join(".myclirc");
+        // o usuário acrescentou um parâmetro que `ConnInfo` não conhece: a linha não é a gravada, então fica
+        let editada = "[alias_dsn]\na = mysql://u@h:3306/?charset=utf8mb4\n";
+        fs::write(&path, editada).unwrap();
+        let sem = ConnInfo::from_url("mysql://u@h:3306/").unwrap();
+        let com = ConnInfo::from_url("mysql://u:s3nha@h:3306/").unwrap();
+        assert!(devolve_senhas(&path, &[("a", &sem, &com)]).unwrap().is_empty());
+        assert_eq!(fs::read_to_string(&path).unwrap(), editada);
+        _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn devolve_senha_nao_sobrescreve_linha_editada_ou_apagada() {
+        let d = dir("devolve-editada");
+        let path = d.join(".myclirc");
+        let sem = ConnInfo::from_url("mysql://u@h/").unwrap();
+        let com = ConnInfo::from_url("mysql://u:s3nha@h/").unwrap();
+        // o usuário trocou o servidor da linha (ou pôs outra senha): a linha dele fica como está
+        let editada = "[alias_dsn]\na = mysql://u@outro/\nb = mysql://v:dele@h/\n";
+        fs::write(&path, editada).unwrap();
+        assert!(devolve_senhas(&path, &[("a", &sem, &com), ("b", &sem, &com)]).unwrap().is_empty());
+        assert_eq!(fs::read_to_string(&path).unwrap(), editada);
+        // alias apagado: não recria a linha
+        fs::write(&path, "[alias_dsn]\nx = mysql://u@h/\n").unwrap();
+        assert!(devolve_senhas(&path, &[("a", &sem, &com)]).unwrap().is_empty());
+        assert_eq!(fs::read_to_string(&path).unwrap(), "[alias_dsn]\nx = mysql://u@h/\n");
+        _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn devolve_senha_ida_e_volta_com_caracteres_e_parametros() {
+        let d = dir("devolve-ida-volta");
+        let path = d.join(".myclirc");
+        let mut com = ConnInfo::from_url("mysql://app:p%40ss%3Aw%2Frd%231@db.exemplo:3307/vendas?ssl=true").unwrap();
+        com.allow_public_key_retrieval = true;
+        com.server_key_path = Some("/tmp/chave-sintetica.pem".into());
+        let sem = crate::vault::without_secret(&com);
+        fs::write(&path, format!("[alias_dsn]\nnova = {}\n", sem.to_url())).unwrap();
+        assert_eq!(devolve_senhas(&path, &[("nova", &sem, &com)]).unwrap(), ["nova"]);
+        let volta = load(&path);
+        assert_eq!(volta[0].info, com);
+        _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn devolve_senha_com_falha_de_escrita_deixa_o_arquivo() {
+        let d = dir("devolve-falha");
+        let path = d.join(".myclirc");
+        let sem = ConnInfo::from_url("mysql://u@h/").unwrap();
+        let com = ConnInfo::from_url("mysql://u:s3nha@h/").unwrap();
+        let original = format!("[alias_dsn]\na = {}\n", sem.to_url());
+        fs::write(&path, &original).unwrap();
+        fs::create_dir(d.join(".myclirc.tmp")).unwrap();
+        assert!(devolve_senhas(&path, &[("a", &sem, &com)]).is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), original);
         _ = fs::remove_dir_all(&d);
     }
 

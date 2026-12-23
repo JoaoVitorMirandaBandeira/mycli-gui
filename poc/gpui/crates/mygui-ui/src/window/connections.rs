@@ -1,6 +1,12 @@
 //! Gerenciador de conexões (#71): a janela "Nova conexão" / "Editar conexão" (nome, host, porta,
 //! usuário, senha, modo TLS com CA/certificado/chave (#23) e "Testar conexão") e a confirmação de apagar. As regras de validação e a
 //! gravação atômica do `~/.myclirc` estão em `mygui-db` (`ConnDraft`, `saved::save`).
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::path::Path;
+use std::pin::Pin;
+use std::rc::Rc;
+
 use gpui_kit::component::WindowExt as _;
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{Input, InputState};
@@ -285,6 +291,11 @@ impl ConnectionForm {
             }
         };
         self.saved_alias = Some(gravacao.nome.clone());
+        // guardar ou apagar a senha pelo formulário vale sobre a da importação que espera o cofre (#22)
+        if action != vault::OnSave::Keep {
+            let senha = (action == vault::OnSave::Write).then(|| gravacao.info.clone());
+            _ = self.win.update(cx, |w, _| w.marca_senha_tocada(&gravacao.nome, senha));
+        }
         let write = (action == vault::OnSave::Write).then(|| write_secret(&gravacao.nome, &gravacao.info, cx));
         self.saving = true;
         self._save = cx.spawn_in(window, async move |this, cx| {
@@ -563,13 +574,13 @@ impl MainWindow {
         }
     }
 
-    /// Grava `found` no `~/.myclirc` e leva as senhas ao cofre do sistema (#22), na ordem do "Mover
-    /// senhas": primeiro o arquivo recebe os aliases novos com a senha, como antes; depois cada senha vai
-    /// ao cofre, uma por vez, parando na primeira falha; só então sai do arquivo a das que o cofre
-    /// confirmou. Assim a senha nunca some: ou está no arquivo, ou no cofre. `Err` só para o que impede de
-    /// começar (sem HOME, sem conexões, arquivo ilegível, outra operação de senhas em andamento).
-    /// `sufixo` vai no fim do resumo (o DataGrip avisa aqui as conexões sem túnel). `Ok(Some(resumo))` quando o
-    /// resumo já pode sair (nenhuma senha foi para o cofre); `Ok(None)` quando ele sai depois que o cofre responde.
+    /// Grava `found` no `~/.myclirc` sem as senhas e leva cada uma ao cofre do sistema (#22). Enquanto o cofre
+    /// responde, a conexão nova já abre com a senha (só nesta sessão). Volta ao arquivo só a senha que o cofre
+    /// recusou, ou que ficou sem tentativa depois de uma recusa, e só onde a linha segue como a importação
+    /// gravou. `Err` só para o que impede de começar (sem HOME, sem conexões, arquivo ilegível, outra operação
+    /// de senhas em andamento). `sufixo` vai no fim do resumo (o DataGrip avisa aqui as conexões sem túnel).
+    /// `Ok(Some(resumo))` quando o resumo já pode sair (nenhuma senha foi para o cofre); `Ok(None)` quando ele
+    /// sai depois que o cofre responde.
     pub(super) fn importar_de(
         &mut self,
         origem: &str,
@@ -585,40 +596,57 @@ impl MainWindow {
             return Err(format!("O {origem} não tem conexões MySQL/MariaDB para importar."));
         }
         let path = saved::myclirc_path().ok_or("sem HOME")?;
-        let merged = dbeaver::import_into(&path, &found).map_err(|e| format!("{}: {e}", path.display()))?;
-        self.saved_changed(cx);
-        // as senhas saem do arquivo como ele as lê agora (o que `strip_passwords` compara)
-        let lidas = saved::load(&path);
-        let (pendentes, ficou) = vault::plano_do_cofre(&found, &lidas, &merged.added);
+        // o arquivo recebe os aliases novos sem a senha, e cada senha vai ao cofre (#22)
+        let (merged, pendentes) =
+            vault::preparar_importacao(&path, &found).map_err(|e| format!("{}: {e}", path.display()))?;
         let sem_senha = found.iter().filter(|s| merged.added.contains(&s.alias) && s.info.password.is_none()).count();
-        let imp = Importacao { origem: origem.to_string(), merged, sem_senha, path, sufixo };
+        // enquanto o cofre responde, a conexão nova já abre com a senha da origem (só nesta sessão)
+        for s in &pendentes {
+            self.remember_password(&s.alias, &s.info);
+        }
+        self.saved_changed(cx);
+        let senhas = pendentes.iter().filter_map(|s| Some((s.alias.clone(), s.info.password.clone()?))).collect();
+        let imp = Importacao { origem: origem.to_string(), merged, sem_senha, path, sufixo, senhas };
         if pendentes.is_empty() {
-            let motivo = (!ficou.is_empty()).then(|| MOTIVO_ARQUIVO.to_string());
-            let cofre = Cofre { no_arquivo: ficou, motivo, ..Cofre::default() };
-            return Ok(Some(imp.resumo(&cofre)));
+            return Ok(Some(imp.resumo(&Cofre::default())));
         }
         self.moving_to_vault = true;
+        let tocadas = self.senhas_tocadas.clone();
+        tocadas.borrow_mut().clear();
         cx.spawn(async move |this, cx| {
-            let (guardadas, ficou, motivos) = levar_ao_cofre(&imp.path, &pendentes, ficou, |s| {
-                let gravacao = cx.update(|cx| write_secret(&s.alias, &s.info, cx));
-                async move { gravacao.await.map_err(|e| unavailable(&e)) }
+            let plano = levar_ao_cofre(&imp.path, &pendentes, &tocadas, |alias, info| -> Escrita {
+                match info {
+                    Some(info) => {
+                        let gravacao = cx.update(|cx| write_secret(alias, info, cx));
+                        Box::pin(gravacao)
+                    }
+                    None => {
+                        cx.update(|cx| forget_secret(alias, cx));
+                        Box::pin(std::future::ready(Ok(())))
+                    }
+                }
             })
             .await;
-            // a retirada é só o arquivo: roda aqui, e não dentro de `this.update`, para acontecer mesmo se a
-            // janela fechou enquanto o cofre respondia (senão a senha ficaria no arquivo e no cofre)
-            let cofre = fechar_arquivo(&imp.path, &guardadas, ficou, motivos);
+            // a devolução roda aqui, e não dentro de `this.update`: acontece mesmo se a janela fechou enquanto
+            // o cofre respondia (senão a senha ficaria sem lugar)
+            let cofre = fechar_importacao(&imp.path, &pendentes, plano, &tocadas);
             _ = this.update(cx, |w, cx| w.finish_import(&imp, &cofre, cx));
         })
         .detach();
         Ok(None)
     }
 
-    /// Mostra o resumo da importação, libera a operação de senhas e lembra, nesta sessão, as senhas que
-    /// saíram do arquivo (como a migração faz).
+    /// Mostra o resumo da importação e libera a operação de senhas. A senha que não foi guardada sai da
+    /// sessão: a próxima conexão pede, como o resumo diz.
     fn finish_import(&mut self, imp: &Importacao, cofre: &Cofre, cx: &mut Context<Self>) {
         self.moving_to_vault = false;
-        for s in &cofre.limpas {
-            self.remember_password(&s.alias, &s.info);
+        // a senha da origem sai da sessão; a que o usuário digitou durante a espera (outra) fica
+        for alias in &cofre.nao_guardadas {
+            if let Some(importada) = imp.senhas.get(alias)
+                && self.session_passwords.get(alias).is_some_and(|(_, senha)| senha == importada)
+            {
+                self.session_passwords.remove(alias);
+            }
         }
         self.saved_changed(cx);
         self.show_connection_error(&imp.resumo(cofre), cx);
@@ -684,30 +712,51 @@ fn import_beekeeper_found() -> Result<Vec<SavedConnection>, String> {
 }
 
 /// O que a importação gravou: a origem (DBeaver, DataGrip…), o que entrou, quantas conexões não traziam
-/// senha e o caminho do `~/.myclirc` (onde a retirada das senhas é feita).
+/// senha e o caminho do `~/.myclirc` (onde a senha volta, se o cofre recusar).
 struct Importacao {
     origem: String,
     merged: dbeaver::Merged,
     sem_senha: usize,
     path: std::path::PathBuf,
     sufixo: String,
+    /// As senhas que a importação levou ao cofre, por alias (a sessão as esquece se não forem guardadas).
+    senhas: HashMap<String, String>,
 }
 
-/// Motivo de uma senha ficar no `~/.myclirc` sem falha do cofre: a linha não se lê, ou mudou no meio.
-const MOTIVO_ARQUIVO: &str =
-    "Não deu para tirar a senha dessas do ~/.myclirc: a linha é ilegível ou mudou durante a importação.";
+/// As senhas que o usuário guardou (`Some`) ou apagou (`None`) enquanto uma importação espera o cofre, por
+/// alias. A importação não grava por cima delas nem as devolve ao arquivo (#22). Fica compartilhado com a
+/// tarefa da importação, que roda mesmo se a janela fechar.
+pub(super) type SenhasTocadas = Rc<RefCell<HashMap<String, Option<ConnInfo>>>>;
 
-/// O que aconteceu com as senhas da importação no cofre (#22).
+/// Uma escrita no cofre (ou a remoção, sem senha), já em andamento.
+type Escrita = Pin<Box<dyn Future<Output = Result<(), String>>>>;
+
+/// O que a importação fez com cada senha que levou ao cofre.
+#[derive(Default)]
+struct Plano {
+    /// Aceitas pelo cofre: a senha saiu da importação e está só no cofre.
+    guardadas: Vec<SavedConnection>,
+    /// Recusadas, ou sem tentativa depois de uma recusa: a senha volta ao arquivo, se a linha ainda é a gravada.
+    devolver: Vec<SavedConnection>,
+    /// A linha mudou ou sumiu antes da tentativa: a senha não tem para onde ir.
+    sem_linha: Vec<String>,
+    /// Os erros do cofre que pararam a importação.
+    motivos: Vec<String>,
+}
+
+/// O que aconteceu com as senhas da importação, depois do cofre e da devolução ao arquivo (#22).
 #[derive(Default)]
 struct Cofre {
-    /// Quantas senhas foram para o cofre e saíram do `~/.myclirc`.
+    /// Quantas senhas o cofre aceitou.
     guardadas: usize,
-    /// Conexões que ficaram com a senha no `~/.myclirc`, pelo nome.
+    /// Conexões cuja senha voltou ao `~/.myclirc` (o cofre recusou, ou a tentativa não foi feita).
     no_arquivo: Vec<String>,
-    /// Por que alguma ficou no arquivo (o cofre, ou a regravação do arquivo).
-    motivo: Option<String>,
-    /// As conexões cuja senha saiu do arquivo (com a senha, que segue valendo nesta sessão).
-    limpas: Vec<SavedConnection>,
+    /// Conexões cuja senha não foi guardada em lugar nenhum: será pedida ao conectar.
+    nao_guardadas: Vec<String>,
+    /// Conexões guardadas no cofre que ainda têm senha em outra linha do `~/.myclirc` (linha repetida).
+    sobras: Vec<String>,
+    /// Por que alguma coisa ficou de fora (o cofre, a regravação do arquivo, a linha que mudou).
+    motivos: Vec<String>,
 }
 
 impl Importacao {
@@ -716,73 +765,119 @@ impl Importacao {
     }
 }
 
-/// Leva as senhas da importação ao cofre, uma a uma, e para na primeira falha (#22). Antes de cada uma, relê
-/// o arquivo: a linha que mudou desde a importação fica como está, e o cofre não é chamado para ela. Devolve
-/// as que o cofre aceitou, os aliases que ficaram com a senha no arquivo e os motivos.
-async fn levar_ao_cofre<F, Fut>(
-    path: &std::path::Path,
-    pendentes: &[SavedConnection],
-    mut ficou: Vec<String>,
-    mut gravar: F,
-) -> (Vec<SavedConnection>, Vec<String>, Vec<String>)
+/// Leva as senhas da importação ao cofre, uma a uma, e para na primeira recusa: as seguintes não são
+/// tentadas e voltam ao arquivo. Antes de cada uma, confere a linha (ela pode ter mudado enquanto o cofre
+/// respondia) e se o usuário já mexeu na senha dela (então ela não entra). Se ele mexe enquanto o cofre
+/// responde, a escrita dele é refeita por último, para ser a que vale.
+async fn levar_ao_cofre<F>(path: &Path, pendentes: &[SavedConnection], tocadas: &SenhasTocadas, mut gravar: F) -> Plano
 where
-    F: FnMut(&SavedConnection) -> Fut,
-    Fut: Future<Output = Result<(), String>>,
+    F: FnMut(&str, Option<&ConnInfo>) -> Escrita,
 {
-    let mut pulada = !ficou.is_empty();
-    let (mut guardadas, mut motivos) = (Vec::new(), Vec::new());
-    for (i, s) in pendentes.iter().enumerate() {
-        let ainda = saved::load(path).iter().any(|x| x.alias == s.alias && x.info == s.info);
-        if !ainda {
-            pulada = true;
-            ficou.push(s.alias.clone());
+    let mut plano = Plano::default();
+    let mut recusou = false;
+    for s in pendentes {
+        if tocadas.borrow().contains_key(&s.alias) {
             continue;
         }
-        match gravar(s).await {
-            Ok(()) => guardadas.push(s.clone()),
-            Err(motivo) => {
-                motivos.push(motivo);
-                ficou.extend(pendentes[i..].iter().map(|s| s.alias.clone()));
-                break;
-            }
+        let gravada = vault::without_secret(&s.info);
+        if !saved::load(path).iter().any(|x| x.alias == s.alias && x.info == gravada) {
+            plano.sem_linha.push(s.alias.clone());
+            continue;
         }
-    }
-    if pulada {
-        motivos.insert(0, MOTIVO_ARQUIVO.to_string());
-    }
-    (guardadas, ficou, motivos)
-}
-
-/// Depois do cofre: tira do arquivo as senhas que o cofre confirmou (`guardadas`) e diz o que ficou. Se a
-/// regravação falha, as senhas continuam no arquivo (e no cofre), e o motivo sai no resumo.
-fn fechar_arquivo(
-    path: &std::path::Path,
-    guardadas: &[SavedConnection],
-    mut ficou: Vec<String>,
-    mut motivos: Vec<String>,
-) -> Cofre {
-    let mut cofre = Cofre::default();
-    if !guardadas.is_empty() {
-        let entries: Vec<(&str, &ConnInfo)> = guardadas.iter().map(|s| (s.alias.as_str(), &s.info)).collect();
-        match saved::strip_passwords(path, &entries) {
-            Ok(retirada) => {
-                cofre.guardadas = retirada.feitas.len();
-                cofre.limpas = guardadas.iter().filter(|s| retirada.feitas.contains(&s.alias)).cloned().collect();
-                ficou.extend(guardadas.iter().filter(|s| !retirada.feitas.contains(&s.alias)).map(|s| s.alias.clone()));
+        if recusou {
+            plano.devolver.push(s.clone());
+            continue;
+        }
+        match gravar(&s.alias, Some(&s.info)).await {
+            Ok(()) => {
+                // o usuário pode ter mexido de novo enquanto o cofre respondia: a última marca é a que fica no cofre
+                let mut feita = tocadas.borrow().get(&s.alias).cloned();
+                if feita.is_none() {
+                    plano.guardadas.push(s.clone());
+                }
+                while let Some(valor) = feita.take() {
+                    if let Err(e) = gravar(&s.alias, valor.as_ref()).await {
+                        plano.motivos.push(format!(
+                            "Não deu para regravar a senha que você guardou em {} ({e}): confira-a no cofre.",
+                            s.alias
+                        ));
+                        break;
+                    }
+                    let agora = tocadas.borrow().get(&s.alias).cloned();
+                    if agora == Some(valor) {
+                        break;
+                    }
+                    feita = agora;
+                }
             }
             Err(e) => {
-                motivos.push(format!("Não deu para regravar o ~/.myclirc ({e}): as senhas continuam nele."));
-                ficou.extend(guardadas.iter().map(|s| s.alias.clone()));
+                // a recusa para a importação; o motivo sai sempre, mesmo se o usuário já mexeu nesta conexão
+                recusou = true;
+                plano.motivos.push(format!("Cofre de senhas do sistema indisponível ({e})."));
+                if !tocadas.borrow().contains_key(&s.alias) {
+                    plano.devolver.push(s.clone());
+                }
             }
         }
     }
-    cofre.no_arquivo = ficou;
-    cofre.motivo = (!motivos.is_empty()).then(|| motivos.join(" "));
+    plano
+}
+
+/// Depois do cofre: devolve ao arquivo a senha das recusadas, numa única escrita atômica, e monta o que
+/// ficou. Não há `await` entre conferir as marcas do usuário e escrever: a senha que ele guardou não é
+/// trocada pela da importação. Roda fora da janela (ver `importar_de`).
+///
+/// Quem o usuário apagou, renomeou ou deixou sem senha (marca `None`) não volta ao arquivo e não vai ao
+/// cofre: entra em `nao_guardadas`, para o resumo dizer que a senha será pedida ao conectar.
+fn fechar_importacao(path: &Path, pendentes: &[SavedConnection], plano: Plano, tocadas: &SenhasTocadas) -> Cofre {
+    let tocadas = tocadas.borrow();
+    let apagada = |alias: &str| tocadas.get(alias) == Some(&None);
+    let guardadas: Vec<&SavedConnection> = plano.guardadas.iter().filter(|s| !apagada(&s.alias)).collect();
+    let mut cofre = Cofre { guardadas: guardadas.len(), motivos: plano.motivos, ..Cofre::default() };
+    if !plano.sem_linha.is_empty() {
+        cofre.motivos.push("A linha do ~/.myclirc mudou ou sumiu durante a importação.".into());
+    }
+    cofre.nao_guardadas = plano.sem_linha;
+    for s in pendentes.iter().filter(|s| apagada(&s.alias)) {
+        if !cofre.nao_guardadas.contains(&s.alias) {
+            cofre.nao_guardadas.push(s.alias.clone());
+        }
+    }
+    let devolver: Vec<&SavedConnection> = plano.devolver.iter().filter(|s| !tocadas.contains_key(&s.alias)).collect();
+    let semsenha: Vec<ConnInfo> = devolver.iter().map(|s| vault::without_secret(&s.info)).collect();
+    let pares: Vec<(&str, &ConnInfo, &ConnInfo)> =
+        devolver.iter().zip(&semsenha).map(|(s, sem)| (s.alias.as_str(), sem, &s.info)).collect();
+    match saved::devolve_senhas(path, &pares) {
+        Ok(feitas) => {
+            for s in &devolver {
+                if feitas.contains(&s.alias) {
+                    cofre.no_arquivo.push(s.alias.clone());
+                } else {
+                    cofre.nao_guardadas.push(s.alias.clone());
+                }
+            }
+        }
+        Err(e) => {
+            cofre.motivos.push(format!("Não deu para regravar o ~/.myclirc ({e})."));
+            cofre.nao_guardadas.extend(devolver.iter().map(|s| s.alias.clone()));
+        }
+    }
+    // outra linha do mesmo alias ainda traz senha (linha repetida ou editada): o resumo avisa, e o arquivo fica
+    // como está. Quem voltou ao arquivo fica de fora, e quem o usuário guardou também.
+    if let Ok(texto) = std::fs::read_to_string(path) {
+        cofre.sobras = pendentes
+            .iter()
+            .filter(|s| !cofre.no_arquivo.contains(&s.alias) && !matches!(tocadas.get(&s.alias), Some(Some(_))))
+            .filter(|s| saved::sobra_senha(&texto, &s.alias))
+            .map(|s| s.alias.clone())
+            .collect();
+    }
     cofre
 }
 
-/// O resumo da importação: o que entrou, o que já existia, o que pediu senha e o que ficou com a senha
-/// no `~/.myclirc` (com o motivo). Sem conexão ficando com senha no arquivo, não fala de senha.
+/// O resumo da importação: o que entrou, o que já existia, o que pediu senha e o que aconteceu com as senhas
+/// (guardadas no cofre, de volta ao `~/.myclirc`, não guardadas, sobras de linha repetida), com o motivo.
+/// Sem senha levada ao cofre, não fala de senha.
 fn resumo_importacao(origem: &str, merged: &dbeaver::Merged, sem_senha: usize, cofre: &Cofre) -> String {
     let mut text = format!("{} conexão(ões) importada(s) do {origem}.", merged.added.len());
     if !merged.kept.is_empty() {
@@ -800,10 +895,23 @@ fn resumo_importacao(origem: &str, merged: &dbeaver::Merged, sem_senha: usize, c
             cofre.no_arquivo.len(),
             cofre.no_arquivo.join(", ")
         ));
-        if let Some(motivo) = &cofre.motivo {
-            text.push(' ');
-            text.push_str(motivo);
-        }
+    }
+    if !cofre.nao_guardadas.is_empty() {
+        text.push_str(&format!(
+            " A senha de {} conexão(ões) não foi guardada e será pedida ao conectar: {}.",
+            cofre.nao_guardadas.len(),
+            cofre.nao_guardadas.join(", ")
+        ));
+    }
+    if !cofre.sobras.is_empty() {
+        text.push_str(&format!(
+            " Ainda há senha no ~/.myclirc de {} (linha repetida ou editada com senha); ficou como estava.",
+            cofre.sobras.join(", ")
+        ));
+    }
+    for motivo in &cofre.motivos {
+        text.push(' ');
+        text.push_str(motivo);
     }
     text
 }
@@ -834,11 +942,11 @@ mod tests {
     }
 
     #[test]
-    fn cofre_que_falhou_lista_quem_ficou_com_a_senha_e_o_motivo() {
+    fn cofre_que_recusou_lista_quem_voltou_ao_arquivo_e_o_motivo() {
         let cofre = Cofre {
             guardadas: 0,
             no_arquivo: vec!["prod".into(), "homolog".into()],
-            motivo: Some(unavailable("sem Secret Service")),
+            motivos: vec![format!("Cofre de senhas do sistema indisponível ({}).", "sem Secret Service")],
             ..Cofre::default()
         };
         let text = resumo_importacao("DataGrip", &merged(&["prod", "homolog"], &[]), 0, &cofre);
@@ -848,29 +956,51 @@ mod tests {
     }
 
     #[test]
-    fn fechar_arquivo_tira_so_o_que_o_cofre_confirmou() {
-        let pasta = tempfile::tempdir().unwrap();
+    fn senha_que_nao_foi_guardada_diz_que_sera_pedida_ao_conectar() {
+        let cofre = Cofre {
+            nao_guardadas: vec!["prod".into()],
+            motivos: vec!["A linha do ~/.myclirc mudou ou sumiu durante a importação.".into()],
+            ..Cofre::default()
+        };
+        let text = resumo_importacao("DBeaver", &merged(&["prod"], &[]), 0, &cofre);
+        assert!(text.contains("A senha de 1 conexão(ões) não foi guardada e será pedida ao conectar: prod."), "{text}");
+        assert!(text.ends_with("mudou ou sumiu durante a importação."), "{text}");
+        let sem = resumo_importacao("DBeaver", &merged(&["a"], &[]), 0, &Cofre::default());
+        assert!(!sem.contains("será pedida") && !sem.contains("ficaram"), "{sem}");
+    }
+
+    #[test]
+    fn sobra_de_linha_repetida_aparece_no_resumo() {
+        let cofre = Cofre { guardadas: 1, sobras: vec!["a".into()], ..Cofre::default() };
+        let text = resumo_importacao("DBeaver", &merged(&["a"], &[]), 0, &cofre);
+        assert!(text.contains("Ainda há senha no ~/.myclirc de a"), "{text}");
+    }
+
+    /// Uma escrita já pronta: o cofre de teste responde na hora, sem tocar no cofre do sistema.
+    fn pronta(r: Result<(), String>) -> Escrita {
+        Box::pin(std::future::ready(r))
+    }
+
+    fn tocadas_vazias() -> SenhasTocadas {
+        Rc::new(RefCell::new(HashMap::new()))
+    }
+
+    /// A linha que a importação grava para `url`, sem a senha (a forma exata que `edit_text` escreve).
+    fn linha_sem_senha(alias: &str, url: &str) -> String {
+        let sem = vault::without_secret(&ConnInfo::from_url(url).unwrap());
+        format!("{alias} = {}\n", sem.to_url())
+    }
+
+    /// A linha como fica depois da devolução: a mesma conexão, com a senha de `url`.
+    fn linha_com_senha(alias: &str, url: &str) -> String {
+        format!("{alias} = {}\n", ConnInfo::from_url(url).unwrap().to_url())
+    }
+
+    /// Um `~/.myclirc` só com as linhas dadas, depois do cabeçalho da seção.
+    fn arquivo_com(pasta: &tempfile::TempDir, linhas: &str) -> std::path::PathBuf {
         let path = pasta.path().join("myclirc");
-        std::fs::write(&path, "[alias_dsn]\nok = mysql://u:s3nha-sintetica@h/\n").unwrap();
-        let guardadas =
-            [SavedConnection { alias: "ok".into(), info: ConnInfo::from_url("mysql://u:s3nha-sintetica@h/").unwrap() }];
-        // `depois` é um alias que ficou com a senha por outro motivo (ilegível): entra na lista, sem motivo do cofre
-        let cofre = fechar_arquivo(&path, &guardadas, vec!["depois".into()], vec![]);
-        assert_eq!(
-            (cofre.guardadas, cofre.no_arquivo.as_slice(), cofre.motivo),
-            (1, &["depois".to_string()][..], None)
-        );
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), "[alias_dsn]\nok = mysql://u@h/\n");
-        // a regravação falha: a senha continua no arquivo, e o motivo diz isso
-        std::fs::write(&path, "[alias_dsn]\nfalhou = mysql://u:outra@h/\n").unwrap();
-        std::fs::create_dir(pasta.path().join("myclirc.tmp")).unwrap();
-        let pendente =
-            [SavedConnection { alias: "falhou".into(), info: ConnInfo::from_url("mysql://u:outra@h/").unwrap() }];
-        let cofre = fechar_arquivo(&path, &pendente, vec![], vec![]);
-        assert_eq!((cofre.guardadas, cofre.no_arquivo.as_slice()), (0, &["falhou".to_string()][..]));
-        let motivo = cofre.motivo.unwrap_or_default();
-        assert!(motivo.contains("continuam nele"), "{motivo}");
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), "[alias_dsn]\nfalhou = mysql://u:outra@h/\n");
+        std::fs::write(&path, format!("[alias_dsn]\n{linhas}")).unwrap();
+        path
     }
 
     fn sc(alias: &str, url: &str) -> SavedConnection {
@@ -888,91 +1018,333 @@ mod tests {
         }
     }
 
-    fn arquivo_com_tres(dir: &tempfile::TempDir) -> std::path::PathBuf {
-        let path = dir.path().join("myclirc");
-        std::fs::write(&path, "[alias_dsn]\na = mysql://u:1@h/\nb = mysql://u:2@h/\nc = mysql://u:3@h/\n").unwrap();
-        path
-    }
-
     #[test]
-    fn cofre_aceita_todas_e_o_arquivo_fica_sem_senha() {
+    fn cofre_aceita_todas_e_o_arquivo_nunca_tem_senha() {
         let pasta = tempfile::tempdir().unwrap();
-        let path = pasta.path().join("myclirc");
-        std::fs::write(&path, "[alias_dsn]\na = mysql://u:1@h/\nb = mysql://u:2@h/\n").unwrap();
-        let pendentes = [sc("a", "mysql://u:1@h/"), sc("b", "mysql://u:2@h/")];
+        let path = arquivo_com(&pasta, "");
+        // as senhas saem de `found` como na importação: o cofre recebe a senha, e o arquivo, só a linha
+        let found = [sc("a", "mysql://u:s3nha-a@h/"), sc("b", "mysql://u:s3nha-b@h/")];
+        let (_merged, pendentes) = vault::preparar_importacao(&path, &found).unwrap();
         let mut no_cofre: HashMap<String, String> = HashMap::new();
-        let (guardadas, ficou, motivos) = bloqueia(levar_ao_cofre(&path, &pendentes, vec![], |s| {
-            no_cofre.insert(s.alias.clone(), s.info.password.clone().unwrap_or_default());
-            std::future::ready(Ok(()))
+        let plano = bloqueia(levar_ao_cofre(&path, &pendentes, &tocadas_vazias(), |alias, info| {
+            // durante a espera do cofre, nenhuma senha está no arquivo
+            let texto = std::fs::read_to_string(&path).unwrap();
+            assert!(!texto.contains("s3nha-a") && !texto.contains("s3nha-b"), "{texto}");
+            no_cofre.insert(alias.to_string(), info.and_then(|i| i.password.clone()).unwrap_or_default());
+            pronta(Ok(()))
         }));
-        assert!(ficou.is_empty() && motivos.is_empty(), "{ficou:?} {motivos:?}");
-        assert_eq!(no_cofre.get("a").map(String::as_str), Some("1"));
-        assert_eq!(no_cofre.get("b").map(String::as_str), Some("2"));
-        let cofre = fechar_arquivo(&path, &guardadas, ficou, motivos);
-        assert_eq!((cofre.guardadas, cofre.limpas.len()), (2, 2));
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), "[alias_dsn]\na = mysql://u@h/\nb = mysql://u@h/\n");
-    }
-
-    #[test]
-    fn cofre_que_falha_no_segundo_para_e_o_resto_fica_no_arquivo() {
-        let pasta = tempfile::tempdir().unwrap();
-        let path = arquivo_com_tres(&pasta);
-        let pendentes = [sc("a", "mysql://u:1@h/"), sc("b", "mysql://u:2@h/"), sc("c", "mysql://u:3@h/")];
-        let mut chamadas = Vec::new();
-        let (guardadas, ficou, motivos) = bloqueia(levar_ao_cofre(&path, &pendentes, vec![], |s| {
-            chamadas.push(s.alias.clone());
-            std::future::ready(if s.alias == "b" { Err("cofre trancado".to_string()) } else { Ok(()) })
-        }));
-        // o cofre não é chamado para `c`: para na primeira falha
-        assert_eq!(chamadas, ["a", "b"]);
-        assert_eq!(guardadas.iter().map(|s| s.alias.as_str()).collect::<Vec<_>>(), ["a"]);
-        assert_eq!(
-            (ficou.as_slice(), motivos.as_slice()),
-            (&["b".to_string(), "c".to_string()][..], &["cofre trancado".to_string()][..])
-        );
-        let cofre = fechar_arquivo(&path, &guardadas, ficou, motivos);
-        assert_eq!((cofre.guardadas, cofre.no_arquivo.as_slice()), (1, &["b".to_string(), "c".to_string()][..]));
-        // a senha de `a` saiu; as de `b` e `c` seguem no arquivo, e o aviso diz o motivo
-        assert!(cofre.motivo.as_deref().is_some_and(|m| m.contains("cofre trancado")));
+        assert_eq!(no_cofre.get("a").map(String::as_str), Some("s3nha-a"));
+        assert_eq!(no_cofre.get("b").map(String::as_str), Some("s3nha-b"));
+        let cofre = fechar_importacao(&path, &pendentes, plano, &tocadas_vazias());
+        assert_eq!((cofre.guardadas, cofre.no_arquivo.len(), cofre.nao_guardadas.len()), (2, 0, 0));
         assert_eq!(
             std::fs::read_to_string(&path).unwrap(),
-            "[alias_dsn]\na = mysql://u@h/\nb = mysql://u:2@h/\nc = mysql://u:3@h/\n"
+            format!(
+                "[alias_dsn]\n{}{}",
+                linha_sem_senha("a", "mysql://u:s3nha-a@h/"),
+                linha_sem_senha("b", "mysql://u:s3nha-b@h/")
+            )
         );
+    }
+
+    #[test]
+    fn recusa_no_segundo_de_tres_devolve_o_resto_ao_arquivo() {
+        let pasta = tempfile::tempdir().unwrap();
+        let linhas = [
+            linha_sem_senha("a", "mysql://u:1@h/"),
+            linha_sem_senha("b", "mysql://u:2@h/"),
+            linha_sem_senha("c", "mysql://u:3@h/"),
+        ];
+        let path = arquivo_com(&pasta, &linhas.concat());
+        let pendentes = [sc("a", "mysql://u:1@h/"), sc("b", "mysql://u:2@h/"), sc("c", "mysql://u:3@h/")];
+        let mut chamadas = Vec::new();
+        let plano = bloqueia(levar_ao_cofre(&path, &pendentes, &tocadas_vazias(), |alias, _| {
+            chamadas.push(alias.to_string());
+            pronta(if alias == "b" { Err("cofre trancado".to_string()) } else { Ok(()) })
+        }));
+        // o cofre não é chamado para `c`: para na primeira recusa
+        assert_eq!(chamadas, ["a", "b"]);
+        let cofre = fechar_importacao(&path, &pendentes, plano, &tocadas_vazias());
+        assert_eq!((cofre.guardadas, cofre.no_arquivo.as_slice()), (1, &["b".to_string(), "c".to_string()][..]));
+        assert!(cofre.motivos.iter().any(|m| m.contains("cofre trancado")), "{:?}", cofre.motivos);
+        // a senha de `a` ficou no cofre; as de `b` e `c` voltaram ao arquivo (na forma que o app grava)
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            format!(
+                "[alias_dsn]\n{}{}{}",
+                linha_sem_senha("a", "mysql://u:1@h/"),
+                linha_com_senha("b", "mysql://u:2@h/"),
+                linha_com_senha("c", "mysql://u:3@h/")
+            )
+        );
+    }
+
+    #[test]
+    fn linha_mudada_durante_a_recusa_nao_e_sobrescrita() {
+        // o usuário troca a linha, ou apaga o alias, enquanto o cofre recusa a senha
+        for editada in ["a = mysql://u@outro/\n", ""] {
+            let pasta = tempfile::tempdir().unwrap();
+            let path = arquivo_com(&pasta, &linha_sem_senha("a", "mysql://u:1@h/"));
+            let pendentes = [sc("a", "mysql://u:1@h/")];
+            let plano = bloqueia(levar_ao_cofre(&path, &pendentes, &tocadas_vazias(), |_, _| {
+                std::fs::write(&path, format!("[alias_dsn]\n{editada}")).unwrap();
+                pronta(Err("cofre trancado".to_string()))
+            }));
+            let cofre = fechar_importacao(&path, &pendentes, plano, &tocadas_vazias());
+            assert_eq!(cofre.nao_guardadas, ["a"], "{editada:?}");
+            assert!(cofre.no_arquivo.is_empty());
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), format!("[alias_dsn]\n{editada}"));
+        }
+    }
+
+    #[test]
+    fn linha_que_o_arquivo_nao_le_vira_nao_guardada_sem_chamar_o_cofre() {
+        let pasta = tempfile::tempdir().unwrap();
+        let path = arquivo_com(&pasta, "outra = mysql://u@h/\n");
+        let pendentes = [sc("a", "mysql://u:1@h/")];
+        let mut chamadas = 0;
+        let plano = bloqueia(levar_ao_cofre(&path, &pendentes, &tocadas_vazias(), |_, _| {
+            chamadas += 1;
+            pronta(Ok(()))
+        }));
+        assert_eq!(chamadas, 0);
+        let cofre = fechar_importacao(&path, &pendentes, plano, &tocadas_vazias());
+        assert_eq!(cofre.nao_guardadas, ["a"]);
+    }
+
+    #[test]
+    fn falha_de_escrita_na_devolucao_vira_nao_guardada() {
+        let pasta = tempfile::tempdir().unwrap();
+        let path = arquivo_com(&pasta, &linha_sem_senha("a", "mysql://u:1@h/"));
+        let pendentes = [sc("a", "mysql://u:1@h/")];
+        let plano =
+            bloqueia(levar_ao_cofre(&path, &pendentes, &tocadas_vazias(), |_, _| pronta(Err("recusado".to_string()))));
+        std::fs::create_dir(pasta.path().join("myclirc.tmp")).unwrap();
+        let cofre = fechar_importacao(&path, &pendentes, plano, &tocadas_vazias());
+        assert_eq!(cofre.nao_guardadas, ["a"]);
+        assert!(cofre.motivos.iter().any(|m| m.contains("Não deu para regravar")), "{:?}", cofre.motivos);
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            format!("[alias_dsn]\n{}", linha_sem_senha("a", "mysql://u:1@h/"))
+        );
+    }
+
+    #[test]
+    fn linha_repetida_com_senha_aparece_como_sobra() {
+        let pasta = tempfile::tempdir().unwrap();
+        // a última linha do alias (a que vale) é a gravada; a primeira ainda traz senha
+        let path = arquivo_com(&pasta, "a = mysql://u:outra@h/\na = mysql://u@h/\n");
+        let pendentes = [sc("a", "mysql://u:1@h/")];
+        let plano = bloqueia(levar_ao_cofre(&path, &pendentes, &tocadas_vazias(), |_, _| pronta(Ok(()))));
+        let cofre = fechar_importacao(&path, &pendentes, plano, &tocadas_vazias());
+        assert_eq!((cofre.guardadas, cofre.sobras.as_slice()), (1, &["a".to_string()][..]));
+        // o arquivo fica como estava; o resumo é que avisa
+        assert!(std::fs::read_to_string(&path).unwrap().contains("a = mysql://u:outra@h/"));
+    }
+
+    #[test]
+    fn renomear_ou_apagar_durante_a_espera_do_cofre_manda_remover_a_senha() {
+        let pasta = tempfile::tempdir().unwrap();
+        let path = arquivo_com(&pasta, &linha_sem_senha("a", "mysql://u:1@h/"));
+        let pendentes = [sc("a", "mysql://u:1@h/")];
+        let tocadas = tocadas_vazias();
+        let mut escritas: Vec<Option<String>> = Vec::new();
+        let plano = bloqueia(levar_ao_cofre(&path, &pendentes, &tocadas, |alias, info| {
+            escritas.push(info.and_then(|i| i.password.clone()));
+            // o usuário renomeia (ou apaga) a conexão enquanto o cofre aceita a senha da importação
+            if escritas.len() == 1 {
+                tocadas.borrow_mut().insert(alias.to_string(), None);
+            }
+            pronta(Ok(()))
+        }));
+        // a remoção vem depois da gravação da importação: é ela que fica no cofre, então a senha não foi guardada
+        assert_eq!(escritas, [Some("1".to_string()), None]);
+        let cofre = fechar_importacao(&path, &pendentes, plano, &tocadas);
+        assert_eq!((cofre.guardadas, cofre.no_arquivo.len()), (0, 0));
+        assert_eq!(cofre.nao_guardadas, ["a"]);
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            format!("[alias_dsn]\n{}", linha_sem_senha("a", "mysql://u:1@h/"))
+        );
+    }
+
+    #[test]
+    fn regravacao_do_usuario_que_falha_aparece_no_resumo() {
+        let pasta = tempfile::tempdir().unwrap();
+        let path = arquivo_com(&pasta, &linha_sem_senha("a", "mysql://u:1@h/"));
+        let pendentes = [sc("a", "mysql://u:1@h/")];
+        let tocadas = tocadas_vazias();
+        let mut chamadas = 0;
+        let plano = bloqueia(levar_ao_cofre(&path, &pendentes, &tocadas, |alias, _| {
+            chamadas += 1;
+            if chamadas == 1 {
+                tocadas.borrow_mut().insert(alias.to_string(), Some(ConnInfo::from_url("mysql://u:dele@h/").unwrap()));
+                pronta(Ok(()))
+            } else {
+                pronta(Err("cofre trancado".to_string()))
+            }
+        }));
+        let cofre = fechar_importacao(&path, &pendentes, plano, &tocadas);
+        assert!(
+            cofre.motivos.iter().any(|m| m.contains("regravar a senha que você guardou em a")),
+            "{:?}",
+            cofre.motivos
+        );
+        assert_eq!((cofre.guardadas, cofre.no_arquivo.len()), (0, 0));
+    }
+
+    #[test]
+    fn senha_guardada_pelo_usuario_antes_da_importacao_chegar_nao_e_trocada() {
+        let pasta = tempfile::tempdir().unwrap();
+        let path = arquivo_com(&pasta, "a = mysql://u@h/\nb = mysql://u@h/\n");
+        let pendentes = [sc("a", "mysql://u:1@h/"), sc("b", "mysql://u:2@h/")];
+        let tocadas = tocadas_vazias();
+        tocadas.borrow_mut().insert("a".into(), Some(ConnInfo::from_url("mysql://u:dele@h/").unwrap()));
+        let mut chamadas = Vec::new();
+        let plano = bloqueia(levar_ao_cofre(&path, &pendentes, &tocadas, |alias, _| {
+            chamadas.push(alias.to_string());
+            pronta(Ok(()))
+        }));
+        // o cofre nem é chamado para `a`
+        assert_eq!(chamadas, ["b"]);
+        let cofre = fechar_importacao(&path, &pendentes, plano, &tocadas);
+        // `a` não entra nem como guardada nem como não guardada: a senha dela é a que o usuário guardou
+        assert_eq!((cofre.guardadas, cofre.nao_guardadas.len(), cofre.no_arquivo.len()), (1, 0, 0));
+        assert!(cofre.sobras.is_empty(), "{:?}", cofre.sobras);
+    }
+
+    #[test]
+    fn usuario_que_guarda_enquanto_o_cofre_aceita_fica_com_a_senha_dele() {
+        let pasta = tempfile::tempdir().unwrap();
+        let path = arquivo_com(&pasta, "a = mysql://u@h/\n");
+        let pendentes = [sc("a", "mysql://u:1@h/")];
+        let tocadas = tocadas_vazias();
+        let mut escritas: Vec<(String, Option<String>)> = Vec::new();
+        let plano = bloqueia(levar_ao_cofre(&path, &pendentes, &tocadas, |alias, info| {
+            escritas.push((alias.to_string(), info.and_then(|i| i.password.clone())));
+            // o usuário guarda a senha dele enquanto o cofre responde à da importação
+            if escritas.len() == 1 {
+                tocadas.borrow_mut().insert("a".into(), Some(ConnInfo::from_url("mysql://u:dele@h/").unwrap()));
+            }
+            pronta(Ok(()))
+        }));
+        // a da importação foi pedida, e a do usuário é refeita por último: é a que fica no cofre
+        assert_eq!(escritas, [("a".to_string(), Some("1".to_string())), ("a".to_string(), Some("dele".to_string()))]);
+        let cofre = fechar_importacao(&path, &pendentes, plano, &tocadas);
+        assert_eq!((cofre.guardadas, cofre.nao_guardadas.len(), cofre.no_arquivo.len()), (0, 0, 0));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "[alias_dsn]\na = mysql://u@h/\n");
+    }
+
+    #[test]
+    fn usuario_que_guarda_enquanto_o_cofre_recusa_nao_recebe_a_senha_de_volta() {
+        let pasta = tempfile::tempdir().unwrap();
+        let path = arquivo_com(&pasta, "a = mysql://u@h/\n");
+        let pendentes = [sc("a", "mysql://u:1@h/")];
+        let tocadas = tocadas_vazias();
+        let plano = bloqueia(levar_ao_cofre(&path, &pendentes, &tocadas, |alias, _| {
+            tocadas.borrow_mut().insert(alias.to_string(), Some(ConnInfo::from_url("mysql://u:dele@h/").unwrap()));
+            pronta(Err("cofre trancado".to_string()))
+        }));
+        let cofre = fechar_importacao(&path, &pendentes, plano, &tocadas);
+        // a senha da importação não volta ao arquivo por cima da que o usuário guardou
+        assert_eq!((cofre.no_arquivo.len(), cofre.nao_guardadas.len()), (0, 0));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "[alias_dsn]\na = mysql://u@h/\n");
     }
 
     #[test]
     fn linha_editada_durante_o_cofre_fica_como_esta_e_o_cofre_nao_e_chamado_para_ela() {
         let pasta = tempfile::tempdir().unwrap();
-        let path = arquivo_com_tres(&pasta);
+        let path = arquivo_com(&pasta, "a = mysql://u@h/\nb = mysql://u@h/\nc = mysql://u@h/\n");
         let pendentes = [sc("a", "mysql://u:1@h/"), sc("b", "mysql://u:2@h/")];
         let mut chamadas = Vec::new();
-        let (guardadas, ficou, motivos) = bloqueia(levar_ao_cofre(&path, &pendentes, vec![], |s| {
-            chamadas.push(s.alias.clone());
-            if s.alias == "a" {
+        let plano = bloqueia(levar_ao_cofre(&path, &pendentes, &tocadas_vazias(), |alias, _| {
+            chamadas.push(alias.to_string());
+            if alias == "a" {
                 // o usuário troca a senha de `b` enquanto o cofre responde a `a`
-                std::fs::write(&path, "[alias_dsn]\na = mysql://u:1@h/\nb = mysql://u:nova@h/\nc = mysql://u:3@h/\n")
+                std::fs::write(&path, "[alias_dsn]\na = mysql://u@h/\nb = mysql://u:nova@h/\nc = mysql://u@h/\n")
                     .unwrap();
             }
-            std::future::ready(Ok(()))
+            pronta(Ok(()))
         }));
         assert_eq!(chamadas, ["a"]);
-        assert_eq!(ficou, ["b"]);
-        assert_eq!(motivos, [MOTIVO_ARQUIVO]);
-        let cofre = fechar_arquivo(&path, &guardadas, ficou, motivos);
+        let cofre = fechar_importacao(&path, &pendentes, plano, &tocadas_vazias());
         assert_eq!(cofre.guardadas, 1);
-        // a senha nova de `b` não foi tocada, e a de `a` saiu
+        // a senha nova de `b` não foi tocada, e a de `a` foi para o cofre
         assert_eq!(
             std::fs::read_to_string(&path).unwrap(),
-            "[alias_dsn]\na = mysql://u@h/\nb = mysql://u:nova@h/\nc = mysql://u:3@h/\n"
+            "[alias_dsn]\na = mysql://u@h/\nb = mysql://u:nova@h/\nc = mysql://u@h/\n"
         );
     }
 
     #[test]
-    fn motivo_do_arquivo_aparece_so_quando_ha_quem_ficou() {
+    fn senha_apagada_antes_da_importacao_chegar_vai_a_nao_guardadas() {
+        let pasta = tempfile::tempdir().unwrap();
+        let path = arquivo_com(&pasta, &linha_sem_senha("a", "mysql://u:1@h/"));
+        let pendentes = [sc("a", "mysql://u:1@h/")];
+        let tocadas = tocadas_vazias();
+        // o usuário abriu "Editar" e salvou sem senha (ou renomeou) antes de o cofre responder
+        tocadas.borrow_mut().insert("a".into(), None);
+        let mut chamadas = 0;
+        let plano = bloqueia(levar_ao_cofre(&path, &pendentes, &tocadas, |_, _| {
+            chamadas += 1;
+            pronta(Ok(()))
+        }));
+        assert_eq!(chamadas, 0);
+        let cofre = fechar_importacao(&path, &pendentes, plano, &tocadas);
+        // a senha da importação não volta ao arquivo, e o resumo diz que ela não foi guardada
+        assert_eq!((cofre.guardadas, cofre.no_arquivo.len()), (0, 0));
+        assert_eq!(cofre.nao_guardadas, ["a"]);
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            format!("[alias_dsn]\n{}", linha_sem_senha("a", "mysql://u:1@h/"))
+        );
+    }
+
+    #[test]
+    fn usuario_que_apaga_enquanto_o_cofre_recusa_vai_a_nao_guardadas_sem_voltar_ao_arquivo() {
+        let pasta = tempfile::tempdir().unwrap();
+        let path = arquivo_com(&pasta, "a = mysql://u@h/\n");
+        let pendentes = [sc("a", "mysql://u:1@h/")];
+        let tocadas = tocadas_vazias();
+        let plano = bloqueia(levar_ao_cofre(&path, &pendentes, &tocadas, |alias, _| {
+            tocadas.borrow_mut().insert(alias.to_string(), None);
+            pronta(Err("cofre trancado".to_string()))
+        }));
+        let cofre = fechar_importacao(&path, &pendentes, plano, &tocadas);
+        assert_eq!((cofre.guardadas, cofre.no_arquivo.len()), (0, 0));
+        assert_eq!(cofre.nao_guardadas, ["a"]);
+        assert!(cofre.motivos.iter().any(|m| m.contains("cofre trancado")), "{:?}", cofre.motivos);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "[alias_dsn]\na = mysql://u@h/\n");
+    }
+
+    #[test]
+    fn recusa_com_linha_repetida_com_senha_vai_a_nao_guardadas_e_sobras() {
+        let pasta = tempfile::tempdir().unwrap();
+        let texto = "[alias_dsn]\na = mysql://u:outra@h/\na = mysql://u@h/\n";
+        let path = pasta.path().join("myclirc");
+        std::fs::write(&path, texto).unwrap();
+        let pendentes = [sc("a", "mysql://u:1@h/")];
+        let plano = bloqueia(levar_ao_cofre(&path, &pendentes, &tocadas_vazias(), |_, _| {
+            pronta(Err("cofre trancado".to_string()))
+        }));
+        let cofre = fechar_importacao(&path, &pendentes, plano, &tocadas_vazias());
+        // a devolução não mexe em alias com mais de uma linha: a senha fica como estava, e o resumo avisa
+        assert_eq!((cofre.guardadas, cofre.no_arquivo.len()), (0, 0));
+        assert_eq!(cofre.nao_guardadas, ["a"]);
+        assert_eq!(cofre.sobras, ["a"]);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), texto);
+    }
+
+    #[test]
+    fn motivo_aparece_no_fim_do_resumo_so_quando_ha_motivo() {
         let sem = resumo_importacao("DBeaver", &merged(&["a"], &[]), 0, &Cofre::default());
-        assert!(!sem.contains("ficaram"), "{sem}");
-        let cofre = Cofre { no_arquivo: vec!["a".into()], motivo: Some(MOTIVO_ARQUIVO.into()), ..Cofre::default() };
+        assert!(!sem.contains("ficaram") && !sem.contains("regravar"), "{sem}");
+        let cofre = Cofre {
+            no_arquivo: vec!["a".into()],
+            motivos: vec!["Não deu para regravar o ~/.myclirc (x).".into()],
+            ..Cofre::default()
+        };
         let com = resumo_importacao("DBeaver", &merged(&["a"], &[]), 0, &cofre);
-        assert!(com.ends_with(MOTIVO_ARQUIVO), "{com}");
+        assert!(com.ends_with("Não deu para regravar o ~/.myclirc (x)."), "{com}");
     }
 }

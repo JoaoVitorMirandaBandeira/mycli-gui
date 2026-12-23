@@ -227,6 +227,9 @@ pub struct MainWindow {
     /// Senhas digitadas com "Guardar no cofre do sistema" (#22), por alias: (usuário@host:porta, senha). Só
     /// vão ao cofre quando a conexão abre com elas; um `1045` ou a troca de conexão tira a pendência.
     senhas_a_guardar: HashMap<String, (String, String)>,
+    /// Senhas que o usuário guardou ou apagou durante uma importação que espera o cofre (#22). A tarefa da
+    /// importação lê este mapa antes de cada escrita, e ele sobrevive à janela (por isso é `Rc`).
+    senhas_tocadas: connections::SenhasTocadas,
     /// Conexões salvas marcadas como somente leitura (`connections` do `state.json`, #30).
     read_only: HashSet<String>,
     environments: HashMap<String, state_file::Environment>,
@@ -344,6 +347,7 @@ impl MainWindow {
             prompting_frase: HashSet::new(),
             frases_a_guardar: HashMap::new(),
             senhas_a_guardar: HashMap::new(),
+            senhas_tocadas: Default::default(),
             read_only,
             environments: state_file::environments(&doc),
             handle: window.window_handle(),
@@ -1589,6 +1593,7 @@ impl MainWindow {
             prompting_frase: HashSet::new(),
             frases_a_guardar: HashMap::new(),
             senhas_a_guardar: HashMap::new(),
+            senhas_tocadas: Default::default(),
             read_only: HashSet::new(),
             environments: HashMap::new(),
             handle: window.window_handle(),
@@ -1893,6 +1898,42 @@ mod tests {
         cx.update(|cx| view.update(cx, |w, _| pendente(w)));
         cx.update(|cx| view.update(cx, |w, _| w.forget_password("alvo-teste")));
         assert!(!tem(cx), "a conexão apagada manteve a pendência");
+    }
+
+    /// A senha pendente de "Guardar" (#22), com a conexão aberta com ela, pede a gravação ao cofre uma vez só:
+    /// as passadas seguintes, já sem pendência, não gravam de novo. O gravador do teste só anota a chamada.
+    #[gpui_kit::test]
+    fn senha_guardada_pede_a_gravacao_ao_cofre_uma_vez(cx: &mut TestAppContext) {
+        use mygui_db::TlsState;
+        let (_handle, view) = janela_de_estado(cx);
+        let sem = ConnInfo::from_url("mysql://root@127.0.0.1:1/demo").unwrap();
+        let com = ConnInfo::from_url("mysql://root:senha-sintetica@127.0.0.1:1/demo").unwrap();
+        // a conexão salva não traz senha: é dela que o cofre passa a ser a fonte
+        cx.update(|cx| {
+            view.update(cx, |w, _| {
+                w.saved = vec![SavedConnection { alias: "alvo-teste".into(), info: sem.clone() }];
+                w.senhas_a_guardar.insert("alvo-teste".into(), (password::identity(&com), "senha-sintetica".into()));
+            })
+        });
+        let conn = cx.update(|cx| cx.new(|cx| Connection::new(com.clone(), Some("alvo-teste".into()), cx)));
+        cx.update(|cx| {
+            conn.update(cx, |c, cx| {
+                c.status = Status::Connected { version: "teste".into(), tls: TlsState::Plain };
+                cx.notify();
+            })
+        });
+        let mut gravacoes: Vec<(String, String)> = Vec::new();
+        for _ in 0..2 {
+            cx.update(|cx| {
+                view.update(cx, |w, cx| {
+                    w.senha_em_uso_com(&conn, cx, |_, alias, info, _| {
+                        gravacoes.push((alias.to_string(), info.password.clone().unwrap_or_default()));
+                    })
+                })
+            });
+        }
+        assert_eq!(gravacoes, [("alvo-teste".to_string(), "senha-sintetica".to_string())]);
+        assert!(!cx.update(|cx| view.read(cx).senhas_a_guardar.contains_key("alvo-teste")));
     }
 
     /// A janela de teste abre sem nenhum diálogo: qualquer alerta que um teste confere é deste teste, e não de
