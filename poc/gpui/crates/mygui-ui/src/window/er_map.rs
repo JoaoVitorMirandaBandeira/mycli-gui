@@ -42,7 +42,7 @@ impl MainWindow {
         if self.map.take().is_none() && !painel && !comparacao {
             return false;
         }
-        window.focus(&self.active_tab().read(cx).editor.focus_handle(cx), cx);
+        self.focar_aba_ativa(window, cx);
         cx.notify();
         true
     }
@@ -53,6 +53,10 @@ impl MainWindow {
         cx: &mut Context<Self>,
         executar: impl FnOnce(&mut crate::tab::Tab, &mut Window, &mut Context<crate::tab::Tab>),
     ) {
+        // com o editor de tabela cobrindo a aba ativa, nenhuma consulta dela roda (F5, Ctrl+Enter...)
+        if self.editor_na_aba_ativa() {
+            return;
+        }
         if !self.revelar_aba(window, cx) {
             self.active_tab().update(cx, |t, cx| executar(t, window, cx));
         }
@@ -73,6 +77,11 @@ impl MainWindow {
     }
 
     pub fn open_er_map(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // a tela do editor de tabela cobre a aba: o mapa não abre por baixo dela (nem a tira do rascunho)
+        if self.editor_na_aba_ativa() {
+            self.avisar_editor("Feche o editor de tabela antes de abrir o mapa do banco.", cx);
+            return;
+        }
         // a comparação cobre o editor como o mapa: não ficam as duas telas juntas
         self.fechar_comparacao(cx);
         let connection = self.active_connection(cx);

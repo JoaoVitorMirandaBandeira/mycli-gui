@@ -2,6 +2,7 @@
 //! edição pela grade.
 //! TLS em Rust puro (rustls), para não depender da versão do OpenSSL de cada sistema.
 pub mod ai_grant;
+pub mod alteracao;
 pub mod applog;
 pub mod beekeeper;
 mod conferencia;
@@ -44,7 +45,7 @@ pub use introspect::{IncomingFk, IndexInfo, MCP_STATEMENT_SECS};
 pub use plan::{Measure, PlanReport, ServerInfo, Tabular, Warning};
 pub use saved::SavedConnection;
 pub use schema::{ColumnInfo, Schema, TableInfo};
-pub use schema_read::Leitura;
+pub use schema_read::{Leitura, LeituraTabela};
 pub use session::{ConnectionTest, Origin, ResultSet, Row, Session, kill_query, test_connection};
 
 pub use palette::{CatalogKind, CatalogObject};

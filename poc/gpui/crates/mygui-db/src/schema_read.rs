@@ -10,6 +10,7 @@ use mygui_core::schema_diff::{
     Banco, ChaveEstrangeira, Codigo, Coluna, ColunaGerada, ColunaIndice, Indice, Padrao, Tabela, TipoCodigo,
 };
 use mygui_core::sql::{Token, TokenKind, lex};
+use mygui_core::table_edit::{Item, Sobra, sobras_do_show_create};
 use mysql::Conn;
 use mysql::prelude::Queryable;
 
@@ -103,7 +104,14 @@ struct ColunaBruta {
     comentario: String,
     collation: Option<String>,
     geracao: Option<String>,
+    /// Padrão binário literal (`binary`/`varbinary`): o `padrao` não vem do `information_schema`
+    /// (fica `None`) e o valor sai do `SHOW CREATE TABLE`, em `PadroesBinarios`.
+    binario_literal: bool,
 }
+
+/// Padrões binários literais lidos do `SHOW CREATE TABLE`, por (tabela, coluna). Coluna que não
+/// está aqui não se leu: o padrão dela não se garante.
+type PadroesBinarios = HashMap<(String, String), Padrao>;
 
 /// Linha de `information_schema.statistics`.
 #[derive(Debug, Clone)]
@@ -183,6 +191,12 @@ struct DefinicaoBruta {
 struct ExpressoesColuna {
     gerada: Option<String>,
     padrao: Option<String>,
+    /// Literal do `DEFAULT` como está no texto (`0x…`, `'…'` ou `_binary` antes de `'…'`); `None`
+    /// quando o padrão não é literal. Vira valor em `padrao_binario_show_create`.
+    literal: Option<String>,
+    /// Definição da coluna com byte que não é UTF-8 fora do literal de `DEFAULT`: não se lê. Gerada,
+    /// `DEFAULT (...)` ou tipo; no editor a coluna fica bloqueada, na comparação a tabela sai.
+    ilegivel: bool,
 }
 
 /// Expressões extraídas do `SHOW CREATE TABLE`, por coluna em minúsculas.
@@ -199,8 +213,10 @@ struct DadosDoBanco {
     triggers: Vec<TriggerBruto>,
     eventos: Vec<EventoBruto>,
     definicoes: Vec<DefinicaoBruta>,
-    /// `SHOW CREATE TABLE` das tabelas com expressão; `None` quando não deu para ler/interpretar.
+    /// `SHOW CREATE TABLE` das tabelas com expressão ou com padrão binário literal; `None` quando não
+    /// deu para ler/interpretar.
     expressoes: HashMap<String, Option<ExpressoesTabela>>,
+    padroes_binarios: PadroesBinarios,
 }
 
 type TabelaRow = (Option<String>, Option<String>, Option<String>, Option<String>, Option<String>, Option<String>);
@@ -215,6 +231,7 @@ type ColunaRow = (
     Option<String>,
     Option<String>,
     Option<String>,
+    Option<i64>,
 );
 type IndiceRow = (
     Option<String>,
@@ -244,6 +261,34 @@ type FkRow = (
 type TriplaRow = (Option<String>, Option<String>, Option<String>);
 type ParRow = (Option<String>, Option<String>);
 
+/// Uma tabela lida para o editor de tabela (#35): o modelo dela, o que ficou de fora (bloqueia
+/// alterar), os nomes dos triggers (só avisam, o `ALTER` não os apaga) e os atributos que o modelo
+/// não lê (`sobras`, `None` quando o `SHOW CREATE` não se lê: então nada se garante).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LeituraTabela {
+    pub tabela: Tabela,
+    pub avisos: Vec<String>,
+    pub gatilhos: Vec<String>,
+    pub sobras: Option<Vec<Sobra>>,
+}
+
+/// Modelo lido com o filtro (`somente`) aplicado, e os nomes dos triggers das tabelas lidas.
+struct Modelo {
+    leitura: Leitura,
+    gatilhos: Vec<String>,
+    /// Por tabela lida com filtro: o que o `SHOW CREATE` tem e o modelo não lê (`None` se ilegível).
+    sobras: HashMap<String, Option<Vec<Sobra>>>,
+}
+
+/// Parâmetros das consultas: o banco duas vezes (o `=` e o `BINARY`), e a tabela se houver filtro.
+fn parametros(db: &str, somente: Option<&str>) -> Vec<mysql::Value> {
+    let mut out: Vec<mysql::Value> = vec![db.into(), db.into()];
+    if let Some(tabela) = somente {
+        out.push(tabela.into());
+    }
+    out
+}
+
 impl Session {
     /// Lê um banco inteiro para o modelo de comparação (`mygui_core::schema_diff`). Só consulta;
     /// banco inexistente ou sem permissão é erro, não um banco vazio.
@@ -254,6 +299,25 @@ impl Session {
     /// Como `ler_banco`, mas confere `cancelado` antes de cada consulta: quando ele vira `true`, a
     /// leitura para com `DbError::Cancelled` e não manda mais nenhuma consulta.
     pub fn ler_banco_cancelavel(&mut self, db: &str, cancelado: &dyn Fn() -> bool) -> DbResult<Leitura> {
+        Ok(self.ler_modelo(db, None, cancelado)?.leitura)
+    }
+
+    /// Lê uma tabela base de `db` pelas mesmas consultas de `ler_banco`, filtradas pela tabela (sem
+    /// views, rotinas nem events). `None` quando a tabela não existe. Sem permissão no banco é erro.
+    pub fn ler_tabela(&mut self, db: &str, tabela: &str) -> DbResult<Option<LeituraTabela>> {
+        let Modelo { leitura: Leitura { banco, avisos }, gatilhos, mut sobras } =
+            self.ler_modelo(db, Some(tabela), &|| false)?;
+        let achada = banco.tabelas.into_iter().find(|t| t.nome == tabela);
+        Ok(achada.map(|tabela| {
+            // sem entrada, a tabela não teve `SHOW CREATE` lido: não garantido
+            let sobras = sobras.remove(&tabela.nome).flatten();
+            LeituraTabela { tabela, avisos: avisos.into_iter().map(|a| a.texto).collect(), gatilhos, sobras }
+        }))
+    }
+
+    fn ler_modelo(&mut self, db: &str, somente: Option<&str>, cancelado: &dyn Fn() -> bool) -> DbResult<Modelo> {
+        // Com filtro, cada consulta acrescenta `AND BINARY coluna = ?` na coluna da tabela.
+        let filtro = |coluna: &str| somente.map_or_else(String::new, |_| format!(" AND BINARY {coluna} = ?"));
         if db.is_empty() || db.contains('\0') {
             return Err(DbError::Edit("Nome de banco inválido.".into()));
         }
@@ -278,11 +342,14 @@ impl Session {
 
         parar_se_cancelado(cancelado)?;
         let rows: Vec<TabelaRow> = conn.exec(
-            "SELECT table_schema, table_name, table_type, engine, table_collation, table_comment \
+            format!(
+                "SELECT table_schema, table_name, table_type, engine, table_collation, table_comment \
                  FROM information_schema.tables \
-                 WHERE table_schema = ? AND BINARY table_schema = ? \
+                 WHERE table_schema = ? AND BINARY table_schema = ?{} \
                  ORDER BY table_name, BINARY table_name",
-            (db, db),
+                filtro("table_name")
+            ),
+            parametros(db, somente),
         )?;
         let tabelas: Vec<TabelaBruta> = rows
             .into_iter()
@@ -309,36 +376,68 @@ impl Session {
             .collect();
 
         let geracao = if caps.generation_expression { "`GENERATION_EXPRESSION`" } else { "NULL" };
+        // Padrão binário literal: o `information_schema` corta o valor no primeiro byte zero (e ele
+        // pode não ser UTF-8), então o valor sai como `NULL` e o flag manda ler o `SHOW CREATE TABLE`.
+        // No MariaDB o flag pega só o texto entre aspas: o `NULL` sem aspas é "sem padrão" e o `0x…`
+        // sem aspas já sai certo pelo `do_servidor`.
+        let literal_binario = if mariadb {
+            "data_type IN ('binary', 'varbinary') AND LEFT(column_default, 1) = CHAR(39)"
+        } else {
+            "data_type IN ('binary', 'varbinary') AND column_default IS NOT NULL \
+             AND LOCATE('DEFAULT_GENERATED', COALESCE(extra, '')) = 0"
+        };
+        let binario = format!("COALESCE({literal_binario}, 0)");
         let sql = format!(
-            "SELECT table_schema, table_name, column_name, column_type, is_nullable, column_default, \
-                    extra, column_comment, collation_name, {geracao} \
+            "SELECT table_schema, table_name, column_name, column_type, is_nullable, \
+                    IF({binario}, NULL, column_default), extra, column_comment, collation_name, {geracao}, {binario} \
              FROM information_schema.columns \
-             WHERE table_schema = ? AND BINARY table_schema = ? \
-             ORDER BY table_name, BINARY table_name, ordinal_position"
+             WHERE table_schema = ? AND BINARY table_schema = ?{} \
+             ORDER BY table_name, BINARY table_name, ordinal_position",
+            filtro("table_name")
         );
         parar_se_cancelado(cancelado)?;
-        let rows: Vec<ColunaRow> = conn.exec(&sql, (db, db))?;
+        let rows: Vec<ColunaRow> = conn.exec(&sql, parametros(db, somente))?;
         let colunas: Vec<ColunaBruta> = rows
             .into_iter()
-            .filter_map(|(schema, tabela, nome, tipo, is_nullable, padrao, extra, comentario, collation, geracao)| {
-                Some(ColunaBruta {
-                    schema: schema?,
-                    tabela: tabela?,
-                    nome: nome?,
-                    tipo: tipo.unwrap_or_default(),
-                    nulo: is_nullable.is_some_and(|s| s.eq_ignore_ascii_case("YES")),
-                    padrao,
-                    extra: extra.unwrap_or_default(),
-                    comentario: comentario.unwrap_or_default(),
-                    collation: collation.filter(|c| !c.is_empty()),
-                    geracao,
-                })
-            })
+            .filter_map(
+                |(schema, tabela, nome, tipo, is_nullable, padrao, extra, comentario, collation, geracao, binario)| {
+                    Some(ColunaBruta {
+                        schema: schema?,
+                        tabela: tabela?,
+                        nome: nome?,
+                        tipo: tipo.unwrap_or_default(),
+                        nulo: is_nullable.is_some_and(|s| s.eq_ignore_ascii_case("YES")),
+                        padrao,
+                        extra: extra.unwrap_or_default(),
+                        comentario: comentario.unwrap_or_default(),
+                        collation: collation.filter(|c| !c.is_empty()),
+                        geracao,
+                        binario_literal: binario == Some(1),
+                    })
+                },
+            )
             .collect();
+
+        // Tabelas base com coluna binária literal, com as colunas: o padrão delas sai do SHOW CREATE
+        let binarias: Vec<(String, Vec<String>)> = {
+            let base: Vec<&str> = tabelas
+                .iter()
+                .filter(|t| t.schema == db && t.tipo.eq_ignore_ascii_case("BASE TABLE"))
+                .map(|t| t.nome.as_str())
+                .collect();
+            let mut por_tabela: Vec<(String, Vec<String>)> = Vec::new();
+            for c in colunas.iter().filter(|c| c.binario_literal && base.contains(&c.tabela.as_str())) {
+                match por_tabela.iter_mut().find(|(t, _)| *t == c.tabela) {
+                    Some((_, nomes)) => nomes.push(c.nome.clone()),
+                    None => por_tabela.push((c.tabela.clone(), vec![c.nome.clone()])),
+                }
+            }
+            por_tabela
+        };
 
         // MySQL 8.4 mostra a expressão com escape e charset errados no information_schema:
         // a definição do `SHOW CREATE TABLE` é a fonte confiável. Só lê tabelas que precisam.
-        let tabelas_com_expressao: Vec<String> = if mariadb {
+        let mut creates: Vec<String> = if mariadb {
             Vec::new()
         } else {
             let mut nomes: Vec<String> = colunas
@@ -357,14 +456,67 @@ impl Session {
             nomes.dedup();
             nomes
         };
+        // As tabelas com coluna binária literal também (nos dois servidores), uma vez cada
+        for (tabela, _) in &binarias {
+            if !creates.contains(tabela) {
+                creates.push(tabela.clone());
+            }
+        }
+        // Com filtro (editor de tabela), o `SHOW CREATE` da tabela é sempre lido: dele saem os
+        // atributos que o modelo não lê (`sobras`). Sem ele, o que sobra não se garante.
+        let mut sobras = HashMap::new();
+        if let Some(tabela) = somente
+            && !creates.iter().any(|t| t == tabela)
+        {
+            creates.push(tabela.to_string());
+        }
         let mut expressoes = HashMap::new();
-        for tabela in tabelas_com_expressao {
+        for tabela in creates {
             parar_se_cancelado(cancelado)?;
             let texto = match show_create_table_sql(Some(db), &tabela) {
                 Some(sql) => ler_show_create_tabela(conn, &sql)?,
                 None => None,
             };
+            if somente.is_some() {
+                sobras.insert(tabela.clone(), texto.as_deref().and_then(sobras_lidas));
+            }
             expressoes.insert(tabela, texto.as_deref().and_then(extrair_expressoes_show_create));
+        }
+        // colunas cuja definição no `SHOW CREATE` tem byte que não é UTF-8 (com o nome real do banco)
+        let ilegiveis: Vec<(String, String)> = colunas
+            .iter()
+            .filter(|c| {
+                expressoes
+                    .get(&c.tabela)
+                    .and_then(Option::as_ref)
+                    .and_then(|m| m.get(&c.nome.to_ascii_lowercase()))
+                    .is_some_and(|e| e.ilegivel)
+            })
+            .map(|c| (c.tabela.clone(), c.nome.clone()))
+            .collect();
+
+        // Padrão binário literal, do `DEFAULT` do `SHOW CREATE`. Sem ele, ou com forma que não se
+        // interpreta, a coluna não se garante: nunca o valor cortado do `information_schema`.
+        let mut padroes_binarios = PadroesBinarios::new();
+        let mut nao_lidos: Vec<(String, String)> = Vec::new();
+        if !binarias.is_empty() {
+            // com `NO_BACKSLASH_ESCAPES` a barra não escapa, e o texto com barra fica ambíguo
+            let barra_escapa = !conn.no_backslash_escape();
+            for (tabela, nomes) in &binarias {
+                for nome in nomes {
+                    let literal = expressoes
+                        .get(tabela)
+                        .and_then(Option::as_ref)
+                        .and_then(|m| m.get(&nome.to_ascii_lowercase()))
+                        .and_then(|c| c.literal.as_deref());
+                    match literal.and_then(|l| padrao_binario_show_create(l, barra_escapa)) {
+                        Some(padrao) => {
+                            padroes_binarios.insert((tabela.clone(), nome.clone()), padrao);
+                        }
+                        None => nao_lidos.push((tabela.clone(), nome.clone())),
+                    }
+                }
+            }
         }
 
         let expressao = if caps.expression { "`EXPRESSION`" } else { "NULL" };
@@ -379,11 +531,12 @@ impl Session {
             "SELECT table_schema, table_name, index_name, non_unique, seq_in_index, column_name, \
                     collation, sub_part, index_type, {expressao}, {estado_indice} \
              FROM information_schema.statistics \
-             WHERE table_schema = ? AND BINARY table_schema = ? \
-             ORDER BY table_name, BINARY table_name, index_name, BINARY index_name, seq_in_index"
+             WHERE table_schema = ? AND BINARY table_schema = ?{} \
+             ORDER BY table_name, BINARY table_name, index_name, BINARY index_name, seq_in_index",
+            filtro("table_name")
         );
         parar_se_cancelado(cancelado)?;
-        let rows: Vec<IndiceRow> = conn.exec(&sql, (db, db))?;
+        let rows: Vec<IndiceRow> = conn.exec(&sql, parametros(db, somente))?;
         let indices: Vec<IndiceBruto> = rows
             .into_iter()
             .filter_map(
@@ -426,18 +579,21 @@ impl Session {
 
         parar_se_cancelado(cancelado)?;
         let rows: Vec<FkRow> = conn.exec(
-            "SELECT k.table_schema, k.table_name, k.constraint_name, k.column_name, k.ordinal_position, \
-                    k.referenced_table_schema, k.referenced_table_name, k.referenced_column_name, \
-                    r.delete_rule, r.update_rule \
-             FROM information_schema.key_column_usage k \
-             LEFT JOIN information_schema.referential_constraints r \
-               ON r.constraint_schema = k.constraint_schema \
-              AND r.constraint_name = k.constraint_name \
-              AND r.table_name = k.table_name \
-             WHERE k.table_schema = ? AND BINARY k.table_schema = ? AND k.referenced_table_name IS NOT NULL \
-             ORDER BY k.table_name, BINARY k.table_name, k.constraint_name, BINARY k.constraint_name, \
-                      k.ordinal_position",
-            (db, db),
+            format!(
+                "SELECT k.table_schema, k.table_name, k.constraint_name, k.column_name, k.ordinal_position, \
+                        k.referenced_table_schema, k.referenced_table_name, k.referenced_column_name, \
+                        r.delete_rule, r.update_rule \
+                 FROM information_schema.key_column_usage k \
+                 LEFT JOIN information_schema.referential_constraints r \
+                   ON r.constraint_schema = k.constraint_schema \
+                  AND r.constraint_name = k.constraint_name \
+                  AND r.table_name = k.table_name \
+                 WHERE k.table_schema = ? AND BINARY k.table_schema = ? AND k.referenced_table_name IS NOT NULL{} \
+                 ORDER BY k.table_name, BINARY k.table_name, k.constraint_name, BINARY k.constraint_name, \
+                          k.ordinal_position",
+                filtro("k.table_name")
+            ),
+            parametros(db, somente),
         )?;
         let chaves: Vec<FkBruta> = rows
             .into_iter()
@@ -461,10 +617,13 @@ impl Session {
 
         parar_se_cancelado(cancelado)?;
         let rows: Vec<ParRow> = conn.exec(
-            "SELECT DISTINCT table_schema, table_name FROM information_schema.partitions \
-             WHERE table_schema = ? AND BINARY table_schema = ? AND partition_name IS NOT NULL \
-             ORDER BY table_name",
-            (db, db),
+            format!(
+                "SELECT DISTINCT table_schema, table_name FROM information_schema.partitions \
+                 WHERE table_schema = ? AND BINARY table_schema = ? AND partition_name IS NOT NULL{} \
+                 ORDER BY table_name",
+                filtro("table_name")
+            ),
+            parametros(db, somente),
         )?;
         let particoes: Vec<ParticaoBruta> = rows
             .into_iter()
@@ -473,10 +632,13 @@ impl Session {
 
         parar_se_cancelado(cancelado)?;
         let rows: Vec<TriplaRow> = conn.exec(
-            "SELECT table_schema, table_name, constraint_name FROM information_schema.table_constraints \
-             WHERE table_schema = ? AND BINARY table_schema = ? AND constraint_type = 'CHECK' \
-             ORDER BY table_name, BINARY table_name, constraint_name, BINARY constraint_name",
-            (db, db),
+            format!(
+                "SELECT table_schema, table_name, constraint_name FROM information_schema.table_constraints \
+                 WHERE table_schema = ? AND BINARY table_schema = ? AND constraint_type = 'CHECK'{} \
+                 ORDER BY table_name, BINARY table_name, constraint_name, BINARY constraint_name",
+                filtro("table_name")
+            ),
+            parametros(db, somente),
         )?;
         let checks: Vec<CheckBruto> = rows
             .into_iter()
@@ -485,23 +647,34 @@ impl Session {
 
         parar_se_cancelado(cancelado)?;
         let rows: Vec<TriplaRow> = conn.exec(
-            "SELECT trigger_schema, event_object_table, trigger_name FROM information_schema.triggers \
-             WHERE trigger_schema = ? AND BINARY trigger_schema = ? \
-             ORDER BY event_object_table, BINARY event_object_table, trigger_name, BINARY trigger_name",
-            (db, db),
+            format!(
+                "SELECT trigger_schema, event_object_table, trigger_name FROM information_schema.triggers \
+                 WHERE trigger_schema = ? AND BINARY trigger_schema = ?{} \
+                 ORDER BY event_object_table, BINARY event_object_table, trigger_name, BINARY trigger_name",
+                filtro("event_object_table")
+            ),
+            parametros(db, somente),
         )?;
         let triggers: Vec<TriggerBruto> = rows
             .into_iter()
             .filter_map(|(schema, tabela, nome)| Some(TriggerBruto { schema: schema?, tabela: tabela?, nome: nome? }))
             .collect();
+        // Com filtro, os triggers saem do aviso (não bloqueiam) e viram só a lista de nomes.
+        let gatilhos: Vec<String> = triggers.iter().map(|t| t.nome.clone()).collect();
+        let triggers = if somente.is_some() { Vec::new() } else { triggers };
 
         parar_se_cancelado(cancelado)?;
-        let rows: Vec<ParRow> = conn.exec(
-            "SELECT event_schema, event_name FROM information_schema.events \
-             WHERE event_schema = ? AND BINARY event_schema = ? \
-             ORDER BY event_name, BINARY event_name",
-            (db, db),
-        )?;
+        // Events são do banco inteiro: com filtro de tabela não são lidos.
+        let rows: Vec<ParRow> = if somente.is_some() {
+            Vec::new()
+        } else {
+            conn.exec(
+                "SELECT event_schema, event_name FROM information_schema.events \
+                 WHERE event_schema = ? AND BINARY event_schema = ? \
+                 ORDER BY event_name, BINARY event_name",
+                (db, db),
+            )?
+        };
         let eventos: Vec<EventoBruto> =
             rows.into_iter().filter_map(|(schema, nome)| Some(EventoBruto { schema: schema?, nome: nome? })).collect();
 
@@ -512,13 +685,18 @@ impl Session {
             definicoes.push(DefinicaoBruta { tipo: TipoCodigo::View, nome, resultado });
         }
         parar_se_cancelado(cancelado)?;
-        let rows: Vec<TriplaRow> = conn.exec(
-            "SELECT routine_schema, routine_name, routine_type FROM information_schema.routines \
-             WHERE routine_schema = ? AND BINARY routine_schema = ? \
-               AND routine_type IN ('PROCEDURE', 'FUNCTION') \
-             ORDER BY routine_name, BINARY routine_name, routine_type",
-            (db, db),
-        )?;
+        // Rotinas são do banco inteiro: com filtro de tabela não são lidas.
+        let rows: Vec<TriplaRow> = if somente.is_some() {
+            Vec::new()
+        } else {
+            conn.exec(
+                "SELECT routine_schema, routine_name, routine_type FROM information_schema.routines \
+                 WHERE routine_schema = ? AND BINARY routine_schema = ? \
+                   AND routine_type IN ('PROCEDURE', 'FUNCTION') \
+                 ORDER BY routine_name, BINARY routine_name, routine_type",
+                (db, db),
+            )?
+        };
         for (schema, nome, tipo) in rows {
             let (Some(schema), Some(nome), Some(tipo)) = (schema, nome, tipo) else { continue };
             if schema != db || banco_de_sistema(&schema) {
@@ -547,8 +725,121 @@ impl Session {
             eventos,
             definicoes,
             expressoes,
+            padroes_binarios,
         };
-        Ok(montar_banco(db, mariadb, dados))
+        let mut leitura = montar_banco(db, mariadb, dados);
+        padroes_nao_lidos(&nao_lidos, somente.is_some(), &mut leitura, &mut sobras);
+        expressoes_nao_lidas(&ilegiveis, somente.is_some(), &mut leitura, &mut sobras);
+        Ok(Modelo { leitura, gatilhos, sobras })
+    }
+}
+
+/// Padrão de coluna binária a partir do literal do `DEFAULT` no `SHOW CREATE TABLE`: sem bytes é
+/// `''` (texto vazio); com bytes é o literal `0x…` em hexadecimal maiúsculo. `None` quando o literal
+/// não se interpreta com segurança (nada se garante).
+fn padrao_binario_show_create(literal: &str, barra_escapa: bool) -> Option<Padrao> {
+    let bytes = bytes_do_literal_show_create(literal, barra_escapa)?;
+    if bytes.is_empty() {
+        return Some(Padrao::Texto(String::new()));
+    }
+    let hex: String = bytes.iter().map(|b| format!("{b:02X}")).collect();
+    Some(Padrao::Expressao(format!("0x{hex}")))
+}
+
+/// Bytes de um literal binário do `SHOW CREATE TABLE`: `0x` com hex de quantidade par, ou `'…'`
+/// (com `_binary` antes ou não). Estrito: qualquer outra forma, escape que o MySQL não conhece,
+/// aspas que não fecham, e barra invertida com `NO_BACKSLASH_ESCAPES` (`barra_escapa` falso) são
+/// `None`.
+fn bytes_do_literal_show_create(literal: &str, barra_escapa: bool) -> Option<Vec<u8>> {
+    let literal = match literal.get(..7) {
+        Some(prefixo) if prefixo.eq_ignore_ascii_case("_binary") => literal[7..].trim_start(),
+        _ => literal,
+    };
+    if let Some(hex) = literal.strip_prefix("0x") {
+        if hex.is_empty() || hex.len() % 2 != 0 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        return (0..hex.len()).step_by(2).map(|i| u8::from_str_radix(&hex[i..i + 2], 16).ok()).collect();
+    }
+    let dentro = literal.strip_prefix('\'')?.strip_suffix('\'')?;
+    let mut out = Vec::new();
+    let mut chars = dentro.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' if barra_escapa => {
+                let ch = caractere_do_escape(chars.next()?)?;
+                out.extend_from_slice(ch.encode_utf8(&mut [0u8; 4]).as_bytes());
+            }
+            '\\' => return None,
+            '\'' => {
+                // dentro do texto, a aspa vem dobrada (`''`)
+                if chars.next()? != '\'' {
+                    return None;
+                }
+                out.push(b'\'');
+            }
+            // caractere reservado (`texto_sem_perda`): é o byte que não era UTF-8 no servidor
+            outro => match byte_do_caractere(outro) {
+                Some(b) => out.push(b),
+                None => out.extend_from_slice(outro.encode_utf8(&mut [0u8; 4]).as_bytes()),
+            },
+        }
+    }
+    Some(out)
+}
+
+/// Destino das colunas de padrão binário que não se leram. Na comparação (`editor` falso), a tabela
+/// sai com um aviso por coluna. No editor só a coluna fica bloqueada, como um atributo que o modelo
+/// não lê: recriá-la apagaria o padrão. Tabela sem `sobras` (`None`) continua `None`.
+fn padroes_nao_lidos(
+    nao_lidos: &[(String, String)],
+    editor: bool,
+    leitura: &mut Leitura,
+    sobras: &mut HashMap<String, Option<Vec<Sobra>>>,
+) {
+    for (tabela, coluna) in nao_lidos {
+        if editor {
+            if let Some(Some(lista)) = sobras.get_mut(tabela) {
+                lista.push(Sobra {
+                    item: Item::Coluna(coluna.clone()),
+                    texto: "o padrão binário não pôde ser lido do servidor".into(),
+                });
+            }
+        } else {
+            leitura.avisos.push(AvisoLeitura::new(
+                format!(
+                    "Não foi possível ler o padrão binário da coluna `{tabela}`.`{coluna}`: a tabela ficou de fora da comparação."
+                ),
+                Efeito::Fora(Alvo::Tabela(tabela.clone())),
+            ));
+        }
+    }
+}
+
+/// Colunas cuja definição no `SHOW CREATE` tem byte que não é UTF-8 (`ilegivel`): não se leem. No
+/// editor a coluna ganha uma sobra, então recriá-la é bloqueado; na comparação a tabela sai, com aviso.
+fn expressoes_nao_lidas(
+    ilegiveis: &[(String, String)],
+    editor: bool,
+    leitura: &mut Leitura,
+    sobras: &mut HashMap<String, Option<Vec<Sobra>>>,
+) {
+    for (tabela, coluna) in ilegiveis {
+        if editor {
+            if let Some(Some(lista)) = sobras.get_mut(tabela) {
+                lista.push(Sobra {
+                    item: Item::Coluna(coluna.clone()),
+                    texto: "a expressão ou o padrão tem byte que não é UTF-8, e não pôde ser lido do servidor".into(),
+                });
+            }
+        } else {
+            leitura.avisos.push(AvisoLeitura::new(
+                format!(
+                    "Não foi possível ler a expressão ou o padrão da coluna `{tabela}`.`{coluna}` do SHOW CREATE TABLE (byte que não é UTF-8): a tabela ficou de fora da comparação."
+                ),
+                Efeito::Fora(Alvo::Tabela(tabela.clone())),
+            ));
+        }
     }
 }
 
@@ -560,11 +851,87 @@ fn erro_banco_de_sistema(db: &str) -> DbError {
     DbError::Edit(format!("O banco `{db}` é do sistema e não é lido para comparar schemas."))
 }
 
+/// Início da faixa de uso privado reservada aqui (U+10FF00 a U+10FFFF). Cada byte que não é UTF-8 vira
+/// `BASE_BYTE_INVALIDO + byte` no texto do `SHOW CREATE`, para o literal de padrão binário voltar ao byte
+/// original sem perda.
+const BASE_BYTE_INVALIDO: u32 = 0x10FF00;
+
+/// Caractere reservado de um byte que não é UTF-8.
+fn caractere_do_byte(b: u8) -> Option<char> {
+    char::from_u32(BASE_BYTE_INVALIDO + u32::from(b))
+}
+
+/// Byte de um caractere reservado; `None` para os outros caracteres.
+fn byte_do_caractere(c: char) -> Option<u8> {
+    u8::try_from(u32::from(c).checked_sub(BASE_BYTE_INVALIDO)?).ok()
+}
+
+/// Há caractere reservado no texto (veio de um byte que não é UTF-8, ou o próprio texto já o usa).
+fn tem_reservado(texto: &str) -> bool {
+    texto.chars().any(|c| byte_do_caractere(c).is_some())
+}
+
+/// Texto do `SHOW CREATE TABLE` sem perda: UTF-8 válido fica como está, e cada byte que não é UTF-8
+/// vira um caractere reservado. `None` quando o próprio texto já usa caractere reservado: ilegível.
+fn texto_sem_perda(bytes: &[u8]) -> Option<String> {
+    let mut out = String::with_capacity(bytes.len());
+    for pedaco in bytes.utf8_chunks() {
+        let valido = pedaco.valid();
+        if tem_reservado(valido) {
+            return None;
+        }
+        out.push_str(valido);
+        for &b in pedaco.invalid() {
+            out.push(caractere_do_byte(b)?);
+        }
+    }
+    Some(out)
+}
+
+/// Expressão do `SHOW CREATE` (gerada, `DEFAULT (...)`) com caractere reservado não se lê: `None`, e o
+/// `information_schema` cobre, como nos outros casos sem leitura.
+fn expressao_legivel(texto: String) -> Option<String> {
+    (!tem_reservado(&texto)).then_some(texto)
+}
+
+/// Sobras do `SHOW CREATE TABLE` para o editor. Nome de item com caractere reservado não se lê: `None`,
+/// e a tabela fica não garantida. No texto mostrado, cada caractere reservado sai como `\xFF`.
+fn sobras_lidas(create: &str) -> Option<Vec<Sobra>> {
+    let mut lista = sobras_do_show_create(create)?;
+    for sobra in &lista {
+        let nome = match &sobra.item {
+            Item::Coluna(n) | Item::Indice(n) | Item::Chave(n) => n,
+        };
+        if tem_reservado(nome) {
+            return None;
+        }
+    }
+    for sobra in &mut lista {
+        sobra.texto = exibir_bytes(&sobra.texto);
+    }
+    Some(lista)
+}
+
+/// Texto para mostrar: cada caractere reservado vira `\xFF`, com o byte original.
+fn exibir_bytes(texto: &str) -> String {
+    let mut out = String::with_capacity(texto.len());
+    for c in texto.chars() {
+        match byte_do_caractere(c) {
+            Some(b) => out.push_str(&format!("\\x{b:02X}")),
+            None => out.push(c),
+        }
+    }
+    out
+}
+
 fn ler_show_create_tabela(conn: &mut Conn, sql: &str) -> DbResult<Option<String>> {
     match conn.query_first::<mysql::Row, _>(sql) {
-        Ok(Some(row)) => {
-            Ok(row.get_opt::<Option<String>, _>(1).and_then(Result::ok).flatten().filter(|t| !t.trim().is_empty()))
-        }
+        Ok(Some(row)) => Ok(row
+            .get_opt::<Option<Vec<u8>>, _>(1)
+            .and_then(Result::ok)
+            .flatten()
+            .and_then(|bytes| texto_sem_perda(&bytes))
+            .filter(|t| !t.trim().is_empty())),
         Ok(None) => Ok(None),
         Err(e) => {
             let err = DbError::from(e);
@@ -645,6 +1012,10 @@ fn ler_segmento_coluna_show_create(
         return Some(());
     }
     let nome = valor_identificador(&tokens[primeiro])?;
+    // nome com caractere reservado não se lê: sem ele não há como identificar a coluna
+    if tem_reservado(&nome) {
+        return None;
+    }
     let mut coluna = ExpressoesColuna::default();
     let mut j = primeiro + 1;
     let mut profundidade = 0usize;
@@ -672,16 +1043,17 @@ fn ler_segmento_coluna_show_create(
             if let Some(prox) = proximo_token(tokens, j + 1, fim) {
                 if eh_op(&tokens[prox], "(") {
                     let (conteudo, fecha) = conteudo_parenteses(src, tokens, prox, fim)?;
-                    coluna.padrao = Some(conteudo.trim().to_string());
+                    coluna.padrao = expressao_legivel(conteudo.trim().to_string());
                     j = fecha + 1;
                     continue;
                 }
                 if eh_palavra_token(&tokens[prox], "CURRENT_TIMESTAMP") {
                     let (texto, ultimo) = expressao_current_timestamp(src, tokens, prox, fim)?;
-                    coluna.padrao = Some(texto);
+                    coluna.padrao = expressao_legivel(texto);
                     j = ultimo + 1;
                     continue;
                 }
+                coluna.literal = literal_do_default(src, tokens, prox, fim);
             }
         } else if eh_palavra_token(token, "GENERATED") {
             let mut k = j + 1;
@@ -703,14 +1075,37 @@ fn ler_segmento_coluna_show_create(
                 return None;
             }
             let (conteudo, fecha) = conteudo_parenteses(src, tokens, abre, fim)?;
-            coluna.gerada = Some(conteudo.trim().to_string());
+            coluna.gerada = expressao_legivel(conteudo.trim().to_string());
             j = fecha + 1;
             continue;
         }
         j += 1;
     }
+    // caractere reservado fora do literal de `DEFAULT` (gerada, `DEFAULT (...)`, tipo): não se lê
+    let reservados = |t: &str| t.chars().filter(|&c| byte_do_caractere(c).is_some()).count();
+    let no_segmento: usize = tokens[inicio..fim].iter().map(|t| reservados(t.text)).sum();
+    let no_literal = coluna.literal.as_deref().map_or(0, reservados);
+    coluna.ilegivel = no_segmento > no_literal;
     out.insert(nome.to_ascii_lowercase(), coluna);
     Some(())
+}
+
+/// Literal que começa no token `prox`, depois de `DEFAULT`: `0x…`, `'…'`, ou `_binary` seguido de
+/// `'…'`. Vem como está no texto (`src`); o valor sai em `padrao_binario_show_create`. `None` para
+/// `NULL`, número, nome e o resto.
+fn literal_do_default(src: &str, tokens: &[Token<'_>], prox: usize, fim: usize) -> Option<String> {
+    let t = &tokens[prox];
+    match t.kind {
+        TokenKind::Num | TokenKind::Str => Some(t.text.to_string()),
+        TokenKind::Word if t.text.eq_ignore_ascii_case("_binary") => {
+            let s = &tokens[proximo_token(tokens, prox + 1, fim)?];
+            if s.kind != TokenKind::Str {
+                return None;
+            }
+            src.get(t.pos..s.pos + s.text.len()).map(str::to_string)
+        }
+        _ => None,
+    }
 }
 
 /// Extrai as expressões de coluna (gerada e `DEFAULT (...)`) do `SHOW CREATE TABLE`.
@@ -742,6 +1137,22 @@ fn extrair_expressoes_show_create(create: &str) -> Option<ExpressoesTabela> {
     Some(out)
 }
 
+/// Caractere de uma sequência de escape do MySQL (`\n`, `\0`, `\\`…); `None` quando não é uma delas.
+fn caractere_do_escape(esc: char) -> Option<char> {
+    Some(match esc {
+        '0' => '\0',
+        'b' => '\u{0008}',
+        'n' => '\n',
+        'r' => '\r',
+        't' => '\t',
+        'Z' => '\u{001A}',
+        '\\' => '\\',
+        '\'' => '\'',
+        '"' => '"',
+        _ => return None,
+    })
+}
+
 /// Desfaz uma camada de escape de texto do MySQL (a que o `information_schema` 8.4 acrescenta).
 fn desfazer_escape_mysql(texto: &str) -> String {
     let mut out = String::with_capacity(texto.len());
@@ -755,18 +1166,7 @@ fn desfazer_escape_mysql(texto: &str) -> String {
             out.push('\\');
             break;
         };
-        match esc {
-            '0' => out.push('\0'),
-            'b' => out.push('\u{0008}'),
-            'n' => out.push('\n'),
-            'r' => out.push('\r'),
-            't' => out.push('\t'),
-            'Z' => out.push('\u{001A}'),
-            '\\' => out.push('\\'),
-            '\'' => out.push('\''),
-            '"' => out.push('"'),
-            outro => out.push(outro),
-        }
+        out.push(caractere_do_escape(esc).unwrap_or(esc));
     }
     out
 }
@@ -855,6 +1255,7 @@ fn montar_banco(db: &str, mariadb: bool, dados: DadosDoBanco) -> Leitura {
         eventos,
         definicoes,
         expressoes,
+        padroes_binarios,
     } = dados;
     let mut banco = Banco::default();
     let mut avisos = Vec::new();
@@ -927,7 +1328,10 @@ fn montar_banco(db: &str, mariadb: bool, dados: DadosDoBanco) -> Leitura {
                 Efeito::Fora(Alvo::Tabela(row.tabela.clone())),
             ));
         }
-        let padrao = if default_gerado {
+        let padrao = if row.binario_literal {
+            // lido do `SHOW CREATE TABLE`; sem leitura (`None`), o padrão não se garante
+            padroes_binarios.get(&(row.tabela.clone(), row.nome.clone())).cloned()
+        } else if default_gerado {
             let do_show = expressoes_coluna.and_then(|c| c.padrao.as_deref()).map(str::trim).filter(|e| !e.is_empty());
             if let Some(expressao) = do_show {
                 Some(Padrao::Expressao(expressao.to_string()))
@@ -1664,6 +2068,7 @@ mod tests {
             comentario: String::new(),
             collation: None,
             geracao: None,
+            binario_literal: false,
         }
     }
 
@@ -1825,6 +2230,7 @@ mod tests {
             eventos,
             definicoes,
             expressoes: HashMap::new(),
+            padroes_binarios: PadroesBinarios::new(),
         };
 
         let leitura = montar_banco("app", true, dados);
@@ -2133,10 +2539,14 @@ mod tests {
         m.geracao = Some(r"concat(_latin1\'y\')".into());
         let tabelas = vec![tabela("app", "t", "BASE TABLE")];
         let mut exp = ExpressoesTabela::new();
-        exp.insert("g".into(), ExpressoesColuna { gerada: Some(r"concat(_utf8mb4'x')".into()), padrao: None });
+        exp.insert("g".into(), ExpressoesColuna { gerada: Some(r"concat(_utf8mb4'x')".into()), ..Default::default() });
         exp.insert(
             "d".into(),
-            ExpressoesColuna { gerada: None, padrao: Some(r"concat(_utf8mb4'it\'s',_utf8mb4'b')".into()) },
+            ExpressoesColuna {
+                gerada: None,
+                padrao: Some(r"concat(_utf8mb4'it\'s',_utf8mb4'b')".into()),
+                ..Default::default()
+            },
         );
         let mut expressoes = HashMap::new();
         expressoes.insert("t".into(), Some(exp));
@@ -2268,5 +2678,316 @@ mod tests {
             c.dif
         );
         assert!(c.script.contains("DROP TABLE `sumiu`"), "{}", c.script);
+    }
+
+    #[test]
+    fn padrao_binario_vem_do_literal_do_show_create() {
+        // hex de quantidade par é o literal, em maiúsculas; `00` não é cortado
+        assert_eq!(padrao_binario_show_create("0x0A41", true), Some(Padrao::Expressao("0x0A41".into())));
+        assert_eq!(padrao_binario_show_create("0x0a41", true), Some(Padrao::Expressao("0x0A41".into())));
+        assert_eq!(padrao_binario_show_create("0x00", true), Some(Padrao::Expressao("0x00".into())));
+        assert_eq!(padrao_binario_show_create("0xFF00FE", true), Some(Padrao::Expressao("0xFF00FE".into())));
+        // texto: `''` é texto vazio; o que tem bytes vira hex (`'ab'` são 6162, e `'0x0A'` é o texto)
+        assert_eq!(padrao_binario_show_create("''", true), Some(Padrao::Texto(String::new())));
+        assert_eq!(padrao_binario_show_create("'ab'", true), Some(Padrao::Expressao("0x6162".into())));
+        assert_eq!(padrao_binario_show_create("'\\0\\0'", true), Some(Padrao::Expressao("0x0000".into())));
+        assert_eq!(padrao_binario_show_create("'\\n\\0'", true), Some(Padrao::Expressao("0x0A00".into())));
+        assert_eq!(padrao_binario_show_create("'0x0A'", true), Some(Padrao::Expressao("0x30783041".into())));
+        // `_binary` antes do texto é aceito
+        assert_eq!(padrao_binario_show_create("_binary 'ab'", true), Some(Padrao::Expressao("0x6162".into())));
+        assert_eq!(padrao_binario_show_create("_BINARY'ab'", true), Some(Padrao::Expressao("0x6162".into())));
+    }
+
+    #[test]
+    fn padrao_binario_com_escapes_do_mysql_e_bytes_crus() {
+        // texto da coluna `d` do SHOW CREATE: `\\`, `''`, `\r`, `\n`, `\0`, e o byte 1A e o tab crus
+        let d = "'a\\\\''\\r\\n\\0\u{1A}\t\"z'";
+        assert_eq!(padrao_binario_show_create(d, true), Some(Padrao::Expressao("0x615C270D0A001A09227A".into())));
+        // os outros escapes que o `desfazer_escape_mysql` conhece: `\Z`, `\b`, `\t`, `\"` e `\'`
+        assert_eq!(
+            padrao_binario_show_create("'\\Z\\b\\t\\\"\\''", true),
+            Some(Padrao::Expressao("0x1A08092227".into()))
+        );
+        // escape que o MySQL não conhece não se lê (o `\%` do LIKE, por exemplo, fica com a barra)
+        assert_eq!(padrao_binario_show_create("'\\q'", true), None);
+        assert_eq!(padrao_binario_show_create("'\\%'", true), None);
+    }
+
+    #[test]
+    fn literal_binario_de_forma_invalida_nao_vira_padrao() {
+        for ruim in [
+            "0x0A4",
+            "0x",
+            "0X0A",
+            "0xZZ",
+            "X'0A'",
+            "b'0'",
+            "_utf8mb4'x'",
+            "_binary",
+            "_binary 0x0A4",
+            "_binary /*x*/ 'ab'",
+            "NULL",
+            "5",
+            "\"ab\"",
+            "'abc",
+            "'a''",
+            "'a'b'",
+            "'a\\'",
+            "",
+        ] {
+            assert_eq!(padrao_binario_show_create(ruim, true), None, "{ruim}");
+        }
+    }
+
+    #[test]
+    fn barra_invertida_com_no_backslash_escapes_nao_se_le() {
+        // com `NO_BACKSLASH_ESCAPES` a barra não escapa, então o texto com barra fica ambíguo
+        assert_eq!(padrao_binario_show_create("'a\\\\b'", false), None);
+        assert_eq!(padrao_binario_show_create("'a\\nb'", false), None);
+        // sem barra, o mesmo vale nos dois modos
+        assert_eq!(padrao_binario_show_create("'ab'", false), Some(Padrao::Expressao("0x6162".into())));
+        assert_eq!(padrao_binario_show_create("0x5C", false), Some(Padrao::Expressao("0x5C".into())));
+        assert_eq!(padrao_binario_show_create("''", false), Some(Padrao::Texto(String::new())));
+    }
+
+    #[test]
+    fn literal_do_default_vem_do_lex_e_nao_do_texto() {
+        // texto do SHOW CREATE do MySQL 8.4 (a coluna `d` tem o byte 1A e o tab crus)
+        let create = "CREATE TABLE `t` (\n\
+                      `a` varbinary(4) DEFAULT 0xFF00FE,\n\
+                      `b` varbinary(8) NOT NULL DEFAULT 0xFF00FE,\n\
+                      `c` binary(2) NOT NULL DEFAULT 'ab',\n\
+                      `d` varbinary(20) NOT NULL DEFAULT 'a\\\\''\\r\\n\\0\u{1A}\t\"z',\n\
+                      `e` binary(2) NOT NULL DEFAULT '\\0\\0',\n\
+                      `f` varbinary(4) NOT NULL DEFAULT '',\n\
+                      `g` varbinary(4) DEFAULT '\\n\\0',\n\
+                      `default` binary(2) NOT NULL DEFAULT _binary 'ab',\n\
+                      `h` binary(2) NOT NULL COMMENT 'DEFAULT ''x''',\n\
+                      `i` int NOT NULL DEFAULT 5,\n\
+                      PRIMARY KEY (`a`)\n\
+                      ) ENGINE=InnoDB";
+        let exp = extrair_expressoes_show_create(create).expect("parse");
+        let padrao = |c: &str| {
+            let literal = exp[c].literal.clone().expect("literal");
+            padrao_binario_show_create(&literal, true)
+        };
+        assert_eq!(padrao("a"), Some(Padrao::Expressao("0xFF00FE".into())));
+        assert_eq!(padrao("b"), Some(Padrao::Expressao("0xFF00FE".into())));
+        assert_eq!(padrao("c"), Some(Padrao::Expressao("0x6162".into())));
+        assert_eq!(padrao("d"), Some(Padrao::Expressao("0x615C270D0A001A09227A".into())));
+        assert_eq!(padrao("e"), Some(Padrao::Expressao("0x0000".into())));
+        assert_eq!(padrao("f"), Some(Padrao::Texto(String::new())));
+        assert_eq!(padrao("g"), Some(Padrao::Expressao("0x0A00".into())));
+        // coluna chamada `default`, com `_binary` antes do texto
+        assert_eq!(padrao("default"), Some(Padrao::Expressao("0x6162".into())));
+        // `DEFAULT 'x'` dentro de comentário não é padrão; número não é literal binário
+        assert_eq!(exp["h"].literal, None);
+        assert_eq!(exp["i"].literal.as_deref(), Some("5"));
+        assert_eq!(padrao_binario_show_create("5", true), None);
+    }
+
+    #[test]
+    fn padrao_binario_lido_entra_e_o_nao_lido_fica_sem_padrao() {
+        let binaria =
+            |nome: &str| ColunaBruta { tipo: "varbinary(4)".into(), binario_literal: true, ..coluna("app", "t", nome) };
+        let mut padroes = PadroesBinarios::new();
+        padroes.insert(("t".into(), "a".into()), Padrao::Expressao("0x0A41".into()));
+        let dados = DadosDoBanco {
+            tabelas: vec![tabela("app", "t", "BASE TABLE")],
+            colunas: vec![binaria("a"), binaria("b")],
+            padroes_binarios: padroes,
+            ..Default::default()
+        };
+        let leitura = montar_banco("app", false, dados);
+        let t = &leitura.banco.tabelas[0];
+        assert_eq!(t.colunas[0].padrao, Some(Padrao::Expressao("0x0A41".into())));
+        // sem entrada no mapa, o `information_schema` (que cortou o valor) não é usado
+        assert_eq!(t.colunas[1].padrao, None);
+    }
+
+    #[test]
+    fn padrao_binario_nao_lido_tira_a_tabela_na_comparacao_e_so_a_coluna_no_editor() {
+        let nao_lidos = vec![("t".to_string(), "b".to_string())];
+        // comparação: a tabela sai, com aviso; as sobras do editor não mudam
+        let mut leitura = Leitura::default();
+        let mut sobras: HashMap<String, Option<Vec<Sobra>>> = HashMap::new();
+        sobras.insert("t".into(), Some(Vec::new()));
+        padroes_nao_lidos(&nao_lidos, false, &mut leitura, &mut sobras);
+        assert_eq!(leitura.avisos.len(), 1);
+        assert_eq!(leitura.avisos[0].efeito, Efeito::Fora(Alvo::Tabela("t".into())));
+        assert_eq!(sobras["t"], Some(Vec::new()));
+
+        // editor: nenhum aviso (bloquearia a tabela inteira); a sobra bloqueia só a coluna
+        let mut leitura = Leitura::default();
+        padroes_nao_lidos(&nao_lidos, true, &mut leitura, &mut sobras);
+        assert!(leitura.avisos.is_empty(), "{:?}", leitura.avisos);
+        assert_eq!(
+            sobras["t"],
+            Some(vec![Sobra {
+                item: Item::Coluna("b".into()),
+                texto: "o padrão binário não pôde ser lido do servidor".into(),
+            }])
+        );
+
+        // o bloqueio de fato: recriar a coluna não lida é recusado; a que se leu segue
+        let bloqueia =
+            |coluna: &str| mygui_core::table_edit::perdas(&[Item::Coluna(coluna.into())], sobras["t"].as_deref());
+        assert_eq!(bloqueia("b").len(), 1, "{:?}", bloqueia("b"));
+        assert!(bloqueia("a").is_empty(), "{:?}", bloqueia("a"));
+
+        // sem `SHOW CREATE` lido a tabela não tem sobras (`None`): continua não garantida, sem virar `Some`
+        let mut sem_create: HashMap<String, Option<Vec<Sobra>>> = HashMap::new();
+        sem_create.insert("t".into(), None);
+        padroes_nao_lidos(&nao_lidos, true, &mut leitura, &mut sem_create);
+        assert_eq!(sem_create["t"], None);
+    }
+
+    #[test]
+    fn padrao_binario_nao_lido_nao_vira_sql_na_comparacao() {
+        // origem com `b` sem padrão lido: a tabela sai da comparação, e o destino vazio não ganha `t`
+        let origem = || {
+            let binaria = |nome: &str| ColunaBruta {
+                tipo: "varbinary(4)".into(),
+                binario_literal: true,
+                ..coluna("app", "t", nome)
+            };
+            let padroes: PadroesBinarios =
+                [(("t".to_string(), "a".to_string()), Padrao::Expressao("0x0A41".into()))].into_iter().collect();
+            montar_banco(
+                "app",
+                false,
+                DadosDoBanco {
+                    tabelas: vec![tabela("app", "t", "BASE TABLE")],
+                    colunas: vec![binaria("a"), binaria("b")],
+                    padroes_binarios: padroes,
+                    ..Default::default()
+                },
+            )
+        };
+        // controle: sem o desvio, a tabela iria para o script (o teste não passa por acidente)
+        let controle = origem();
+        let destino = montar_banco("app", false, DadosDoBanco::default());
+        let c = mygui_core::schema_compare::comparar(controle.banco, &controle.avisos, destino.banco, &destino.avisos);
+        assert!(c.script.contains("CREATE TABLE `t`"), "{}", c.script);
+
+        let mut com_desvio = origem();
+        padroes_nao_lidos(&[("t".into(), "b".into())], false, &mut com_desvio, &mut HashMap::new());
+        let destino = montar_banco("app", false, DadosDoBanco::default());
+        let c =
+            mygui_core::schema_compare::comparar(com_desvio.banco, &com_desvio.avisos, destino.banco, &destino.avisos);
+        assert!(!c.script.contains("`t`"), "{}", c.script);
+        assert!(!c.script.contains("0x"), "{}", c.script);
+    }
+
+    #[test]
+    fn texto_sem_perda_ida_e_volta_dos_256_bytes() {
+        // cada byte sozinho e os 256 juntos, no literal como o servidor escreve (aspa e barra dobradas)
+        let todos: Vec<u8> = (0..=255).collect();
+        for bytes in std::iter::once(todos).chain((0..=255u8).map(|b| vec![b])) {
+            let texto = texto_sem_perda(&bytes).expect("original sem caractere reservado");
+            let literal = format!("'{}'", texto.replace('\\', "\\\\").replace('\'', "''"));
+            assert_eq!(bytes_do_literal_show_create(&literal, true), Some(bytes.clone()), "{bytes:02X?}");
+        }
+    }
+
+    #[test]
+    fn literal_com_byte_invalido_no_meio_e_escapes_do_pipeline() {
+        // `\n` e `\0` são escapes do MySQL; 0xFF e a UTF-8 truncada (E2 82) vêm crus, antes da aspa final
+        let texto = texto_sem_perda(b"'a\\n\xFFb\\0\xE2\x82'").expect("legível");
+        assert_eq!(bytes_do_literal_show_create(&texto, true), Some(vec![b'a', b'\n', 0xFF, b'b', 0, 0xE2, 0x82]));
+    }
+
+    #[test]
+    fn texto_original_com_caractere_reservado_nao_se_le() {
+        // o próprio texto usa o uso privado U+10FF41: ilegível, mesmo que todo seja UTF-8 válido
+        assert_eq!(texto_sem_perda("a\u{10FF41}".as_bytes()), None);
+        // e também misturado com byte que não é UTF-8
+        let mut misturado = b"a\xFF".to_vec();
+        misturado.extend_from_slice("\u{10FF41}".as_bytes());
+        assert_eq!(texto_sem_perda(&misturado), None);
+        // sem caractere reservado, UTF-8 válido sai igual
+        assert_eq!(texto_sem_perda("pão 'x'".as_bytes()).as_deref(), Some("pão 'x'"));
+    }
+
+    #[test]
+    fn padrao_binario_com_byte_invalido_ao_lado_de_0x0a41_le_as_duas() {
+        // o caso do MariaDB (#35): `'\xFF\0\xFE'` cru no SHOW CREATE não pode derrubar a coluna `0x0A41`
+        let create = texto_sem_perda(
+            b"CREATE TABLE `t` (\n`a` varbinary(4) NULL DEFAULT 0x0A41,\n`b` varbinary(4) NULL DEFAULT '\xFF\0\xFE'\n) ENGINE=InnoDB",
+        )
+        .expect("legível");
+        let exp = extrair_expressoes_show_create(&create).expect("parse");
+        let padrao = |c: &str| padrao_binario_show_create(exp[c].literal.as_deref().expect("literal"), true);
+        assert_eq!(padrao("a"), Some(Padrao::Expressao("0x0A41".into())));
+        assert_eq!(padrao("b"), Some(Padrao::Expressao("0xFF00FE".into())));
+    }
+
+    #[test]
+    fn expressao_com_byte_invalido_nao_se_le_e_a_coluna_vizinha_segue() {
+        let create = texto_sem_perda(
+            b"CREATE TABLE `t` (\n`a` varbinary(4) NULL DEFAULT 0x0A41,\n`g` int GENERATED ALWAYS AS (concat('\xFF')) VIRTUAL,\n`d` varbinary(4) NULL DEFAULT (concat('\xFE')),\n`ts` datetime NULL DEFAULT CURRENT_TIMESTAMP\n) ENGINE=InnoDB",
+        )
+        .expect("legível");
+        let exp = extrair_expressoes_show_create(&create).expect("parse");
+        // expressão gerada e `DEFAULT (...)` com caractere reservado: não lidas
+        assert_eq!(exp["g"].gerada, None);
+        assert_eq!(exp["d"].padrao, None);
+        // a vizinha segue lida: o literal binário e o CURRENT_TIMESTAMP
+        assert_eq!(exp["a"].literal.as_deref(), Some("0x0A41"));
+        assert_eq!(exp["ts"].padrao.as_deref(), Some("CURRENT_TIMESTAMP"));
+    }
+
+    #[test]
+    fn nome_de_coluna_com_byte_invalido_tira_as_expressoes_da_tabela() {
+        // sem o nome não se sabe de que coluna é cada expressão: a tabela inteira fica sem expressões lidas
+        let create = texto_sem_perda(
+            b"CREATE TABLE `t` (\n`a` int NULL,\n`\xFF` varbinary(4) NULL DEFAULT 0x0A41\n) ENGINE=InnoDB",
+        )
+        .expect("legível");
+        assert!(extrair_expressoes_show_create(&create).is_none());
+    }
+
+    #[test]
+    fn definicao_com_byte_invalido_fora_do_literal_bloqueia_so_a_coluna_no_editor() {
+        // `g` (gerada) e `d` (`DEFAULT (...)`) têm byte que não é UTF-8; `a` e `b` só no literal de `DEFAULT`
+        let create = texto_sem_perda(
+            b"CREATE TABLE `t` (\n`a` varbinary(4) NULL DEFAULT 0x0A41,\n`b` varbinary(4) NULL DEFAULT '\xFF',\n`g` int GENERATED ALWAYS AS (concat('\xFF')) VIRTUAL,\n`d` varbinary(4) NULL DEFAULT (concat('\xFE'))\n) ENGINE=InnoDB",
+        )
+        .expect("legível");
+        let exp = extrair_expressoes_show_create(&create).expect("parse");
+        assert!(exp["g"].ilegivel && exp["d"].ilegivel);
+        assert!(!exp["a"].ilegivel && !exp["b"].ilegivel);
+        let nao_lidos = vec![("t".to_string(), "g".to_string()), ("t".to_string(), "d".to_string())];
+        // editor: as duas colunas ganham sobra, e `perdas` bloqueia só elas
+        let mut leitura = Leitura::default();
+        let mut sobras: HashMap<String, Option<Vec<Sobra>>> = HashMap::new();
+        sobras.insert("t".into(), Some(Vec::new()));
+        expressoes_nao_lidas(&nao_lidos, true, &mut leitura, &mut sobras);
+        assert!(leitura.avisos.is_empty(), "{:?}", leitura.avisos);
+        let bloqueia = |c: &str| mygui_core::table_edit::perdas(&[Item::Coluna(c.into())], sobras["t"].as_deref());
+        assert_eq!(bloqueia("g").len(), 1, "{:?}", bloqueia("g"));
+        assert_eq!(bloqueia("d").len(), 1, "{:?}", bloqueia("d"));
+        assert!(bloqueia("a").is_empty(), "{:?}", bloqueia("a"));
+        assert!(bloqueia("b").is_empty(), "{:?}", bloqueia("b"));
+        // comparação: a tabela sai, com um aviso por coluna
+        let mut leitura = Leitura::default();
+        expressoes_nao_lidas(&nao_lidos, false, &mut leitura, &mut HashMap::new());
+        assert_eq!(leitura.avisos.len(), 2, "{:?}", leitura.avisos);
+        assert!(leitura.avisos.iter().all(|a| a.efeito == Efeito::Fora(Alvo::Tabela("t".into()))));
+    }
+
+    #[test]
+    fn sobra_com_byte_invalido_mostra_escape_e_nome_com_byte_nao_se_le() {
+        // comentário de índice com 0xFF cru: a sobra segue (bloqueia), e o texto mostra `\xFF`
+        let create =
+            texto_sem_perda(b"CREATE TABLE `t` (\n`a` int NULL,\nKEY `ix` (`a`) COMMENT 'x\xFF'\n) ENGINE=InnoDB")
+                .expect("legível");
+        let lista = sobras_lidas(&create).expect("legível");
+        assert_eq!(lista, vec![Sobra { item: Item::Indice("ix".into()), texto: "COMMENT 'x\\xFF'".into() }]);
+        // nome do índice com byte inválido: não se lê, então a tabela fica sem sobras garantidas
+        let nome =
+            texto_sem_perda(b"CREATE TABLE `t` (\n`a` int NULL,\nKEY `ix\xFF` (`a`) COMMENT 'x'\n) ENGINE=InnoDB")
+                .expect("legível");
+        assert_eq!(sobras_lidas(&nome), None);
     }
 }

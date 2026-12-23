@@ -17,6 +17,10 @@ fn tab(
     cx: &mut Context<MainWindow>,
     run: impl FnOnce(&mut Tab, &mut Window, &mut Context<Tab>),
 ) {
+    // com o editor de tabela cobrindo a aba ativa, o comando não age sobre a aba escondida
+    if w.editor_na_aba_ativa() {
+        return;
+    }
     w.revelar_aba(window, cx);
     w.active_tab().clone().update(cx, |t, cx| run(t, window, cx));
 }
@@ -69,6 +73,7 @@ pub(super) const COMMANDS: &[(&str, &str, CommandFn)] = &[
     ("Mapa do banco", "", MainWindow::open_er_map),
     ("Comparar schemas…", "", MainWindow::open_compare),
     ("Copiar mapa ER do banco", "", MainWindow::copy_er_map),
+    ("Criar tabela…", "", |w, win, cx| w.open_table_editor(None, win, cx)),
     ("Importar CSV para tabela", "", |w, win, cx| tab(w, win, cx, Tab::import_csv)),
     ("Gerar backup SQL do banco", "", |w, win, cx| tab(w, win, cx, Tab::dump_database)),
     ("Restaurar backup SQL no banco", "", |w, win, cx| tab(w, win, cx, Tab::restore_database)),

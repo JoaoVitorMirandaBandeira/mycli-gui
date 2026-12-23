@@ -483,6 +483,11 @@ fn texto_situacao(situacao: &Situacao, comparando: bool, lido: bool) -> String {
 impl MainWindow {
     /// Abre a tela com a conexão e o banco da aba nos dois lados.
     pub fn open_compare(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // a tela do editor de tabela cobre a aba: a comparação não abre por baixo dela (nem a tira do rascunho)
+        if self.editor_na_aba_ativa() {
+            self.avisar_editor("Feche o editor de tabela antes de abrir a comparação de schemas.", cx);
+            return;
+        }
         self.map = None;
         self.close_server_panel(cx);
         self.fechar_comparacao(cx);
@@ -528,6 +533,20 @@ impl MainWindow {
     /// A tela está aberta?
     pub(super) fn comparacao_aberta(&self) -> bool {
         self.schemas.is_some()
+    }
+
+    /// Recado de um pedido recusado no topo da comparação (quando ela está na frente da aba).
+    pub(super) fn avisar_comparacao(&mut self, texto: &str, cx: &mut Context<Self>) {
+        if let Some(cmp) = self.schemas.as_mut() {
+            cmp.aviso = Some(texto.into());
+        }
+        cx.notify();
+    }
+
+    /// O recado que a comparação mostra no topo (para os testes das outras telas da janela).
+    #[cfg(test)]
+    pub(crate) fn aviso_comparacao_para_teste(&self) -> Option<String> {
+        self.schemas.as_ref()?.aviso.clone()
     }
 
     /// Fecha a tela: cancela as leituras, solta os destinos que ela abriu e nenhuma aba usa, e fecha
@@ -2276,5 +2295,24 @@ mod tests {
             });
         })
         .unwrap();
+    }
+
+    /// Com a comparação na tela, "Criar tabela…" (ou ＋ na lateral) não abre o editor por baixo dela: a
+    /// própria comparação diz por quê, no aviso do topo, e nada muda na tela.
+    #[gpui_kit::test]
+    fn editor_recusado_com_a_comparacao_aberta_avisa_na_comparacao(cx: &mut TestAppContext) {
+        let (handle, view) = janela(cx, "mysql://test:senha-sintetica@127.0.0.1:1/sintetico");
+        abrir_com_dois_lados(cx, handle, &view);
+        cx.update_window(handle, |_, window, cx| {
+            view.update(cx, |w, cx| w.open_table_editor(None, window, cx));
+            window.render_frame(cx);
+        })
+        .unwrap();
+        cx.read(|cx| {
+            let w = view.read(cx);
+            assert!(w.editor_tabela.is_none(), "o editor não abre com a comparação na frente");
+            let cmp = w.schemas.as_ref().expect("a comparação continua aberta");
+            assert!(cmp.aviso.as_deref().is_some_and(|a| a.contains("Feche a comparação")), "aviso: {:?}", cmp.aviso);
+        });
     }
 }
