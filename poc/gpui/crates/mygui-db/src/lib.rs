@@ -1,6 +1,7 @@
 //! Conexão com o MySQL/MariaDB: consulta com limite de linhas, cancelamento, EXPLAIN, schema e
 //! edição pela grade.
 //! TLS em Rust puro (rustls), para não depender da versão do OpenSSL de cada sistema.
+pub mod ai_grant;
 pub mod alteracao;
 pub mod applog;
 pub mod beekeeper;

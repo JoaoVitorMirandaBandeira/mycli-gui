@@ -38,6 +38,20 @@ pub fn load_checked(path: &Path) -> Result<Value, StateError> {
     if present { Err(StateError::Unreadable(path.to_path_buf())) } else { Ok(Value::Object(Default::default())) }
 }
 
+/// Leitura estrita, só do `state.json`, sem cair no `.bak`: o `.bak` é o estado anterior, e numa decisão ou
+/// numa gravação de permissão ele pode trazer uma marca de Produção que já saiu ou uma permissão já retirada.
+/// Sem o arquivo e sem `.bak`: `{}`. Sem o arquivo mas com `.bak`, ou com o arquivo ilegível ou que não seja
+/// objeto: erro.
+pub fn load_estrito(path: &Path) -> Result<Value, StateError> {
+    if existe(path) {
+        return read_object(path).ok_or_else(|| StateError::Unreadable(path.to_path_buf()));
+    }
+    if existe(&bak(path)) {
+        return Err(StateError::Ausente(path.to_path_buf()));
+    }
+    Ok(Value::Object(Default::default()))
+}
+
 /// Sessão salva; sem arquivo (ou sem `ui`) dá sessão vazia.
 pub fn load_session(path: &Path) -> Session {
     Session::from_doc(&load(path))
@@ -189,6 +203,22 @@ pub fn set_section(path: &Path, key: &str, value: Value) -> io::Result<()> {
     save(path, &doc)
 }
 
+/// Grava a configuração da IA na seção `ai`: troca as chaves de configuração e mantém
+/// `result_grants` (as permissões de "Perguntar ao resultado"), que a tela de configurações não edita.
+pub fn set_ai_settings(path: &Path, settings: Value) -> io::Result<()> {
+    let mut doc = load(path);
+    let root = doc.as_object_mut().expect("load devolve objeto");
+    let mut section = match settings {
+        Value::Object(map) => map,
+        _ => Default::default(),
+    };
+    if let Some(grants) = root.get("ai").and_then(|ai| ai.get("result_grants")) {
+        section.insert("result_grants".into(), grants.clone());
+    }
+    root.insert("ai".into(), Value::Object(section));
+    save(path, &doc)
+}
+
 const MIN_COL_WIDTH: f32 = 36.0;
 const MAX_COL_WIDTH: f32 = 1200.0;
 const MAX_GRID_TABLES: usize = 200;
@@ -252,6 +282,9 @@ pub enum StateError {
     /// O arquivo existe, mas nem ele nem o `.bak` leem como objeto JSON (#41).
     #[error("{} existe, mas não pôde ser lido como objeto JSON (nem o .bak)", .0.display())]
     Unreadable(PathBuf),
+    /// O arquivo sumiu, mas o `.bak` existe (ex.: no meio de uma gravação): o estado atual não se sabe (#40).
+    #[error("{} não existe, mas o .bak existe: o estado atual não se sabe", .0.display())]
+    Ausente(PathBuf),
 }
 
 /// Grava o documento de forma atômica. A versão anterior vira `.bak`, mas só se ela for legível:
@@ -286,6 +319,11 @@ pub fn save(path: &Path, doc: &Value) -> io::Result<()> {
 
 fn bak(path: &Path) -> PathBuf {
     path.with_extension("json.bak")
+}
+
+/// Existe, mesmo sem conseguir ler (permissão, link quebrado): só a ausência conta como ausente.
+fn existe(path: &Path) -> bool {
+    !matches!(fs::symlink_metadata(path), Err(e) if e.kind() == io::ErrorKind::NotFound)
 }
 
 fn read_object(path: &Path) -> Option<Value> {
@@ -508,5 +546,29 @@ mod tests {
         // os dois ausentes: `{}`
         fs::remove_file(bak(&p)).unwrap();
         assert_eq!(load_checked(&p).unwrap(), serde_json::json!({}));
+    }
+
+    #[test]
+    fn leitura_estrita_nunca_usa_o_bak() {
+        let p = dir("estrito-sem-bak").join("state.json");
+        // os dois ausentes: `{}`
+        assert_eq!(load_estrito(&p).unwrap(), serde_json::json!({}));
+        // o principal bom: lê, e o `.bak` não importa
+        save(&p, &serde_json::json!({"a": 1})).unwrap();
+        save(&p, &serde_json::json!({"a": 2})).unwrap();
+        assert_eq!(load_estrito(&p).unwrap(), serde_json::json!({"a": 2}));
+        // o principal ilegível: erro, mesmo com `.bak` bom (o `load_checked` daria o `.bak`)
+        fs::write(&p, "{ truncado").unwrap();
+        assert!(matches!(load_estrito(&p), Err(StateError::Unreadable(_))));
+        assert_eq!(load_checked(&p).unwrap(), serde_json::json!({"a": 1}));
+        // JSON que não é objeto: erro
+        fs::write(&p, "[1, 2]").unwrap();
+        assert!(matches!(load_estrito(&p), Err(StateError::Unreadable(_))));
+        // principal ausente com `.bak`: erro
+        fs::remove_file(&p).unwrap();
+        assert!(matches!(load_estrito(&p), Err(StateError::Ausente(_))));
+        // principal ausente e sem `.bak`: `{}`
+        fs::remove_file(bak(&p)).unwrap();
+        assert_eq!(load_estrito(&p).unwrap(), serde_json::json!({}));
     }
 }

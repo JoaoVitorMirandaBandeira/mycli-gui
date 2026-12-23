@@ -24,6 +24,9 @@ use crate::theme::Palette;
 
 pub struct GridOutput {
     pub(super) origin: std::sync::Arc<mygui_db::ConnInfo>,
+    /// O alias salvo da conexão que rodou a consulta, capturado ao começar. `None`: conexão não salva (só
+    /// vale nesta sessão) ou grade sintética, que "Perguntar" recusa antes de qualquer checagem.
+    pub(super) origin_alias: Option<String>,
     pub(super) raw: String,
     pub table: Entity<TableState<ResultGrid>>,
     pub h_scrollbar: Entity<GridScrollbar>,

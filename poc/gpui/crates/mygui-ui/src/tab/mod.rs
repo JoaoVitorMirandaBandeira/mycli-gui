@@ -1,6 +1,7 @@
 //! Uma aba: editor SQL, a sessão própria da aba e o resultado.
 mod ai;
 mod assist;
+pub(crate) use assist::{AskSession, tirar_permissao};
 mod chart;
 mod compare;
 mod confirm;
@@ -225,6 +226,15 @@ pub struct Tab {
     /// Gerar SQL, Explicar e Documentar com IA (#40): o pedido em curso, e o campo de pedido.
     assist: Option<assist::Assist>,
     assist_input: Option<assist::AssistInput>,
+    /// O campo da pergunta de "Perguntar ao resultado" (#40), com as sugestões.
+    pergunta_input: Option<assist::AssistInput>,
+    /// A checagem de Produção e permissão ao abrir o campo da pergunta (em segundo plano).
+    pergunta_abrir: Task<()>,
+    /// O alias salvo da conexão da última execução, capturado ao começar (ver `execute_prepared`).
+    run_alias: Option<String>,
+    /// A conexão da última execução, capturada junto com o alias: o resultado guarda esta, e não o runner
+    /// atual, que pode ter sido trocado enquanto a consulta roda.
+    run_origin: Option<std::sync::Arc<mygui_db::ConnInfo>>,
     /// Assinaturas da grade e do filtro do resultado atual: trocadas a cada consulta.
     _grid_subs: Vec<Subscription>,
     /// Estado de filtros/ordenação preservado durante reexecução da grade no servidor (#33).
@@ -322,6 +332,10 @@ impl Tab {
             ai: None,
             assist: None,
             assist_input: None,
+            pergunta_input: None,
+            pergunta_abrir: Task::ready(()),
+            run_alias: None,
+            run_origin: None,
             _grid_subs: Vec::new(),
             pending_grid_state: None,
             grid_rerun: false,
@@ -605,6 +619,11 @@ impl Tab {
         self.last_sql = prepared.sql.split_whitespace().collect::<Vec<_>>().join(" ").into();
         self.last_raw = prepared.sql.clone();
         self.last_source = prepared.source.clone();
+        // o alias de quem roda agora: o resultado guarda este, mesmo que a aba troque de conexão depois.
+        // Toda execução que chega ao servidor passa aqui (também a paginada e cada passo de script).
+        self.run_alias = self.connection.read(cx).alias.clone();
+        // a conexão do runner que vai executar (o `execute_prepared` clona este mesmo runner logo depois)
+        self.run_origin = Some(self.runner.info().clone());
         self.inspector = None;
         self.results.clear();
         self.active = 0;
@@ -886,6 +905,7 @@ impl Tab {
         let col_filter_end = cx.new(|cx| InputState::new(window, cx).placeholder("até…"));
         self.output = Output::Grid(Box::new(GridOutput {
             origin: self.connection.read(cx).info.clone(),
+            origin_alias: None,
             raw: String::new(),
             table: table.clone(),
             h_scrollbar,
@@ -1110,6 +1130,7 @@ impl Render for Tab {
                                     .relative()
                                     // a barra do pedido (Ctrl+I) tem a própria linha; o editor fica com o resto
                                     .children(self.assist_bar(&p, cx))
+                                    .children(self.pergunta_bar(&p, cx))
                                     .child(
                                         div()
                                             .relative()
@@ -1182,6 +1203,124 @@ pub(super) fn read_only_message(alias: &str) -> String {
         "A conexão “{alias}” está em somente leitura: o comando altera dados ou estrutura e não foi enviado ao \
          servidor. Para escrever, desmarque “Somente leitura” em Editar conexão."
     )
+}
+
+/// Apoio dos testes que leem a casa do app (`state.json`, `~/.myclirc`, log): o processo filho com `HOME`
+/// temporário, o servidor falso da IA e os textos sintéticos. Compartilhado pelos testes de IA da aba e da janela.
+#[cfg(test)]
+pub(crate) mod teste_casa {
+    use std::path::{Path, PathBuf};
+
+    use mygui_ai::{AiSettings, ProviderChoice};
+
+    use crate::window::AiRuntime;
+
+    /// Marca do processo filho: com ela, o teste faz o trabalho; sem ela, reexecuta o teste com a casa temporária.
+    pub(crate) const CASA_DO_FILHO: &str = "MYGUI_TESTE_CASA_DO_FILHO";
+    /// Textos sintéticos da pergunta, da linha e da resposta: nenhum pode acabar num arquivo da casa.
+    pub(crate) const PERGUNTA_SENTINELA: &str = "PERGUNTA-SENTINELA-7731";
+    pub(crate) const LINHA_SENTINELA: &str = "LINHA-SENTINELA-4412";
+    pub(crate) const RESPOSTA_SENTINELA: &str = "RESPOSTA-SENTINELA-9051";
+    /// A resposta da IA no formato SSE que o Ollama e as APIs compatíveis com OpenAI usam.
+    pub(crate) const RESPOSTA_SSE: &str =
+        "data: {\"choices\":[{\"delta\":{\"content\":\"RESPOSTA-SENTINELA-9051\"}}]}\n\ndata: [DONE]\n\n";
+
+    /// Os testes que leem `state.json`, `~/.myclirc` ou o log do app rodam com a casa do app temporária:
+    /// no processo do teste (sem a marca), reexecuta só este teste (`caminho_do_teste`, o nome completo do
+    /// módulo, como o libtest o lista) num filho com `HOME` e `USERPROFILE` numa pasta temporária, e devolve
+    /// `None` (o pai acaba aqui). No filho, com a marca, devolve a pasta. Assim nada lê nem grava os
+    /// arquivos desta máquina.
+    pub(crate) fn em_casa_temporaria(caminho_do_teste: &str) -> Option<PathBuf> {
+        if let Some(casa) = std::env::var_os(CASA_DO_FILHO) {
+            return Some(PathBuf::from(casa));
+        }
+        let nome = caminho_do_teste.rsplit("::").next().unwrap_or(caminho_do_teste);
+        let casa = std::env::temp_dir().join(format!("mygui-ui-casa-{}-{nome}", std::process::id()));
+        _ = std::fs::remove_dir_all(&casa);
+        std::fs::create_dir_all(&casa).unwrap();
+        let saida = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", caminho_do_teste, "--test-threads=1"])
+            .env_clear()
+            .env("HOME", &casa)
+            .env("USERPROFILE", &casa)
+            .env(CASA_DO_FILHO, &casa)
+            .output()
+            .unwrap();
+        let texto = format!("{}{}", String::from_utf8_lossy(&saida.stdout), String::from_utf8_lossy(&saida.stderr));
+        assert!(saida.status.success() && texto.contains("1 passed"), "o teste filho falhou:\n{texto}");
+        _ = std::fs::remove_dir_all(&casa);
+        None
+    }
+
+    /// Os arquivos de `dir` (em todos os níveis) que contêm algum dos `textos`, com o texto achado.
+    pub(crate) fn achados_em(dir: &Path, textos: &[&str]) -> Vec<(PathBuf, String)> {
+        let mut out = Vec::new();
+        let Ok(entradas) = std::fs::read_dir(dir) else { return out };
+        for entrada in entradas.flatten() {
+            let caminho = entrada.path();
+            if caminho.is_dir() {
+                out.extend(achados_em(&caminho, textos));
+                continue;
+            }
+            let Ok(bytes) = std::fs::read(&caminho) else { continue };
+            let texto = String::from_utf8_lossy(&bytes);
+            out.extend(textos.iter().filter(|t| texto.contains(*t)).map(|t| (caminho.clone(), t.to_string())));
+        }
+        out
+    }
+
+    /// Servidor HTTP falso: guarda o corpo da primeira requisição e responde `resposta` (SSE). Dados sintéticos.
+    pub(crate) fn servidor_que_grava(resposta: &'static str) -> (String, std::sync::mpsc::Receiver<Vec<u8>>) {
+        use std::io::{BufRead, BufReader, Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/v1/chat", listener.local_addr().unwrap());
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let Ok((mut s, _)) = listener.accept() else { return };
+            let mut reader = BufReader::new(s.try_clone().unwrap());
+            let mut len = 0usize;
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                    break;
+                }
+                if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                    len = v.trim().parse().unwrap_or(0);
+                }
+                if line == "\r\n" {
+                    break;
+                }
+            }
+            let mut corpo = vec![0; len];
+            if reader.read_exact(&mut corpo).is_ok() {
+                let _ = tx.send(corpo);
+            }
+            let cabecalho = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                resposta.len()
+            );
+            let _ = s.write_all(cabecalho.as_bytes());
+            let _ = s.write_all(resposta.as_bytes());
+        });
+        (url, rx)
+    }
+
+    /// O assistente ligado com o Ollama apontado para `url` (o servidor falso). Chamar depois de montar a
+    /// janela: a janela de teste zera o `AiRuntime`.
+    pub(crate) fn liga_ia_em(cx: &mut gpui_kit::TestAppContext, url: &str) {
+        cx.update(|cx| {
+            cx.set_global(AiRuntime {
+                ui: Some(AiSettings {
+                    provider: ProviderChoice::Ollama,
+                    model: "modelo-teste".into(),
+                    url: url.into(),
+                    ..Default::default()
+                }),
+                ui_session_override: true,
+                ..Default::default()
+            })
+        });
+    }
 }
 
 #[cfg(test)]

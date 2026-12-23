@@ -7,7 +7,7 @@ use mysql::consts::ColumnType;
 use mysql::prelude::Queryable;
 
 use crate::fk::FkLine;
-use crate::value::row_cells;
+use crate::value::{is_binary, row_cells};
 use crate::{ColumnInfo, ConnInfo, DbResult, ForeignKey, Schema};
 
 /// Uma linha: células formatadas como texto (`None` = NULL).
@@ -35,6 +35,8 @@ pub struct ResultSet {
     pub temporal: Vec<bool>,
     /// Coluna do tipo `JSON`: só ela exige JSON válido ao editar.
     pub json: Vec<bool>,
+    /// Coluna de bytes (`0x…` na grade): "Perguntar ao resultado" manda só o tamanho dela.
+    pub binary: Vec<bool>,
     pub rows: Vec<Row>,
     pub truncated: bool,
     pub affected: u64,
@@ -61,6 +63,7 @@ impl ResultSet {
                 })
                 .collect(),
             json: cols.iter().map(|c| c.column_type() == ColumnType::MYSQL_TYPE_JSON).collect(),
+            binary: cols.iter().map(|c| is_binary(c.column_type(), c.flags(), c.character_set())).collect(),
             origins: cols
                 .iter()
                 .map(|c| Origin {

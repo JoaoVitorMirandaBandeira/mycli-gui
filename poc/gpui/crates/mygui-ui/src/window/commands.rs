@@ -25,6 +25,9 @@ fn tab(
     w.active_tab().clone().update(cx, |t, cx| run(t, window, cx));
 }
 
+/// O comando de "Perguntar ao resultado" (#40): a paleta só o lista com a IA ligada e um resultado em grade.
+pub(super) const PERGUNTAR_RESULTADO: &str = "Perguntar ao resultado com IA…";
+
 pub(super) const COMMANDS: &[(&str, &str, CommandFn)] = &[
     ("Executar consulta", key!("Enter / F5"), |w, win, cx| w.run_active(win, cx)),
     ("Executar script inteiro", key!("Shift+Enter"), |w, win, cx| w.executar_aba(win, cx, Tab::run_script)),
@@ -36,6 +39,7 @@ pub(super) const COMMANDS: &[(&str, &str, CommandFn)] = &[
     ("Comentar ou descomentar linha", key!("/"), |w, win, cx| tab(w, win, cx, Tab::toggle_comment)),
     ("Gerar SQL com IA…", key!("I"), |w, win, cx| tab(w, win, cx, Tab::open_gerar)),
     ("Explicar com IA", "", |w, win, cx| tab(w, win, cx, Tab::explicar_ai)),
+    (PERGUNTAR_RESULTADO, "", |w, win, cx| tab(w, win, cx, Tab::open_perguntar)),
     ("Abrir consulta SQL…", "", MainWindow::open_query_file),
     ("Consultas salvas", "", MainWindow::abrir_consultas_salvas),
     ("Salvar consulta em arquivo", key!("Shift+S"), MainWindow::salvar_aba),
@@ -100,6 +104,8 @@ mod tests {
 
     use super::super::{AiRuntime, Home};
     use super::*;
+    use crate::tab::teste_casa;
+    use std::time::Duration;
 
     /// "Gerar SQL com IA…" pela paleta: o campo de pedido fica com o foco, e o que se digita não vai
     /// ao editor. O comando roda como na paleta, depois de o diálogo fechar.
@@ -145,5 +151,99 @@ mod tests {
             .unwrap();
         assert_eq!(campo.as_deref(), Some("x"), "o foco ficou no campo de pedido");
         assert!(!editor.contains('x'), "o editor não recebeu o que foi digitado no campo");
+    }
+
+    /// Depois de uma pergunta sobre o resultado, a sessão gravada (`state.json`, com o histórico) não traz a
+    /// pergunta, a linha nem a resposta. Controle: o SQL executado entra no histórico e a busca o acha.
+    #[gpui_kit::test]
+    fn historico_e_sessao_nao_gravam_pergunta_linha_nem_resposta(cx: &mut TestAppContext) {
+        const SQL: &str = "SELECT 'SQL-SENTINELA-6620'";
+        let Some(casa) = teste_casa::em_casa_temporaria(
+            "window::commands::tests::historico_e_sessao_nao_gravam_pergunta_linha_nem_resposta",
+        ) else {
+            return;
+        };
+        // a casa do teste: o alias "local" (porta 1, sem servidor) com a permissão já dada
+        std::fs::write(casa.join(".myclirc"), "[alias_dsn]\nlocal = mysql://root:senha-sintetica@127.0.0.1:1/demo\n")
+            .unwrap();
+        let state = casa.join(".config").join("my-gui").join("state.json");
+        std::fs::create_dir_all(state.parent().unwrap()).unwrap();
+        mygui_db::ai_grant::grant(&state, "local", "root@127.0.0.1:1").unwrap();
+        let (url, recebido) = teste_casa::servidor_que_grava(teste_casa::RESPOSTA_SSE);
+
+        let info = ConnInfo::from_url("mysql://root:senha-sintetica@127.0.0.1:1/demo").unwrap();
+        let (handle, view) = cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::init(cx);
+            gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+                let saved = vec![mygui_db::SavedConnection { alias: "local".into(), info: info.clone() }];
+                let home = Home { alias: Some("local".into()), info };
+                cx.new(|cx| MainWindow::for_test(home, saved, true, "SELECT 1", window, cx))
+            })
+            .unwrap()
+        });
+        // depois de montar a janela: o teste zera o AiRuntime
+        teste_casa::liga_ia_em(cx, &url);
+
+        // a consulta roda (e falha na porta 1): entra no histórico, que vai para o state.json
+        cx.update_window(handle, |_, window, cx| {
+            view.update(cx, |win, _| win.state_path = Some(state.clone()));
+            let tab = view.read(cx).tabs.itens()[0].clone();
+            tab.update(cx, |t, cx| t.execute(SQL.into(), false, window, cx));
+        })
+        .unwrap();
+        let tab = cx.read(|cx| view.read(cx).tabs.itens()[0].clone());
+        for _ in 0..500 {
+            cx.run_until_parked();
+            if cx.read(|cx| !tab.read(cx).is_running()) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        // a grade com a linha sintética, e a pergunta enviada pelo mesmo caminho do Enter
+        cx.update_window(handle, |_, window, cx| {
+            tab.update(cx, |t, cx| {
+                let set = mygui_db::ResultSet {
+                    columns: vec!["valor".into()],
+                    numeric: vec![false],
+                    rows: vec![vec![Some(teste_casa::LINHA_SENTINELA.into())].into_boxed_slice()],
+                    ..Default::default()
+                };
+                t.show_result_for_test(set, window, cx);
+                t.pergunta_para_teste(teste_casa::PERGUNTA_SENTINELA, window, cx);
+            });
+        })
+        .unwrap();
+        for _ in 0..500 {
+            cx.run_until_parked();
+            if cx.read(|cx| tab.read(cx).resposta_para_teste().is_some_and(|(concluido, _)| concluido)) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let (concluido, texto) = cx.read(|cx| tab.read(cx).resposta_para_teste().expect("a pergunta está na tela"));
+        assert!(concluido && texto.contains(teste_casa::RESPOSTA_SENTINELA), "a resposta chegou à tela: {texto:?}");
+        // controle de que o envio rodou de verdade: o servidor recebeu a pergunta e a linha
+        let enviado = recebido.recv_timeout(Duration::from_secs(5)).expect("o servidor recebeu o envio");
+        let enviado = String::from_utf8_lossy(&enviado).into_owned();
+        assert!(
+            enviado.contains(teste_casa::PERGUNTA_SENTINELA) && enviado.contains(teste_casa::LINHA_SENTINELA),
+            "o envio leva a pergunta e a linha"
+        );
+
+        // a sessão grava agora, com o histórico
+        cx.update_window(handle, |_, _, cx| view.update(cx, |win, cx| win.save_now(cx))).unwrap();
+        let doc = mygui_db::state_file::load(&state);
+        assert!(doc["hist"].to_string().contains("SQL-SENTINELA-6620"), "o SQL executado entra no histórico gravado");
+        assert!(
+            !teste_casa::achados_em(&casa, &["SQL-SENTINELA-6620"]).is_empty(),
+            "controle: a busca acha o SQL no state.json"
+        );
+        let vazou = teste_casa::achados_em(
+            &casa,
+            &[teste_casa::PERGUNTA_SENTINELA, teste_casa::LINHA_SENTINELA, teste_casa::RESPOSTA_SENTINELA],
+        );
+        assert!(vazou.is_empty(), "pergunta, linha ou resposta gravada na casa: {vazou:?}");
     }
 }
