@@ -4,6 +4,7 @@ mod chart;
 mod compare;
 mod confirm;
 mod edit;
+mod file;
 mod grid_controls;
 mod index;
 mod inspector;
@@ -224,6 +225,10 @@ pub struct Tab {
     compare: Option<gpui_kit::WeakEntity<crate::result_diff_view::ResultDiffView>>,
     /// Um salvar terminou com a comparação aberta: a releitura da grade espera a comparação fechar.
     releitura_pendente: bool,
+    /// Arquivo da pasta de consultas em que a aba está ligada (#34), se houver.
+    pub(crate) arquivo: Option<file::Ligacao>,
+    /// O editor tem alterações que o arquivo ainda não tem.
+    pub(crate) modificado_arquivo: bool,
 }
 
 impl Tab {
@@ -311,6 +316,8 @@ impl Tab {
             _width_save_task: Task::ready(()),
             compare: None,
             releitura_pendente: false,
+            arquivo: None,
+            modificado_arquivo: false,
         };
         tab.apply_folds(cx);
         tab
@@ -350,8 +357,11 @@ impl Tab {
     }
 
     /// Como a v1: o SQL com os espaços colapsados, até 28 caracteres; vazio vira "consulta".
+    /// Toda troca do texto passa aqui (digitação, `set_sql`, histórico, FK): recalcula o título e
+    /// se a aba ligada tem alterações não salvas.
     fn update_title(&mut self, cx: &mut Context<Self>) {
-        let title = title_of(&self.editor.read(cx).value());
+        self.atualizar_modificado(cx);
+        let title = self.titulo_da_aba(cx);
         if title != self.title {
             self.title = title;
             cx.notify();
@@ -1066,6 +1076,7 @@ impl Render for Tab {
             .flex_col()
             .children(protection)
             .children(self.transfer_status(&p, cx))
+            .children(self.barra_do_arquivo(&p, cx))
             .child(
                 div().flex_1().min_h_0().child(
                     v_resizable("tab-split")

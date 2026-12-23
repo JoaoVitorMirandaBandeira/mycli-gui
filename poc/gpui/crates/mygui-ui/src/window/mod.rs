@@ -5,6 +5,8 @@
 //! conexão ou o banco na aba ativa troca só o destino dela.
 mod commands;
 mod connections;
+mod consultas;
+mod consultas_dialog;
 mod datagrip;
 mod er_map;
 mod goto;
@@ -43,6 +45,7 @@ use mygui_db::{ConnInfo, SavedConnection, state_file};
 use gpui_kit::component::WindowExt as _;
 
 use crate::connection::{Connection, LIMITS};
+use crate::server_view::ServerView;
 use crate::tab::{Tab, TabEvent};
 use crate::theme::Palette;
 use crate::update::Updater;
@@ -59,7 +62,8 @@ actions!(
         ReopenTab,
         OpenGoTo,
         OpenCommands,
-        OpenFuzzyHistory
+        OpenFuzzyHistory,
+        SaveQuery
     ]
 );
 actions!(window, [GoTab1, GoTab2, GoTab3, GoTab4, GoTab5, GoTab6, GoTab7, GoTab8, GoTab9]);
@@ -114,6 +118,7 @@ pub(crate) fn bind_keys(cx: &mut App) {
         KeyBinding::new(secondary!("p"), OpenGoTo, None),
         KeyBinding::new(secondary!("shift-p"), OpenCommands, None),
         KeyBinding::new(secondary!("r"), OpenFuzzyHistory, None),
+        KeyBinding::new(secondary!("shift-s"), SaveQuery, None),
     ]);
     goto::bind_keys(cx);
 }
@@ -208,7 +213,11 @@ pub struct MainWindow {
     definitions: HashMap<objects::DefinitionKey, Task<()>>,
     /// Grupos de objetos recolhidos na lateral (procedures, functions...).
     collapsed_groups: HashSet<sidebar::Group>,
+    /// A lateral de consultas salvas (#34): modo, pasta, leitura e filtro.
+    consultas: consultas::Painel,
     _subs: Vec<Subscription>,
+    /// Painel do servidor (#36) sobre a janela, da conexão ativa; `None` quando fechado.
+    pub(crate) server_panel: Option<Entity<ServerView>>,
 }
 
 impl MainWindow {
@@ -239,6 +248,8 @@ impl MainWindow {
         let state_path = state_file::path();
         let session = state_path.as_deref().map(state_file::load_session).unwrap_or_default();
         let doc = state_path.as_deref().map(state_file::load).unwrap_or_default();
+        let pasta_consultas = state_file::pref(&doc, consultas::PREF_PASTA).and_then(|v| v.as_str()).map(PathBuf::from);
+        let consultas = consultas::Painel::novo(pasta_consultas, window, cx);
         let editor_prefs = crate::editor::Preferences::from_doc(&doc);
         cx.set_global(editor_prefs);
         crate::theme::set_editor_contrast(editor_prefs.high_contrast, cx);
@@ -282,8 +293,17 @@ impl MainWindow {
             map: None,
             definitions: HashMap::new(),
             collapsed_groups: HashSet::new(),
+            consultas,
             _subs: subs,
+            server_panel: None,
         };
+        // voltar o foco para a janela relê a pasta das consultas (só com a lista aberta): sem vigiar arquivos
+        let ativacao = cx.observe_window_activation(window, |this, window, cx| {
+            if window.is_window_active() && this.consultas.modo == consultas::Modo::Consultas {
+                this.recarregar_consultas(cx);
+            }
+        });
+        this._subs.push(ativacao);
         // a sessão anterior volta: cada aba com o próprio alias e banco, e a aba ativa
         if session.tabs.is_empty() {
             this.new_tab("", window, cx);
@@ -344,13 +364,15 @@ impl MainWindow {
 
     /// `KILL QUERY` de toda aba que está executando, esperando no máximo `KILL_DEADLINE`.
     fn kill_running_queries(&self, cx: &App) {
-        let jobs: Vec<Box<dyn FnOnce() + Send>> = self
+        let mut jobs: Vec<Box<dyn FnOnce() + Send>> = self
             .tabs
             .itens()
             .iter()
             .filter_map(|t| t.read(cx).kill_on_close())
             .map(|(runner, id)| Box::new(move || runner.kill(id)) as Box<dyn FnOnce() + Send>)
             .collect();
+        // o `KILL QUERY` da consulta do painel do servidor, se ele estiver lendo
+        jobs.extend(self.server_panel_kill_job(cx));
         for tab in self.tabs.itens() {
             tab.read(cx).close_runner();
         }
@@ -452,7 +474,10 @@ impl MainWindow {
             _ = this.update_in(cx, |this, window, cx| match file {
                 Ok(file) => {
                     let tab = this.open_tab("", conn, window, cx);
-                    tab.update(cx, |t, cx| t.read_query_file(&file, window, cx));
+                    // a linha de escopo (`-- my-gui:`) de uma consulta salva na lista não vai para o editor
+                    tab.update(cx, |t, cx| {
+                        t.read_query_file(mygui_db::saved_queries::corpo_do_arquivo(&file), window, cx)
+                    });
                     this.schedule_save(cx);
                 }
                 Err(error) => origin.update(cx, |tab, cx| {
@@ -505,7 +530,7 @@ impl MainWindow {
             // `USE banco` deu certo: só esta aba passa a usar esse banco
             TabEvent::UseDb { db } => {
                 let alias = emitter.read(cx).connection().read(cx).alias.clone();
-                this.retarget(emitter, alias, Some(db.clone()), cx);
+                this.retarget(emitter, alias, Some(db.clone()), window, cx);
             }
         });
         self.tab_subs.insert(tab.entity_id(), vec![observe, subscription]);
@@ -515,13 +540,20 @@ impl MainWindow {
     }
 
     /// Põe a aba num destino (alias + banco). As outras abas ficam como estavam.
-    fn retarget(&mut self, tab: &Entity<Tab>, alias: Option<String>, db: Option<String>, cx: &mut Context<Self>) {
+    fn retarget(
+        &mut self,
+        tab: &Entity<Tab>,
+        alias: Option<String>,
+        db: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if let (Some(a), Some(d)) = (&alias, db.as_ref().filter(|d| !d.is_empty())) {
             self.last_db.insert(a.clone(), d.clone());
         }
         let conn = self.target(alias, db, cx);
         tab.update(cx, |t, cx| t.set_connection(conn, cx));
-        self.sync_sidebar_target(cx);
+        self.sync_sidebar_target(window, cx);
         self.prompt_if_needed(cx);
         self.schedule_save(cx);
         cx.notify();
@@ -602,7 +634,7 @@ impl MainWindow {
                 return;
             }
             AliasAction::RetargetCurrentTab => {
-                self.retarget(&tab, Some(alias.to_string()), db, cx);
+                self.retarget(&tab, Some(alias.to_string()), db, window, cx);
             }
         }
         // Escolher de novo uma conexão desconectada no seletor reconecta.
@@ -656,14 +688,14 @@ impl MainWindow {
     }
 
     /// Seletor de banco do cabeçalho: a aba ativa passa para o banco, na mesma conexão.
-    pub fn choose_db(&mut self, db: &str, cx: &mut Context<Self>) {
+    pub fn choose_db(&mut self, db: &str, window: &mut Window, cx: &mut Context<Self>) {
         let alias = self.active_connection(cx).read(cx).alias.clone();
         let tab = self.active_tab().clone();
         if tab.read(cx).has_managed_work() {
             self.show_connection_error("Encerre a transação antes de trocar a conexão ou o banco.", cx);
             return;
         }
-        self.retarget(&tab, alias, Some(db.to_string()), cx);
+        self.retarget(&tab, alias, Some(db.to_string()), window, cx);
     }
 
     /// "linhas máx." do cabeçalho: vale para a aba ativa.
@@ -678,7 +710,7 @@ impl MainWindow {
     pub fn activate(&mut self, i: usize, window: &mut Window, cx: &mut Context<Self>) {
         self.revelar_aba(window, cx);
         self.tabs.ativar(i);
-        self.sync_sidebar_target(cx);
+        self.sync_sidebar_target(window, cx);
         self.prompt_if_needed(cx);
         let editor = self.tabs.ativo().read(cx).editor.clone();
         window.focus(&editor.focus_handle(cx), cx);
@@ -686,12 +718,16 @@ impl MainWindow {
         cx.notify();
     }
 
-    /// Trocou o destino da aba ativa (outra aba, conexão ou banco): fecha as colunas abertas.
-    fn sync_sidebar_target(&mut self, cx: &App) {
+    /// Trocou o destino da aba ativa (outra aba, conexão ou banco): fecha as colunas abertas e o
+    /// painel do servidor, que é de uma conexão só. O painel fecha mostrando o editor, com o foco nele.
+    fn sync_sidebar_target(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let id = self.tabs.get(self.tabs.ativa()).map(|t| t.read(cx).connection().entity_id());
         if id != self.sidebar_target {
             self.sidebar_target = id;
             self.open_tables.clear();
+        }
+        if self.server_panel_conn(cx).is_some_and(|conn| Some(conn) != id) {
+            self.revelar_aba(window, cx);
         }
     }
 
@@ -796,6 +832,10 @@ impl MainWindow {
         }
         for conn in conns {
             conn.update(cx, |c, cx| c.disconnect(cx));
+        }
+        // o painel do servidor lê pela conexão que acabou de cair: sai mostrando o editor
+        if self.server_panel.is_some() {
+            self.revelar_aba(window, cx);
         }
         cx.notify();
     }
@@ -1066,8 +1106,9 @@ impl Render for MainWindow {
         let width = f32::from(window.viewport_size().width);
         let header = header::render(self, &p, width, window.is_fullscreen(), cx);
         let active = self.active_connection(cx);
-        // os objetos do banco (#35) só são lidos com a lateral aberta: a leitura é preguiçosa
-        if self.sidebar {
+        // os objetos do banco (#35) só são lidos com a lateral de tabelas aberta: a leitura é preguiçosa
+        let modo = self.consultas.modo;
+        if self.sidebar && modo == consultas::Modo::Tabelas {
             active.update(cx, |c, cx| c.ensure_objects(cx));
         }
         let schema = active.read(cx).schema.clone();
@@ -1077,8 +1118,9 @@ impl Render for MainWindow {
             collapsed: self.collapsed_groups.clone(),
             conn: active.clone(),
         };
-        let sidebar = self.sidebar.then(|| {
-            sidebar::render(
+        let escopo = consultas::escopo_da_lista(active.read(cx), self.consultas.todas);
+        let sidebar = self.sidebar.then(|| match modo {
+            consultas::Modo::Tabelas => sidebar::render(
                 &self.filter.clone(),
                 &schema,
                 &self.open_tables.clone(),
@@ -1086,12 +1128,32 @@ impl Render for MainWindow {
                 self.sidebar_width,
                 &p,
                 cx,
-            )
+            ),
+            consultas::Modo::Consultas => self.render_consultas(self.sidebar_width, &escopo, &p, cx),
         });
         let inset = window.client_inset().map_or(0.0, f32::from);
         let tab_bar = tab_bar::render(self.tabs.itens(), self.tabs.ativa(), &p, cx);
         div()
             .key_context("MainWindow")
+            // a captura vem antes da aba: com o painel por cima, a aba coberta não executa mesmo com o foco.
+            // `revelar_aba` fecha o painel e devolve `true`; sem painel, a ação segue para a aba
+            .when(self.server_panel.is_some(), |d| {
+                d.capture_action(cx.listener(|this, _: &crate::tab::RunStatement, window, cx| {
+                    if this.revelar_aba(window, cx) {
+                        cx.stop_propagation();
+                    }
+                }))
+                .capture_action(cx.listener(|this, _: &crate::tab::ExplainStatement, window, cx| {
+                    if this.revelar_aba(window, cx) {
+                        cx.stop_propagation();
+                    }
+                }))
+                .capture_action(cx.listener(|this, _: &crate::tab::RunScript, window, cx| {
+                    if this.revelar_aba(window, cx) {
+                        cx.stop_propagation();
+                    }
+                }))
+            })
             .on_action(cx.listener(|this, _: &NewTab, window, cx| _ = this.new_tab("", window, cx)))
             .on_action(cx.listener(|this, _: &CloseTab, window, cx| this.close_ativa(window, cx)))
             .on_action(cx.listener(|this, _: &NextTab, window, cx| this.cycle(1, window, cx)))
@@ -1111,6 +1173,7 @@ impl Render for MainWindow {
             .on_action(cx.listener(|this, _: &OpenGoTo, window, cx| this.open_goto(window, cx)))
             .on_action(cx.listener(|this, _: &OpenCommands, window, cx| this.open_command_palette(window, cx)))
             .on_action(cx.listener(|this, _: &OpenFuzzyHistory, window, cx| this.open_fuzzy_history(window, cx)))
+            .on_action(cx.listener(|this, _: &SaveQuery, window, cx| this.salvar_aba(window, cx)))
             .on_mouse_move(cx.listener(move |this, e: &MouseMoveEvent, _, cx| {
                 if this.resizing_sidebar {
                     if e.pressed_button == Some(MouseButton::Left) {
@@ -1130,14 +1193,23 @@ impl Render for MainWindow {
             .font_family(Palette::ui(cx))
             .text_size(px(14.))
             .child(header)
-            .child(div().flex().flex_1().min_h_0().children(sidebar).child(
-                div().flex().flex_col().flex_1().min_w_0().child(tab_bar).child(div().flex_1().min_h_0().child(
-                    match &self.map {
-                        Some(map) => map.view.clone().into_any_element(),
-                        None => self.active_tab().clone().into_any_element(),
-                    },
-                )),
-            ))
+            .child(
+                // o painel do servidor cobre a lateral e as abas (o overlay é absoluto sobre esta área);
+                // só o cabeçalho segue à vista. Assim nada no fundo recebe clique enquanto ele está aberto.
+                div()
+                    .flex()
+                    .flex_1()
+                    .min_h_0()
+                    .relative()
+                    .children(sidebar)
+                    .child(div().flex().flex_col().flex_1().min_w_0().child(tab_bar).child(
+                        div().flex_1().min_h_0().child(match &self.map {
+                            Some(map) => map.view.clone().into_any_element(),
+                            None => self.active_tab().clone().into_any_element(),
+                        }),
+                    ))
+                    .when_some(self.server_panel.clone(), |d, panel| d.child(panel)),
+            )
     }
 }
 
@@ -1190,7 +1262,9 @@ impl MainWindow {
             map: None,
             definitions: HashMap::new(),
             collapsed_groups: HashSet::new(),
+            consultas: consultas::Painel::novo(None, window, cx),
             _subs: Vec::new(),
+            server_panel: None,
         };
         this.new_tab(initial_sql, window, cx);
         this
@@ -1566,5 +1640,624 @@ mod tests {
         let editor = cx.read(|cx| origem.read(cx).editor.clone());
         let focado = cx.update_window(handle, |_, window, cx| editor.focus_handle(cx).is_focused(window)).unwrap();
         assert!(focado, "o Esc devolve o foco ao editor da origem");
+    }
+
+    #[gpui_kit::test]
+    fn painel_impede_sql_oculto_pelo_botao_paleta_e_atalhos(cx: &mut TestAppContext) {
+        use gpui_kit::test::TestWindowExt as _;
+        use gpui_kit::{Modifiers, VisualTestContext};
+        use std::cell::Cell;
+        use std::rc::Rc;
+
+        let (handle, view) = cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::init(cx);
+            gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+                let info = ConnInfo::from_url("mysql://test@127.0.0.1:1/demo").unwrap();
+                cx.new(|cx| MainWindow::for_test(Home { alias: None, info }, vec![], false, "SELECT 42", window, cx))
+            })
+            .unwrap()
+        });
+        let mut cx = VisualTestContext::from_window(handle, cx);
+        let executou = Rc::new(Cell::new(0));
+        let eventos = executou.clone();
+        let tab = view.read_with(&cx, |w, _| w.active_tab().clone());
+        let _sub = cx.update(|_, cx| {
+            cx.subscribe(&tab, move |_, e, _| {
+                if matches!(e, TabEvent::Ran { .. }) {
+                    eventos.set(eventos.get() + 1);
+                }
+            })
+        });
+        for entrada in [
+            "botão",
+            "Executar consulta",
+            "Executar script inteiro",
+            "Explicar plano de execução",
+            "f5",
+            secondary!("enter"),
+            secondary!("e"),
+            secondary!("shift-enter"),
+        ] {
+            cx.update(|window, cx| {
+                view.update(cx, |w, cx| w.open_server_panel(window, cx));
+                window.activate_window();
+            });
+            cx.run_until_parked();
+            cx.update(|window, cx| window.render_frame(cx));
+            let filtro = cx.debug_bounds("filtro-processos").expect("filtro na tela");
+            cx.simulate_click(filtro.center(), Modifiers::default());
+            cx.simulate_input("app");
+            match entrada {
+                "botão" => {
+                    let botao = cx.debug_bounds("executar").expect("botão na tela");
+                    cx.simulate_click(botao.center(), Modifiers::default());
+                }
+                "Executar consulta" | "Executar script inteiro" | "Explicar plano de execução" => {
+                    cx.update(|window, cx| view.update(cx, |w, cx| w.open_command_palette(window, cx)));
+                    cx.run_until_parked();
+                    cx.simulate_input(entrada);
+                    cx.simulate_keystrokes("enter");
+                }
+                tecla => cx.simulate_keystrokes(tecla),
+            }
+            cx.run_until_parked();
+            cx.update(|window, cx| {
+                assert!(view.read(cx).server_panel.is_none(), "{entrada}");
+                assert!(tab.read(cx).editor.focus_handle(cx).is_focused(window), "{entrada}");
+                assert_eq!(tab.read(cx).editor.read(cx).value(), "SELECT 42");
+                assert!(!tab.read(cx).is_running(), "{entrada}");
+            });
+            assert_eq!(executou.get(), 0, "{entrada}");
+        }
+        cx.simulate_keystrokes("f5");
+        cx.run_until_parked();
+        assert_eq!(executou.get(), 1, "a segunda tentativa executa com o editor visível");
+    }
+
+    #[gpui_kit::test]
+    fn painel_do_servidor_abre_aba_sem_executar_e_fecha(cx: &mut TestAppContext) {
+        let options = WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(Bounds::new(point(px(0.), px(0.)), size(px(900.), px(650.))))),
+            ..Default::default()
+        };
+        let (handle, view) = cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::init(cx);
+            gpui_kit::open_window(options, cx, |window, cx| {
+                let info = ConnInfo::from_url("mysql://test@127.0.0.1:1/db_a").unwrap();
+                let saved = vec![SavedConnection { alias: "a".into(), info: info.clone() }];
+                let home = Home { alias: Some("a".into()), info };
+                cx.new(|cx| MainWindow::for_test(home, saved, true, "SELECT 1", window, cx))
+            })
+            .unwrap()
+        });
+
+        cx.update_window(handle, |_, window, cx| {
+            view.update(cx, |win, cx| {
+                win.open_server_panel(window, cx);
+                assert!(win.server_panel.is_some());
+            });
+        })
+        .unwrap();
+        // "Abrir no editor" vem de um clique dentro do próprio painel, fora da atualização da janela
+        cx.update_window(handle, |_, window, cx| {
+            let painel = view.read(cx).server_panel.clone().expect("painel aberto");
+            painel.update(cx, |p, cx| p.abre_no_editor("SELECT 42", window, cx));
+        })
+        .unwrap();
+        cx.run_until_parked();
+
+        cx.update_window(handle, |_, _, cx| {
+            view.update(cx, |win, cx| {
+                assert!(win.server_panel.is_none(), "o painel fecha ao abrir a aba");
+                assert_eq!(win.tabs.itens().len(), 2);
+                let nova = win.tabs.itens()[1].read(cx);
+                assert_eq!(nova.editor.read(cx).value(), "SELECT 42");
+                // a aba só mostra o texto: nada rodou, então não há resultado
+                assert!(!nova.is_running());
+            });
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn painel_do_servidor_fecha_quando_a_conexao_ativa_muda(cx: &mut TestAppContext) {
+        let options = WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(Bounds::new(point(px(0.), px(0.)), size(px(900.), px(650.))))),
+            ..Default::default()
+        };
+        let (handle, view) = cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::init(cx);
+            gpui_kit::open_window(options, cx, |window, cx| {
+                // com senha: a troca de destino não pede senha (o pedido levaria o foco, outro caso)
+                let info = ConnInfo::from_url("mysql://test:segredo-de-teste@127.0.0.1:1/db_a").unwrap();
+                let saved = vec![SavedConnection { alias: "a".into(), info: info.clone() }];
+                let home = Home { alias: Some("a".into()), info };
+                cx.new(|cx| MainWindow::for_test(home, saved, true, "SELECT 1", window, cx))
+            })
+            .unwrap()
+        });
+
+        cx.update_window(handle, |_, window, cx| {
+            view.update(cx, |win, cx| win.open_server_panel(window, cx));
+        })
+        .unwrap();
+        cx.run_until_parked();
+        // antes da troca, o foco está no painel: o editor da aba não o tem
+        cx.update_window(handle, |_, window, cx| {
+            let editor = view.read(cx).active_tab().read(cx).editor.clone();
+            assert!(!editor.focus_handle(cx).is_focused(window), "com o painel aberto, o foco é dele");
+        })
+        .unwrap();
+
+        cx.update_window(handle, |_, _, cx| {
+            view.update(cx, |win, cx| {
+                let conn = win.active_connection(cx);
+                let outra = ConnInfo::from_url("mysql://test:segredo-de-teste@127.0.0.1:1/db_b").unwrap();
+                conn.update(cx, |c, cx| c.set_info(outra, cx));
+            });
+        })
+        .unwrap();
+        cx.run_until_parked();
+
+        cx.update_window(handle, |_, window, cx| {
+            assert!(view.read(cx).server_panel.is_none(), "trocar o destino fecha o painel");
+            // o foco não some com o painel: volta ao editor da aba
+            let editor = view.read(cx).active_tab().read(cx).editor.clone();
+            assert!(editor.focus_handle(cx).is_focused(window), "o foco volta ao editor");
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn painel_em_queda_nao_repete_sozinho(cx: &mut TestAppContext) {
+        let options = WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(Bounds::new(point(px(0.), px(0.)), size(px(900.), px(650.))))),
+            ..Default::default()
+        };
+        let (handle, view) = cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::init(cx);
+            gpui_kit::open_window(options, cx, |window, cx| {
+                let info = ConnInfo::from_url("mysql://test@127.0.0.1:1/db_a").unwrap();
+                let saved = vec![SavedConnection { alias: "a".into(), info: info.clone() }];
+                let home = Home { alias: Some("a".into()), info };
+                cx.new(|cx| MainWindow::for_test(home, saved, true, "SELECT 1", window, cx))
+            })
+            .unwrap()
+        });
+
+        cx.update_window(handle, |_, window, cx| {
+            view.update(cx, |win, cx| win.open_server_panel(window, cx));
+        })
+        .unwrap();
+        // a porta 1 recusa a conexão: a primeira leitura cai e o painel para em "Caiu"
+        cx.run_until_parked();
+        let painel =
+            cx.update_window(handle, |_, _, cx| view.read(cx).server_panel.clone()).unwrap().expect("painel aberto");
+        assert!(painel.read_with(cx, |p, _| p.caiu_para_teste()), "a conexão recusada deixa o painel em queda");
+
+        // passam vários intervalos: sem o botão "Tentar de novo", o painel não volta a ler sozinho
+        for _ in 0..3 {
+            cx.executor().advance_clock(Duration::from_secs(2));
+            cx.run_until_parked();
+        }
+        assert!(painel.read_with(cx, |p, _| p.caiu_para_teste()), "a queda continua até o usuário tentar de novo");
+    }
+
+    /// Uma janela sem alias (`127.0.0.1:1` recusa na hora), com `SELECT 42` no editor. Traz senha, para a
+    /// janela não abrir o pedido de senha sozinha (ele tomaria o foco que o teste quer medir).
+    fn janela_de_teste(cx: &mut TestAppContext) -> (gpui_kit::AnyWindowHandle, Entity<MainWindow>) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::init(cx);
+            gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+                let info = ConnInfo::from_url("mysql://test:segredo-de-teste@127.0.0.1:1/demo").unwrap();
+                cx.new(|cx| MainWindow::for_test(Home { alias: None, info }, vec![], false, "SELECT 42", window, cx))
+            })
+            .unwrap()
+        })
+    }
+
+    #[gpui_kit::test]
+    fn historico_cede_o_editor_sem_executar_e_o_f5_seguinte_executa(cx: &mut TestAppContext) {
+        use gpui_kit::test::TestWindowExt as _;
+        use gpui_kit::{Modifiers, VisualTestContext};
+        use std::cell::Cell;
+        use std::rc::Rc;
+
+        // Alt+H (diálogo, com clique no item) e Ctrl+R (paleta, com Enter): os dois com o painel aberto
+        for atalho in ["alt-h", "ctrl-r"] {
+            let (handle, view) = janela_de_teste(cx);
+            let mut cx = VisualTestContext::from_window(handle, cx);
+            let executou = Rc::new(Cell::new(0));
+            let eventos = executou.clone();
+            let tab = view.read_with(&cx, |w, _| w.active_tab().clone());
+            let _sub = cx.update(|_, cx| {
+                cx.subscribe(&tab, move |_, e, _| {
+                    if matches!(e, TabEvent::Ran { .. }) {
+                        eventos.set(eventos.get() + 1);
+                    }
+                })
+            });
+            cx.update(|_, cx| {
+                view.update(cx, |w, _| {
+                    w.hist = vec![HistEntry { sql: "SELECT 7".into(), ..Default::default() }];
+                });
+            });
+            cx.update(|window, cx| {
+                view.update(cx, |w, cx| w.open_server_panel(window, cx));
+                window.activate_window();
+            });
+            cx.run_until_parked();
+            // o foco vai ao painel como com o usuário: um clique no filtro da lista (depois de um desenho)
+            cx.update(|window, cx| window.render_frame(cx));
+            let filtro = cx.debug_bounds("filtro-processos").expect("filtro na tela");
+            cx.simulate_click(filtro.center(), Modifiers::default());
+
+            cx.simulate_keystrokes(atalho);
+            cx.run_until_parked();
+            if atalho == "alt-h" {
+                cx.update(|window, cx| window.render_frame(cx));
+                let item = cx.debug_bounds("hist-item-0").expect("item do histórico na tela");
+                cx.simulate_click(item.center(), Modifiers::default());
+            } else {
+                cx.simulate_keystrokes("enter");
+            }
+            cx.run_until_parked();
+
+            cx.update(|window, cx| {
+                assert!(view.read(cx).server_panel.is_none(), "{atalho}: o painel fecha");
+                assert!(tab.read(cx).editor.focus_handle(cx).is_focused(window), "{atalho}: o foco vai ao editor");
+                assert_eq!(tab.read(cx).editor.read(cx).value(), "SELECT 7", "{atalho}");
+                assert!(!tab.read(cx).is_running(), "{atalho}: nada rodou");
+            });
+            assert_eq!(executou.get(), 0, "{atalho}: a escolha só põe o SQL no editor");
+
+            cx.simulate_keystrokes("f5");
+            cx.run_until_parked();
+            assert_eq!(executou.get(), 1, "{atalho}: o F5 seguinte executa");
+        }
+    }
+
+    #[gpui_kit::test]
+    fn ir_para_objeto_com_alt_enter_cede_o_editor_sem_executar(cx: &mut TestAppContext) {
+        use gpui_kit::test::TestWindowExt as _;
+        use gpui_kit::{Modifiers, VisualTestContext};
+        use std::cell::Cell;
+        use std::rc::Rc;
+
+        let (handle, view) = janela_de_teste(cx);
+        let mut cx = VisualTestContext::from_window(handle, cx);
+        let executou = Rc::new(Cell::new(0));
+        let eventos = executou.clone();
+        let tab = view.read_with(&cx, |w, _| w.active_tab().clone());
+        let _sub = cx.update(|_, cx| {
+            cx.subscribe(&tab, move |_, e, _| {
+                if matches!(e, TabEvent::Ran { .. }) {
+                    eventos.set(eventos.get() + 1);
+                }
+            })
+        });
+        // um objeto no catálogo da conexão, para o "Ir para" ter o que inserir
+        cx.update(|_, cx| {
+            view.update(cx, |w, cx| {
+                let conn = w.active_connection(cx);
+                let schema = mygui_db::Schema {
+                    db: "demo".into(),
+                    tables: vec![mygui_db::TableInfo {
+                        name: "pedidos".into(),
+                        view: false,
+                        loaded: false,
+                        columns: vec![],
+                    }],
+                };
+                conn.update(cx, |c, _| c.schema = std::sync::Arc::new(schema));
+            });
+        });
+        cx.update(|window, cx| {
+            view.update(cx, |w, cx| w.open_server_panel(window, cx));
+            window.activate_window();
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| window.render_frame(cx));
+        let filtro = cx.debug_bounds("filtro-processos").expect("filtro na tela");
+        cx.simulate_click(filtro.center(), Modifiers::default());
+
+        cx.simulate_keystrokes(secondary!("p"));
+        cx.run_until_parked();
+        cx.simulate_input("pedidos");
+        cx.simulate_keystrokes("alt-enter");
+        cx.run_until_parked();
+
+        cx.update(|window, cx| {
+            assert!(view.read(cx).server_panel.is_none(), "o painel fecha");
+            assert!(tab.read(cx).editor.focus_handle(cx).is_focused(window), "o foco vai ao editor");
+            assert!(
+                tab.read(cx).editor.read(cx).value().contains("`pedidos`"),
+                "{}",
+                tab.read(cx).editor.read(cx).value()
+            );
+            assert!(!tab.read(cx).is_running(), "nada rodou");
+        });
+        assert_eq!(executou.get(), 0, "inserir não executa");
+
+        cx.simulate_keystrokes("f5");
+        cx.run_until_parked();
+        assert_eq!(executou.get(), 1, "o F5 seguinte executa");
+    }
+
+    #[gpui_kit::test]
+    fn foco_preso_no_editor_coberto_pelo_painel_nao_executa(cx: &mut TestAppContext) {
+        use gpui_kit::VisualTestContext;
+        use gpui_kit::test::TestWindowExt as _;
+        use std::cell::Cell;
+        use std::rc::Rc;
+
+        let (handle, view) = janela_de_teste(cx);
+        let mut cx = VisualTestContext::from_window(handle, cx);
+        let executou = Rc::new(Cell::new(0));
+        let eventos = executou.clone();
+        let tab = view.read_with(&cx, |w, _| w.active_tab().clone());
+        let _sub = cx.update(|_, cx| {
+            cx.subscribe(&tab, move |_, e, _| {
+                if matches!(e, TabEvent::Ran { .. }) {
+                    eventos.set(eventos.get() + 1);
+                }
+            })
+        });
+        cx.update(|window, cx| {
+            view.update(cx, |w, cx| w.open_server_panel(window, cx));
+            window.activate_window();
+        });
+        cx.run_until_parked();
+        // o foco fica no editor, por baixo do painel: o editor continua desenhado, então recebe a tecla
+        cx.update(|window, cx| {
+            let editor = tab.read(cx).editor.clone();
+            editor.update(cx, |e, cx| e.focus(window, cx));
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| window.render_frame(cx));
+
+        cx.simulate_keystrokes("f5");
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            assert!(view.read(cx).server_panel.is_none(), "o F5 mostra o editor e fecha o painel");
+            assert!(tab.read(cx).editor.focus_handle(cx).is_focused(window), "o foco fica no editor");
+        });
+        assert_eq!(executou.get(), 0, "o F5 de baixo do painel não executa");
+
+        cx.simulate_keystrokes("f5");
+        cx.run_until_parked();
+        assert_eq!(executou.get(), 1, "o F5 seguinte executa");
+    }
+
+    #[gpui_kit::test]
+    fn mapa_nao_abre_por_baixo_do_painel(cx: &mut TestAppContext) {
+        let (handle, view) = janela_de_teste(cx);
+        cx.update_window(handle, |_, window, cx| {
+            view.update(cx, |w, cx| w.open_server_panel(window, cx));
+        })
+        .unwrap();
+        cx.run_until_parked();
+
+        cx.update_window(handle, |_, window, cx| {
+            view.update(cx, |w, cx| w.open_er_map(window, cx));
+        })
+        .unwrap();
+        cx.run_until_parked();
+
+        cx.update_window(handle, |_, _, cx| {
+            let w = view.read(cx);
+            assert!(w.server_panel.is_none(), "abrir o mapa fecha o painel");
+            assert!(w.map.is_some(), "o mapa abre");
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn painel_recem_aberto_recebe_o_foco_sem_clique(cx: &mut TestAppContext) {
+        use gpui_kit::VisualTestContext;
+        use gpui_kit::test::TestWindowExt as _;
+
+        let (handle, view) = janela_de_teste(cx);
+        let mut cx = VisualTestContext::from_window(handle, cx);
+        cx.update(|window, cx| {
+            view.update(cx, |w, cx| w.open_server_panel(window, cx));
+            window.activate_window();
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| window.render_frame(cx));
+
+        // sem clicar: o Escape chega ao painel, que fecha e devolve o foco ao editor
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        cx.update(|_, cx| {
+            assert!(view.read(cx).server_panel.is_none(), "o painel recém-aberto tem o foco e fecha com Escape");
+        });
+    }
+
+    #[gpui_kit::test]
+    fn troca_para_conexao_que_pede_senha_nao_leva_o_foco_ao_editor(cx: &mut TestAppContext) {
+        use gpui_kit::VisualTestContext;
+        use gpui_kit::test::TestWindowExt as _;
+
+        let (handle, view) = janela_de_teste(cx);
+        let mut cx = VisualTestContext::from_window(handle, cx);
+        cx.update(|window, cx| {
+            view.update(cx, |w, cx| w.open_server_panel(window, cx));
+            window.activate_window();
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| window.render_frame(cx));
+
+        // a conexão nova não traz senha: a janela pede a senha, e o campo dela é que deve ter o foco
+        cx.update(|_, cx| {
+            view.update(cx, |w, cx| {
+                let conn = w.active_connection(cx);
+                let sem_senha = ConnInfo::from_url("mysql://test@127.0.0.1:1/outro").unwrap();
+                conn.update(cx, |c, cx| c.set_info(sem_senha, cx));
+            });
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| window.render_frame(cx));
+
+        cx.update(|window, cx| {
+            let w = view.read(cx);
+            assert!(w.server_panel.is_none(), "trocar a conexão fecha o painel");
+            assert!(w.prompting.contains(""), "o pedido de senha está aberto");
+            let editor = w.active_tab().read(cx).editor.clone();
+            assert!(
+                !editor.focus_handle(cx).is_focused(window),
+                "o editor não tem o foco: a senha é digitada no diálogo"
+            );
+        });
+
+        // fechar o diálogo devolve o foco ao editor, e não a um painel que já saiu
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let w = view.read(cx);
+            assert!(!w.prompting.contains(""), "o Escape fecha o pedido de senha");
+            let editor = w.active_tab().read(cx).editor.clone();
+            assert!(editor.focus_handle(cx).is_focused(window), "ao fechar o diálogo, o foco volta ao editor");
+        });
+    }
+
+    #[gpui_kit::test]
+    fn escape_fecha_o_painel_e_devolve_o_foco_ao_editor(cx: &mut TestAppContext) {
+        use gpui_kit::test::TestWindowExt as _;
+        use gpui_kit::{Modifiers, VisualTestContext};
+
+        let (handle, view) = janela_de_teste(cx);
+        let mut cx = VisualTestContext::from_window(handle, cx);
+        cx.update(|window, cx| {
+            view.update(cx, |w, cx| w.open_server_panel(window, cx));
+            window.activate_window();
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| window.render_frame(cx));
+        let filtro = cx.debug_bounds("filtro-processos").expect("filtro na tela");
+        cx.simulate_click(filtro.center(), Modifiers::default());
+
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            assert!(view.read(cx).server_panel.is_none(), "Escape fecha o painel");
+            let editor = view.read(cx).active_tab().read(cx).editor.clone();
+            assert!(editor.focus_handle(cx).is_focused(window), "o foco volta ao editor");
+        });
+    }
+
+    #[gpui_kit::test]
+    fn menu_de_conexoes_com_o_painel_aberto_troca_a_conexao_e_mostra_o_editor(cx: &mut TestAppContext) {
+        use gpui_kit::test::TestWindowExt as _;
+        use gpui_kit::{Modifiers, VisualTestContext};
+
+        // duas conexões salvas, ambas com senha sintética (sem ela, a troca abriria o pedido de senha)
+        let (handle, view) = cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::init(cx);
+            gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+                let a = ConnInfo::from_url("mysql://test:segredo-de-teste@127.0.0.1:1/demo").unwrap();
+                let b = ConnInfo::from_url("mysql://test:segredo-de-teste@127.0.0.1:2/demo").unwrap();
+                let saved = vec![
+                    SavedConnection { alias: "a".into(), info: a.clone() },
+                    SavedConnection { alias: "b".into(), info: b },
+                ];
+                let home = Home { alias: Some("a".into()), info: a };
+                cx.new(|cx| MainWindow::for_test(home, saved, true, "SELECT 42", window, cx))
+            })
+            .unwrap()
+        });
+        let mut cx = VisualTestContext::from_window(handle, cx);
+        cx.update(|window, cx| {
+            view.update(cx, |w, cx| w.open_server_panel(window, cx));
+            window.activate_window();
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| window.render_frame(cx));
+        let filtro = cx.debug_bounds("filtro-processos").expect("filtro na tela");
+        cx.simulate_click(filtro.center(), Modifiers::default());
+
+        // o menu de conexões abre pelo gatilho do cabeçalho e escolhe "b" pelo teclado
+        cx.update(|window, cx| window.render_frame(cx));
+        let gatilho = cx.debug_bounds("conn-gatilho").expect("gatilho das conexões na tela");
+        cx.simulate_click(gatilho.center(), Modifiers::default());
+        cx.run_until_parked();
+        cx.simulate_keystrokes("down down enter");
+        cx.run_until_parked();
+
+        cx.update(|window, cx| {
+            let w = view.read(cx);
+            assert_eq!(w.active_connection(cx).read(cx).alias.as_deref(), Some("b"), "a conexão ativa passou a ser b");
+            assert!(w.server_panel.is_none(), "trocar a conexão fecha o painel");
+            let editor = w.active_tab().read(cx).editor.clone();
+            assert!(editor.focus_handle(cx).is_focused(window), "o foco vai ao editor");
+        });
+    }
+
+    #[gpui_kit::test]
+    fn seletor_de_banco_do_cabecalho_com_o_painel_aberto_mostra_o_editor(cx: &mut TestAppContext) {
+        use gpui_kit::test::TestWindowExt as _;
+        use gpui_kit::{Modifiers, VisualTestContext};
+
+        let (handle, view) = janela_de_teste(cx);
+        let mut cx = VisualTestContext::from_window(handle, cx);
+        cx.update(|_, cx| {
+            view.update(cx, |w, cx| {
+                let conn = w.active_connection(cx);
+                conn.update(cx, |c, _| c.databases = std::sync::Arc::new(vec!["db_a".into(), "db_b".into()]));
+            });
+        });
+        cx.update(|window, cx| {
+            view.update(cx, |w, cx| w.open_server_panel(window, cx));
+            window.activate_window();
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| window.render_frame(cx));
+        let filtro = cx.debug_bounds("filtro-processos").expect("filtro na tela");
+        cx.simulate_click(filtro.center(), Modifiers::default());
+
+        // o seletor de banco do cabeçalho abre por cima do painel e escolhe db_b pelo clique
+        cx.update(|window, cx| window.render_frame(cx));
+        let gatilho = cx.debug_bounds("db-gatilho").expect("seletor de banco na tela");
+        cx.simulate_click(gatilho.center(), Modifiers::default());
+        cx.run_until_parked();
+        cx.update(|window, cx| window.render_frame(cx));
+        let item = cx.debug_bounds("db-item-1").expect("db_b na lista");
+        cx.simulate_click(item.center(), Modifiers::default());
+        cx.run_until_parked();
+
+        cx.update(|window, cx| {
+            assert!(view.read(cx).server_panel.is_none(), "trocar o banco fecha o painel");
+            let editor = view.read(cx).active_tab().read(cx).editor.clone();
+            assert!(editor.focus_handle(cx).is_focused(window), "o foco vai ao editor, não ao painel já fechado");
+        });
+    }
+
+    #[gpui_kit::test]
+    fn painel_fecha_com_o_foco_no_editor_ao_trocar_o_banco(cx: &mut TestAppContext) {
+        let (handle, view) = janela_de_teste(cx);
+        cx.update_window(handle, |_, window, cx| {
+            view.update(cx, |w, cx| w.open_server_panel(window, cx));
+        })
+        .unwrap();
+        cx.run_until_parked();
+
+        cx.update_window(handle, |_, window, cx| {
+            view.update(cx, |w, cx| w.choose_db("db_b", window, cx));
+        })
+        .unwrap();
+        cx.run_until_parked();
+
+        cx.update_window(handle, |_, window, cx| {
+            assert!(view.read(cx).server_panel.is_none(), "trocar o banco fecha o painel");
+            let editor = view.read(cx).active_tab().read(cx).editor.clone();
+            assert!(editor.focus_handle(cx).is_focused(window), "o foco volta ao editor");
+        })
+        .unwrap();
     }
 }
