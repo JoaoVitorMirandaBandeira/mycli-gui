@@ -151,7 +151,7 @@ impl Tab {
     }
 
     fn start_ai_stream_with_cfg(&mut self, error: SharedString, cfg: Config, cx: &mut Context<Self>) {
-        let sql = self.last_raw.clone();
+        let sql = self.last_source.clone();
         let connection = self.connection.read(cx);
         let schema = connection.schema.clone();
         let info = connection.info.clone();
@@ -255,12 +255,12 @@ impl Tab {
     /// desfaz). Se a instrução não está mais no editor, a corrigida entra no cursor.
     fn apply_ai(&mut self, sql: String, window: &mut Window, cx: &mut Context<Self>) {
         let text = self.editor.read(cx).value().to_string();
-        let found = (!self.last_raw.is_empty()).then(|| text.find(&self.last_raw)).flatten();
+        let found = (!self.last_source.is_empty()).then(|| text.find(&self.last_source)).flatten();
         let len = sql.len();
         self.editor.update(cx, |state, cx| {
             let start = match found {
                 Some(at) => {
-                    state.set_selected_range(at..at + self.last_raw.len(), cx);
+                    state.set_selected_range(at..at + self.last_source.len(), cx);
                     at
                 }
                 None => state.selected_range().start,
@@ -274,7 +274,7 @@ impl Tab {
 
     /// O botão ao lado do erro, quando o assistente está configurado.
     pub(super) fn ai_button(&self, p: &Palette, cx: &mut Context<Self>) -> Option<AnyElement> {
-        if !enabled(cx) || self.last_raw.trim().is_empty() || self.ai_panel_visible() {
+        if !enabled(cx) || self.last_source.trim().is_empty() || self.ai_panel_visible() {
             return None;
         }
         let Output::Error(e) = &self.output else { return None };
