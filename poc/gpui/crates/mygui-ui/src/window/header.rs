@@ -36,13 +36,13 @@ const LABEL_MIN_WIDTH: f32 = 80.;
 const DB_MIN_WIDTH: f32 = 64.;
 
 /// Menor largura da versão no cabeçalho: "v2.2.0 · ⚠" (o resto do servidor corta antes disso).
-const VERSAO_MIN_WIDTH: f32 = 72.;
+const VERSAO_MIN_WIDTH: f32 = 76.;
 
-/// Largura máxima da versão na segunda linha (quando a barra não cabe numa linha).
-const VERSAO_LINHA_MAX: f32 = 240.;
+/// Largura do botão de atualizar com folga. No harness de teste, "⬆ Atualizar para v2.0.0-alpha.6" mede 253 px.
+const ATUALIZAR_WIDTH: f32 = 260.;
 
-/// Largura aproximada do botão de atualizar ("⬆ Atualizar para vX.Y.Z"), somada ao mínimo da versão.
-const ATUALIZAR_WIDTH: f32 = 190.;
+/// Espaço entre a versão, o recado e o botão de atualizar.
+const ESPACO_VERSAO: f32 = 8.;
 
 /// Posição dos botões do sistema no macOS (o semáforo, à esquerda): centralizados na altura do
 /// cabeçalho (cada botão tem ~14 px). O padrão do `TitleBar` (y = 9) serve a uma barra de 34 px.
@@ -54,8 +54,10 @@ pub fn start_inset(macos: bool, fullscreen: bool) -> f32 {
     if macos && !fullscreen { 80. } else { 12. }
 }
 
-pub fn one_row(width: f32) -> bool {
-    width - CONTROLS_WIDTH >= ONE_ROW_MIN
+/// Cabe numa linha só? Com o botão de atualizar no topo (`atualizar`), a barra precisa do espaço dele a mais.
+pub fn one_row(width: f32, atualizar: bool) -> bool {
+    let extra = if atualizar { ESPACO_VERSAO + ATUALIZAR_WIDTH } else { 0. };
+    width - CONTROLS_WIDTH >= ONE_ROW_MIN + extra
 }
 
 pub(super) fn render(
@@ -65,7 +67,9 @@ pub(super) fn render(
     fullscreen: bool,
     cx: &mut Context<MainWindow>,
 ) -> AnyElement {
-    let one_row = one_row(width);
+    // com atualização (ou a instalação em curso) no topo, a versão ocupa o espaço do botão
+    let atualizar = !matches!(this.updater().read(cx).phase, Phase::Idle);
+    let one_row = one_row(width, atualizar);
     let conn_entity = this.active_connection(cx);
     let connection = conn_entity.read(cx);
     let (dot, status, color): (_, SharedString, _) = match &connection.status {
@@ -141,6 +145,7 @@ pub(super) fn render(
             .min_w(px(24.))
             .text_size(px(12.5))
             .text_color(color)
+            .debug_selector(move || id.to_string())
             .when(failed, |d| {
                 d.cursor_pointer()
                     .on_click(move |_, _: &mut Window, cx: &mut App| conn.update(cx, |c, cx| c.reload(cx)))
@@ -195,7 +200,10 @@ pub(super) fn render(
                 .child(div().block().min_w_0().flex_shrink(1.).max_w(px(260.)).child(connection_menu(&win, label, p)))
                 .children(via.map(|dest| via_chip(dest, p)))
                 .child(div().block().min_w(px(DB_MIN_WIDTH)).flex_shrink(1.).w(px(200.)).child(db_menu))
-                .children(one_row.then(|| status_chip("status").child(div().truncate().child(status.clone()))))
+                .children(one_row.then(|| {
+                    status_chip("status")
+                        .child(div().debug_selector(|| "status-texto".into()).truncate().child(status.clone()))
+                }))
                 .children((!one_row).then(|| status_chip("status")))
                 .children(
                     environment.map(|(name, color)| div().flex_none().text_size(px(12.)).text_color(color).child(name)),
@@ -205,6 +213,7 @@ pub(super) fn render(
                 .child(
                     button("history", p)
                         .on_click(cx.listener(|this, _, window, cx| this.open_history(window, cx)))
+                        .debug_selector(|| "historico".into())
                         .child("Histórico"),
                 )
                 .child(
@@ -229,7 +238,8 @@ pub(super) fn render(
     if one_row {
         return bar.into_any_element();
     }
-    // segunda linha, quando não cabe: estado, versão e Executar, quebrando se preciso
+    // segunda linha, quando não cabe: estado, versão e Executar numa linha só. O estado e a versão
+    // encolhem (o estado corta com reticências, a versão cede o resto); os botões não encolhem
     div()
         .flex()
         .flex_col()
@@ -238,7 +248,6 @@ pub(super) fn render(
         .child(
             div()
                 .flex()
-                .flex_wrap()
                 .items_center()
                 .gap_2()
                 .px(px(12.))
@@ -246,14 +255,11 @@ pub(super) fn render(
                 .bg(p.bg2)
                 .border_b_1()
                 .border_color(p.line)
-                .child(status_chip("status-2").child(div().child(status)))
-                // o bloco limita a largura: sem ele, a versão na largura natural jogaria o Executar para outra linha
-                .children(
-                    (!one_row)
-                        .then(|| versao.take())
-                        .flatten()
-                        .map(|v| div().block().min_w_0().max_w(px(VERSAO_LINHA_MAX)).child(v)),
+                .child(
+                    status_chip("status-2")
+                        .child(div().min_w_0().truncate().debug_selector(|| "status-2-texto".into()).child(status)),
                 )
+                .children((!one_row).then(|| versao.take()).flatten())
                 .child(run_button(p, false, running, cx)),
         )
         .into_any_element()
@@ -331,6 +337,14 @@ fn servidor_partes(server: &str) -> (&str, Option<&str>) {
     }
 }
 
+/// Menor largura do bloco da versão: a versão, mais o botão de atualizar se houver, mais um espaço para
+/// cada parte depois da primeira. O recado pode encolher até zero, mas o espaço dele fica.
+fn largura_minima_versao(recado: bool, atualizar: bool) -> f32 {
+    let espacos = usize::from(recado) + usize::from(atualizar);
+    let botao = if atualizar { ATUALIZAR_WIDTH } else { 0. };
+    VERSAO_MIN_WIDTH + botao + ESPACO_VERSAO * espacos as f32
+}
+
 /// Versão (clique = checar atualização), recado da checagem e o botão de atualizar quando há
 /// pacote mais novo para este canal. Sem espaço, o servidor corta com reticências, e a versão e o ⚠
 /// do certificado ficam de fora do corte; o texto inteiro vai na dica.
@@ -353,6 +367,7 @@ fn version_and_update(
         Phase::Available(pkg) => Some(
             primary("update", p)
                 .text_size(px(12.5))
+                .debug_selector(|| "atualizar".into())
                 .on_click(cx.listener(|this, _, window, cx| this.request_update(window, cx)))
                 .child(if crate::update::uses_installer(pkg) && !crate::update::apt_managed() {
                     format!("↓ Baixar v{}", pkg.version)
@@ -368,6 +383,7 @@ fn version_and_update(
     let version = show_version.then(|| {
         div()
             .id("version")
+            .debug_selector(|| "versao".into())
             .flex()
             .flex_shrink(1.)
             .min_w_0()
@@ -399,14 +415,14 @@ fn version_and_update(
             .child(text)
             .into_any_element()
     });
-    // o mínimo cobre "v2.2.0 · ⚠" e, com o botão de atualizar, a largura dele: assim ele não cobre o Histórico
-    let minimo = VERSAO_MIN_WIDTH + if action.is_some() { ATUALIZAR_WIDTH } else { 0. };
+    // o mínimo cobre o que está dentro (a versão e, com o botão, a largura dele): assim o bloco não cobre o Histórico
+    let minimo = largura_minima_versao(note.is_some(), action.is_some());
     div()
         .flex()
         .flex_shrink(1000.)
         .min_w(px(minimo))
         .items_center()
-        .gap(px(8.))
+        .gap(px(ESPACO_VERSAO))
         .children(version)
         .children(note)
         .children(action)
@@ -608,7 +624,10 @@ fn database_menu(
 
 #[cfg(test)]
 mod tests {
-    use super::{CONTROLS_WIDTH, ONE_ROW_MIN, matching_databases, one_row, servidor_partes, start_inset};
+    use super::{
+        ATUALIZAR_WIDTH, CONTROLS_WIDTH, ESPACO_VERSAO, ONE_ROW_MIN, largura_minima_versao, matching_databases,
+        one_row, servidor_partes, start_inset,
+    };
     use mygui_db::{SslMode, TlsState};
 
     #[test]
@@ -637,13 +656,29 @@ mod tests {
 
     #[test]
     fn janela_minima_quebra_em_duas_linhas() {
-        assert!(!one_row(640.));
+        assert!(!one_row(640., false));
+        assert!(!one_row(640., true));
     }
 
     #[test]
     fn so_cabe_numa_linha_com_largura_suficiente() {
-        assert!(one_row(ONE_ROW_MIN + CONTROLS_WIDTH));
-        assert!(!one_row(ONE_ROW_MIN + CONTROLS_WIDTH - 1.));
+        assert!(one_row(ONE_ROW_MIN + CONTROLS_WIDTH, false));
+        assert!(!one_row(ONE_ROW_MIN + CONTROLS_WIDTH - 1., false));
+    }
+
+    #[test]
+    fn com_atualizacao_o_limite_de_uma_linha_sobe_pelo_botao() {
+        let limite = ONE_ROW_MIN + CONTROLS_WIDTH + ESPACO_VERSAO + ATUALIZAR_WIDTH;
+        assert!(one_row(limite, true));
+        assert!(!one_row(limite - 1., true));
+    }
+
+    #[test]
+    fn minimo_da_versao_conta_o_botao_e_os_espacos() {
+        let so_versao = largura_minima_versao(false, false);
+        assert_eq!(largura_minima_versao(false, true), so_versao + ESPACO_VERSAO + ATUALIZAR_WIDTH);
+        assert_eq!(largura_minima_versao(true, false), so_versao + ESPACO_VERSAO);
+        assert_eq!(largura_minima_versao(true, true), so_versao + 2. * ESPACO_VERSAO + ATUALIZAR_WIDTH);
     }
 
     fn names(list: &[&String]) -> Vec<String> {

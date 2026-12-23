@@ -3012,87 +3012,205 @@ mod tests {
         })
     }
 
-    /// Cabeçalho com TLS sem validar (cifra e aviso), ambiente de produção e nomes longos, já desenhado
-    /// numa janela de `largura` px. Nas janelas estreitas, `largura` é a área útil (a janela menos os
-    /// 100 px dos botões do sistema, que o harness não desenha).
-    fn topo_com_nomes_longos(cx: &mut TestAppContext, largura: f32) -> gpui_kit::VisualTestContext {
+    /// Invólucro do topo nos testes: o `MainWindow` ocupa a barra, que mede a janela menos os 100 px dos
+    /// botões do sistema (o harness não os desenha). A janela tem a largura toda, então é ela que decide
+    /// entre uma linha e duas, como no app.
+    struct Barra {
+        main: Entity<MainWindow>,
+        largura: f32,
+    }
+
+    impl Render for Barra {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div().w(px(self.largura)).h_full().child(self.main.clone())
+        }
+    }
+
+    /// O que muda no topo além do básico (TLS sem validar, produção e nomes longos).
+    #[derive(Clone, Copy, Debug)]
+    enum Cenario {
+        /// conectado, com a cifra e o aviso de certificado não validado
+        Conectado,
+        /// como `Conectado`, com atualização disponível: o botão de atualizar entra na versão
+        Atualizavel,
+        /// falha de conexão com mensagem longa: o estado é que tem de cortar
+        Falha,
+        /// como `Conectado`, com uma consulta em curso: o botão vira "Cancelar"
+        Consultando,
+    }
+
+    /// Topo de uma janela de `janela` px no `cenario`, já desenhado. A barra mede `janela` menos os 100 px
+    /// dos botões do sistema.
+    fn topo_no_cenario(cx: &mut TestAppContext, janela: f32, cenario: Cenario) -> gpui_kit::VisualTestContext {
         use crate::connection::Status;
+        use crate::update::Phase;
         use gpui_kit::test::TestWindowExt as _;
         use gpui_kit::{Bounds, VisualTestContext, WindowBounds, point, size};
         use mygui_db::TlsState;
         use mygui_db::state_file::Environment;
 
         let options = WindowOptions {
-            window_bounds: Some(WindowBounds::Windowed(Bounds::new(
-                point(px(0.), px(0.)),
-                size(px(largura), px(700.)),
-            ))),
+            window_bounds: Some(WindowBounds::Windowed(Bounds::new(point(px(0.), px(0.)), size(px(janela), px(700.))))),
             ..Default::default()
         };
-        let (handle, view) = cx.update(|cx| {
+        let (handle, main) = cx.update(|cx| {
             gpui_kit::init(cx);
             crate::init(cx);
-            gpui_kit::open_window(options, cx, |window, cx| {
+            let (handle, barra) = gpui_kit::open_window(options, cx, |window, cx| {
                 let url = "mysql://test:segredo-de-teste@servidor-com-nome-bem-comprido.exemplo.invalid:3306/banco_com_nome_bem_comprido?ssl=true";
                 let mut info = ConnInfo::from_url(url).unwrap();
                 info.ssh_host = Some("bastion-com-nome-bem-comprido.exemplo.invalid".into());
                 let home = Home { alias: Some("conexao-de-producao-com-nome-bem-comprido".into()), info };
-                cx.new(|cx| MainWindow::for_test(home, vec![], false, "SELECT 42", window, cx))
+                let main = cx.new(|cx| MainWindow::for_test(home, vec![], false, "SELECT 42", window, cx));
+                cx.new(|_| Barra { main, largura: janela - header::CONTROLS_WIDTH })
             })
-            .unwrap()
+            .unwrap();
+            let main = barra.read(cx).main.clone();
+            (handle, main)
         });
         let mut cx = VisualTestContext::from_window(handle, cx);
         cx.update(|window, cx| {
-            view.update(cx, |w, cx| {
+            main.update(cx, |w, cx| {
                 let conn = w.active_connection(cx);
-                let tls = TlsState::Cipher("TLS_AES_256_GCM_SHA384".into());
+                let mensagem = "não foi possível conectar em servidor-com-nome-bem-comprido.exemplo.invalid:3306 \
+                    pelo túnel bastion-com-nome-bem-comprido.exemplo.invalid: o servidor não respondeu em 30 \
+                    segundos; confira o endereço, a porta, o túnel SSH e o firewall";
                 conn.update(cx, |c, _| {
-                    c.status = Status::Connected { version: "8.4.13".into(), tls };
                     c.environment = Environment::Production;
+                    c.status = match cenario {
+                        Cenario::Falha => Status::Failed(mensagem.into()),
+                        _ => Status::Connected {
+                            version: "8.4.13".into(),
+                            tls: TlsState::Cipher("TLS_AES_256_GCM_SHA384".into()),
+                        },
+                    };
                 });
+                if matches!(cenario, Cenario::Atualizavel) {
+                    w.updater().update(cx, |u, _| u.phase = Phase::Available(crate::update::tests::sample_pkg()));
+                }
+                if matches!(cenario, Cenario::Consultando) {
+                    w.active_tab().update(cx, |t, _| t.marca_em_curso_para_teste());
+                }
             });
             window.render_frame(cx);
         });
         cx
     }
 
-    /// O topo cabe em `largura` px: Executar e engrenagem inteiros, e o ⚠ do certificado inteiro antes do
-    /// Executar, numa linha ou na outra (o ⚠ é o que não pode sumir quando o resto corta).
-    fn confere_topo_cabe(cx: &mut gpui_kit::VisualTestContext, largura: f32) {
-        let limite = px(largura);
-        let executar = cx.debug_bounds("executar").expect("Executar na tela");
-        let ajustes = cx.debug_bounds("ajustes").expect("engrenagem na tela");
-        let aviso = cx.debug_bounds("aviso-certificado").expect("⚠ do certificado na tela");
-        assert!(executar.left() >= px(0.) && executar.right() <= limite, "Executar cabe em {largura} px: {executar:?}");
-        assert!(ajustes.left() >= px(0.) && ajustes.right() <= limite, "engrenagem cabe em {largura} px: {ajustes:?}");
-        assert!(aviso.size.width > px(0.), "o ⚠ aparece: {aviso:?}");
-        assert!(aviso.right() <= executar.left(), "o ⚠ fica antes do Executar: {aviso:?} {executar:?}");
+    /// Confere o topo de uma janela de `janela` px no `cenario`: cada controle inteiro dentro da barra e
+    /// nenhum sobre outro (um que contém o outro é do mesmo bloco, então não conta). O estado e a versão
+    /// ficam numa linha só, na altura do Executar. O ⚠ do certificado, quando há, fica antes do Executar.
+    /// A janela decide entre uma linha e duas, como em `header::one_row`.
+    fn confere_topo(cx: &mut gpui_kit::VisualTestContext, janela: f32, cenario: Cenario) {
+        let barra = janela - header::CONTROLS_WIDTH;
+        let rotulo = format!("janela de {janela} px (barra de {barra} px), cenário {cenario:?}");
+        // [esquerda, topo, direita, fundo] de cada controle que está na tela
+        let nomes = [
+            "status",
+            "status-2",
+            "status-texto",
+            "status-2-texto",
+            "versao",
+            "atualizar",
+            "aviso-certificado",
+            "historico",
+            "ajustes",
+            "executar",
+        ];
+        let caixas: Vec<(&str, [f32; 4])> = nomes
+            .iter()
+            .filter_map(|nome| {
+                cx.debug_bounds(nome).map(|b| {
+                    (*nome, [f32::from(b.left()), f32::from(b.top()), f32::from(b.right()), f32::from(b.bottom())])
+                })
+            })
+            .collect();
+        let alvo = |nome: &str| caixas.iter().find(|(n, _)| *n == nome).map(|(_, r)| *r);
+        let altura = |r: [f32; 4]| r[3] - r[1];
+
+        let atualizar = matches!(cenario, Cenario::Atualizavel);
+        assert_eq!(alvo("atualizar").is_some(), atualizar, "{rotulo}: botão de atualizar");
+        assert_eq!(
+            alvo("status-2").is_some(),
+            !header::one_row(janela, atualizar),
+            "{rotulo}: o estado vai para a segunda linha só quando a barra não cabe numa"
+        );
+        assert_eq!(
+            alvo("aviso-certificado").is_some(),
+            !matches!(cenario, Cenario::Falha),
+            "{rotulo}: aviso do certificado"
+        );
+        for (nome, r) in &caixas {
+            assert!(r[0] >= 0. && r[2] <= barra, "{rotulo}: {nome} sai da barra: {r:?}");
+        }
+        // os únicos pares em que um fica dentro do outro: (pai, filho), e o filho tem de caber no pai
+        const FILHOS: [(&str, &str); 3] =
+            [("versao", "aviso-certificado"), ("status", "status-texto"), ("status-2", "status-2-texto")];
+        let contem = |x: [f32; 4], y: [f32; 4]| x[0] <= y[0] && x[1] <= y[1] && y[2] <= x[2] && y[3] <= x[3];
+        for (i, (nome_a, a)) in caixas.iter().enumerate() {
+            for (nome_b, b) in &caixas[i + 1..] {
+                if FILHOS.contains(&(*nome_a, *nome_b)) {
+                    assert!(contem(*a, *b), "{rotulo}: {nome_b} sai de {nome_a}: {a:?} {b:?}");
+                    continue;
+                }
+                let sobrepoe = a[0] < b[2] && b[0] < a[2] && a[1] < b[3] && b[1] < a[3];
+                assert!(!sobrepoe, "{rotulo}: {nome_a} e {nome_b} se sobrepõem: {a:?} {b:?}");
+            }
+        }
+
+        let executar = alvo("executar").expect("Executar na tela");
+        let meio = |r: [f32; 4]| (r[1] + r[3]) / 2.;
+        // o texto do estado (não só o ponto) tem de caber na linha: é ele que pode vazar para o lado.
+        // Na segunda linha, o que conta é o da linha de baixo (o ponto da barra é outro elemento)
+        let estado = if header::one_row(janela, atualizar) { "status-texto" } else { "status-2-texto" };
+        for nome in [estado, "versao"] {
+            if let Some(r) = alvo(nome) {
+                assert!(altura(r) <= 20., "{rotulo}: {nome} em uma linha só: {r:?}");
+                assert!(
+                    (meio(r) - meio(executar)).abs() <= 4.,
+                    "{rotulo}: {nome} não está na linha do Executar: {r:?} {executar:?}"
+                );
+            }
+        }
+        if let Some(aviso) = alvo("aviso-certificado") {
+            assert!(aviso[2] <= executar[0], "{rotulo}: o ⚠ fica antes do Executar: {aviso:?} {executar:?}");
+        }
     }
 
     #[gpui_kit::test]
-    fn topo_com_tls_sem_validar_cabe_na_area_util_da_janela_minima(cx: &mut TestAppContext) {
-        // a janela mínima (640 px) menos os 100 px dos botões do sistema
-        let util = 640. - header::CONTROLS_WIDTH;
-        let mut cx = topo_com_nomes_longos(cx, util);
-        confere_topo_cabe(&mut cx, util);
+    fn topo_com_tls_sem_validar_cabe_na_barra_da_janela_minima(cx: &mut TestAppContext) {
+        // a janela mínima (640 px) dá uma barra de 540 px
+        let mut cx = topo_no_cenario(cx, 640., Cenario::Conectado);
+        confere_topo(&mut cx, 640., Cenario::Conectado);
     }
 
     #[gpui_kit::test]
-    fn topo_com_tls_sem_validar_cabe_na_area_util_de_1280_px(cx: &mut TestAppContext) {
-        let util = 1280. - header::CONTROLS_WIDTH;
-        let mut cx = topo_com_nomes_longos(cx, util);
-        confere_topo_cabe(&mut cx, util);
+    fn topo_com_tls_sem_validar_cabe_na_barra_de_1280_px(cx: &mut TestAppContext) {
+        let mut cx = topo_no_cenario(cx, 1280., Cenario::Conectado);
+        confere_topo(&mut cx, 1280., Cenario::Conectado);
+    }
+
+    #[gpui_kit::test]
+    fn topo_cabe_nos_cenarios_em_cada_largura_de_teste(cx: &mut TestAppContext) {
+        // 640 e 1280 px (barras de 540 e 1180); os dois lados da passagem para uma linha: 1099 e 1100 px
+        // (barras de 999 e 1000, a de uma linha começa em `ONE_ROW_MIN`) e, com atualização, 1367 e 1368 px
+        for janela in [640., 1099., 1100., 1280., 1367., 1368.] {
+            for cenario in [Cenario::Conectado, Cenario::Atualizavel, Cenario::Falha, Cenario::Consultando] {
+                let mut cx = topo_no_cenario(cx, janela, cenario);
+                confere_topo(&mut cx, janela, cenario);
+            }
+        }
     }
 
     #[gpui_kit::test]
     fn topo_largo_mantem_conexao_e_banco_na_largura_cheia(cx: &mut TestAppContext) {
         // com espaço de sobra, nada encolhe: a conexão chega ao máximo (260 px) e o banco fica com 200 px
-        let mut cx = topo_com_nomes_longos(cx, 1920.);
+        let mut cx = topo_no_cenario(cx, 1920., Cenario::Conectado);
         let conexao = cx.debug_bounds("conn-gatilho").expect("conexão na tela");
         let banco = cx.debug_bounds("db-gatilho").expect("banco na tela");
         assert_eq!(f32::from(conexao.size.width), 260., "conexão: {conexao:?}");
         assert_eq!(f32::from(banco.size.width), 200., "banco: {banco:?}");
-        confere_topo_cabe(&mut cx, 1920.);
+        confere_topo(&mut cx, 1920., Cenario::Conectado);
     }
 
     #[gpui_kit::test]

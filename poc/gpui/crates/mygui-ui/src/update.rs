@@ -229,13 +229,13 @@ impl Updater {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use mygui_update::release::Asset;
     use mygui_update::{Checker, Error, Package, Relaunch, Version};
 
     use super::{Note, Phase, Updater, uses_installer_for};
 
-    fn sample_pkg() -> Package {
+    pub(crate) fn sample_pkg() -> Package {
         Package {
             tag: "v2.0.0-alpha.6".into(),
             version: Version::parse("2.0.0-alpha.6").unwrap(),
