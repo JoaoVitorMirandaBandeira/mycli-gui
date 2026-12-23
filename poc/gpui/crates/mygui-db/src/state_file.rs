@@ -15,8 +15,10 @@ use serde_json::Value;
 /// reentrante: quem a segura não pode chamar outra gravação.
 static ESCRITA: Mutex<()> = Mutex::new(());
 
-/// Avisos de recuperação ainda não mostrados, com o `state.json` a que se referem (ver [`avisos`]).
-static AVISOS: Mutex<Vec<(PathBuf, String)>> = Mutex::new(Vec::new());
+/// Chave de topo do documento com a pendência de recuperação (#274): presente, com qualquer valor, enquanto o
+/// aviso não foi confirmado no my-gui. O valor é `{"ilegivel": "<caminho>"}` quando havia arquivo ilegível guardado,
+/// ou `{}` quando o `state.json` tinha sumido. Fica no próprio arquivo: sobrevive às gravações e ao fechamento do app.
+pub const RECUPERADO: &str = "recuperado";
 
 fn trava() -> MutexGuard<'static, ()> {
     ESCRITA.lock().unwrap_or_else(PoisonError::into_inner)
@@ -341,8 +343,9 @@ fn edita(
 }
 
 /// Abre o `state.json` com recuperação: se o arquivo está ilegível (ou sumiu) e o `.bak` lê, o `.bak` vira o
-/// atual, o ilegível é guardado ao lado (`state.json.ilegivel`, 0600) e o aviso fica pendente para [`avisos`].
-/// Se nenhum dos dois lê, erro, e nada é gravado. Com o `state.json` legível, não faz nada.
+/// atual, o ilegível é guardado ao lado (`state.json.ilegivel`, 0600) e a pendência ([`RECUPERADO`]) entra no
+/// próprio documento recuperado, na mesma escrita atômica. Se nenhum dos dois lê, erro, e nada é gravado. Com o
+/// `state.json` legível, não faz nada.
 pub fn recupera(path: &Path) -> Result<(), StateError> {
     let _trava = trava();
     recupera_sem_trava(path)
@@ -350,44 +353,56 @@ pub fn recupera(path: &Path) -> Result<(), StateError> {
 
 fn recupera_sem_trava(path: &Path) -> Result<(), StateError> {
     let Err(erro) = load_estrito(path) else { return Ok(()) };
-    let Some(anterior) = read_object(&bak(path)) else { return Err(erro) };
-    let tmp = grava_temporario(path, &anterior)?;
+    let Some(mut anterior) = read_object(&bak(path)) else { return Err(erro) };
     let tinha_arquivo = existe(path);
     let ilegivel = path.with_extension("json.ilegivel");
+    // o ilegível leva o modo do principal: a troca vem antes de qualquer escrita, e a falha é erro. Link simbólico
+    // não tem modo próprio (o `chmod` seguiria até o alvo, que não é deste arquivo): o link é que sai do caminho.
+    if tinha_arquivo && !e_link(path)? {
+        so_do_dono(path)?;
+    }
+    // sem arquivo ilegível agora, a pendência que o `.bak` já traz (com o ilegível de antes) não é rebaixada
+    let aviso = if tinha_arquivo {
+        serde_json::json!({ "ilegivel": ilegivel.display().to_string() })
+    } else {
+        anterior.get(RECUPERADO).cloned().unwrap_or_else(|| serde_json::json!({}))
+    };
+    raiz(&mut anterior)?.insert(RECUPERADO.into(), aviso);
+    let tmp = grava_temporario(path, &anterior)?;
     if tinha_arquivo {
         // o ilegível sai do caminho antes do rename; a cópia anterior dele (se houver) é substituída
         fs::rename(path, &ilegivel)?;
-        // depois do rename o principal já saiu do lugar: se o modo não pode ser trocado (dono de outro usuário,
-        // link quebrado), a recuperação segue, e o arquivo guardado fica com a permissão que tinha
-        _ = so_do_dono(&ilegivel);
     }
     fs::rename(&tmp, path)?;
     sincroniza_dir(path);
-    let mensagem = if tinha_arquivo {
-        format!(
-            "O state.json estava ilegível e foi recuperado da cópia anterior (state.json.bak). O arquivo ilegível foi guardado em {}. Confira as marcas de Produção e somente leitura das conexões.",
-            ilegivel.display()
-        )
-    } else {
-        "O state.json não existia e foi recuperado da cópia anterior (state.json.bak). Confira as marcas de Produção e somente leitura das conexões.".to_string()
-    };
-    AVISOS.lock().unwrap_or_else(PoisonError::into_inner).push((path.to_path_buf(), mensagem));
     Ok(())
 }
 
-/// Os avisos de recuperação de `path` ainda não mostrados. Cada um é entregue uma vez.
-pub fn avisos(path: &Path) -> Vec<String> {
-    let mut lista = AVISOS.lock().unwrap_or_else(PoisonError::into_inner);
-    let mut out = Vec::new();
-    lista.retain(|(p, m)| {
-        if p == path {
-            out.push(m.clone());
-            false
-        } else {
-            true
-        }
-    });
-    out
+/// A mensagem da pendência de recuperação do documento, enquanto a chave [`RECUPERADO`] existir. Só o OK do alerta
+/// a tira ([`confirma_recuperacao`]).
+pub fn recuperacao_pendente(doc: &Value) -> Option<String> {
+    let aviso = doc.get(RECUPERADO)?;
+    Some(match aviso.get("ilegivel").and_then(Value::as_str) {
+        Some(ilegivel) => format!(
+            "O state.json estava ilegível e foi recuperado da cópia anterior (state.json.bak). O arquivo ilegível foi guardado em {ilegivel}. Confira as marcas de Produção e somente leitura das conexões."
+        ),
+        None => "O state.json não existia e foi recuperado da cópia anterior (state.json.bak). Confira as marcas de Produção e somente leitura das conexões.".to_string(),
+    })
+}
+
+/// A pendência de recuperação de `path`, se o arquivo lê. Sem arquivo legível, `None` (a janela já mostrou o erro).
+pub fn aviso_pendente(path: &Path) -> Option<String> {
+    recuperacao_pendente(&load_estrito(path).ok()?)
+}
+
+/// O OK do alerta de recuperação: tira a pendência do `state.json`. É estrita, como as decisões de segurança: se o
+/// arquivo não lê agora, erro e a pendência fica. Não recupera pelo `.bak`, senão uma recuperação nova (que põe outra
+/// pendência) seria apagada na mesma trava, sem aviso.
+pub fn confirma_recuperacao(path: &Path) -> Result<(), StateError> {
+    atualiza_estrito(path, |doc| {
+        raiz(doc)?.remove(RECUPERADO);
+        Ok(())
+    })
 }
 
 /// Grava o documento de forma atômica, sem a trava: quem chama já a segura (ou é um teste). A versão anterior
@@ -450,6 +465,11 @@ fn so_do_dono(path: &Path) -> io::Result<()> {
 #[cfg(not(unix))]
 fn so_do_dono(_path: &Path) -> io::Result<()> {
     Ok(())
+}
+
+/// O caminho é um link simbólico (não segue o link: quem decide é o próprio caminho).
+fn e_link(path: &Path) -> io::Result<bool> {
+    Ok(fs::symlink_metadata(path)?.file_type().is_symlink())
 }
 
 /// O documento como objeto. [`load_estrito`] já garante isso; o erro cobre o caso de ele não ser.
@@ -713,15 +733,14 @@ mod tests {
     }
 
     #[test]
-    fn recupera_pelo_bak_avisa_uma_vez_e_guarda_o_ilegivel() {
+    fn recupera_pelo_bak_deixa_a_pendencia_no_arquivo_e_guarda_o_ilegivel() {
         let p = dir("recupera").join("state.json");
         save(&p, &serde_json::json!({"connections": {"prod": {"environment": "production"}}})).unwrap();
         save(&p, &serde_json::json!({"connections": {}})).unwrap(); // o `.bak` tem a marca
         fs::write(&p, "{ truncado").unwrap();
         recupera(&p).unwrap();
-        let msgs = avisos(&p);
-        assert_eq!(msgs.len(), 1);
-        assert!(msgs[0].contains("ilegível") && msgs[0].contains("state.json.ilegivel"), "{}", msgs[0]);
+        let msg = aviso_pendente(&p).expect("a pendência fica no arquivo");
+        assert!(msg.contains("ilegível") && msg.contains("state.json.ilegivel"), "{msg}");
         // o ilegível ficou ao lado (uma cópia só, 0600) e o `.bak` recuperado vale como atual
         let ilegivel = p.with_extension("json.ilegivel");
         assert_eq!(fs::read_to_string(&ilegivel).unwrap(), "{ truncado");
@@ -731,19 +750,154 @@ mod tests {
             assert_eq!(fs::metadata(&ilegivel).unwrap().permissions().mode() & 0o777, 0o600);
         }
         assert_eq!(environments(&load_estrito(&p).unwrap()).get("prod"), Some(&Environment::Production));
-        // de novo: nada a recuperar e nada a avisar
+        // de novo: nada a recuperar, e a mesma pendência continua no arquivo
         recupera(&p).unwrap();
-        assert!(avisos(&p).is_empty());
+        assert_eq!(aviso_pendente(&p).as_deref(), Some(msg.as_str()));
+    }
+
+    /// Recuperação disparada por cada tipo de gravação (largura, preferência, proteção): a pendência fica no
+    /// arquivo, e não só na memória do processo.
+    #[test]
+    fn gravacao_que_recupera_deixa_a_pendencia_no_arquivo() {
+        type Gravacao = Box<dyn Fn(&Path) -> Result<(), StateError>>;
+        let gravacoes: Vec<(&str, Gravacao)> = vec![
+            ("largura", Box::new(|p| set_table_column_widths(p, "app.t", &HashMap::from([("id".into(), 64.0)])))),
+            ("preferencia", Box::new(|p| set_pref_flag(p, "pvInsOpen", true))),
+            ("protecao", Box::new(|p| set_protection(p, None, "outra", false, Environment::Staging))),
+        ];
+        for (nome, gravar) in gravacoes {
+            let p = dir(&format!("pendencia-{nome}")).join("state.json");
+            save_session(&p, &session("bom")).unwrap();
+            save_session(&p, &session("mais novo")).unwrap();
+            fs::write(&p, "{ truncado").unwrap();
+            gravar(&p).unwrap();
+            assert!(aviso_pendente(&p).is_some(), "{nome}");
+            // outra leitura do arquivo, sem a memória deste processo, vê a mesma pendência
+            assert!(recuperacao_pendente(&load(&p)).is_some(), "{nome}");
+            assert_eq!(load_session(&p).tabs[0].sql, "bom", "{nome}");
+        }
     }
 
     #[test]
-    fn gravar_com_principal_ilegivel_recupera_avisa_e_mantem_o_bak_bom() {
+    fn pendencia_sobrevive_a_gravacoes_e_a_nova_abertura() {
+        let p = dir("pendencia-persiste").join("state.json");
+        save_session(&p, &session("bom")).unwrap();
+        save_session(&p, &session("mais novo")).unwrap();
+        fs::write(&p, "{ truncado").unwrap();
+        recupera(&p).unwrap();
+        let msg = aviso_pendente(&p).unwrap();
+        for i in 0..3 {
+            set_pref_flag(&p, "pvInsOpen", i % 2 == 0).unwrap();
+            save_session(&p, &session("x")).unwrap();
+            set_table_column_widths(&p, "app.t", &HashMap::from([("id".into(), 64.0 + i as f32)])).unwrap();
+        }
+        // a nova abertura relê o arquivo do zero: a pendência continua, e a mesma
+        recupera(&p).unwrap();
+        assert_eq!(aviso_pendente(&p).as_deref(), Some(msg.as_str()));
+        assert_eq!(load_session(&p).tabs[0].sql, "x");
+    }
+
+    /// Só o OK tira a pendência, e a conexão fica com as marcas que o arquivo recuperado tem.
+    #[test]
+    fn so_o_ok_tira_a_pendencia() {
+        let p = dir("ok-pendencia").join("state.json");
+        set_protection(&p, None, "prod", false, Environment::Production).unwrap();
+        save_session(&p, &session("bom")).unwrap(); // o `.bak` tem a marca
+        save_session(&p, &session("mais novo")).unwrap();
+        fs::write(&p, "{ truncado").unwrap();
+        recupera(&p).unwrap();
+        assert!(aviso_pendente(&p).is_some());
+        confirma_recuperacao(&p).unwrap();
+        assert!(aviso_pendente(&p).is_none());
+        assert_eq!(environments(&load(&p)).get("prod"), Some(&Environment::Production));
+        assert_eq!(load_session(&p).tabs[0].sql, "bom");
+    }
+
+    /// O OK não recupera pelo `.bak`: com o principal ilegível de novo, recusa e não apaga a pendência.
+    #[test]
+    fn ok_com_principal_corrompido_de_novo_nao_recupera_nem_apaga() {
+        let p = dir("ok-corrompido").join("state.json");
+        save_session(&p, &session("bom")).unwrap();
+        save_session(&p, &session("mais novo")).unwrap();
+        fs::write(&p, "{ truncado").unwrap();
+        recupera(&p).unwrap();
+        fs::write(&p, "{ de novo truncado").unwrap();
+        assert!(matches!(confirma_recuperacao(&p), Err(StateError::Unreadable(_))));
+        assert_eq!(fs::read_to_string(&p).unwrap(), "{ de novo truncado");
+        // o `.bak` (a versão "bom", que a recuperação não mexe) lê: a próxima recuperação põe a pendência de volta
+        recupera(&p).unwrap();
+        assert!(aviso_pendente(&p).is_some());
+    }
+
+    /// Sem arquivo ilegível agora, a pendência que o `.bak` já traz mantém o caminho do ilegível guardado.
+    #[test]
+    fn sumido_depois_de_recuperacao_mantem_o_ilegivel_da_pendencia() {
+        let p = dir("sumido-pendente").join("state.json");
+        save_session(&p, &session("bom")).unwrap();
+        save_session(&p, &session("mais novo")).unwrap();
+        fs::write(&p, "{ truncado").unwrap();
+        recupera(&p).unwrap();
+        save_session(&p, &session("x")).unwrap(); // o `.bak` passa a ser o recuperado, com a pendência
+        fs::remove_file(&p).unwrap();
+        recupera(&p).unwrap();
+        let msg = aviso_pendente(&p).unwrap();
+        assert!(msg.contains("state.json.ilegivel"), "{msg}");
+    }
+
+    /// Link simbólico no lugar do principal: o alvo (um arquivo real, corrompido, 0644) não tem o modo trocado.
+    #[cfg(unix)]
+    #[test]
+    fn link_para_arquivo_real_corrompido_nao_muda_o_modo_do_alvo() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let d = dir("link-alvo");
+        let p = d.join("state.json");
+        let alvo = d.join("real.json");
+        save_session(&p, &session("bom")).unwrap();
+        save_session(&p, &session("mais novo")).unwrap(); // o `.bak` é "bom"
+        fs::write(&alvo, "{ truncado").unwrap();
+        fs::set_permissions(&alvo, fs::Permissions::from_mode(0o644)).unwrap();
+        fs::remove_file(&p).unwrap();
+        std::os::unix::fs::symlink(&alvo, &p).unwrap();
+        recupera(&p).unwrap();
+        assert!(aviso_pendente(&p).is_some());
+        assert_eq!(fs::metadata(&alvo).unwrap().permissions().mode() & 0o777, 0o644);
+    }
+
+    /// Larguras e a marca de Produção da mesma conexão, em threads, partindo de um principal corrompido cujo `.bak`
+    /// ainda não tem a marca: a recuperação acontece uma vez, a pendência fica, e a marca e todas as larguras chegam.
+    #[test]
+    fn disputa_de_larguras_e_marca_da_mesma_conexao_partindo_de_principal_corrompido() {
+        let p = dir("disputa-mesma-conexao").join("state.json");
+        save_session(&p, &session("bom")).unwrap(); // o `.bak` que a recuperação usa não tem a marca
+        save_session(&p, &session("mais novo")).unwrap();
+        fs::write(&p, "{ truncado").unwrap();
+        let widths: HashMap<String, f32> = HashMap::from([("nome".into(), 240.0)]);
+        std::thread::scope(|s| {
+            for i in 0..4 {
+                let (p, widths) = (p.clone(), widths.clone());
+                s.spawn(move || {
+                    for j in 0..8 {
+                        set_table_column_widths(&p, &format!("prod.t{i}_{j}"), &widths).unwrap();
+                    }
+                });
+            }
+            let p = p.clone();
+            s.spawn(move || set_protection(&p, None, "prod", false, Environment::Production).unwrap());
+        });
+        let doc = load_estrito(&p).unwrap();
+        assert!(recuperacao_pendente(&doc).is_some());
+        assert_eq!(environments(&doc).get("prod"), Some(&Environment::Production));
+        assert_eq!(doc["grid_widths"].as_object().unwrap().len(), 32);
+    }
+
+    #[test]
+    fn gravar_com_principal_ilegivel_recupera_deixa_a_pendencia_e_mantem_o_bak_bom() {
         let p = dir("grava-recupera").join("state.json");
         save_session(&p, &session("bom")).unwrap();
         save_session(&p, &session("mais novo")).unwrap();
         fs::write(&p, "{ truncado").unwrap();
         save_session(&p, &session("novo")).unwrap();
-        assert_eq!(avisos(&p).len(), 1);
+        assert!(aviso_pendente(&p).is_some());
         assert_eq!(load_session(&p).tabs[0].sql, "novo");
         assert_eq!(read_object(&bak(&p)).unwrap()["ui"]["tabs"][0]["sql"], "bom");
     }
@@ -761,7 +915,7 @@ mod tests {
         assert_eq!(fs::read_to_string(&p).unwrap(), "{ truncado");
         assert_eq!(fs::read_to_string(bak(&p)).unwrap(), "{ tambem truncado");
         assert!(!p.with_extension("json.ilegivel").exists());
-        assert!(avisos(&p).is_empty());
+        assert!(aviso_pendente(&p).is_none());
     }
 
     #[test]
@@ -771,7 +925,7 @@ mod tests {
         save_session(&p, &session("mais novo")).unwrap();
         fs::remove_file(&p).unwrap();
         recupera(&p).unwrap();
-        assert_eq!(avisos(&p).len(), 1);
+        assert!(aviso_pendente(&p).is_some_and(|m| m.contains("não existia")));
         assert!(!p.with_extension("json.ilegivel").exists());
         assert_eq!(load_session(&p).tabs[0].sql, "bom");
     }
@@ -788,7 +942,7 @@ mod tests {
         fs::remove_file(&p).unwrap();
         std::os::unix::fs::symlink(d.join("nao-existe.json"), &p).unwrap();
         recupera(&p).unwrap();
-        assert_eq!(avisos(&p).len(), 1);
+        assert!(aviso_pendente(&p).is_some());
         assert_eq!(load_session(&p).tabs[0].sql, "bom");
     }
 

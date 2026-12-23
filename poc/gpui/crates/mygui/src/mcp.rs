@@ -17,7 +17,9 @@
 //! Conexão marcada como Produção no `state.json` fica fora de tudo (#41). As conexões e as marcas são
 //! relidas a cada chamada, para o que muda no my-gui valer já. Se o `state.json` não lê, ou sumiu com o `.bak`
 //! ainda ali, as ferramentas são recusadas: sem ele não se sabe o que esconder. A leitura não usa o `.bak` (a
-//! versão anterior, que pode não ter a marca). Toda chamada vai para o log do app.
+//! versão anterior, que pode não ter a marca). Se o my-gui recuperou o `state.json` pelo `.bak` e o aviso ainda
+//! não foi confirmado nele (#274), as ferramentas também são recusadas até a confirmação. Toda chamada vai para o
+//! log do app.
 use std::collections::{HashMap, HashSet};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -166,7 +168,11 @@ impl Server {
         };
         let hidden = match conexoes_de_producao(state) {
             Ok(hidden) => hidden,
-            Err(e) => return Err(self.unreadable(&e)),
+            Err(ProducaoError::Ilegivel(e)) => return Err(self.unreadable(&e)),
+            Err(e) => {
+                (self.log)("mcp: recusado, recuperação do state.json ainda não confirmada no my-gui");
+                return Err(e.to_string());
+            }
         };
         let fresh = self.myclirc.as_deref().map(saved::load).unwrap_or_default();
         keep_sessions(&mut self.sessions, &reusable(&self.saved, &fresh, &hidden));
@@ -472,11 +478,27 @@ impl Server {
     }
 }
 
+/// Por que as marcas de Produção não se sabem (#41, #274): o `state.json` não lê, ou a recuperação pelo `.bak`
+/// ainda não foi confirmada no my-gui.
+#[derive(Debug, thiserror::Error)]
+pub enum ProducaoError {
+    #[error("{0}")]
+    Ilegivel(String),
+    #[error(
+        "o state.json foi recuperado da cópia anterior e as marcas de Produção ainda não foram conferidas: abra o my-gui e confirme as marcas de Produção no alerta; as ferramentas voltam a atender depois disso"
+    )]
+    Pendente,
+}
+
 /// As conexões marcadas como Produção no `state.json` (#41). Lê só o `state.json`, sem o `.bak`: o `.bak` é a
 /// versão anterior e pode não ter a marca. Sem o arquivo legível, nada se sabe sobre elas: o erro vai para
-/// quem chama, que recusa tudo.
-pub fn conexoes_de_producao(state: &Path) -> Result<HashSet<String>, String> {
-    let doc = state_file::load_estrito(state).map_err(|e| e.to_string())?;
+/// quem chama, que recusa tudo. Com a recuperação pendente (#274), também recusa: as marcas ainda não foram
+/// conferidas no my-gui.
+pub fn conexoes_de_producao(state: &Path) -> Result<HashSet<String>, ProducaoError> {
+    let doc = state_file::load_estrito(state).map_err(|e| ProducaoError::Ilegivel(e.to_string()))?;
+    if state_file::recuperacao_pendente(&doc).is_some() {
+        return Err(ProducaoError::Pendente);
+    }
     Ok(state_file::environments(&doc)
         .into_iter()
         .filter(|(_, env)| *env == Environment::Production)
@@ -1263,6 +1285,28 @@ mod tests {
         let mut s = Server::new(Some(myclirc), Some(state), |_| {});
         let r = tool(&mut s, "list_connections", json!({}));
         assert_eq!(r["result"]["isError"], true, "principal ausente: {r}");
+    }
+
+    /// A recuperação pelo `.bak` (o my-gui recupera ao abrir) deixa a pendência no arquivo: o MCP recusa com a
+    /// instrução de abrir o my-gui, até o OK do alerta; depois volta a atender.
+    #[test]
+    fn recuperacao_pendente_recusa_ate_a_confirmacao_no_my_gui() {
+        let (myclirc, state) = files(RC);
+        state_file::set_protection(&state, None, "local", false, Environment::Production).unwrap();
+        state_file::set_pref_flag(&state, "pvInsOpen", true).unwrap(); // o `.bak` tem a marca
+        fs::write(&state, "{ truncado").unwrap();
+        state_file::recupera(&state).unwrap();
+        let mut s = Server::new(Some(myclirc.clone()), Some(state.clone()), |_| {});
+        let r = tool(&mut s, "list_connections", json!({}));
+        assert_eq!(r["result"]["isError"], true, "{r}");
+        let texto = r["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(texto.contains("abra o my-gui") && !texto.contains("ilegível"), "{texto}");
+        // confirmado no my-gui: as ferramentas voltam, e `local` continua escondida (a marca está no arquivo)
+        state_file::confirma_recuperacao(&state).unwrap();
+        let mut s = Server::new(Some(myclirc), Some(state), |_| {});
+        let r = tool(&mut s, "list_connections", json!({}));
+        assert_ne!(r["result"]["isError"], true, "{r}");
+        assert!(!r["result"]["content"][0]["text"].as_str().unwrap().contains("\"local\""), "{r}");
     }
 
     #[test]
