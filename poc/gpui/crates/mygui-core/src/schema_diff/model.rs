@@ -64,6 +64,8 @@ impl Padrao {
     /// - MySQL: o valor vem cru, sem aspas, sem trim. Só `None` é "sem padrão", então o texto
     ///   `NULL` é `Texto`. Expressão traz `DEFAULT_GENERATED` no `extra` (MySQL 8.0.13+); sem essa
     ///   marca, só `CURRENT_TIMESTAMP[(n)]` em datetime/timestamp ou literal de bit em bit é SQL.
+    ///   Padrão literal de `binary`/`varbinary` não chega aqui: o `information_schema` corta o valor
+    ///   no primeiro byte zero, então quem lê o servidor pega esse padrão do `SHOW CREATE TABLE`.
     pub fn do_servidor(bruto: Option<&str>, extra: &str, tipo: &str, mariadb: bool) -> Option<Padrao> {
         let bruto = bruto?;
         if !mariadb {

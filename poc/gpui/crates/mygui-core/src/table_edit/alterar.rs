@@ -12,6 +12,7 @@ use std::collections::HashSet;
 use super::EdicaoError;
 use super::algoritmo::Versao;
 use super::rascunho::{Alvo, Rascunho, chave_com, chave_origem, indice_com, tem_auto_increment};
+use super::sobras::Item;
 use super::validar::validar;
 use crate::column_filter::ident;
 use crate::schema_diff::{
@@ -90,12 +91,20 @@ pub enum Operacao {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Tipo {
     Igual,
-    /// `VARCHAR(n)` → `VARCHAR(m)` com `m > n`. `in_place` quando o tamanho do prefixo de
-    /// comprimento não muda (ver `varchar_cabe_no_lugar`).
+    /// `VARCHAR(n)` → `VARCHAR(m)` com `m > n`, com o efeito no prefixo de comprimento de `prefixo`.
     VarcharAmpliado {
-        in_place: bool,
+        prefixo: Prefixo,
     },
     Trocado,
+}
+
+/// Se a ampliação de um VARCHAR muda o prefixo de comprimento (1 byte até 255 bytes de valor máximo,
+/// 2 acima disso). `Desconhecido` quando o conjunto de caracteres da coluna não é conhecido.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Prefixo {
+    Igual,
+    Muda,
+    Desconhecido,
 }
 
 /// Sentido da mudança de nulidade da coluna.
@@ -109,11 +118,17 @@ pub enum Nulidade {
     ParaNulo,
 }
 
-/// SQL gerado e as mudanças que ele faz. `sql` vazio quando o rascunho não muda nada.
+/// SQL gerado e as mudanças que ele faz. `sql` vazio quando o rascunho não muda nada. `instrucoes`
+/// são as mesmas instruções, uma por item, para executar sem separar o texto de novo (um COMMENT
+/// com linha em branco não pode virar duas instruções).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Alteracao {
     pub sql: String,
+    pub instrucoes: Vec<String>,
     pub mudancas: Vec<Mudanca>,
+    /// Itens (pelo nome original) que o `ALTER` recria: a definição deles é reescrita, e o que o
+    /// modelo não lê se perde (ver `sobras::perdas`).
+    pub recriados: Vec<Item>,
 }
 
 /// Tabela com as opções do rascunho, para `definicao_coluna` comparar conjunto e collation.
@@ -144,15 +159,15 @@ pub fn alterar(original: &Tabela, rascunho: &Rascunho, versao: Versao) -> Result
     // Opções antes das FKs: a troca de motor ou de conjunto também conta para copiar a tabela.
     g.opcoes();
     g.chaves()?;
-    let sql = g.sql();
-    if sql.contains("\n\n") {
+    let instrucoes = g.instrucoes();
+    if instrucoes.len() > 1 {
         for m in &mut g.mudancas {
             m.descricao.push_str(
                 " (aplicada em duas instruções; a segunda pode falhar depois de a primeira já ter sido aplicada)",
             );
         }
     }
-    Ok(Alteracao { sql, mudancas: g.mudancas })
+    Ok(Alteracao { sql: instrucoes.join("\n\n"), instrucoes, mudancas: g.mudancas, recriados: g.recriados })
 }
 
 /// `CREATE TABLE` do rascunho, com índices e FKs na própria definição. Rascunho inválido não gera SQL.
@@ -247,18 +262,34 @@ fn sustenta(indice: &[ColunaIndice], colunas: &[String]) -> bool {
     colunas.len() <= indice.len() && colunas.iter().zip(indice).all(|(c, i)| chave_nome(c) == chave_nome(&i.nome))
 }
 
-/// `VARCHAR(antes)` → `VARCHAR(depois)` sem trocar o tamanho do prefixo de comprimento, pelo pior
-/// caso de 4 bytes por caractere: prefixo de 1 byte até 255 bytes; de 2 bytes acima disso. Cabe no
-/// lugar quando o `depois` ainda usa 1 byte, ou quando o `antes` já usava 2. `None` se não é um
-/// aumento de VARCHAR.
-fn varchar_cabe_no_lugar(antes: &str, depois: &str) -> Option<bool> {
+/// `VARCHAR(antes)` → `VARCHAR(depois)` no conjunto de `bytes` por caractere (pior caso). O prefixo
+/// de comprimento é de 1 byte até 255 bytes de valor máximo e de 2 acima disso: a ampliação muda o
+/// prefixo só quando o máximo passa de 255 bytes. `None` se não é um aumento de VARCHAR;
+/// `Desconhecido` se `bytes` é `None` (conjunto que o editor não conhece).
+fn prefixo_varchar(antes: &str, depois: &str, bytes: Option<u64>) -> Option<Prefixo> {
     let tamanho = |t: &str| -> Option<u64> {
         let t = t.trim().to_ascii_lowercase();
         let dentro = t.strip_prefix("varchar(")?.split(')').next()?;
         dentro.trim().parse().ok()
     };
     let (a, d) = (tamanho(antes)?, tamanho(depois)?);
-    (d > a).then_some(d * 4 <= 255 || a >= 256)
+    if d <= a {
+        return None;
+    }
+    let Some(b) = bytes else { return Some(Prefixo::Desconhecido) };
+    Some(if a * b <= 255 && d * b > 255 { Prefixo::Muda } else { Prefixo::Igual })
+}
+
+/// Bytes por caractere, pelo pior caso, do conjunto `charset` (sem a collation). `None` quando o
+/// conjunto não está na lista: aí o editor não sabe o tamanho em bytes.
+pub(super) fn bytes_por_caractere(charset: &str) -> Option<u64> {
+    match charset.to_ascii_lowercase().as_str() {
+        "latin1" | "ascii" | "binary" => Some(1),
+        "ucs2" | "gbk" | "big5" | "sjis" | "cp932" | "euckr" => Some(2),
+        "utf8" | "utf8mb3" | "ujis" | "eucjpms" => Some(3),
+        "utf8mb4" | "utf16" | "utf16le" | "utf32" | "gb18030" => Some(4),
+        _ => None,
+    }
 }
 
 /// Mudança que comprovadamente não faz o servidor copiar a tabela (ver `algoritmo`). Se uma coluna
@@ -275,7 +306,7 @@ fn nao_copia(op: &Operacao) -> bool {
             !(*gerada && *armazenada) && !*auto_incremento && !*padrao_expressao
         }
         Operacao::AlterarColuna { tipo, gerada, collation, auto_incremento, .. } => {
-            matches!(tipo, Tipo::Igual | Tipo::VarcharAmpliado { in_place: true })
+            matches!(tipo, Tipo::Igual | Tipo::VarcharAmpliado { prefixo: Prefixo::Igual })
                 && !*gerada
                 && !*collation
                 && !*auto_incremento
@@ -330,6 +361,8 @@ struct Gerador<'a> {
     recriadas_ids: HashSet<usize>,
     /// Colunas originais (minúsculas) cujo tipo, collation, geração ou nulidade (NULL→NOT NULL) mudam.
     mexidas: HashSet<String>,
+    /// Itens que o `ALTER` recria (definição reescrita, ou solta e criada de novo).
+    recriados: Vec<Item>,
     /// Índices originais (minúsculos) que saem ou mudam de definição.
     indices_mudados: HashSet<String>,
     solta_fk: Vec<String>,
@@ -358,6 +391,7 @@ impl<'a> Gerador<'a> {
             recriadas: HashSet::new(),
             recriadas_ids: HashSet::new(),
             mexidas: HashSet::new(),
+            recriados: Vec::new(),
             indices_mudados: HashSet::new(),
             solta_fk: Vec::new(),
             solta_indice: Vec::new(),
@@ -453,8 +487,11 @@ impl<'a> Gerador<'a> {
                 self.mexidas.insert(chave_nome(o));
             }
             let tipo = if tem("tipo") {
-                match varchar_cabe_no_lugar(&antiga.tipo, &c.coluna.tipo) {
-                    Some(in_place) => Tipo::VarcharAmpliado { in_place },
+                // conjunto da coluna: o da collation antiga; sem collation, o padrão da tabela
+                let conjunto =
+                    antiga.collation.as_deref().map_or(orig.charset.as_str(), |c| c.split('_').next().unwrap_or(""));
+                match prefixo_varchar(&antiga.tipo, &c.coluna.tipo, bytes_por_caractere(conjunto)) {
+                    Some(prefixo) => Tipo::VarcharAmpliado { prefixo },
                     None => Tipo::Trocado,
                 }
             } else {
@@ -481,6 +518,7 @@ impl<'a> Gerador<'a> {
 
             if self.recriadas_ids.contains(&c.id) {
                 // DROP + ADD: a coluna volta na segunda instrução, na posição do rascunho.
+                self.recriados.push(Item::Coluna(o.to_string()));
                 self.solta_coluna.push(format!("DROP COLUMN {}", ident(o)));
                 self.recria_depois.push(format!(
                     "ADD COLUMN {}{}",
@@ -508,8 +546,10 @@ impl<'a> Gerador<'a> {
             if renomeada && attrs.is_empty() && !movida && self.versao.suporta_rename_coluna() {
                 self.altera_coluna.push(format!("RENAME COLUMN {} TO {}", ident(o), ident(&c.coluna.nome)));
             } else if renomeada {
+                self.recriados.push(Item::Coluna(o.to_string()));
                 self.altera_coluna.push(format!("CHANGE COLUMN {} {}{}", ident(o), def, pos_sql));
             } else {
+                self.recriados.push(Item::Coluna(o.to_string()));
                 self.altera_coluna.push(format!("MODIFY COLUMN {}{}", def, pos_sql));
             }
         }
@@ -584,6 +624,7 @@ impl<'a> Gerador<'a> {
                         } else if renomeado {
                             // MariaDB anterior ao 10.5.2 não tem RENAME INDEX: solta e cria de novo.
                             self.indices_mudados.insert(chave_nome(&antigo.nome));
+                            self.recriados.push(Item::Indice(antigo.nome.clone()));
                             self.solta_indice.push(drop_indice(antigo));
                             self.cria_indice.push(definicao);
                             let operacao = Operacao::RenomearIndice;
@@ -597,6 +638,7 @@ impl<'a> Gerador<'a> {
                     }
                     // Mudou de definição (ou depende de coluna recriada): solta e cria de novo.
                     self.indices_mudados.insert(chave_nome(&antigo.nome));
+                    self.recriados.push(Item::Indice(antigo.nome.clone()));
                     self.solta_indice.push(drop_indice(antigo));
                     self.destino_indice(toca, definicao);
                     let especial_ = especial(&d.tipo) || especial(&antigo.tipo);
@@ -683,6 +725,7 @@ impl<'a> Gerador<'a> {
                     self.muda(format!("adiciona a chave estrangeira `{}`", d.nome), false, Operacao::AdicionarChave);
                 }
                 Some(o) => {
+                    self.recriados.push(Item::Chave(o.to_string()));
                     self.solta_fk.push(format!("DROP FOREIGN KEY {}", ident(o)));
                     self.cria_chave.push(clausula);
                     self.muda(format!("troca a chave estrangeira `{o}`"), false, Operacao::AlterarChave);
@@ -728,7 +771,7 @@ impl<'a> Gerador<'a> {
     /// As cláusulas em duas instruções. A segunda existe quando há FK solta e FK nova (ou coluna
     /// e índice recriados), ou quando há `RENAME TO` e FK nova: a FK nova cita o nome novo da
     /// tabela, que só existe depois do `RENAME`.
-    fn sql(&self) -> String {
+    fn instrucoes(&self) -> Vec<String> {
         let mut primeira: Vec<String> = Vec::new();
         primeira.extend(self.solta_fk.iter().cloned());
         primeira.extend(self.solta_indice.iter().cloned());
@@ -757,7 +800,7 @@ impl<'a> Gerador<'a> {
         if !segunda.is_empty() {
             partes.push(alter(&self.r.nome, &segunda));
         }
-        partes.join("\n\n")
+        partes
     }
 }
 
@@ -1338,11 +1381,21 @@ mod tests {
 
     #[test]
     fn varchar_so_entra_no_lugar_quando_o_prefixo_nao_muda() {
-        assert_eq!(varchar_cabe_no_lugar("varchar(10)", "varchar(20)"), Some(true));
-        assert_eq!(varchar_cabe_no_lugar("varchar(60)", "varchar(100)"), Some(false));
-        assert_eq!(varchar_cabe_no_lugar("varchar(300)", "varchar(400)"), Some(true));
-        assert_eq!(varchar_cabe_no_lugar("varchar(80)", "varchar(40)"), None);
-        assert_eq!(varchar_cabe_no_lugar("int", "varchar(40)"), None);
+        // latin1 (1 byte por caractere): o prefixo muda só quando o máximo passa de 255 bytes
+        let latin1 = bytes_por_caractere("latin1");
+        assert_eq!(prefixo_varchar("varchar(80)", "varchar(90)", latin1), Some(Prefixo::Igual));
+        assert_eq!(prefixo_varchar("varchar(255)", "varchar(256)", latin1), Some(Prefixo::Muda));
+        // utf8mb4 (4 bytes): 63 → 64 passa de 255 bytes; 64 → 70 já estava acima
+        let utf8 = bytes_por_caractere("utf8mb4");
+        assert_eq!(prefixo_varchar("varchar(63)", "varchar(64)", utf8), Some(Prefixo::Muda));
+        assert_eq!(prefixo_varchar("varchar(64)", "varchar(70)", utf8), Some(Prefixo::Igual));
+        // conjunto que o editor não conhece: não se sabe
+        assert_eq!(
+            prefixo_varchar("varchar(80)", "varchar(90)", bytes_por_caractere("cp1252")),
+            Some(Prefixo::Desconhecido)
+        );
+        assert_eq!(prefixo_varchar("varchar(80)", "varchar(40)", latin1), None);
+        assert_eq!(prefixo_varchar("int", "varchar(40)", latin1), None);
     }
 
     #[test]
@@ -1378,6 +1431,20 @@ mod tests {
             a.mudancas
         );
         assert_eq!(algoritmo(&a.mudancas, Versao::mysql(8, 4, 0)).nivel, Nivel::NoLugar);
+    }
+
+    #[test]
+    fn comentario_de_coluna_binaria_com_padrao_hex_mantem_o_literal() {
+        // `0x0A` lido do servidor é o literal: trocar só o comentário não pode regravá-lo como texto.
+        let mut t = tabela("t", vec![coluna("id", "int"), coluna("bin", "varbinary(4)")]);
+        t.colunas[1].padrao = Some(Padrao::Expressao("0x0A".into()));
+        let mut r = Rascunho::de(&t);
+        coluna_do(&mut r, "bin").coluna.comentario = "novo".into();
+        let sql = sql_de(&t, &r);
+        assert_eq!(
+            sql, "ALTER TABLE `t`\n  MODIFY COLUMN `bin` varbinary(4) NULL DEFAULT 0x0A COMMENT 'novo';",
+            "{sql}"
+        );
     }
 
     #[test]
@@ -1418,12 +1485,57 @@ mod tests {
 
     #[test]
     fn algoritmo_do_alter_de_renomear_e_trocar_tipo_fica_em_copia() {
-        let t = base();
+        // latin1: 80 → 300 passa de 255 bytes e muda o prefixo de tamanho
+        let mut t = base();
+        t.charset = "latin1".into();
         let mut r = Rascunho::de(&t);
         coluna_do(&mut r, "nome").coluna.nome = "titulo".into();
-        coluna_do(&mut r, "nome").coluna.tipo = "varchar(200)".into();
+        coluna_do(&mut r, "nome").coluna.tipo = "varchar(300)".into();
         let a = alterar(&t, &r, Versao::mysql(8, 4, 0)).unwrap();
         assert_eq!(algoritmo(&a.mudancas, Versao::mysql(8, 4, 0)).nivel, Nivel::CopiaTabela);
+    }
+
+    #[test]
+    fn recriados_listam_so_o_que_o_alter_reescreve() {
+        let mut t = base();
+        t.indices.push(indice("ix_nome", false, &["nome"]));
+        // adicionar coluna não recria nada
+        let mut r = Rascunho::de(&t);
+        r.adicionar_coluna(coluna("extra", "int"));
+        assert!(alteracao(&t, &r).recriados.is_empty());
+        // renomear sem outra mudança é RENAME COLUMN: a definição não é reescrita
+        let mut r = Rascunho::de(&t);
+        coluna_do(&mut r, "nome").coluna.nome = "titulo".into();
+        assert!(alteracao(&t, &r).recriados.is_empty());
+        // mudar o tipo recria a coluna
+        let mut r = Rascunho::de(&t);
+        coluna_do(&mut r, "nome").coluna.tipo = "varchar(90)".into();
+        assert_eq!(alteracao(&t, &r).recriados, vec![Item::Coluna("nome".into())]);
+        // mudar UNIQUE do índice recria o índice, não a coluna
+        let mut r = Rascunho::de(&t);
+        r.indices[1].unico = true;
+        assert_eq!(alteracao(&t, &r).recriados, vec![Item::Indice("ix_nome".into())]);
+    }
+
+    #[test]
+    fn ampliar_varchar_so_copia_quando_o_prefixo_muda_no_conjunto_da_coluna() {
+        let v = Versao::mysql(8, 4, 0);
+        let nivel_de = |charset: &str, de: &str, para: &str| {
+            let mut t = base();
+            t.charset = charset.into();
+            t.colunas[1].tipo = de.into();
+            let mut r = Rascunho::de(&t);
+            coluna_do(&mut r, "nome").coluna.tipo = para.into();
+            algoritmo(&alteracao(&t, &r).mudancas, v).nivel
+        };
+        // latin1 (1 byte): 80 → 90 fica em 1 byte de prefixo; 255 → 256 passa
+        assert_eq!(nivel_de("latin1", "varchar(80)", "varchar(90)"), Nivel::NoLugar);
+        assert_eq!(nivel_de("latin1", "varchar(255)", "varchar(256)"), Nivel::CopiaTabela);
+        // utf8mb4 (4 bytes): 63 → 64 passa de 255 bytes; 64 → 70 já estava acima
+        assert_eq!(nivel_de("utf8mb4", "varchar(63)", "varchar(64)"), Nivel::CopiaTabela);
+        assert_eq!(nivel_de("utf8mb4", "varchar(64)", "varchar(70)"), Nivel::NoLugar);
+        // conjunto que o editor não conhece: pode copiar, sem afirmar que copia
+        assert_eq!(nivel_de("cp1252", "varchar(80)", "varchar(90)"), Nivel::PodeCopiar);
     }
 
     #[test]

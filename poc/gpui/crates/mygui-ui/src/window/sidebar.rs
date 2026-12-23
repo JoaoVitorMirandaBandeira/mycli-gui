@@ -314,6 +314,21 @@ pub(super) fn render(
                                     .child("⌗"),
                             )
                         })
+                        .children((!view).then(|| {
+                            let name = name.clone();
+                            div()
+                                .id(("editar", i))
+                                .px(px(4.))
+                                .rounded(px(4.))
+                                .text_color(mut_)
+                                .hover(|s| s.bg(line).text_color(fg))
+                                .tooltip(|window, cx| Tooltip::new("Editar estrutura…").build(window, cx))
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    cx.stop_propagation();
+                                    this.open_table_editor(Some(name.to_string()), window, cx);
+                                }))
+                                .child("✎")
+                        }))
                         .child({
                             let (conn, name) = (conn.clone(), name.clone());
                             div()
@@ -505,7 +520,13 @@ pub(super) fn render(
                         .on_click(cx.listener(|this, _, window, cx| this.copy_er_map(window, cx)))
                         .child("◫"),
                 )
-                .child(button("reload", p).on_click(cx.listener(|this, _, _, cx| this.reload_schema(cx))).child("⟳")),
+                .child(button("reload", p).on_click(cx.listener(|this, _, _, cx| this.reload_schema(cx))).child("⟳"))
+                .child(
+                    button("nova-tabela", p)
+                        .tooltip(|window, cx| Tooltip::new("Criar tabela…").build(window, cx))
+                        .on_click(cx.listener(|this, _, window, cx| this.open_table_editor(None, window, cx)))
+                        .child("＋"),
+                ),
         )
         .child(list)
         .child(

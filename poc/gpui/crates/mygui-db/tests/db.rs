@@ -1038,6 +1038,55 @@ fn creates_and_drops_an_index_on_a_separate_connection() {
     s.query("DROP TABLE IF EXISTS _mygui_ix_t", 10).unwrap();
 }
 
+/// Índice com comentário: o modelo não lê o comentário, então ele tem de aparecer como sobra na
+/// leitura do editor; e a edição que recria o índice (DROP + ADD) tem de ser bloqueada pelo que
+/// se perderia. O mesmo SQL vale no MySQL 5.7, 8.0, 8.4 e no MariaDB.
+#[test]
+fn indice_com_comentario_aparece_como_sobra_e_bloqueia_a_recriacao() {
+    let Some(mut s) = session() else { return };
+    let Some(db_name) = s.current_db().unwrap() else { return };
+    s.query("DROP TABLE IF EXISTS _mygui_sobra_t", 10).unwrap();
+    s.query("CREATE TABLE _mygui_sobra_t (id INT PRIMARY KEY, nome VARCHAR(40), KEY ix_nome (nome) COMMENT 'x')", 10)
+        .unwrap();
+    let lida = s.ler_tabela(&db_name, "_mygui_sobra_t").unwrap().expect("tabela lida");
+    let sobras = lida.sobras.clone().expect("SHOW CREATE lido");
+    let item = mygui_core::table_edit::Item::Indice("ix_nome".into());
+    assert!(sobras.iter().any(|x| x.item == item && x.texto.contains("COMMENT 'x'")), "{sobras:?}");
+    // a edição que só marca o índice como único o recria
+    let mut r = Rascunho::de(&lida.tabela);
+    r.indices.iter_mut().find(|ix| ix.nome == "ix_nome").expect("índice").unico = true;
+    let versao = db::alteracao::versao_do_servidor(&s.server_info().expect("servidor"));
+    let alt = alterar(&lida.tabela, &r, versao).expect("ALTER");
+    assert_eq!(alt.recriados, vec![item]);
+    let bloqueios = mygui_core::table_edit::perdas(&alt.recriados, lida.sobras.as_deref());
+    assert!(bloqueios.iter().any(|b| b.contains("COMMENT 'x'")), "{bloqueios:?}");
+    s.query("DROP TABLE IF EXISTS _mygui_sobra_t", 10).unwrap();
+}
+
+/// `alteracao::executar` para na segunda de duas instruções: a primeira fica aplicada, a segunda
+/// falha, e a parada diz quantas passaram e que a conexão não caiu (`incerta` falso). O mesmo vale
+/// no MySQL 5.7, 8.0, 8.4 e no MariaDB.
+#[test]
+fn executar_para_na_segunda_instrucao_e_diz_quantas_passaram() {
+    let Some(mut s) = session() else { return };
+    let Some(db_name) = s.current_db().unwrap() else { return };
+    s.query("DROP TABLE IF EXISTS _mygui_para_t", 10).unwrap();
+    s.query("CREATE TABLE _mygui_para_t (id INT PRIMARY KEY, a INT)", 10).unwrap();
+    let info = s.info().clone();
+    let cancel = db::alteracao::Cancelamento::default();
+    let instrucoes = vec![
+        "ALTER TABLE `_mygui_para_t` ADD COLUMN b INT".to_string(),
+        // a coluna `a` já existe: o servidor recusa esta
+        "ALTER TABLE `_mygui_para_t` ADD COLUMN a INT".to_string(),
+    ];
+    let parada = db::alteracao::executar(&info, &db_name, &instrucoes, &cancel).expect_err("a segunda falha");
+    assert_eq!(parada.aplicadas, 1);
+    assert!(!parada.incerta, "erro do servidor não é conexão caída: {:?}", parada.erro);
+    let lida = s.ler_tabela(&db_name, "_mygui_para_t").unwrap().expect("tabela");
+    assert!(lida.tabela.colunas.iter().any(|c| c.nome == "b"), "a primeira instrução ficou aplicada");
+    s.query("DROP TABLE IF EXISTS _mygui_para_t", 10).unwrap();
+}
+
 #[test]
 fn schema_without_database_is_empty_not_an_error() {
     let Ok(url) = std::env::var("MYGUI_TEST_DSN") else { return };
@@ -1333,6 +1382,49 @@ fn schema_read_de_dois_bancos_iguais_da_diff_vazio() {
         .find(|c| c.nome == "soma")
         .unwrap();
     assert!(soma.gerada.as_ref().is_some_and(|g| g.armazenada), "gerada: {:?}", soma.gerada);
+}
+
+/// `ler_tabela` (editor de tabela, #35) lê só a tabela pedida, com colunas, índice, chave
+/// estrangeira e o aviso de CHECK; tabela inexistente vira `None`, não erro. Vale para MySQL 8.0/8.4
+/// e MariaDB 10.11/11.4 (o `CHECK` é aceito por todos).
+#[test]
+fn ler_tabela_le_so_a_pedida_e_some_quando_nao_existe() {
+    let Some(mut s) = session() else { return };
+    let banco = "_mygui_editor_35_tabela";
+    let _limpeza = LimpezaDeBancos::nova(&s, &[banco]);
+    let resultado =
+        (|| -> db::DbResult<(Option<db::LeituraTabela>, Option<db::LeituraTabela>, Option<db::LeituraTabela>)> {
+            s.query(&format!("DROP DATABASE IF EXISTS {banco}"), 0)?;
+            s.query(&format!("CREATE DATABASE {banco}"), 0)?;
+            s.query(&format!("CREATE TABLE {banco}.cliente (id INT PRIMARY KEY) ENGINE=InnoDB"), 0)?;
+            s.query(
+            &format!(
+                "CREATE TABLE {banco}.pedido (id INT PRIMARY KEY, cliente_id INT NOT NULL, total INT NOT NULL DEFAULT 0, \
+                 INDEX ix_ped_total (total), CONSTRAINT fk_ped_cli FOREIGN KEY (cliente_id) REFERENCES {banco}.cliente (id)) ENGINE=InnoDB"
+            ),
+            0,
+        )?;
+            s.query(
+            &format!("CREATE TABLE {banco}.limite (id INT PRIMARY KEY, valor INT, CONSTRAINT ck_valor CHECK (valor >= 0)) ENGINE=InnoDB"),
+            0,
+        )?;
+            Ok((s.ler_tabela(banco, "pedido")?, s.ler_tabela(banco, "nao_existe")?, s.ler_tabela(banco, "limite")?))
+        })();
+    let (pedido, ausente, limite) = resultado.unwrap();
+
+    let pedido = pedido.expect("pedido existe");
+    let nomes: Vec<&str> = pedido.tabela.colunas.iter().map(|c| c.nome.as_str()).collect();
+    assert_eq!(nomes, ["id", "cliente_id", "total"]);
+    assert!(pedido.tabela.indices.iter().any(|ix| ix.nome == "ix_ped_total"), "indices: {:?}", pedido.tabela.indices);
+    assert!(
+        pedido.tabela.chaves_estrangeiras.iter().any(|f| f.nome == "fk_ped_cli"),
+        "chaves: {:?}",
+        pedido.tabela.chaves_estrangeiras
+    );
+    assert!(pedido.avisos.is_empty(), "avisos: {:?}", pedido.avisos);
+    assert!(ausente.is_none());
+    let limite = limite.expect("limite existe");
+    assert!(limite.avisos.iter().any(|a| a.contains("ck_valor")), "avisos: {:?}", limite.avisos);
 }
 
 #[test]
@@ -1664,6 +1756,42 @@ fn linhas(s: &mut db::Session, sql: &str) -> Vec<Vec<Option<Box<str>>>> {
     sets.first().map(|r| r.rows.iter().map(|row| row.to_vec()).collect()).unwrap_or_default()
 }
 
+/// Diagnóstico de padrão binário: o `SHOW CREATE TABLE` como o servidor mandou (bytes, em
+/// `escape_ascii`) e o `COLUMN_DEFAULT` em `HEX()`. Vai para a saída do teste, que só a mostra em falha.
+/// Conexão direta pela DSN, sem o `Session` (que já converte o texto). A DSN não é impressa.
+fn diagnostico_binario(banco: &str, tabela: &str) -> String {
+    use mysql::prelude::Queryable;
+    let Ok(url) = std::env::var("MYGUI_TEST_DSN") else { return String::new() };
+    let opts = match mysql::Opts::from_url(&url) {
+        Ok(opts) => opts,
+        Err(_) => return "DSN do diagnóstico não interpretada".to_string(),
+    };
+    // o erro do driver não leva a URL; só o motivo da recusa
+    let mut conn = match mysql::Conn::new(opts) {
+        Ok(conn) => conn,
+        Err(e) => return format!("conexão do diagnóstico falhou: {e}"),
+    };
+    let create = match conn.query_first::<mysql::Row, _>(format!("SHOW CREATE TABLE `{banco}`.`{tabela}`")) {
+        Ok(Some(row)) => match row.get_opt::<Vec<u8>, _>(1) {
+            Some(Ok(bytes)) => bytes.escape_ascii().to_string(),
+            _ => "coluna 2 ausente ou NULL".to_string(),
+        },
+        Ok(None) => "sem linha".to_string(),
+        Err(e) => format!("erro: {e}"),
+    };
+    let defaults = conn
+        .query_map(
+            format!(
+                "SELECT COLUMN_NAME, HEX(COLUMN_DEFAULT) FROM information_schema.COLUMNS \
+                 WHERE TABLE_SCHEMA = '{banco}' AND TABLE_NAME = '{tabela}' ORDER BY ORDINAL_POSITION"
+            ),
+            |(nome, hex): (String, Option<String>)| format!("{nome}={}", hex.as_deref().unwrap_or("NULL")),
+        )
+        .map(|v| v.join(", "))
+        .unwrap_or_else(|e| format!("erro: {e}"));
+    format!("SHOW CREATE TABLE em escape_ascii: {create}\nCOLUMN_DEFAULT em HEX: {defaults}")
+}
+
 struct Cenario<'a> {
     caso: &'a str,
     tabela: &'a str,
@@ -1696,6 +1824,7 @@ fn executar_ida_volta(
     for sql in inserts {
         alvo.query(sql, 0).unwrap_or_else(|e| panic!("{caso}: insert `{sql}` falhou: {e}"));
     }
+    println!("{caso}\n{}", diagnostico_binario(banco, tabela));
     let leitura = s.ler_banco(banco).unwrap_or_else(|e| panic!("{caso}: ler banco: {e}"));
     let original = leitura
         .banco
@@ -1760,17 +1889,23 @@ fn executar_caso_algoritmo(
     let a = alterar(&original, &r, versao).unwrap_or_else(|e| panic!("{caso}: alterar falhou: {e}"));
     assert_eq!(a.sql.matches("ALTER TABLE").count(), 1, "{caso}: {}\n{}", a.mudancas.len(), a.sql);
     let decisao = algoritmo(&a.mudancas, versao);
+    // `PodeCopiar` depende de um dado que o editor não tem: roda sem ALGORITHM, e só se confere que o
+    // SQL é aceito e que os dados ficam
     let algoritmo_sql = match decisao.nivel {
-        Nivel::Instantaneo => "INSTANT",
-        Nivel::NoLugar => "INPLACE",
+        Nivel::Instantaneo => Some("INSTANT"),
+        Nivel::NoLugar => Some("INPLACE"),
+        Nivel::PodeCopiar => None,
         Nivel::CopiaTabela => {
             assert!(!eh_84, "{caso}: no MySQL 8.4 a regra não deveria ser cópia: {}", decisao.motivo);
             return;
         }
     };
     let base = a.sql.trim_end().strip_suffix(';').unwrap_or_else(|| panic!("{caso}: SQL sem `;`: {}", a.sql));
-    let stmt = format!("{base},\n  ALGORITHM={algoritmo_sql};");
-    alvo.query(&stmt, 0).unwrap_or_else(|e| panic!("{caso}: servidor recusou ALGORITHM={algoritmo_sql}:\n{stmt}\n{e}"));
+    let stmt = match algoritmo_sql {
+        Some(alg) => format!("{base},\n  ALGORITHM={alg};"),
+        None => format!("{base};"),
+    };
+    alvo.query(&stmt, 0).unwrap_or_else(|e| panic!("{caso}: servidor recusou o ALTER:\n{stmt}\n{e}"));
     let total = linhas(&mut alvo, &format!("SELECT COUNT(*) FROM `{}`", r.nome));
     assert_eq!(total, vec![vec![dado("2")]], "{caso}: linhas sumiram depois de:\n{stmt}");
 }
@@ -2233,6 +2368,211 @@ fn table_edit_criar_com_tudo_no_servidor() {
             dado("1"),
         ]]
     );
+}
+
+#[test]
+fn ler_tabela_le_padrao_binario_como_o_servidor_mostra() {
+    let Some(mut s) = session() else { return };
+    let banco = "_mygui_editor_35_binario_padrao";
+    let _limpeza = LimpezaDeBancos::nova(&s, &[banco]);
+    s.query(&format!("DROP DATABASE IF EXISTS {banco}"), 0).unwrap();
+    s.query(&format!("CREATE DATABASE {banco}"), 0).unwrap();
+    s.query(
+        &format!(
+            "CREATE TABLE {banco}.t (id INT NOT NULL PRIMARY KEY, a VARBINARY(4) NULL DEFAULT 0x0A41, \
+             b VARBINARY(4) NULL DEFAULT 0xFF00FE, c BINARY(2) NOT NULL DEFAULT 'ab', \
+             d BINARY(2) NOT NULL DEFAULT '', e VARBINARY(4) NOT NULL DEFAULT '', \
+             f VARBINARY(4) NULL DEFAULT 0x0A00, g VARBINARY(8) NULL DEFAULT '0x0A', \
+             h VARBINARY(20) NOT NULL DEFAULT 'a\\\\''\\r\\n\\0\\Z\\t\"z', i VARBINARY(4) NULL) ENGINE=InnoDB"
+        ),
+        0,
+    )
+    .unwrap();
+    println!("{}", diagnostico_binario(banco, "t"));
+    let lida = s.ler_tabela(banco, "t").unwrap().expect("tabela existe");
+    let padrao = |nome: &str| lida.tabela.colunas.iter().find(|c| c.nome == nome).expect("coluna").padrao.clone();
+    // O editor recebe o padrão como o HEX dos bytes: literal `0x…` (expressão), ou texto vazio para `''`.
+    // `'ab'` em binary são os bytes 6162, não o texto; e `'0x0A'` em varbinary é o texto, não o literal.
+    assert_eq!(padrao("a"), Some(Padrao::Expressao("0x0A41".into())));
+    assert_eq!(padrao("b"), Some(Padrao::Expressao("0xFF00FE".into())));
+    assert_eq!(padrao("c"), Some(Padrao::Expressao("0x6162".into())));
+    assert_eq!(padrao("d"), Some(Padrao::Expressao("0x0000".into())));
+    assert_eq!(padrao("e"), Some(Padrao::Texto(String::new())));
+    assert_eq!(padrao("f"), Some(Padrao::Expressao("0x0A00".into())));
+    assert_eq!(padrao("g"), Some(Padrao::Expressao("0x30783041".into())));
+    // texto com escapes (`\\`, `''`, `\r`, `\n`, `\0`, `\Z`, `\t`): os bytes, não o texto cortado
+    assert_eq!(padrao("h"), Some(Padrao::Expressao("0x615C270D0A001A09227A".into())));
+    // coluna binária anulável sem padrão: `DEFAULT NULL` no SHOW CREATE, não é literal e não bloqueia
+    assert_eq!(padrao("i"), None);
+    let sobras = lida.sobras.clone().expect("SHOW CREATE lido");
+    assert!(!sobras.iter().any(|x| x.item == mygui_core::table_edit::Item::Coluna("i".into())), "{sobras:?}");
+}
+
+#[test]
+fn ler_tabela_le_padrao_binario_sem_byte_invalido() {
+    // Sem byte que não é UTF-8 no SHOW CREATE. Se este passa e o de cima falha, a causa é o byte inválido.
+    let Some(mut s) = session() else { return };
+    let banco = "_mygui_editor_35_binario_limpo";
+    let _limpeza = LimpezaDeBancos::nova(&s, &[banco]);
+    s.query(&format!("DROP DATABASE IF EXISTS {banco}"), 0).unwrap();
+    s.query(&format!("CREATE DATABASE {banco}"), 0).unwrap();
+    s.query(
+        &format!(
+            "CREATE TABLE {banco}.t (id INT NOT NULL PRIMARY KEY, a VARBINARY(4) NULL DEFAULT 0x0A41, \
+             c BINARY(2) NOT NULL DEFAULT 'ab', d BINARY(2) NOT NULL DEFAULT '', \
+             e VARBINARY(4) NOT NULL DEFAULT '', f VARBINARY(4) NULL DEFAULT 0x0A00, i VARBINARY(4) NULL) \
+             ENGINE=InnoDB"
+        ),
+        0,
+    )
+    .unwrap();
+    println!("{}", diagnostico_binario(banco, "t"));
+    let lida = s.ler_tabela(banco, "t").unwrap().expect("tabela existe");
+    let padrao = |nome: &str| lida.tabela.colunas.iter().find(|c| c.nome == nome).expect("coluna").padrao.clone();
+    assert_eq!(padrao("a"), Some(Padrao::Expressao("0x0A41".into())));
+    assert_eq!(padrao("c"), Some(Padrao::Expressao("0x6162".into())));
+    assert_eq!(padrao("d"), Some(Padrao::Expressao("0x0000".into())));
+    assert_eq!(padrao("e"), Some(Padrao::Texto(String::new())));
+    assert_eq!(padrao("f"), Some(Padrao::Expressao("0x0A00".into())));
+    assert_eq!(padrao("i"), None);
+    let sobras = lida.sobras.clone().expect("SHOW CREATE lido");
+    assert!(sobras.is_empty(), "{sobras:?}");
+}
+
+#[test]
+fn table_edit_binario_com_padrao_hex_mantem_o_valor_contra_o_servidor() {
+    // Padrão binário lido do servidor (`0x0A41`, `''`): trocar só o comentário regrava o mesmo valor.
+    let Some(mut s) = session() else { return };
+    let versao = versao_do_servidor(&mut s);
+    let banco = "_mygui_edit_35_binario";
+    let _limpeza = LimpezaDeBancos::nova(&s, &[banco]);
+    let tabela = "CREATE TABLE t (id INT NOT NULL PRIMARY KEY, a VARBINARY(4) NULL DEFAULT 0x0A41, \
+                  b VARBINARY(4) NULL DEFAULT 0xFF00FE, c BINARY(2) NOT NULL DEFAULT 'ab', \
+                  d BINARY(2) NOT NULL DEFAULT '', e VARBINARY(4) NOT NULL DEFAULT '', \
+                  f VARBINARY(4) NULL DEFAULT 0x0A00, g VARBINARY(8) NULL DEFAULT '0x0A', \
+                  h VARBINARY(20) NOT NULL DEFAULT 'a\\\\''\\r\\n\\0\\Z\\t\"z') \
+                  ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci";
+    let inserts = ["INSERT INTO t (id) VALUES (1)"];
+    let hex = "SELECT id, HEX(a), HEX(b), HEX(c), HEX(d), HEX(e), HEX(f), HEX(g), HEX(h) FROM t ORDER BY id";
+    let esperado = |id: &str| {
+        vec![
+            dado(id),
+            dado("0A41"),
+            dado("FF00FE"),
+            dado("6162"),
+            dado("0000"),
+            dado(""),
+            dado("0A00"),
+            dado("30783041"),
+            dado("615C270D0A001A09227A"),
+        ]
+    };
+
+    executar_ida_volta(
+        &mut s,
+        banco,
+        versao,
+        Cenario::novo("comentário de colunas binárias com padrão", "t", &[tabela], &inserts),
+        |r| {
+            for coluna in ["a", "b", "c", "d", "e", "f", "g", "h"] {
+                coluna_do_rascunho(r, coluna).coluna.comentario = format!("novo {coluna}");
+            }
+        },
+        |s| {
+            // Linha inserida depois do ALTER: os DEFAULTs têm de dar o mesmo HEX de antes.
+            s.query("INSERT INTO t (id) VALUES (2)", 0).unwrap();
+            assert_eq!(linhas(s, hex), vec![esperado("1"), esperado("2")]);
+            assert_eq!(
+                linhas(
+                    s,
+                    &format!(
+                        "SELECT COLUMN_NAME, COLUMN_COMMENT FROM information_schema.COLUMNS \
+                         WHERE TABLE_SCHEMA = '{banco}' AND TABLE_NAME = 't' ORDER BY ORDINAL_POSITION"
+                    )
+                ),
+                vec![
+                    vec![dado("id"), dado("")],
+                    vec![dado("a"), dado("novo a")],
+                    vec![dado("b"), dado("novo b")],
+                    vec![dado("c"), dado("novo c")],
+                    vec![dado("d"), dado("novo d")],
+                    vec![dado("e"), dado("novo e")],
+                    vec![dado("f"), dado("novo f")],
+                    vec![dado("g"), dado("novo g")],
+                    vec![dado("h"), dado("novo h")],
+                ]
+            );
+        },
+    );
+}
+
+#[test]
+fn schema_read_padrao_binario_ida_e_volta() {
+    // Padrão binário literal da origem (`0x0A41`, `'ab'`, `''`, `'0x0A'`) vai para um destino vazio:
+    // o script tem de gravar o mesmo valor, e o HEX das linhas novas tem de ser igual nos dois bancos.
+    let Some(mut s) = session() else { return };
+    let src = "_mygui_diff_35_binario_src";
+    let dest = "_mygui_diff_35_binario_dest";
+    let _limpeza = LimpezaDeBancos::nova(&s, &[src, dest]);
+    for db in [src, dest] {
+        s.query(&format!("DROP DATABASE IF EXISTS {db}"), 0).unwrap();
+        s.query(&format!("CREATE DATABASE {db}"), 0).unwrap();
+    }
+    s.query(
+        &format!(
+            "CREATE TABLE {src}.t (id INT NOT NULL PRIMARY KEY, a VARBINARY(4) NULL DEFAULT 0x0A41, \
+             b VARBINARY(4) NOT NULL DEFAULT 0xFF00FE, c BINARY(2) NULL DEFAULT 'ab', \
+             d BINARY(2) NOT NULL DEFAULT '', e VARBINARY(4) NOT NULL DEFAULT '', \
+             f VARBINARY(4) NULL DEFAULT 0x0A00, g VARBINARY(8) NULL DEFAULT '0x0A', \
+             h VARBINARY(20) NOT NULL DEFAULT 'a\\\\''\\r\\n\\0\\Z\\t\"z', i VARBINARY(4) NULL) \
+             ENGINE=InnoDB DEFAULT CHARSET=utf8mb4"
+        ),
+        0,
+    )
+    .unwrap();
+    println!("{}", diagnostico_binario(src, "t"));
+    let origem = s.ler_banco(src).unwrap();
+    // nenhum padrão binário fica sem leitura: sem aviso, e a coluna sem padrão (`i`) segue sem padrão
+    assert!(origem.avisos.is_empty(), "{:?}", origem.avisos);
+    let t = origem.banco.tabelas.iter().find(|t| t.nome == "t").expect("tabela t");
+    let padrao = |nome: &str| t.colunas.iter().find(|c| c.nome == nome).expect("coluna").padrao.clone();
+    assert_eq!(padrao("a"), Some(Padrao::Expressao("0x0A41".into())));
+    assert_eq!(padrao("b"), Some(Padrao::Expressao("0xFF00FE".into())));
+    assert_eq!(padrao("c"), Some(Padrao::Expressao("0x6162".into())));
+    assert_eq!(padrao("d"), Some(Padrao::Expressao("0x0000".into())));
+    assert_eq!(padrao("e"), Some(Padrao::Texto(String::new())));
+    assert_eq!(padrao("f"), Some(Padrao::Expressao("0x0A00".into())));
+    assert_eq!(padrao("g"), Some(Padrao::Expressao("0x30783041".into())));
+    assert_eq!(padrao("h"), Some(Padrao::Expressao("0x615C270D0A001A09227A".into())));
+    assert_eq!(padrao("i"), None);
+
+    let antes = s.ler_banco(dest).unwrap();
+    let dif = mygui_core::schema_diff::diff(&origem.banco, &antes.banco);
+    let roteiro = mygui_core::schema_diff::script(&dif);
+    aplicar_script(&s, dest, &roteiro).unwrap();
+    let depois = s.ler_banco(dest).unwrap();
+    let novo = mygui_core::schema_diff::diff(&origem.banco, &depois.banco);
+    assert!(novo.vazia(), "{}", mygui_core::schema_diff::script(&novo));
+
+    // a linha nova em cada banco: o DEFAULT tem de dar o mesmo HEX nos dois
+    let hex =
+        |db: &str| format!("SELECT id, HEX(a), HEX(b), HEX(c), HEX(d), HEX(e), HEX(f), HEX(g), HEX(h) FROM {db}.t");
+    let esperado = vec![
+        dado("1"),
+        dado("0A41"),
+        dado("FF00FE"),
+        dado("6162"),
+        dado("0000"),
+        dado(""),
+        dado("0A00"),
+        dado("30783041"),
+        dado("615C270D0A001A09227A"),
+    ];
+    for db in [src, dest] {
+        s.query(&format!("INSERT INTO {db}.t (id) VALUES (1)"), 0).unwrap();
+    }
+    assert_eq!(linhas(&mut s, &hex(src)), vec![esperado.clone()]);
+    assert_eq!(linhas(&mut s, &hex(dest)), vec![esperado]);
 }
 
 #[test]
