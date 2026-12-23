@@ -36,6 +36,15 @@ pub(super) fn enabled(cx: &App) -> bool {
     }
 }
 
+/// Muda o `AiRuntime` global e devolve a cópia nova. A leitura do cofre usa para gravar a chave lida
+/// ou só marcar que a leitura já foi tentada.
+pub(super) fn muda_runtime(cx: &mut App, mudanca: impl FnOnce(&mut AiRuntime)) -> AiRuntime {
+    let mut rt = cx.try_global::<AiRuntime>().cloned().unwrap_or_default();
+    mudanca(&mut rt);
+    cx.set_global(rt.clone());
+    rt
+}
+
 enum State {
     Running,
     /// O SQL do bloco ```sql da resposta, se veio.
@@ -85,6 +94,8 @@ impl Tab {
         if !runtime.is_enabled() {
             return;
         }
+        // um pedido novo encerra o do campo "Gerar", "Explicar" ou "Documentar" em curso
+        self.fechar_assist(cx);
         if let Some(provider) = runtime.vault_lookup_needed() {
             let text: Arc<Mutex<String>> = Arc::default();
             let cancel = Arc::new(Cancel::new());
@@ -96,15 +107,13 @@ impl Tab {
                     let Some(ai) = this.ai.as_mut() else { return };
                     match res {
                         Ok(key) => {
-                            let mut rt = cx.try_global::<AiRuntime>().cloned().unwrap_or_default();
-                            rt.record_vault_key(provider, key);
-                            cx.set_global(rt.clone());
+                            let rt = muda_runtime(cx, |rt| rt.record_vault_key(provider, key));
                             this.start_ai_stream(err_copy, rt, cx);
                         }
                         Err(e) => {
-                            let mut rt = cx.try_global::<AiRuntime>().cloned().unwrap_or_default();
-                            rt.vault_checked.insert(provider);
-                            cx.set_global(rt.clone());
+                            let rt = muda_runtime(cx, |rt| {
+                                rt.vault_checked.insert(provider);
+                            });
                             match rt.resolve_config() {
                                 Ok(Some(cfg)) => this.start_ai_stream_with_cfg(err_copy, cfg, cx),
                                 _ => {

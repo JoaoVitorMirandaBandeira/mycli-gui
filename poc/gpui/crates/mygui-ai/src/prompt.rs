@@ -87,6 +87,19 @@ pub fn document_table(tabela: &str, schema: &str) -> Prompt {
     )
 }
 
+/// "Ver contexto": destino (provedor, modelo, endereço) e o texto exato que vai ao modelo. Sai do
+/// mesmo `Prompt` que `stream` envia, então a prévia e o envio não divergem. Não inclui a chave.
+pub fn context_preview(cfg: &crate::Config, prompt: &Prompt) -> String {
+    format!(
+        "Destino: {} · {} · {}\n\n--- instruções do sistema ---\n{}\n\n--- conteúdo enviado ---\n{}",
+        cfg.provider.label(),
+        cfg.model_label(),
+        cfg.host(),
+        prompt.system,
+        prompt.user
+    )
+}
+
 #[derive(Debug, thiserror::Error)]
 #[error("resposta de documentação inválida: esperado objeto JSON com pares coluna/comentário textual não vazio")]
 pub struct DocumentationError;
@@ -165,6 +178,28 @@ mod tests {
         assert!(p.system.contains("{\"coluna\":\"comentário\"}"));
         assert!(p.user.contains("clientes(id int)"));
         assert!(p.user.contains("Tabela:\n<DADOS>\nclientes\n</DADOS>"));
+    }
+
+    #[test]
+    fn previa_mostra_o_mesmo_texto_e_o_destino_sem_chave() {
+        let cfg = crate::Config::from_vars(|k| match k {
+            "MYGUI_AI_PROVIDER" => Some("ollama".into()),
+            "MYGUI_AI_MODEL" => Some("qwen".into()),
+            _ => None,
+        })
+        .unwrap()
+        .unwrap();
+        let p = explain_query("SELECT 1 FROM clientes", "clientes(id int)\n");
+        let preview = context_preview(&cfg, &p);
+        assert!(preview.starts_with("Destino: Ollama (local) · qwen · localhost:11434"));
+        assert!(preview.contains(&p.system) && preview.contains(&p.user));
+        let keyed = crate::Config::from_vars(|k| match k {
+            "ANTHROPIC_API_KEY" => Some("sk-segredo-da-prévia".into()),
+            _ => None,
+        })
+        .unwrap()
+        .unwrap();
+        assert!(!context_preview(&keyed, &p).contains("sk-segredo-da-prévia"));
     }
 
     #[test]

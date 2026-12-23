@@ -301,6 +301,25 @@ mod tests {
         assert!(req.contains("authorization: bearer aiza-segredo"));
     }
 
+    /// "Ver contexto" mostra o mesmo texto que sai na rede: o corpo recebido traz o `Prompt` da prévia.
+    #[test]
+    fn contexto_mostrado_e_o_enviado() {
+        let (url, server) = serve("200 OK", "data: {\"type\":\"message_stop\"}\n\n");
+        let c = cfg(&[("ANTHROPIC_API_KEY", "chave-teste"), ("MYGUI_AI_URL", &url)]);
+        let p = crate::prompt::explain_query("SELECT * FROM clientes", "clientes(id int)\n");
+        let previa = crate::prompt::context_preview(&c, &p);
+        stream(&c, &p, &Cancel::new(), |_| {}).unwrap();
+        let req = server.join().unwrap();
+        let corpo = req.split_once("\r\n\r\n").unwrap().1;
+        let enviado: Value = serde_json::from_str(corpo).unwrap();
+        assert_eq!(enviado["system"], p.system.as_str());
+        assert_eq!(enviado["messages"][0]["content"], p.user.as_str());
+        assert!(previa.contains(&p.system) && previa.contains(&p.user));
+        assert!(previa.contains(c.host()));
+        // a chave vai no cabeçalho, nunca na prévia nem no corpo
+        assert!(!previa.contains("chave-teste") && !corpo.contains("chave-teste"));
+    }
+
     #[test]
     fn erros_http_recusa_e_cancelamento() {
         let (url, server) = serve(

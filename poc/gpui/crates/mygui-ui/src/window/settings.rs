@@ -1247,6 +1247,9 @@ impl MainWindow {
     pub(super) fn refresh_ai_tabs(&mut self, clear_active: bool, plan_settings_changed: bool, cx: &mut Context<Self>) {
         for tab in self.tabs().to_vec() {
             tab.update(cx, |t, cx| {
+                // o pedido do assistente guarda a configuração do envio: qualquer troca (chave, modelo
+                // ou provedor) fecha o painel, para não enviar com a configuração antiga
+                t.fechar_assist(cx);
                 if clear_active {
                     t.cancel_ai(cx);
                 } else {

@@ -4,6 +4,7 @@
 //! e `fold.json`. Posições são offsets em bytes (UTF-8), como no `Rope` do editor.
 //! "Espaço" segue o `\s` do JavaScript da v1; palavras-chave comparam sem caixa, em ASCII.
 mod autocomplete;
+mod column_comment;
 mod command;
 mod comment;
 mod danger;
@@ -24,6 +25,7 @@ mod statements;
 pub use autocomplete::{
     Catalog, ColumnEntry, Completion, Item, ItemKind, TableAliasContext, TableEntry, complete, table_alias_context,
 };
+pub use column_comment::{ColumnSpec, MAX_COLUMN_COMMENT, column_specs, comment_alter};
 pub use command::sql_command;
 pub use comment::{CommentEdit, toggle_line_comment};
 pub use danger::{danger, danger_reason, is_dangerous_command};
