@@ -1,6 +1,6 @@
 pub mod cli;
 pub mod dsn;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub mod instance;
 pub mod logfile;
 pub mod mcp;
