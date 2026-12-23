@@ -9,8 +9,9 @@ use std::path::{Path, PathBuf};
 
 use roxmltree::{Document, Node};
 
+use crate::conn_info::{percent_decode, split_host_port};
 use crate::dbeaver::alias_of;
-use crate::{ConnInfo, SavedConnection, SslMode, saved};
+use crate::{ConnInfo, SavedConnection, SslMode};
 
 /// Limite de leitura dos XMLs do DataGrip (arquivos reais ficam na casa dos KB).
 const MAX_XML_BYTES: u64 = 4 * 1024 * 1024;
@@ -24,6 +25,8 @@ pub struct Report {
     /// Aliases das conexões que têm SSH ligado no DataGrip: vêm sem túnel (os arquivos não
     /// bastam para montar o túnel) e o resumo avisa quais foram.
     pub without_tunnel: Vec<String>,
+    /// Avisos da leitura (pastas/arquivos ilegíveis e conexões ignoradas), sem segredos.
+    pub warnings: Vec<String>,
 }
 
 #[derive(Debug, Default)]
@@ -88,40 +91,41 @@ fn child_dirs(dir: &Path) -> Vec<PathBuf> {
     entries.flatten().map(|e| e.path()).filter(|p| p.is_dir()).collect()
 }
 
-/// Lê as conexões MySQL/MariaDB de uma pasta `.idea`; `$USER_HOME$` vem da pasta pessoal atual.
-pub fn read_dir(dir: &Path) -> Result<Vec<SavedConnection>, String> {
-    let home = saved::user_home().unwrap_or_default();
-    read_dir_in(dir, &home)
-}
-
 /// Lê as conexões MySQL/MariaDB de uma pasta `.idea`, resolvendo `$USER_HOME$` com `home`.
 pub fn read_dir_in(dir: &Path, home: &Path) -> Result<Vec<SavedConnection>, String> {
     Ok(read_report_in(dir, home)?.connections)
 }
 
 /// Lê todas as pastas padrão do DataGrip, numa lista só (aliases repetidos ganham `_2`, `_3`…).
+/// Pasta com arquivo ruim vira aviso e não interrompe as outras.
 pub fn read_home(home: &Path) -> Result<Report, String> {
     let mut out = Report::default();
     for dir in find_dirs(home) {
-        merge_report(&mut out, read_report_in(&dir, home)?);
+        match read_report_in(&dir, home) {
+            Ok(report) => merge_report(&mut out, report),
+            Err(e) => {
+                let prefix = dir.display().to_string();
+                out.warnings.push(if e.starts_with(&prefix) { e } else { format!("{prefix}: {e}") });
+            }
+        }
     }
     Ok(out)
 }
 
-/// Lê as conexões e os avisos de SSH de uma pasta `.idea`; `$USER_HOME$` vem da pasta pessoal atual.
-pub fn read_report(dir: &Path) -> Result<Report, String> {
-    let home = saved::user_home().unwrap_or_default();
-    read_report_in(dir, &home)
-}
-
 /// Lê as conexões e os avisos de SSH de uma pasta `.idea`, resolvendo `$USER_HOME$` com `home`.
+/// Avisos de conexões ignoradas levam a pasta na frente.
 pub fn read_report_in(dir: &Path, home: &Path) -> Result<Report, String> {
     let sources_path = dir.join("dataSources.xml");
     let sources =
         read_bounded(&sources_path)?.ok_or_else(|| format!("{}: arquivo não encontrado", sources_path.display()))?;
     let local_path = dir.join("dataSources.local.xml");
     let local = read_bounded(&local_path)?;
-    parse(&sources, local.as_deref(), home).map_err(|e| format!("{}: {e}", dir.display()))
+    let mut report = parse(&sources, local.as_deref(), home).map_err(|e| format!("{}: {e}", dir.display()))?;
+    let prefix = dir.display().to_string();
+    for warning in &mut report.warnings {
+        *warning = format!("{prefix}: {warning}");
+    }
+    Ok(report)
 }
 
 /// Lê o arquivo inteiro até o limite; `Ok(None)` quando não existe (ausente não é erro).
@@ -151,10 +155,21 @@ pub fn parse(sources: &str, local: Option<&str>, home: &Path) -> Result<Report, 
     let mut taken = HashSet::new();
     let mut out = Vec::new();
     let mut without_tunnel = Vec::new();
+    let mut warnings = Vec::new();
     for (index, ds) in sources_doc.descendants().filter(|n| n.has_tag_name("data-source")).enumerate() {
         let Some(url) = descendant_text(ds, "jdbc-url") else { continue };
-        let Some(parsed) = parse_jdbc_url(url) else { continue };
         let uuid = ds.attribute("uuid").map(str::trim).unwrap_or("");
+        let name = ds.attribute("name").map(str::trim).unwrap_or("");
+        let id = if uuid.is_empty() { format!("datagrip_{}", index + 1) } else { uuid.to_string() };
+        let display_name = if name.is_empty() { id.clone() } else { name.to_string() };
+        let parsed = match parse_jdbc_url(url) {
+            Ok(parsed) => parsed,
+            Err(UrlError::OtherDriver) => continue,
+            Err(UrlError::Invalid(reason)) => {
+                warnings.push(format!("{display_name}: {reason}"));
+                continue;
+            }
+        };
         let local = (!uuid.is_empty()).then(|| locals.get(uuid)).flatten();
         let user =
             local.and_then(|l| l.user.clone()).filter(|u| !u.trim().is_empty()).or(parsed.user).unwrap_or_default();
@@ -171,8 +186,6 @@ pub fn parse(sources: &str, local: Option<&str>, home: &Path) -> Result<Report, 
                 };
             (path(local.and_then(|l| l.ssl_ca.as_ref())), cert, key)
         };
-        let name = ds.attribute("name").map(str::trim).unwrap_or("");
-        let id = if uuid.is_empty() { format!("datagrip_{}", index + 1) } else { uuid.to_string() };
         let base = alias_of(name, &id);
         let mut alias = base.clone();
         let mut n = 2;
@@ -183,7 +196,6 @@ pub fn parse(sources: &str, local: Option<&str>, home: &Path) -> Result<Report, 
         if local.is_some_and(|l| l.ssh_enabled) {
             without_tunnel.push(alias.clone());
         }
-        let display_name = if name.is_empty() { id } else { name.to_string() };
         out.push((
             SavedConnection {
                 alias,
@@ -209,17 +221,30 @@ pub fn parse(sources: &str, local: Option<&str>, home: &Path) -> Result<Report, 
     out.sort_by_key(|(s, _)| s.alias.to_lowercase());
     without_tunnel.sort();
     let (connections, names) = out.into_iter().unzip();
-    Ok(Report { connections, names, without_tunnel })
+    Ok(Report { connections, names, without_tunnel, warnings })
 }
 
 fn merge_report(out: &mut Report, report: Report) {
-    let ssh: HashSet<String> = report.without_tunnel.into_iter().collect();
+    let Report { connections, names: report_names, without_tunnel, warnings } = report;
+    out.warnings.extend(warnings);
+    let ssh: HashSet<String> = without_tunnel.into_iter().collect();
     let mut taken: HashSet<String> = out.connections.iter().map(|s| s.alias.clone()).collect();
     let mut entries: Vec<(SavedConnection, String)> = out.connections.drain(..).zip(out.names.drain(..)).collect();
-    let mut names = report.names.into_iter();
-    for conn in report.connections {
+    let mut names = report_names.into_iter();
+    for conn in connections {
         let name = names.next().unwrap_or_else(|| conn.alias.clone());
         let old = conn.alias;
+        // a mesma conexão (nome e dados iguais) em outra pasta/versão do DataGrip entra uma vez só
+        if let Some(existing_alias) = entries
+            .iter()
+            .find(|(s, n)| n.as_str() == name.as_str() && s.info == conn.info)
+            .map(|(s, _)| s.alias.clone())
+        {
+            if ssh.contains(&old) && !out.without_tunnel.contains(&existing_alias) {
+                out.without_tunnel.push(existing_alias);
+            }
+            continue;
+        }
         let mut alias = old.clone();
         let mut n = 2;
         while !taken.insert(alias.clone()) {
@@ -310,23 +335,46 @@ struct JdbcUrl {
     user: Option<String>,
 }
 
+enum UrlError {
+    OtherDriver,
+    Invalid(&'static str),
+}
+
 /// `jdbc:mysql://...` ou `jdbc:mariadb://...`: host, porta, banco e usuário (da URL ou do
 /// userinfo). Senha em userinfo ou em `?password=` é simplesmente ignorada, nunca guardada.
-fn parse_jdbc_url(url: &str) -> Option<JdbcUrl> {
-    let url = url.split('#').next().unwrap_or(url).trim();
-    let rest = strip_prefix_ci(url, "jdbc:")?;
-    let rest = strip_prefix_ci(rest, "mysql://").or_else(|| strip_prefix_ci(rest, "mariadb://"))?;
-    let (main, query) = rest.split_once('?').unwrap_or((rest, ""));
-    let (authority, db) = main.split_once('/').unwrap_or((main, ""));
-    let (userinfo, hostport) = match authority.rsplit_once('@') {
-        Some((userinfo, hostport)) => (Some(userinfo), hostport),
-        None => (None, authority),
-    };
-    let (host, port) = split_host_port(hostport)?;
-    if host.is_empty() {
-        return None;
+fn parse_jdbc_url(url: &str) -> Result<JdbcUrl, UrlError> {
+    let trimmed = url.trim();
+    let rest = strip_prefix_ci(trimmed, "jdbc:").ok_or(UrlError::OtherDriver)?;
+    let rest = strip_prefix_ci(rest, "mysql://")
+        .or_else(|| strip_prefix_ci(rest, "mariadb://"))
+        .ok_or(UrlError::OtherDriver)?;
+    // `@` depois de `?`/`#` viria de senha com esses caracteres (a URL fica ambígua)
+    if let Some(delim) = rest.find(['?', '#'])
+        && rest[delim + 1..].contains('@')
+    {
+        return Err(UrlError::Invalid("URL ambígua (possível senha com ? ou #)"));
     }
-    let port = port.and_then(|p| p.parse::<u16>().ok()).filter(|&p| p > 0).unwrap_or(3306);
+    let rest = rest.split_once('#').map_or(rest, |(u, _)| u);
+    let (main, query) = rest.split_once('?').unwrap_or((rest, ""));
+    // separa o userinfo antes do banco, como `ConnInfo::from_url`
+    let (userinfo, location) = match main.rsplit_once('@') {
+        Some((userinfo, location)) => (Some(userinfo), location),
+        None => (None, main),
+    };
+    let (hostport, db) = location.split_once('/').unwrap_or((location, ""));
+    if hostport.contains(',') {
+        return Err(UrlError::Invalid("vários hosts não são suportados"));
+    }
+    let bracketed = hostport.starts_with('[');
+    let (host, port) = split_host_port(hostport).ok_or(UrlError::Invalid("endereço do servidor inválido"))?;
+    if !valid_host(host, bracketed) {
+        return Err(UrlError::Invalid("host inválido"));
+    }
+    let port = match port {
+        None => 3306,
+        Some(p) => p.parse::<u16>().ok().filter(|&p| p > 0).ok_or(UrlError::Invalid("porta inválida"))?,
+    };
+    let db = db.split('/').next().unwrap_or("");
     let db = {
         let db = db.trim();
         (!db.is_empty()).then(|| percent_decode(db)).filter(|s| !s.is_empty())
@@ -344,24 +392,21 @@ fn parse_jdbc_url(url: &str) -> Option<JdbcUrl> {
         .map(percent_decode)
         .map(|u| u.trim().to_string())
         .filter(|u| !u.is_empty());
-    Some(JdbcUrl { host: host.to_string(), port, db, user: query_user.or(url_user) })
+    Ok(JdbcUrl { host: host.to_string(), port, db, user: query_user.or(url_user) })
 }
 
-fn split_host_port(hostport: &str) -> Option<(&str, Option<&str>)> {
-    if let Some(inner) = hostport.strip_prefix('[') {
-        let (host, after) = inner.split_once(']')?;
-        return match after {
-            "" => Some((host, None)),
-            _ => Some((host, Some(after.strip_prefix(':')?))),
-        };
+/// Host aceito: nome/IPv4 com letras, números, `.`, `-` e `_`, ou IPv6 válido. Colchetes são
+/// só o delimitador do IPv6; espaço, controle, vírgula (vários hosts) e outros símbolos não entram.
+fn valid_host(host: &str, bracketed: bool) -> bool {
+    if host.is_empty() || host.chars().any(|c| c.is_whitespace() || c.is_control() || matches!(c, ',' | '[' | ']')) {
+        return false;
     }
-    // IPv6 sem colchetes (`fe80::1`) não tem porta para separar
-    if hostport.matches(':').count() > 1 {
-        return Some((hostport, None));
-    }
-    match hostport.split_once(':') {
-        Some((host, port)) => Some((host, Some(port))),
-        None => Some((hostport, None)),
+    if host.contains(':') {
+        host.parse::<std::net::Ipv6Addr>().is_ok()
+    } else if bracketed {
+        false
+    } else {
+        host.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
     }
 }
 
@@ -381,32 +426,29 @@ fn resolve_path(raw: &str, home: &Path) -> Option<PathBuf> {
     let stripped = strip_prefix_ci(&expanded, "file://").unwrap_or(&expanded);
     let stripped = stripped.strip_prefix("localhost").filter(|p| p.starts_with('/')).unwrap_or(stripped);
     let decoded = percent_decode(stripped);
-    let decoded = decoded.trim();
-    (!decoded.is_empty()).then(|| PathBuf::from(decoded))
+    let path = strip_windows_file_slash(decoded.trim());
+    (!path.is_empty()).then(|| PathBuf::from(path))
 }
 
-fn percent_decode(s: &str) -> String {
-    let bytes = s.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%'
-            && i + 2 < bytes.len()
-            && let Some(v) = std::str::from_utf8(&bytes[i + 1..i + 3]).ok().and_then(|h| u8::from_str_radix(h, 16).ok())
-        {
-            out.push(v);
-            i += 3;
-            continue;
-        }
-        out.push(bytes[i]);
-        i += 1;
+/// `file:///C:/x.pem` vira `C:/x.pem` (o Windows não quer a barra inicial antes da letra do disco).
+fn strip_windows_file_slash(path: &str) -> &str {
+    let b = path.as_bytes();
+    if b.len() >= 3
+        && b[0] == b'/'
+        && b[1].is_ascii_alphabetic()
+        && b[2] == b':'
+        && (b.len() == 3 || matches!(b[3], b'/' | b'\\'))
+    {
+        &path[1..]
+    } else {
+        path
     }
-    String::from_utf8_lossy(&out).into_owned()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::saved;
 
     const HOME: &str = "/home/teste";
 
@@ -710,5 +752,156 @@ mod tests {
             found.connections.iter().map(|s| (s.alias.as_str(), s.info.host.as_str())).collect();
         assert_eq!(pairs, [("Prod", "h1"), ("Prod_2", "h2")]);
         _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn host_com_controle_espaco_virgula_ou_colchetes_e_ignorado() {
+        let nl = "jdbc:mysql://host\n/db";
+        let cr = "jdbc:mysql://host\r/db";
+        let xml = sources(&format!(
+            r#"
+            <data-source name="nl" uuid="u1"><jdbc-url>{nl}</jdbc-url></data-source>
+            <data-source name="cr" uuid="u2"><jdbc-url>{cr}</jdbc-url></data-source>
+            <data-source name="ent" uuid="u3"><jdbc-url>jdbc:mysql://host&#10;/db</jdbc-url></data-source>
+            <data-source name="entcr" uuid="u4"><jdbc-url>jdbc:mysql://host&#13;/db</jdbc-url></data-source>
+            <data-source name="esp" uuid="u5"><jdbc-url>jdbc:mysql://ho st/db</jdbc-url></data-source>
+            <data-source name="virg" uuid="u6"><jdbc-url>jdbc:mysql://h1:3306,h2:3306/db</jdbc-url></data-source>
+            <data-source name="colh" uuid="u7"><jdbc-url>jdbc:mysql://h[1]/db</jdbc-url></data-source>
+            <data-source name="bracket" uuid="u8"><jdbc-url>jdbc:mysql://[host]:3306/db</jdbc-url></data-source>
+            <data-source name="igual" uuid="u9"><jdbc-url>jdbc:mysql://h=x/db</jdbc-url></data-source>
+            <data-source name="ok" uuid="u10"><jdbc-url>jdbc:mysql://host/db</jdbc-url></data-source>
+            "#
+        ));
+        let found = parse_report(&xml, None);
+        let aliases: Vec<&str> = found.connections.iter().map(|s| s.alias.as_str()).collect();
+        assert_eq!(aliases, ["ok"]);
+        assert_eq!(found.warnings.len(), 9, "{:?}", found.warnings);
+        assert!(found.warnings.iter().any(|w| w.contains("host") || w.contains("HOST")), "{:?}", found.warnings);
+    }
+
+    #[test]
+    fn senha_com_barra_ou_arroba_nao_vira_host_banco_e_interrogacao_hash_ignora() {
+        let xml = sources(
+            r#"
+            <data-source name="barra" uuid="u1"><jdbc-url>jdbc:mysql://usuario:pa/ss@db.exemplo:3306/vendas</jdbc-url></data-source>
+            <data-source name="arroba" uuid="u2"><jdbc-url>jdbc:mysql://usuario:p@ss@db.exemplo:3307/loja</jdbc-url></data-source>
+            <data-source name="interrogacao" uuid="u3"><jdbc-url>jdbc:mysql://usuario:p?ss@db.exemplo:3306/vendas</jdbc-url></data-source>
+            <data-source name="hash" uuid="u4"><jdbc-url>jdbc:mysql://usuario:p#ss@db.exemplo:3306/vendas</jdbc-url></data-source>
+            "#,
+        );
+        let found = parse_report(&xml, None);
+        let pairs: Vec<_> = found
+            .connections
+            .iter()
+            .map(|s| {
+                (
+                    s.alias.as_str(),
+                    s.info.host.as_str(),
+                    s.info.port,
+                    s.info.db.as_deref(),
+                    s.info.user.as_str(),
+                    s.info.password.as_ref(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            pairs,
+            [
+                ("arroba", "db.exemplo", 3307, Some("loja"), "usuario", None),
+                ("barra", "db.exemplo", 3306, Some("vendas"), "usuario", None),
+            ]
+        );
+        assert_eq!(found.warnings.len(), 2, "{:?}", found.warnings);
+        let dump = format!("{found:?}");
+        for secret in ["pa/ss", "p@ss", "p?ss", "p#ss"] {
+            assert!(!dump.contains(secret), "trecho da senha vazou: {secret} / {dump}");
+        }
+    }
+
+    #[test]
+    fn read_home_segue_com_pasta_boa_e_avisa_a_ruim() {
+        let home = temp_dir("readhome-ruim");
+        let good = home.join(".config/JetBrains/DataGrip2025.1/projects/bom/.idea");
+        let bad = home.join(".config/JetBrains/DataGrip2024.1/projects/ruim/.idea");
+        fs::create_dir_all(&good).unwrap();
+        fs::create_dir_all(&bad).unwrap();
+        fs::write(
+            good.join("dataSources.xml"),
+            sources(r#"<data-source name="Prod" uuid="u1"><jdbc-url>jdbc:mysql://h1/db</jdbc-url></data-source>"#),
+        )
+        .unwrap();
+        fs::write(bad.join("dataSources.xml"), "<component><data-source").unwrap();
+        let found = read_home(&home).unwrap();
+        assert_eq!(found.connections.len(), 1);
+        assert_eq!(found.connections[0].info.host, "h1");
+        let warnings = found.warnings.join("\n");
+        assert!(warnings.contains(&bad.display().to_string()), "{warnings}");
+        assert!(warnings.contains("inválido"), "{warnings}");
+        _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn read_home_nao_duplica_conexao_igual_entre_pastas() {
+        let home = temp_dir("readhome-dup");
+        let make = |rel: &str, uuid: &str, host: &str| {
+            let dir = home.join(rel);
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(
+                dir.join("dataSources.xml"),
+                sources(&format!(
+                    r#"<data-source name="Prod" uuid="{uuid}"><jdbc-url>jdbc:mysql://{host}/db</jdbc-url></data-source>"#
+                )),
+            )
+            .unwrap();
+        };
+        make(".config/JetBrains/DataGrip2024.1/projects/a/.idea", "u1", "h1");
+        make(".config/JetBrains/DataGrip2025.1/projects/b/.idea", "u2", "h1");
+        make("DataGripProjects/c/.idea", "u3", "h2");
+        let found = read_home(&home).unwrap();
+        let pairs: Vec<_> = found.connections.iter().map(|s| (s.alias.as_str(), s.info.host.as_str())).collect();
+        assert_eq!(pairs, [("Prod", "h1"), ("Prod_2", "h2")]);
+        _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn varios_hosts_e_porta_invalida_sao_ignorados_com_aviso() {
+        let xml = sources(
+            r#"
+            <data-source name="varios" uuid="u1"><jdbc-url>jdbc:mysql://h1:3306,h2:3306/db</jdbc-url></data-source>
+            <data-source name="letra" uuid="u2"><jdbc-url>jdbc:mysql://h:abc/db</jdbc-url></data-source>
+            <data-source name="zero" uuid="u3"><jdbc-url>jdbc:mysql://h:0/db</jdbc-url></data-source>
+            <data-source name="grande" uuid="u4"><jdbc-url>jdbc:mysql://h:70000/db</jdbc-url></data-source>
+            <data-source name="vazia" uuid="u5"><jdbc-url>jdbc:mysql://h:/db</jdbc-url></data-source>
+            <data-source name="padrao" uuid="u6"><jdbc-url>jdbc:mysql://h/db</jdbc-url></data-source>
+            <data-source name="outra" uuid="u7"><jdbc-url>jdbc:mysql://h2:3307/db</jdbc-url></data-source>
+            "#,
+        );
+        let found = parse_report(&xml, None);
+        let ports: Vec<_> = found.connections.iter().map(|s| (s.alias.as_str(), s.info.port)).collect();
+        assert_eq!(ports, [("outra", 3307), ("padrao", 3306)]);
+        assert_eq!(found.warnings.len(), 5, "{:?}", found.warnings);
+        assert!(found.warnings.iter().any(|w| w.contains("vários hosts")), "{:?}", found.warnings);
+        assert_eq!(found.warnings.iter().filter(|w| w.contains("porta inválida")).count(), 4, "{:?}", found.warnings);
+    }
+
+    #[test]
+    fn caminho_file_windows_vira_caminho_sem_barra_inicial() {
+        let xml = sources(r#"<data-source name="win" uuid="u1"><jdbc-url>jdbc:mysql://h/db</jdbc-url></data-source>"#);
+        let local = r#"<component name="LocalDataSourceManagerImpl">
+            <data-source uuid="u1">
+              <ssl-config>
+                <enabled>true</enabled><mode>VERIFY_CA</mode>
+                <ca-cert>file:///C:/x.pem</ca-cert>
+                <client-cert>file://localhost/D:/c.pem</client-cert>
+                <client-key>E:\k.pem</client-key>
+              </ssl-config>
+            </data-source>
+        </component>"#;
+        let found = parse_report(&xml, Some(local));
+        let info = &found.connections[0].info;
+        assert_eq!(info.ssl_ca, Some(PathBuf::from("C:/x.pem")));
+        assert_eq!(info.ssl_cert, Some(PathBuf::from("D:/c.pem")));
+        assert_eq!(info.ssl_key, Some(PathBuf::from(r"E:\k.pem")));
+        assert_eq!(resolve_path("file:///etc/ca.pem", Path::new("")), Some(PathBuf::from("/etc/ca.pem")));
     }
 }

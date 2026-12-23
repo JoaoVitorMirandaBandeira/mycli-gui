@@ -510,7 +510,7 @@ fn strip_scheme(url: &str) -> Option<&str> {
 
 /// `host`, `host:porta`, `[ipv6]` ou `[ipv6]:porta`. `None` quando a sintaxe não fecha
 /// (colchete sem par, texto depois do `]` que não é `:porta`).
-fn split_host_port(hostport: &str) -> Option<(&str, Option<&str>)> {
+pub(crate) fn split_host_port(hostport: &str) -> Option<(&str, Option<&str>)> {
     if let Some(inner) = hostport.strip_prefix('[') {
         let (host, after) = inner.split_once(']')?;
         return match after {
@@ -541,7 +541,7 @@ fn percent_encode(s: &str) -> String {
     out
 }
 
-fn percent_decode(s: &str) -> String {
+pub(crate) fn percent_decode(s: &str) -> String {
     let b = s.as_bytes();
     let mut out = Vec::with_capacity(b.len());
     let mut i = 0;

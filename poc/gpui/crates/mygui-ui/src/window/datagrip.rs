@@ -33,6 +33,7 @@ struct DatagripDialog {
     existing: HashSet<String>,
     items: Vec<Item>,
     without_tunnel: Vec<String>,
+    warnings: Vec<String>,
     loading: bool,
     error: Option<SharedString>,
     focus: FocusHandle,
@@ -48,6 +49,7 @@ impl DatagripDialog {
             existing: HashSet::new(),
             items: Vec::new(),
             without_tunnel: Vec::new(),
+            warnings: Vec::new(),
             loading: false,
             error: None,
             focus: cx.focus_handle(),
@@ -85,6 +87,7 @@ impl DatagripDialog {
                     Err(e) => {
                         dialog.items.clear();
                         dialog.without_tunnel.clear();
+                        dialog.warnings.clear();
                         dialog.error = Some(e.into());
                     }
                 }
@@ -94,7 +97,7 @@ impl DatagripDialog {
     }
 
     fn set_report(&mut self, report: datagrip::Report) {
-        let datagrip::Report { connections, names, without_tunnel } = report;
+        let datagrip::Report { connections, names, without_tunnel, warnings } = report;
         let mut names = names.into_iter();
         self.items = connections
             .into_iter()
@@ -105,6 +108,7 @@ impl DatagripDialog {
             })
             .collect();
         self.without_tunnel = without_tunnel;
+        self.warnings = warnings;
     }
 
     /// Escolhe a pasta de um projeto (o `.idea` dela ou a raiz do projeto) e relê em segundo plano.
@@ -165,6 +169,7 @@ impl DatagripDialog {
                     Err(e) => {
                         dialog.items.clear();
                         dialog.without_tunnel.clear();
+                        dialog.warnings.clear();
                         dialog.error = Some(e.into());
                     }
                 }
@@ -305,6 +310,15 @@ impl Render for DatagripDialog {
                     "Nenhuma conexão MySQL/MariaDB encontrada nas pastas padrão do DataGrip. \
                              Escolha a pasta de um projeto.",
                 ))
+            })
+            .when(!self.warnings.is_empty(), |d| {
+                let warn = p.warn;
+                let rows: Vec<_> = self
+                    .warnings
+                    .iter()
+                    .map(|warning| div().text_size(px(12.5)).text_color(warn).child(warning.clone()))
+                    .collect();
+                d.child(div().id("datagrip-warnings").flex().flex_col().gap(px(4.)).children(rows))
             })
             .children(self.error.clone().map(|e| div().text_size(px(13.)).text_color(p.err).child(e)))
     }
