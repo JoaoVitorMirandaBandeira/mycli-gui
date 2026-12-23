@@ -5,6 +5,7 @@
 //! conexão ou o banco na aba ativa troca só o destino dela.
 mod commands;
 mod connections;
+mod datagrip;
 mod goto;
 mod header;
 pub use header::MACOS_TRAFFIC_LIGHTS;

@@ -4,6 +4,7 @@
 pub mod beekeeper;
 mod conn_form;
 mod conn_info;
+pub mod datagrip;
 pub mod dbeaver;
 pub mod edit;
 mod error;
@@ -18,6 +19,7 @@ mod plan;
 mod protection;
 pub mod saved;
 mod schema;
+pub mod server_panel;
 mod session;
 pub mod state_file;
 pub mod transfer;
