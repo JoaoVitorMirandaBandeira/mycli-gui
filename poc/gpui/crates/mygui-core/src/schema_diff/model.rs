@@ -60,14 +60,28 @@ impl Padrao {
     ///   sem aspas (`0`) é texto.
     /// - MySQL: o valor vem cru, sem aspas, sem trim. Só `None` é "sem padrão", então o texto
     ///   `NULL` é `Texto`. Expressão traz `DEFAULT_GENERATED` no `extra` (MySQL 8.0.13+); sem essa
-    ///   marca, só o que começa por `current_timestamp`, `now(`, `b'`, `x'` ou `0x` é expressão.
-    pub fn do_servidor(bruto: Option<&str>, extra: &str, mariadb: bool) -> Option<Padrao> {
+    ///   marca, só `CURRENT_TIMESTAMP[(n)]` em datetime/timestamp ou literal de bit em bit é SQL.
+    pub fn do_servidor(bruto: Option<&str>, extra: &str, tipo: &str, mariadb: bool) -> Option<Padrao> {
         let bruto = bruto?;
         if !mariadb {
             let gerado = extra.split_whitespace().any(|t| t.eq_ignore_ascii_case("DEFAULT_GENERATED"));
             let minusculo = bruto.to_ascii_lowercase();
-            let expressao =
-                gerado || ["current_timestamp", "now(", "b'", "x'", "0x"].iter().any(|p| minusculo.starts_with(p));
+            let tipo = tipo.split(['(', ' ']).next().unwrap_or_default();
+            let temporal = (tipo.eq_ignore_ascii_case("datetime") || tipo.eq_ignore_ascii_case("timestamp"))
+                && minusculo.strip_prefix("current_timestamp").is_some_and(|resto| {
+                    resto.is_empty()
+                        || resto == "()"
+                        || resto
+                            .strip_prefix('(')
+                            .and_then(|r| r.strip_suffix(')'))
+                            .is_some_and(|n| n.len() == 1 && matches!(n.as_bytes()[0], b'0'..=b'6'))
+                });
+            let bit = tipo.eq_ignore_ascii_case("bit")
+                && minusculo
+                    .strip_prefix("b'")
+                    .and_then(|r| r.strip_suffix('\''))
+                    .is_some_and(|bits| !bits.is_empty() && bits.bytes().all(|b| matches!(b, b'0' | b'1')));
+            let expressao = gerado || temporal || bit;
             return Some(if expressao {
                 Padrao::Expressao(bruto.to_string())
             } else {
@@ -195,11 +209,60 @@ pub(super) mod testes {
     }
 
     #[test]
+    fn literais_mysql_nao_viram_expressoes_por_prefixo() {
+        for literal in ["0x1A", "x'1A'", "b'1", "b'1'", "now(x", "now()", "current_timestamp_x", "CURRENT_TIMESTAMP"] {
+            assert_eq!(
+                Padrao::do_servidor(Some(literal), "", "varchar(80)", false),
+                Some(Padrao::Texto(literal.into())),
+                "{literal}"
+            );
+        }
+    }
+
+    #[test]
+    fn expressoes_mysql_exigem_marca_ou_excecao_inteira_do_tipo() {
+        for tipo in ["datetime", "TIMESTAMP(6)"] {
+            for valor in ["CURRENT_TIMESTAMP", "current_timestamp()", "CURRENT_TIMESTAMP(0)", "current_timestamp(6)"] {
+                assert_eq!(
+                    Padrao::do_servidor(Some(valor), "", tipo, false),
+                    Some(Padrao::Expressao(valor.into())),
+                    "{tipo}: {valor}"
+                );
+            }
+            for valor in [
+                "current_timestamp_x",
+                "current_timestamp(7)",
+                "current_timestamp(1)x",
+                "current_timestamp(x)",
+                "now(x",
+            ] {
+                assert_eq!(
+                    Padrao::do_servidor(Some(valor), "", tipo, false),
+                    Some(Padrao::Texto(valor.into())),
+                    "{tipo}: {valor}"
+                );
+            }
+        }
+        for valor in ["b'0'", "B'101'"] {
+            assert_eq!(Padrao::do_servidor(Some(valor), "", "BIT(3)", false), Some(Padrao::Expressao(valor.into())));
+        }
+        for valor in ["b'1", "b'2'", "b'1'x", "b''"] {
+            assert_eq!(Padrao::do_servidor(Some(valor), "", "bit", false), Some(Padrao::Texto(valor.into())));
+        }
+        for valor in ["(uuid())", "0x1A", "x'1A'", "now()"] {
+            assert_eq!(
+                Padrao::do_servidor(Some(valor), "default_generated", "varchar(80)", false),
+                Some(Padrao::Expressao(valor.into()))
+            );
+        }
+    }
+
+    #[test]
     fn padrao_do_mariadb_e_do_mysql() {
         let texto = |s: &str| Some(Padrao::Texto(s.into()));
         let expr = |s: &str| Some(Padrao::Expressao(s.into()));
-        let mysql = |b: Option<&str>, extra: &str| Padrao::do_servidor(b, extra, false);
-        let maria = |b: Option<&str>| Padrao::do_servidor(b, "", true);
+        let mysql = |b: Option<&str>, extra: &str| Padrao::do_servidor(b, extra, "varchar(80)", false);
+        let maria = |b: Option<&str>| Padrao::do_servidor(b, "", "varchar(80)", true);
         // MariaDB: texto entre aspas; número e expressão sem aspas
         assert_eq!(maria(Some("'abc'")), texto("abc"));
         assert_eq!(maria(Some("'it''s'")), texto("it's"));
@@ -210,13 +273,13 @@ pub(super) mod testes {
         assert_eq!(maria(Some("uuid()")), expr("uuid()"));
         assert_eq!(maria(None), None);
         assert_eq!(maria(Some("NULL")), None);
-        // MySQL: texto cru; expressão com DEFAULT_GENERATED ou com cara de SQL
+        // MySQL: texto cru; expressão marcada ou exceção para o tipo
         assert_eq!(mysql(Some("abc"), ""), texto("abc"));
         assert_eq!(mysql(Some("0"), ""), texto("0"));
-        assert_eq!(mysql(Some("CURRENT_TIMESTAMP"), ""), expr("CURRENT_TIMESTAMP"));
+        assert_eq!(Padrao::do_servidor(Some("CURRENT_TIMESTAMP"), "", "timestamp", false), expr("CURRENT_TIMESTAMP"));
         assert_eq!(mysql(Some("(uuid())"), "DEFAULT_GENERATED"), expr("(uuid())"));
         assert_eq!(mysql(Some("(vazio)"), ""), texto("(vazio)"));
-        assert_eq!(mysql(Some("b'0'"), ""), expr("b'0'"));
+        assert_eq!(Padrao::do_servidor(Some("b'0'"), "", "bit(1)", false), expr("b'0'"));
         assert_eq!(mysql(Some("uuid()"), "DEFAULT_GENERATED"), expr("uuid()"));
         assert_eq!(mysql(None, ""), None);
         // MySQL não tira aspas nem faz trim: o valor é o que o servidor mostra

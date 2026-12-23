@@ -7,11 +7,11 @@
 //! O que perde dados, ou que some do banco, sai comentado, em bloco `DESTRUTIVO`. O que depende de
 //! algo comentado, ou colide com ele, também sai comentado, em bloco `PENDENTE`, para o script
 //! continuar válido sem ele. Essa dependência é calculada até estabilizar.
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
-use super::diff::{Atributo, Delta, Diferencas, MudancaTabela};
+use super::diff::{Atributo, Delta, Diferencas, MudancaTabela, coluna_com_collation};
 use super::model::{ChaveEstrangeira, Codigo, Coluna, ColunaIndice, Indice, Padrao, Tabela, TipoCodigo};
-use super::normalize::{chave_nome, extra_sql};
+use super::normalize::{chave_charset, chave_nome, extra_sql};
 use crate::column_filter::ident;
 
 /// Script para deixar o destino igual à origem. Vazio quando não há diferença.
@@ -21,6 +21,9 @@ pub fn script(dif: &Diferencas) -> String {
     }
     let plano = Plano::de(dif);
     let mut blocos = vec![cabecalho(dif)];
+    // A recriação precisa do conjunto inteiro: soltar FKs, índices, colunas e restaurar o apoio.
+    let agrupa_recriacao = !plano.recriadas.is_empty();
+    let mut recriacoes = Vec::new();
 
     // Views antes de rotinas: a view pode depender de função, e tudo sai antes das tabelas.
     for tipo in [TipoCodigo::View, TipoCodigo::Procedure, TipoCodigo::Function] {
@@ -59,7 +62,8 @@ pub fn script(dif: &Diferencas) -> String {
                 blocos.push(alter(&antes.nome, &ativas));
             }
             if !pendentes.is_empty() {
-                blocos.push(pendente(&alter(&antes.nome, &pendentes)));
+                let bloco = pendente(&alter(&antes.nome, &pendentes));
+                if agrupa_recriacao { recriacoes.push(bloco) } else { blocos.push(bloco) }
             }
         }
     }
@@ -96,19 +100,28 @@ pub fn script(dif: &Diferencas) -> String {
     }
 
     for t in &dif.tabelas {
-        if let Delta::Alterado { depois, mudancas, .. } = t {
-            blocos.extend(alterar_tabela(depois, mudancas, &plano));
+        if let Delta::Alterado { antes, depois, mudancas } = t {
+            for bloco in alterar_tabela(antes, depois, mudancas, &plano) {
+                if agrupa_recriacao && bloco.starts_with("--") { recriacoes.push(bloco) } else { blocos.push(bloco) }
+            }
         }
     }
 
-    blocos.extend(criar_chaves(dif, &plano));
+    for bloco in criar_chaves(dif, &plano) {
+        if agrupa_recriacao && bloco.starts_with("--") { recriacoes.push(bloco) } else { blocos.push(bloco) }
+    }
+    if !recriacoes.is_empty() {
+        blocos.push(recriacoes.join("\n"));
+    }
 
     // Rotinas antes de views: a view pode chamar função.
     for tipo in [TipoCodigo::Procedure, TipoCodigo::Function] {
         for c in &dif.codigo {
             match c {
-                Delta::Criado(c) if c.tipo == tipo => blocos.push(criar_codigo(c)),
-                Delta::Alterado { depois, .. } if depois.tipo == tipo => blocos.push(criar_codigo(depois)),
+                Delta::Criado(c) if c.tipo == tipo => blocos.push(plano.comentar_codigo(c, &criar_codigo(c))),
+                Delta::Alterado { depois, .. } if depois.tipo == tipo => {
+                    blocos.push(plano.comentar_codigo(depois, &criar_codigo(depois)))
+                }
                 _ => {}
             }
         }
@@ -131,7 +144,7 @@ pub fn script(dif: &Diferencas) -> String {
             Some(definicao) => criar_codigo(&Codigo { definicao, ..c.clone() }),
             None => criar_codigo(c),
         };
-        if plano.codigo_pendente(c) { pendente(&sql) } else { sql }
+        plano.comentar_codigo(c, &sql)
     }));
 
     blocos.join("\n\n") + "\n"
@@ -154,7 +167,7 @@ fn soltar_alterado(antes: &Codigo, depois: &Codigo, p: &Plano) -> Option<String>
     let definicao_antiga =
         comentar(&format!("definição antiga, para recriar se o CREATE falhar:\n{}", criar_codigo(antes)));
     let sql = format!("{definicao_antiga}\n{}", soltar_codigo(antes));
-    Some(if p.codigo_pendente(depois) { pendente(&sql) } else { sql })
+    Some(p.comentar_codigo(depois, &sql))
 }
 
 /// Código alterado precisa de DROP antes do CREATE: rotina sempre, view que não aceita `OR REPLACE`,
@@ -307,10 +320,8 @@ struct Plano {
     /// banco, view ou tabela (sem diferença de caixa). O CREATE e as FKs delas vão comentados, e as
     /// FKs que apontam para elas também.
     tabelas_pendentes: HashSet<String>,
-    /// Views criadas (minúsculas) que pendem por colisão de nome com um objeto removido que fica no
-    /// banco; views criadas ou alteradas que citam tabela ou view pendente. O CREATE vai comentado;
-    /// se for DROP + CREATE, o DROP também.
-    views_pendentes: HashSet<String>,
+    /// Código pendente por colisão ou por citar tabela, coluna ou código pendente: motivo por tipo/nome.
+    codigo_pendentes: HashMap<(&'static str, String), String>,
 }
 
 impl Plano {
@@ -343,7 +354,8 @@ impl Plano {
                 && c.tipo == TipoCodigo::View
                 && retidos.contains(&chave_nome(&c.nome))
             {
-                p.views_pendentes.insert(chave_nome(&c.nome));
+                p.codigo_pendentes
+                    .insert((c.tipo.palavra(), chave_nome(&c.nome)), "depende de alteração comentada".into());
             }
         }
 
@@ -506,15 +518,21 @@ impl Plano {
                     }
                 }
             }
-            // View que cita tabela ou view pendente também pende: o CREATE falharia sem ela
-            for c in dif.codigo.iter().filter_map(codigo_novo).filter(|c| c.tipo == TipoCodigo::View) {
-                let chave = chave_nome(&c.nome);
-                if p.views_pendentes.contains(&chave) {
+            // Sem analisar as colunas usadas, citar uma tabela com coluna pendente basta.
+            for c in dif.codigo.iter().filter_map(codigo_novo) {
+                let chave = (c.tipo.palavra(), chave_nome(&c.nome));
+                if p.codigo_pendentes.contains_key(&chave) {
                     continue;
                 }
+                let coluna = p.comentadas.iter().find(|(t, _)| menciona(&c.definicao, t));
                 let cita = p.tabelas_pendentes.iter().any(|t| menciona(&c.definicao, t))
-                    || p.views_pendentes.iter().any(|v| menciona(&c.definicao, v));
-                if cita && p.views_pendentes.insert(chave) {
+                    || p.codigo_pendentes.keys().any(|(_, nome)| menciona(&c.definicao, nome));
+                if coluna.is_some() || cita {
+                    let motivo = coluna.map_or_else(
+                        || "depende de alteração comentada".into(),
+                        |(t, _)| format!("cita a tabela {}, que tem coluna pendente", ident(t)),
+                    );
+                    p.codigo_pendentes.insert(chave, motivo);
                     mudou = true;
                 }
             }
@@ -533,9 +551,11 @@ impl Plano {
         self.tabelas_pendentes.contains(&chave_nome(nome))
     }
 
-    /// `true` quando a criação (ou a troca) da view `c` pende.
-    fn codigo_pendente(&self, c: &Codigo) -> bool {
-        c.tipo == TipoCodigo::View && self.views_pendentes.contains(&chave_nome(&c.nome))
+    fn comentar_codigo(&self, c: &Codigo, sql: &str) -> String {
+        match self.codigo_pendentes.get(&(c.tipo.palavra(), chave_nome(&c.nome))) {
+            Some(motivo) => comentar(&format!("PENDENTE: {motivo}\n{sql}")),
+            None => sql.to_string(),
+        }
     }
 
     fn indice_pendente(&self, tabela: &str, nome: &str) -> bool {
@@ -670,7 +690,7 @@ fn eh_identificador(c: char) -> bool {
 }
 
 fn criar_tabela(t: &Tabela) -> String {
-    let mut defs: Vec<String> = t.colunas.iter().map(definicao_coluna).collect();
+    let mut defs: Vec<String> = t.colunas.iter().map(|c| definicao_coluna(c, t, t)).collect();
     defs.extend(t.indices.iter().map(definicao_indice));
     let mut opcoes = Vec::new();
     if !t.engine.is_empty() {
@@ -705,9 +725,20 @@ fn padrao_sql(padrao: &Padrao) -> String {
 
 /// Definição de coluna para `CREATE TABLE`, `MODIFY` e `ADD`. A collation vem logo após o tipo.
 /// Gerada não leva `DEFAULT` (a expressão define o valor) nem `NULL`; `NOT NULL` é mantido.
-fn definicao_coluna(c: &Coluna) -> String {
+fn definicao_coluna(c: &Coluna, t: &Tabela, antes: &Tabela) -> String {
+    let herdada;
+    let c = if chave_charset(&t.collation) != chave_charset(&antes.collation) && c.collation.is_none() {
+        herdada = coluna_com_collation(c, t);
+        &herdada
+    } else {
+        c
+    };
     let mut s = format!("{} {}", ident(&c.nome), c.tipo.trim());
     if let Some(collation) = &c.collation {
+        let charset = collation.split('_').next().unwrap_or_default();
+        if chave_charset(charset) != chave_charset(&antes.charset) {
+            s += &format!(" CHARACTER SET {charset}");
+        }
         s += &format!(" COLLATE {collation}");
     }
     match &c.gerada {
@@ -824,19 +855,22 @@ fn nome_indice_delta(d: &Delta<Indice>) -> &str {
 /// Coluna gerada que muda de VIRTUAL/STORED: DROP + ADD. Os índices da origem que usam a coluna e
 /// não estão no diff saem no mesmo DROP e voltam no ADD, porque o `DROP COLUMN` tiraria a coluna
 /// deles. O ADD vai em outro `ALTER` para o `ADD INDEX` ver a coluna nova.
-fn recriacao(t: &Tabela, col: &Coluna, m: &MudancaTabela, p: &Plano) -> String {
+fn recriacao(antes: &Tabela, t: &Tabela, colunas: &[&Coluna], m: &MudancaTabela, p: &Plano) -> String {
     let tab = t.nome.as_str();
     let outros: Vec<&Indice> = t
         .indices
         .iter()
         .filter(|ix| {
-            ix.colunas.iter().any(|c| chave_nome(&c.nome) == chave_nome(&col.nome))
+            ix.colunas.iter().any(|c| colunas.iter().any(|col| chave_nome(&c.nome) == chave_nome(&col.nome)))
                 && !m.indices.iter().any(|d| nome_indice_delta(d) == ix.nome)
         })
         .collect();
     let mut drops: Vec<String> = outros.iter().map(|ix| drop_indice(ix)).collect();
-    drops.push(format!("DROP COLUMN {}", ident(&col.nome)));
-    let mut adds = vec![format!("ADD COLUMN {}{}", definicao_coluna(col), posicao(t, col, m, p))];
+    drops.extend(colunas.iter().map(|col| format!("DROP COLUMN {}", ident(&col.nome))));
+    let mut adds: Vec<String> = colunas
+        .iter()
+        .map(|col| format!("ADD COLUMN {}{}", definicao_coluna(col, t, antes), posicao(t, col, m, p)))
+        .collect();
     adds.extend(outros.iter().map(|ix| format!("ADD {}", definicao_indice(ix))));
     format!("{}\n{}", alter(tab, &drops), alter(tab, &adds))
 }
@@ -844,19 +878,29 @@ fn recriacao(t: &Tabela, col: &Coluna, m: &MudancaTabela, p: &Plano) -> String {
 /// Blocos de uma tabela alterada. No `ALTER` ativo: DROP INDEX, colunas, ADD INDEX e opções,
 /// nessa ordem. Destrutivo vai em bloco comentado próprio. Todas as trocas pendentes da tabela
 /// vão num `ALTER` comentado só, marcado `PENDENTE`.
-fn alterar_tabela(t: &Tabela, m: &MudancaTabela, p: &Plano) -> Vec<String> {
+fn alterar_tabela(antes: &Tabela, t: &Tabela, m: &MudancaTabela, p: &Plano) -> Vec<String> {
     let tab = t.nome.as_str();
     // (fase, cláusula, pendente)
     let mut clausulas: Vec<(u8, String, bool)> = Vec::new();
     let mut destrutivos: Vec<String> = Vec::new();
     // Motivos das colunas destrutivas que saem junto com um bloco pendente
     let mut motivos_pendentes: Vec<String> = Vec::new();
+    let charset_pendente = m.colunas.iter().any(|c| {
+        matches!(c, Delta::Alterado { depois, mudancas, .. }
+            if p.coluna_comentada(tab, &depois.nome) && mudancas.iter().any(|a| a.nome == "collation"))
+    });
+    let mut recriadas = Vec::new();
+    let mut motivos_recriacao = Vec::new();
 
     for c in &m.colunas {
         match c {
             Delta::Criado(col) => {
                 let pend = p.coluna_comentada(tab, &col.nome);
-                clausulas.push((1, format!("ADD COLUMN {}{}", definicao_coluna(col), posicao(t, col, m, p)), pend));
+                clausulas.push((
+                    1,
+                    format!("ADD COLUMN {}{}", definicao_coluna(col, t, antes), posicao(t, col, m, p)),
+                    pend,
+                ));
             }
             Delta::Removido { item, destrutivo } => {
                 let motivo = format!("remove a coluna {}.{} e os dados nela", ident(tab), ident(&item.nome));
@@ -875,15 +919,18 @@ fn alterar_tabela(t: &Tabela, m: &MudancaTabela, p: &Plano) -> Vec<String> {
             Delta::Alterado { depois: col, mudancas, .. } => {
                 let sufixo =
                     if mudancas.iter().any(|a| a.nome == "posição") { posicao(t, col, m, p) } else { String::new() };
-                let modify = format!("MODIFY COLUMN {}{sufixo}", definicao_coluna(col));
+                let modify = format!("MODIFY COLUMN {}{sufixo}", definicao_coluna(col, t, antes));
                 if mudancas.iter().any(|a| a.destrutivo) {
                     let motivo = descreve(tab, &col.nome, mudancas);
-                    let sql = if p.recriadas.contains(&(tab.to_string(), chave_nome(&col.nome))) {
-                        recriacao(t, col, m, p)
+                    if p.recriadas.contains(&(tab.to_string(), chave_nome(&col.nome))) {
+                        recriadas.push(col);
+                        motivos_recriacao.push(motivo);
+                    } else if charset_pendente && mudancas.iter().any(|a| a.nome == "collation") {
+                        clausulas.push((1, modify, true));
+                        motivos_pendentes.push(motivo);
                     } else {
-                        alter(tab, &[modify])
-                    };
-                    destrutivos.push(bloco(true, &motivo, &sql));
+                        destrutivos.push(bloco(true, &motivo, &alter(tab, &[modify])));
+                    }
                 } else {
                     clausulas.push((1, modify, p.coluna_comentada(tab, &col.nome)));
                 }
@@ -891,6 +938,7 @@ fn alterar_tabela(t: &Tabela, m: &MudancaTabela, p: &Plano) -> Vec<String> {
         }
     }
 
+    let mut indices_antes = Vec::new();
     for m_ix in &m.indices {
         let (antes, depois) = match m_ix {
             Delta::Criado(ix) => (None, Some(ix)),
@@ -900,7 +948,11 @@ fn alterar_tabela(t: &Tabela, m: &MudancaTabela, p: &Plano) -> Vec<String> {
         let nome = antes.or(depois).map_or("", |i| i.nome.as_str());
         let pend = p.indice_pendente(tab, nome);
         if let Some(ix) = antes {
-            clausulas.push((0, drop_indice(ix), pend));
+            if pend && !recriadas.is_empty() {
+                indices_antes.push(drop_indice(ix));
+            } else {
+                clausulas.push((0, drop_indice(ix), pend));
+            }
         }
         if let Some(ix) = depois {
             clausulas.push((2, format!("ADD {}", definicao_indice(ix)), pend));
@@ -915,7 +967,7 @@ fn alterar_tabela(t: &Tabela, m: &MudancaTabela, p: &Plano) -> Vec<String> {
             "comentário" => format!("COMMENT={}", texto_sql(&t.comentario)),
             _ => continue,
         };
-        clausulas.push((3, opcao, false));
+        clausulas.push((3, opcao, charset_pendente && matches!(attr.nome, "charset" | "collation")));
     }
 
     clausulas.sort_by_key(|c| c.0);
@@ -928,6 +980,12 @@ fn alterar_tabela(t: &Tabela, m: &MudancaTabela, p: &Plano) -> Vec<String> {
     let mut blocos = Vec::new();
     if !ativas.is_empty() {
         blocos.push(alter(tab, &ativas));
+    }
+    if !indices_antes.is_empty() {
+        blocos.push(pendente(&alter(tab, &indices_antes)));
+    }
+    if !recriadas.is_empty() {
+        blocos.push(bloco(true, &motivos_recriacao.join("; "), &recriacao(antes, t, &recriadas, m, p)));
     }
     blocos.extend(destrutivos);
     if !pendentes.is_empty() {
@@ -1018,6 +1076,270 @@ mod tests {
 
     fn posicoes(sql: &str, trechos: &[&str]) -> Vec<usize> {
         trechos.iter().map(|t| sql.find(t).unwrap_or_else(|| panic!("falta {t:?} em:\n{sql}"))).collect()
+    }
+
+    #[test]
+    fn codigo_que_cita_coluna_pendente_tambem_fica_pendente() {
+        let mut destino = tabela("itens", vec![coluna("antigo", "int")]);
+        destino.colunas[0].extra = "auto_increment".into();
+        destino.colunas[0].nulo = false;
+        destino.indices = vec![indice("PRIMARY", true, &["antigo"])];
+        let mut origem = destino.clone();
+        origem.colunas[0].extra.clear();
+        origem.colunas[0].tipo = "smallint".into();
+        let mut nova = coluna("novo", "int");
+        nova.nulo = false;
+        nova.extra = "auto_increment".into();
+        origem.colunas.push(nova);
+        origem.indices = vec![indice("PRIMARY", true, &["novo"])];
+        let mut origem = banco(vec![origem]);
+        origem.codigo = vec![
+            Codigo {
+                tipo: TipoCodigo::View,
+                nome: "v".into(),
+                definicao: "CREATE VIEW v AS SELECT novo FROM itens".into(),
+            },
+            Codigo { tipo: TipoCodigo::View, nome: "v2".into(), definicao: "CREATE VIEW v2 AS SELECT * FROM v".into() },
+            Codigo {
+                tipo: TipoCodigo::Function,
+                nome: "f".into(),
+                definicao: "CREATE FUNCTION f() RETURNS INT RETURN (SELECT novo FROM itens LIMIT 1)".into(),
+            },
+            Codigo {
+                tipo: TipoCodigo::Procedure,
+                nome: "p".into(),
+                definicao: "CREATE PROCEDURE p() SELECT novo FROM itens".into(),
+            },
+        ];
+        let mut destino = banco(vec![destino]);
+        destino.codigo = origem
+            .codigo
+            .iter()
+            .filter(|c| c.tipo != TipoCodigo::View)
+            .cloned()
+            .map(|mut c| {
+                c.definicao = c.definicao.replace("novo", "antigo");
+                c
+            })
+            .collect();
+        let sql = gera(&origem, &destino);
+        assert_eq!(ativo(&sql), "", "{sql}");
+        assert!(sql.contains("coluna pendente"), "{sql}");
+        assert!(sql.contains("-- DROP FUNCTION IF EXISTS `f`;"), "{sql}");
+        for c in &origem.codigo {
+            assert!(sql.contains(&format!("-- {}", c.definicao)), "{sql}");
+        }
+    }
+
+    #[test]
+    fn default_da_tabela_e_conversoes_pendentes_ficam_no_mesmo_bloco() {
+        let mut destino = tabela("itens", vec![coluna("nome", "varchar(20)"), coluna("outro", "varchar(20)")]);
+        for c in &mut destino.colunas {
+            c.collation = Some(destino.collation.clone());
+        }
+        let mut origem = destino.clone();
+        origem.charset = "latin1".into();
+        origem.collation = "latin1_swedish_ci".into();
+        for c in &mut origem.colunas {
+            c.collation = Some(origem.collation.clone());
+        }
+        let mut nova = coluna("nova", "varchar(20)");
+        nova.collation = Some(origem.collation.clone());
+        origem.colunas.push(nova);
+        let sql = gera(&banco(vec![origem]), &banco(vec![destino]));
+        let ativo = ativo(&sql);
+        assert!(!ativo.contains("DEFAULT CHARSET") && !ativo.contains("COLLATE="), "{sql}");
+        assert!(
+            ativo.contains("ADD COLUMN `nova` varchar(20) CHARACTER SET latin1 COLLATE latin1_swedish_ci"),
+            "{sql}"
+        );
+        let bloco = sql.split("\n\n").find(|b| b.contains("DEFAULT CHARSET=latin1")).unwrap();
+        assert!(bloco.contains("MODIFY COLUMN `nome`") && bloco.contains("MODIFY COLUMN `outro`"), "{sql}");
+    }
+
+    #[test]
+    fn colunas_sem_collation_explicita_usam_o_default_da_origem() {
+        let destino = tabela("itens", vec![coluna("nome", "varchar(20)"), coluna("outro", "varchar(20)")]);
+        let mut origem = destino.clone();
+        origem.charset = "latin1".into();
+        origem.collation = "latin1_swedish_ci".into();
+        origem.colunas.push(coluna("nova", "varchar(20)"));
+        let dif = diff(&banco(vec![origem]), &banco(vec![destino]));
+        let Delta::Alterado { mudancas, .. } = &dif.tabelas[0] else { panic!("{dif:?}") };
+        assert!(mudancas.atributos.iter().filter(|a| matches!(a.nome, "charset" | "collation")).all(|a| a.destrutivo));
+        let sql = script(&dif);
+        assert_eq!(
+            ativo(&sql),
+            "ALTER TABLE `itens`\n  ADD COLUMN `nova` varchar(20) CHARACTER SET latin1 COLLATE latin1_swedish_ci NULL AFTER `outro`;",
+            "{sql}"
+        );
+        let bloco = sql.split("\n\n").find(|b| b.contains("DEFAULT CHARSET")).unwrap();
+        assert!(bloco.contains("MODIFY COLUMN `nome`") && bloco.contains("MODIFY COLUMN `outro`"), "{sql}");
+    }
+
+    #[test]
+    fn collation_pendente_por_outro_atributo_tambem_comenta_default() {
+        let mut destino = tabela("itens", vec![coluna("nome", "varchar(20)"), coluna("outro", "varchar(20)")]);
+        for c in &mut destino.colunas {
+            c.collation = Some(destino.collation.clone());
+        }
+        let mut origem = destino.clone();
+        origem.collation = "utf8mb4_bin".into();
+        origem.colunas[0].collation = Some(origem.collation.clone());
+        origem.colunas[0].tipo = "varchar(10)".into();
+        // A segunda coluna e a nova podem mudar ativamente, mas precisam explicitar a collation.
+        origem.colunas[1].collation = None;
+        origem.colunas[1].comentario = "sintético".into();
+        origem.colunas.push(coluna("nova", "varchar(20)"));
+        let sql = gera(&banco(vec![origem]), &banco(vec![destino]));
+        let ativo = ativo(&sql);
+        assert!(!ativo.contains("COLLATE="), "{sql}");
+        assert!(ativo.contains("MODIFY COLUMN `outro` varchar(20) COLLATE utf8mb4_bin"), "{sql}");
+        assert!(ativo.contains("ADD COLUMN `nova` varchar(20) COLLATE utf8mb4_bin"), "{sql}");
+        let bloco = sql.split("\n\n").find(|b| b.contains("COLLATE=utf8mb4_bin")).unwrap();
+        assert!(bloco.contains("MODIFY COLUMN `nome` varchar(10)"), "{sql}");
+    }
+
+    #[test]
+    fn default_sem_texto_afetado_continua_ativo_e_modify_explicita_charset() {
+        for texto in [false, true] {
+            let mut destino = tabela("itens", vec![coluna("id", "int")]);
+            if texto {
+                let mut c = coluna("nome", "varchar(20)");
+                c.collation = Some("latin1_swedish_ci".into());
+                destino.colunas.push(c);
+            }
+            let mut origem = destino.clone();
+            origem.charset = "latin1".into();
+            origem.collation = "latin1_swedish_ci".into();
+            if texto {
+                origem.colunas[1].comentario = "sintético".into();
+            }
+            let sql = gera(&banco(vec![origem]), &banco(vec![destino]));
+            let ativo = ativo(&sql);
+            assert!(ativo.contains("DEFAULT CHARSET=latin1") && ativo.contains("COLLATE=latin1_swedish_ci"), "{sql}");
+            if texto {
+                assert!(
+                    ativo.contains("MODIFY COLUMN `nome` varchar(20) CHARACTER SET latin1 COLLATE latin1_swedish_ci"),
+                    "{sql}"
+                );
+            }
+            assert!(!sql.contains("DESTRUTIVO:"), "{sql}");
+        }
+    }
+
+    #[test]
+    fn defaults_textuais_do_mysql_sao_citados_no_sql() {
+        for valor in ["0x1A", "x'1A'", "b'1", "b'1'", "now(x", "current_timestamp_x"] {
+            let mut t = tabela("itens", vec![coluna("nome", "varchar(80)")]);
+            t.colunas[0].padrao = Padrao::do_servidor(Some(valor), "", "varchar(80)", false);
+            let sql = gera(&banco(vec![t]), &banco(vec![]));
+            assert!(ativo(&sql).contains(&format!("DEFAULT '{}'", valor.replace('\'', "''"))), "{sql}");
+        }
+    }
+
+    #[test]
+    fn recriacao_de_gerada_solta_fk_no_mesmo_bloco_e_restaura_depois() {
+        let mut destino = tabela("itens", vec![coluna("a", "int"), coluna("g", "int")]);
+        destino.colunas[1].gerada = Some(ColunaGerada { expressao: "a + 1".into(), armazenada: true });
+        destino.indices = vec![indice("ig", false, &["g"])];
+        destino.chaves_estrangeiras = vec![chave("fk_g", &["g"], "pai", &["id"])];
+        let mut origem = destino.clone();
+        origem.colunas[1].gerada = None;
+        let mut pai = tabela("pai", vec![coluna("id", "int")]);
+        pai.indices = vec![indice("PRIMARY", true, &["id"])];
+        let sql = gera(&banco(vec![origem, pai.clone()]), &banco(vec![destino, pai]));
+        assert_eq!(ativo(&sql), "", "{sql}");
+        let bloco = sql.split("\n\n").find(|b| b.contains("DROP COLUMN `g`")).unwrap();
+        assert!(bloco.contains("DROP FOREIGN KEY `fk_g`"), "{sql}");
+        let ordem = posicoes(
+            &sql,
+            &[
+                "DROP FOREIGN KEY `fk_g`",
+                "DROP INDEX `ig`",
+                "DROP COLUMN `g`",
+                "ADD COLUMN `g`",
+                "ADD INDEX `ig`",
+                "ADD CONSTRAINT `fk_g`",
+            ],
+        );
+        assert!(ordem.windows(2).all(|p| p[0] < p[1]), "{sql}");
+        assert_eq!(sql.matches("DROP FOREIGN KEY `fk_g`").count(), 1);
+    }
+
+    #[test]
+    fn recriacao_composta_com_fk_recebida_e_indice_alterado_preserva_ordem() {
+        for altera_indice in [false, true] {
+            let mut pai = tabela("pai", vec![coluna("a", "int"), coluna("g", "int"), coluna("h", "int")]);
+            for c in &mut pai.colunas[1..] {
+                c.gerada = Some(ColunaGerada { expressao: "a + 1".into(), armazenada: true });
+            }
+            pai.indices = vec![indice("igh", false, &["g", "h"])];
+            let mut filho = tabela("filho", vec![coluna("g", "int"), coluna("h", "int")]);
+            filho.indices = vec![indice("ifgh", false, &["g", "h"])];
+            filho.chaves_estrangeiras = vec![chave("fk_gh", &["g", "h"], "pai", &["g", "h"])];
+            let mut novo = pai.clone();
+            for c in &mut novo.colunas[1..] {
+                c.gerada = None;
+            }
+            if altera_indice {
+                novo.indices[0].unico = true;
+            }
+            // Filho primeiro para também testar a FK recebida de outra tabela.
+            let sql = gera(&banco(vec![filho.clone(), novo]), &banco(vec![filho, pai]));
+            assert_eq!(ativo(&sql), "", "{sql}");
+            let bloco = sql.split("\n\n").find(|b| b.contains("DROP COLUMN `g`")).unwrap();
+            assert!(bloco.contains("DROP FOREIGN KEY `fk_gh`") && bloco.contains("ADD CONSTRAINT `fk_gh`"), "{sql}");
+            let ordem = posicoes(
+                &sql,
+                &[
+                    "DROP FOREIGN KEY `fk_gh`",
+                    "DROP INDEX `igh`",
+                    "DROP COLUMN `g`",
+                    "DROP COLUMN `h`",
+                    "ADD COLUMN `g`",
+                    "ADD COLUMN `h`",
+                    if altera_indice { "ADD UNIQUE INDEX `igh`" } else { "ADD INDEX `igh`" },
+                    "ADD CONSTRAINT `fk_gh`",
+                ],
+            );
+            assert!(ordem.windows(2).all(|p| p[0] < p[1]), "{sql}");
+            assert_eq!(sql.matches("DROP FOREIGN KEY `fk_gh`").count(), 1);
+            assert_eq!(sql.matches("DROP INDEX `igh`").count(), 1);
+        }
+    }
+
+    #[test]
+    fn view_alterada_e_rotina_nova_dependentes_de_coluna_pendente_sao_comentadas() {
+        let destino = tabela("itens", vec![coluna("nome", "varchar(80)")]);
+        let mut origem = destino.clone();
+        origem.colunas[0].tipo = "varchar(40)".into();
+        let mut origem = banco(vec![origem]);
+        origem.codigo = vec![
+            Codigo {
+                tipo: TipoCodigo::View,
+                nome: "v".into(),
+                definicao: "CREATE VIEW v AS SELECT nome FROM itens".into(),
+            },
+            Codigo {
+                tipo: TipoCodigo::Function,
+                nome: "f".into(),
+                definicao: "CREATE FUNCTION f() RETURNS INT RETURN (SELECT COUNT(*) FROM v)".into(),
+            },
+            Codigo {
+                tipo: TipoCodigo::Procedure,
+                nome: "p".into(),
+                definicao: "CREATE PROCEDURE p() SELECT f()".into(),
+            },
+        ];
+        let mut destino = banco(vec![destino]);
+        destino.codigo =
+            vec![Codigo { tipo: TipoCodigo::View, nome: "v".into(), definicao: "CREATE VIEW v AS SELECT 1".into() }];
+        let sql = gera(&origem, &destino);
+        assert_eq!(ativo(&sql), "", "{sql}");
+        assert!(sql.contains("-- CREATE OR REPLACE VIEW v AS SELECT nome FROM itens;"), "{sql}");
+        assert!(sql.contains("-- CREATE FUNCTION f()") && sql.contains("-- CREATE PROCEDURE p()"), "{sql}");
+        assert!(!sql.contains("DROP VIEW"), "{sql}");
     }
 
     #[test]
@@ -1932,12 +2254,12 @@ mod tests {
             t.collation = "utf8mb3_general_ci".into();
             t.colunas[0].extra = "auto_increment".into();
             t.colunas[0].nulo = false;
-            t.colunas[1].padrao = Padrao::do_servidor(Some("abc"), "", false);
+            t.colunas[1].padrao = Padrao::do_servidor(Some("abc"), "", "varchar(80)", false);
             t.colunas[1].collation = Some("utf8mb3_general_ci".into());
             t.colunas[2].nulo = false;
-            t.colunas[2].padrao = Padrao::do_servidor(Some("CURRENT_TIMESTAMP"), extra_ts, false);
+            t.colunas[2].padrao = Padrao::do_servidor(Some("CURRENT_TIMESTAMP"), extra_ts, "timestamp", false);
             t.colunas[2].extra = format!("{extra_ts} on update CURRENT_TIMESTAMP").trim().to_string();
-            t.colunas[3].padrao = Padrao::do_servidor(Some("0"), "", false);
+            t.colunas[3].padrao = Padrao::do_servidor(Some("0"), "", "int", false);
             t.colunas[4].extra = "VIRTUAL GENERATED".into();
             t.colunas[4].gerada = Some(ColunaGerada { expressao: "`n` * 2".into(), armazenada: false });
             t.indices = vec![indice("PRIMARY", true, &["id"])];
@@ -1958,12 +2280,12 @@ mod tests {
             t.collation = "utf8_general_ci".into();
             t.colunas[0].extra = "auto_increment".into();
             t.colunas[0].nulo = false;
-            t.colunas[1].padrao = Padrao::do_servidor(Some("'abc'"), "", true);
+            t.colunas[1].padrao = Padrao::do_servidor(Some("'abc'"), "", "varchar(80)", true);
             t.colunas[1].collation = Some("utf8_general_ci".into());
             t.colunas[2].nulo = false;
-            t.colunas[2].padrao = Padrao::do_servidor(Some("current_timestamp()"), "", true);
+            t.colunas[2].padrao = Padrao::do_servidor(Some("current_timestamp()"), "", "timestamp", true);
             t.colunas[2].extra = "on update current_timestamp()".into();
-            t.colunas[3].padrao = Padrao::do_servidor(Some("0"), "", true);
+            t.colunas[3].padrao = Padrao::do_servidor(Some("0"), "", "int", true);
             t.colunas[4].extra = "VIRTUAL GENERATED".into();
             t.colunas[4].gerada = Some(ColunaGerada { expressao: "`n` * 2".into(), armazenada: false });
             t.indices = vec![indice("PRIMARY", true, &["id"])];

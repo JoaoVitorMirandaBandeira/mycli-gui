@@ -18,6 +18,7 @@ mod palette;
 mod plan;
 mod protection;
 pub mod saved;
+pub mod saved_queries;
 mod schema;
 pub mod schema_read;
 pub mod server_panel;
