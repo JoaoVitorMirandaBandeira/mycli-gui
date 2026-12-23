@@ -507,6 +507,7 @@ mod tests {
             comentario: String::new(),
             colunas,
             indices: vec![],
+            indices_nao_comparados: vec![],
             chaves_estrangeiras: vec![],
         }
     }

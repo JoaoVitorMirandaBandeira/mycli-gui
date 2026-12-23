@@ -1313,6 +1313,7 @@ mod tests {
             comentario: String::new(),
             colunas: vec![coluna],
             indices: vec![],
+            indices_nao_comparados: vec![],
             chaves_estrangeiras: vec![],
         };
         Leitura { banco: Banco { tabelas: vec![tabela], codigo: vec![] }, avisos: vec![] }
