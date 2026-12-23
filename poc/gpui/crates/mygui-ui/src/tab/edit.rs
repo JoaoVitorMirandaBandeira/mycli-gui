@@ -256,8 +256,7 @@ impl Tab {
                             table.update(cx, |t, _| t.delegate_mut().finish_insert());
                             this.toast("Linha inserida", window, cx);
                             // como a v1 faz ao abrir a tabela: o resultado volta atualizado
-                            let sql = this.last_raw.clone();
-                            this.execute(sql, false, window, cx);
+                            this.execute_again(window, cx);
                         }
                         Err(e) => this.edit_failed(&table, e.to_string(), cx),
                     }

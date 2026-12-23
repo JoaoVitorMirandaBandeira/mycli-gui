@@ -9,6 +9,7 @@ macro_rules! secondary {
 
 pub mod connection;
 pub mod editor;
+mod er_view;
 pub mod grid;
 pub mod plan_view;
 mod server_view;
@@ -25,6 +26,7 @@ pub fn init(cx: &mut App) {
     theme::init(cx);
     tab::bind_keys(cx);
     plan_view::bind_keys(cx);
+    er_view::bind_keys(cx);
     window::bind_keys(cx);
     server_view::bind_keys(cx);
 }

@@ -20,7 +20,8 @@ Opções:
       --new-instance  não repassa para a janela já aberta: abre outra e assume o lugar de
                       instância principal (usado ao reabrir depois de atualizar)
       --mcp           sem janela: servidor MCP pela entrada/saída padrão, para o Claude Code ou
-                      Claude Desktop consultar as conexões salvas (somente leitura, sem as de Produção)
+                      Claude Desktop consultar as conexões salvas (somente leitura, sem as de Produção;
+                      open_in_my só abre uma aba no my-gui com o SQL, sem executar)
                       claude mcp add my-gui -- my-gui --mcp
   -h, --help          mostra esta ajuda e sai
   -V, --version       mostra a versão e sai

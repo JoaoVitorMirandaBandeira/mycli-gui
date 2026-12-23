@@ -1,5 +1,6 @@
 //! Os campos do formulário "Nova conexão / Editar conexão" e as regras de validação (as da v1:
 //! nome, host e porta), sem depender da interface.
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use crate::{ConnInfo, SavedConnection, SslMode, saved};
@@ -115,19 +116,20 @@ impl ConnDraft {
     }
 
     /// Valida tudo para salvar: devolve o nome e os dados. `editing` é o nome da conexão que está
-    /// sendo editada (pode manter o nome); `existing` são as conexões que já existem.
+    /// sendo editada (pode manter o nome); `taken` são os nomes ocupados no `~/.myclirc`, legíveis
+    /// ou não (`saved::read_taken_aliases`).
     pub fn validate(
         &self,
         base: Option<&ConnInfo>,
-        existing: &[SavedConnection],
+        taken: &HashSet<String>,
         editing: Option<&str>,
     ) -> Result<(String, ConnInfo), String> {
         let name = self.name.trim();
         if !saved::valid_alias(name) {
             return Err("Nome inválido: use só letras, números, _ . -".into());
         }
-        if editing != Some(name) && existing.iter().any(|s| s.alias == name) {
-            return Err(format!("Já existe uma conexão chamada “{name}”."));
+        if editing != Some(name) && taken.contains(name) {
+            return Err(saved::ja_existe(name));
         }
         Ok((name.to_string(), self.conn_info(base)?))
     }
@@ -149,13 +151,9 @@ mod tests {
         }
     }
 
-    fn saved(alias: &str, url: &str) -> SavedConnection {
-        SavedConnection { alias: alias.into(), info: ConnInfo::from_url(url).unwrap() }
-    }
-
     #[test]
     fn conexao_nova() {
-        let (name, info) = draft().validate(None, &[], None).unwrap();
+        let (name, info) = draft().validate(None, &HashSet::new(), None).unwrap();
         assert_eq!(name, "local");
         assert_eq!(
             (info.host.as_str(), info.port, info.user.as_str(), info.password.as_deref()),
@@ -172,13 +170,21 @@ mod tests {
     #[test]
     fn nome_invalido_ou_repetido() {
         for bad in ["", "  ", "a b", "a=b", "a/b", "ã"] {
-            assert!(ConnDraft { name: bad.into(), ..draft() }.validate(None, &[], None).is_err(), "{bad:?}");
+            assert!(
+                ConnDraft { name: bad.into(), ..draft() }.validate(None, &HashSet::new(), None).is_err(),
+                "{bad:?}"
+            );
         }
-        let existing = [saved("local", "mysql://u@h/")];
-        assert!(draft().validate(None, &existing, None).unwrap_err().contains("Já existe"));
+        let taken: HashSet<String> = ["local".to_string()].into();
+        assert!(draft().validate(None, &taken, None).unwrap_err().contains("Já existe"));
         // editar a própria conexão pode manter o nome; renomear para outra existente, não
-        assert!(draft().validate(None, &existing, Some("local")).is_ok());
-        assert!(draft().validate(None, &existing, Some("outra")).is_err());
+        assert!(draft().validate(None, &taken, Some("local")).is_ok());
+        assert!(draft().validate(None, &taken, Some("outra")).is_err());
+        // nome que o app não lê (linha ilegível no arquivo) conta como existente, igual
+        let ilegivel: HashSet<String> = saved::taken_aliases("[alias_dsn]\nlocal = http://x\n");
+        let err = draft().validate(None, &ilegivel, None).unwrap_err();
+        assert_eq!(err, saved::ja_existe("local"));
+        assert!(ConnDraft { name: "outra".into(), ..draft() }.validate(None, &ilegivel, None).is_ok());
     }
 
     #[test]

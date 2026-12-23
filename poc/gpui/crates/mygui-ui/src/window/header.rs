@@ -10,7 +10,7 @@ use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     Anchor, AnyElement, App, Context, Entity, Focusable as _, FontWeight, InteractiveElement as _, IntoElement,
-    ParentElement, SharedString, StatefulInteractiveElement, Styled, Window, div, px,
+    ParentElement, SharedString, StatefulInteractiveElement, Styled, TestSupportExt as _, Window, div, px,
 };
 
 use super::MainWindow;
@@ -224,6 +224,7 @@ fn run_button(p: &Palette, hint: bool, running: bool, cx: &mut Context<MainWindo
         }))
         .child(if running { "■ Cancelar" } else { "▶ Executar" })
         .children((hint && !running).then(|| kbd("Ctrl+↵", true, p, cx)))
+        .test_support()
 }
 
 /// O que o menu de bancos mostra quando não há bancos para listar.
@@ -343,6 +344,10 @@ fn connection_menu(win: &Entity<MainWindow>, label: String, p: &Palette) -> impl
                 menu
             };
             let new = win.clone();
+            let map_win = win.clone();
+            let menu = menu.item(PopupMenuItem::new("Mapa do banco").on_click(move |_, window, cx| {
+                map_win.update(cx, |w, cx| w.open_er_map(window, cx));
+            }));
             let menu = menu.separator().item(PopupMenuItem::new("＋ Nova conexão…").on_click(
                 move |_, window: &mut Window, cx: &mut App| {
                     new.update(cx, |w, cx| w.open_connection_form(None, window, cx))
