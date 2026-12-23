@@ -32,9 +32,12 @@ pub(super) struct OpenMap {
 }
 
 impl MainWindow {
-    /// Revela o editor e informa se este acionamento apenas fechou o mapa.
-    pub(super) fn revelar_aba(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        if self.map.take().is_none() {
+    /// Mostra o editor da aba ativa: fecha o mapa e o painel do servidor, que cobrem a aba, e devolve o
+    /// foco ao editor. Informa se este acionamento apenas fechou algum dos dois (a ação não segue).
+    pub(crate) fn revelar_aba(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let painel = self.server_panel.is_some();
+        self.close_server_panel(cx);
+        if self.map.take().is_none() && !painel {
             return false;
         }
         window.focus(&self.active_tab().read(cx).editor.focus_handle(cx), cx);
@@ -78,20 +81,21 @@ impl MainWindow {
             self.active_tab().update(cx, |t, cx| t.toast("Escolha um banco para abrir o mapa", window, cx));
             return;
         };
+        // o mapa cobre a aba como o painel: não os deixa abertos um sobre o outro
+        self.close_server_panel(cx);
         let view = cx.new(|cx| ErView::new(connection.clone(), db, window, cx));
         view.update(cx, |v, cx| v.carregar(cx));
         view.focus_handle(cx).focus(window, cx);
         let observe = cx.observe(&view, |_, _, cx| cx.notify());
         let events = cx.subscribe_in(&view, window, |w, _, event, window, cx| {
             if !w.map_matches(cx) {
-                w.map = None;
+                w.revelar_aba(window, cx);
                 cx.notify();
                 return;
             }
             match event {
                 ErEvent::Close => {
-                    w.map = None;
-                    window.focus(&w.active_tab().read(cx).editor.focus_handle(cx), cx);
+                    w.revelar_aba(window, cx);
                 }
                 ErEvent::Sql(sql) => {
                     if let Some(map) = w.map.take() {

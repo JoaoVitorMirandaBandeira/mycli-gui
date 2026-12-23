@@ -128,6 +128,8 @@ fn tipo_aceita_auto_increment(tipo: &str) -> bool {
 
 fn validar_colunas(r: &Rascunho, out: &mut Vec<Problema>) {
     let mut nomes: Vec<String> = Vec::new();
+    let mut origens: Vec<String> = Vec::new();
+    let mut ids: Vec<usize> = Vec::new();
     let mut com_auto_increment = Vec::new();
     for c in &r.colunas {
         let onde = Onde::Coluna(c.id);
@@ -136,6 +138,22 @@ fn validar_colunas(r: &Rascunho, out: &mut Vec<Problema>) {
         } else {
             format!("coluna `{}`", c.coluna.nome)
         };
+        if ids.contains(&c.id) {
+            problema(out, onde, &campo, format!("o id {} se repete em outra coluna", c.id));
+        }
+        ids.push(c.id);
+        if let Some(origem) = &c.origem {
+            let chave = chave_nome(origem);
+            if origens.contains(&chave) {
+                problema(
+                    out,
+                    onde,
+                    &campo,
+                    format!("outra coluna já foi editada a partir da coluna original `{origem}`"),
+                );
+            }
+            origens.push(chave);
+        }
         if nome_ok(&c.coluna.nome, onde, &campo, out) {
             let chave = chave_nome(&c.coluna.nome);
             if nomes.contains(&chave) {
@@ -206,10 +224,23 @@ const ACOES_DE_CHAVE: [&str; 5] = ["CASCADE", "SET NULL", "RESTRICT", "NO ACTION
 
 fn validar_indices(r: &Rascunho, out: &mut Vec<Problema>) {
     let mut nomes: Vec<String> = Vec::new();
+    let mut origens: Vec<String> = Vec::new();
     for (i, ix) in r.indices.iter().enumerate() {
         let onde = Onde::Indice(i);
         let campo =
             if ix.nome.trim().is_empty() { "índice sem nome".to_string() } else { format!("índice `{}`", ix.nome) };
+        if let Some(origem) = &ix.origem {
+            let chave = chave_nome(origem);
+            if origens.contains(&chave) {
+                problema(
+                    out,
+                    onde,
+                    &campo,
+                    format!("outro índice já foi editado a partir do índice original `{origem}`"),
+                );
+            }
+            origens.push(chave);
+        }
         // PRIMARY é o nome reservado da chave primária: só a grafia exata vale.
         if chave_nome(&ix.nome) == "primary" && ix.nome != "PRIMARY" {
             problema(out, onde, &campo, "o nome PRIMARY é reservado à chave primária, com esta grafia");
@@ -244,6 +275,7 @@ fn validar_indices(r: &Rascunho, out: &mut Vec<Problema>) {
 
 fn validar_chaves(r: &Rascunho, out: &mut Vec<Problema>) {
     let mut nomes: Vec<String> = Vec::new();
+    let mut origens: Vec<String> = Vec::new();
     for (i, f) in r.chaves.iter().enumerate() {
         let onde = Onde::Chave(i);
         let campo = if f.nome.trim().is_empty() {
@@ -251,6 +283,18 @@ fn validar_chaves(r: &Rascunho, out: &mut Vec<Problema>) {
         } else {
             format!("chave estrangeira `{}`", f.nome)
         };
+        if let Some(origem) = &f.origem {
+            let chave = chave_nome(origem);
+            if origens.contains(&chave) {
+                problema(
+                    out,
+                    onde,
+                    &campo,
+                    format!("outra chave estrangeira já foi editada a partir da chave original `{origem}`"),
+                );
+            }
+            origens.push(chave);
+        }
         if nome_ok(&f.nome, onde, &campo, out) {
             let chave = chave_nome(&f.nome);
             if nomes.contains(&chave) {
@@ -434,6 +478,49 @@ mod tests {
         r.indices[0] = ix("ix", vec![id]);
         r.indices.push(ix("IX", vec![id]));
         assert!(tem(&r, "outro índice já tem este nome"));
+    }
+
+    #[test]
+    fn origem_repetida_e_id_de_coluna_repetido_sao_recusados() {
+        let mut r = com_colunas(&[("a", "int"), ("b", "int")]);
+        r.colunas[0].origem = Some("a".into());
+        r.colunas[1].origem = Some("a".into());
+        assert!(tem(&r, "partir da coluna original `a`"));
+
+        let mut r = com_colunas(&[("a", "int"), ("b", "int")]);
+        let id = r.colunas[0].id;
+        r.colunas[1].id = id;
+        assert!(tem(&r, "se repete em outra coluna"));
+
+        let mut r = com_colunas(&[("a", "int")]);
+        let id = r.colunas[0].id;
+        let mut ix = IndiceRascunho {
+            origem: Some("ix_a".into()),
+            nome: "ix_a".into(),
+            unico: false,
+            tipo: String::new(),
+            colunas: vec![ColunaIndiceRascunho { coluna: id, prefixo: None, desc: false }],
+        };
+        r.indices.push(ix.clone());
+        ix.nome = "ix_b".into();
+        r.indices.push(ix);
+        assert!(tem(&r, "partir do índice original `ix_a`"));
+
+        let mut r = com_colunas(&[("a", "int")]);
+        let id = r.colunas[0].id;
+        let mut fk = ChaveRascunho {
+            origem: Some("fk_a".into()),
+            nome: "fk_a".into(),
+            colunas: vec![id],
+            tabela_ref: "outra".into(),
+            colunas_ref: vec![Alvo::Externa("id".into())],
+            on_delete: String::new(),
+            on_update: String::new(),
+        };
+        r.chaves.push(fk.clone());
+        fk.nome = "fk_b".into();
+        r.chaves.push(fk);
+        assert!(tem(&r, "partir da chave original `fk_a`"));
     }
 
     #[test]

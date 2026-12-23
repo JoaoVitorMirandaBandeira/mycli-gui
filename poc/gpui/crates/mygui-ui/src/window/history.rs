@@ -18,7 +18,7 @@ use crate::theme::Palette;
 const PREVIEW_CHARS: usize = 400;
 
 /// Milissegundos desde 1970, como o campo `t` do histórico.
-pub(super) fn now_ms() -> u64 {
+pub(crate) fn now_ms() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64)
 }
 
@@ -44,8 +44,9 @@ impl HistoryView {
     fn pick(&self, k: usize, window: &mut Window, cx: &mut Context<Self>) {
         let Some(item) = self.items.get(k) else { return };
         let sql = item.sql.clone();
-        _ = self.win.update(cx, |w, cx| w.insert_history(&sql, window, cx));
+        // o diálogo fecha antes: quem fecha pode devolver o foco, e o editor precisa ficar com ele
         window.close_dialog(cx);
+        _ = self.win.update(cx, |w, cx| w.insert_history(&sql, window, cx));
     }
 }
 
@@ -62,6 +63,7 @@ impl Render for HistoryView {
                 let hover = p.bg3;
                 div()
                     .id(("hist", k))
+                    .debug_selector(move || format!("hist-item-{k}"))
                     .px(px(16.))
                     .py(px(6.))
                     .border_t_1()

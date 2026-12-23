@@ -98,9 +98,18 @@ impl Diferencas {
 /// Compara `origem` (desejado) com `destino` (atual). Tabelas são pareadas pelo nome exato, pois
 /// `Users` e `users` podem coexistir no Linux. Colunas, índices e FKs ignoram a caixa do nome.
 pub fn diff(origem: &Banco, destino: &Banco) -> Diferencas {
+    let mut origem_por_nome: HashMap<&str, &Tabela> = HashMap::with_capacity(origem.tabelas.len());
+    for o in &origem.tabelas {
+        origem_por_nome.entry(o.nome.as_str()).or_insert(o);
+    }
+    let mut destino_por_nome: HashMap<&str, &Tabela> = HashMap::with_capacity(destino.tabelas.len());
+    for d in &destino.tabelas {
+        destino_por_nome.entry(d.nome.as_str()).or_insert(d);
+    }
+
     let mut mudancas: HashMap<String, MudancaTabela> = HashMap::new();
     for d in &destino.tabelas {
-        if let Some(o) = origem.tabelas.iter().find(|o| o.nome == d.nome) {
+        if let Some(o) = origem_por_nome.get(d.nome.as_str()) {
             mudancas.insert(d.nome.clone(), mudanca_tabela(d, o));
         }
     }
@@ -108,17 +117,17 @@ pub fn diff(origem: &Banco, destino: &Banco) -> Diferencas {
 
     let mut tabelas = Vec::new();
     for o in &origem.tabelas {
-        match destino.tabelas.iter().find(|d| d.nome == o.nome) {
+        match destino_por_nome.get(o.nome.as_str()) {
             None => tabelas.push(Delta::Criado(o.clone())),
             Some(d) => {
                 if let Some(m) = mudancas.remove(&d.nome).filter(|m| !m.vazia()) {
-                    tabelas.push(Delta::Alterado { antes: d.clone(), depois: o.clone(), mudancas: m });
+                    tabelas.push(Delta::Alterado { antes: (*d).clone(), depois: o.clone(), mudancas: m });
                 }
             }
         }
     }
     for d in &destino.tabelas {
-        if !origem.tabelas.iter().any(|o| o.nome == d.nome) {
+        if !origem_por_nome.contains_key(d.nome.as_str()) {
             tabelas.push(Delta::Removido { item: d.clone(), destrutivo: true });
         }
     }
@@ -167,19 +176,29 @@ fn deltas<T: Clone, M>(
     removido_destrutivo: bool,
     mudou: impl Fn(&T, &T) -> Option<M>,
 ) -> Vec<Delta<T, M>> {
+    let chaves_origem: Vec<String> = origem.iter().map(&chave).collect();
+    let chaves_destino: Vec<String> = destino.iter().map(&chave).collect();
+    let mut por_chave: HashMap<&str, &T> = HashMap::with_capacity(destino.len());
+    for (d, k) in destino.iter().zip(&chaves_destino) {
+        por_chave.entry(k.as_str()).or_insert(d);
+    }
+    let mut presentes_origem: HashSet<&str> = HashSet::with_capacity(origem.len());
+    for k in &chaves_origem {
+        presentes_origem.insert(k.as_str());
+    }
     let mut out = Vec::new();
-    for o in origem {
-        match destino.iter().find(|d| chave(d) == chave(o)) {
+    for (o, k) in origem.iter().zip(&chaves_origem) {
+        match por_chave.get(k.as_str()) {
             None => out.push(Delta::Criado(o.clone())),
             Some(d) => {
                 if let Some(m) = mudou(d, o) {
-                    out.push(Delta::Alterado { antes: d.clone(), depois: o.clone(), mudancas: m });
+                    out.push(Delta::Alterado { antes: (*d).clone(), depois: o.clone(), mudancas: m });
                 }
             }
         }
     }
-    for d in destino {
-        if !origem.iter().any(|o| chave(o) == chave(d)) {
+    for (d, k) in destino.iter().zip(&chaves_destino) {
+        if !presentes_origem.contains(k.as_str()) {
             out.push(Delta::Removido { item: d.clone(), destrutivo: removido_destrutivo });
         }
     }
@@ -308,16 +327,50 @@ pub(crate) fn colunas_movidas(origem: &[Coluna], destino: &[Coluna]) -> HashSet<
     let n = comuns.len();
     let mut tamanho = vec![1usize; n];
     let mut antecessor: Vec<Option<usize>> = vec![None; n];
-    for i in 0..n {
-        for j in 0..i {
-            if comuns[j].1 < comuns[i].1 && tamanho[j] + 1 > tamanho[i] {
-                tamanho[i] = tamanho[j] + 1;
-                antecessor[i] = Some(j);
+
+    // Maior sequência crescente de posições em O(n log n). A árvore guarda, para cada prefixo
+    // de posições, o maior tamanho e o menor índice que o alcança, como a busca anterior.
+    fn melhor(a: Option<(usize, usize)>, b: Option<(usize, usize)>) -> Option<(usize, usize)> {
+        match (a, b) {
+            (None, outro) | (outro, None) => outro,
+            (Some((la, ia)), Some((lb, ib))) => {
+                if lb > la || (lb == la && ib < ia) {
+                    Some((lb, ib))
+                } else {
+                    Some((la, ia))
+                }
             }
         }
     }
+    let mut arvore: Vec<Option<(usize, usize)>> = vec![None; destino.len() + 1];
+    for (i, item) in comuns.iter().enumerate() {
+        let pos = item.1;
+        let mut consulta = pos;
+        let mut melhor_antes = None;
+        while consulta > 0 {
+            melhor_antes = melhor(melhor_antes, arvore[consulta]);
+            consulta -= consulta & consulta.wrapping_neg();
+        }
+        if let Some((len_antes, j)) = melhor_antes {
+            tamanho[i] = len_antes + 1;
+            antecessor[i] = Some(j);
+        }
+        let mut atualizar = pos + 1;
+        while atualizar < arvore.len() {
+            arvore[atualizar] = melhor(arvore[atualizar], Some((tamanho[i], i)));
+            atualizar += atualizar & atualizar.wrapping_neg();
+        }
+    }
+
     let mut fixas = HashSet::new();
-    let mut cursor = (0..n).max_by_key(|&i| tamanho[i]);
+    let mut maior = 0;
+    let mut cursor = None;
+    for (i, &t) in tamanho.iter().enumerate() {
+        if t >= maior {
+            maior = t;
+            cursor = Some(i);
+        }
+    }
     while let Some(i) = cursor {
         fixas.insert(i);
         cursor = antecessor[i];
@@ -527,8 +580,7 @@ fn recriar_chaves(origem: &Banco, destino: &Banco, mudancas: &mut HashMap<String
     // Por tabela: colunas que saem ou mudam, e colunas dos índices que saem ou mudam (do destino).
     let mut mexidas: HashMap<String, (Vec<String>, Vec<Vec<String>>)> = HashMap::new();
     for d in &destino.tabelas {
-        let chave = d.nome.clone();
-        let Some(m) = mudancas.get(&chave) else { continue };
+        let Some(m) = mudancas.get(&d.nome) else { continue };
         let mut colunas = Vec::new();
         for c in &m.colunas {
             match c {
@@ -548,31 +600,46 @@ fn recriar_chaves(origem: &Banco, destino: &Banco, mudancas: &mut HashMap<String
                 indices.push(antigo.colunas.iter().map(|c| chave_nome(&c.nome)).collect());
             }
         }
-        mexidas.insert(chave, (colunas, indices));
+        mexidas.insert(d.nome.clone(), (colunas, indices));
+    }
+
+    let mut origem_por_nome: HashMap<&str, &Tabela> = HashMap::with_capacity(origem.tabelas.len());
+    for o in &origem.tabelas {
+        origem_por_nome.entry(o.nome.as_str()).or_insert(o);
     }
 
     let mut pendentes: Vec<(String, Delta<ChaveEstrangeira>)> = Vec::new();
     for d in &destino.tabelas {
-        let chave = d.nome.clone();
-        let Some(m) = mudancas.get(&chave) else { continue };
-        let Some(o) = origem.tabelas.iter().find(|o| o.nome == chave) else { continue };
+        let chave = d.nome.as_str();
+        let Some(m) = mudancas.get(chave) else { continue };
+        let Some(o) = origem_por_nome.get(chave) else { continue };
+        let mut tratadas: HashSet<String> = HashSet::new();
+        for c in &m.chaves {
+            match c {
+                Delta::Removido { item, .. } => {
+                    tratadas.insert(chave_nome(&item.nome));
+                }
+                Delta::Alterado { antes, .. } => {
+                    tratadas.insert(chave_nome(&antes.nome));
+                }
+                Delta::Criado(_) => {}
+            }
+        }
+        let mut fks_origem: HashMap<String, &ChaveEstrangeira> = HashMap::with_capacity(o.chaves_estrangeiras.len());
+        for f in &o.chaves_estrangeiras {
+            fks_origem.entry(chave_nome(&f.nome)).or_insert(f);
+        }
         for fk_antiga in &d.chaves_estrangeiras {
-            let ja_tratada = m.chaves.iter().any(|c| match c {
-                Delta::Removido { item, .. } => chave_nome(&item.nome) == chave_nome(&fk_antiga.nome),
-                Delta::Alterado { antes, .. } => chave_nome(&antes.nome) == chave_nome(&fk_antiga.nome),
-                Delta::Criado(_) => false,
-            });
-            if ja_tratada {
+            let nome_fk = chave_nome(&fk_antiga.nome);
+            if tratadas.contains(&nome_fk) {
                 continue;
             }
-            let Some(fk_nova) =
-                o.chaves_estrangeiras.iter().find(|f| chave_nome(&f.nome) == chave_nome(&fk_antiga.nome))
-            else {
-                continue;
-            };
-            let ref_chave = fk_antiga.tabela_ref.clone();
-            let (cols_local, idx_local) = mexidas.get(&chave).cloned().unwrap_or_default();
-            let (cols_ref, idx_ref) = mexidas.get(&ref_chave).cloned().unwrap_or_default();
+            let Some(fk_nova) = fks_origem.get(&nome_fk) else { continue };
+            let ref_chave = fk_antiga.tabela_ref.as_str();
+            let (cols_local, idx_local): (&[String], &[Vec<String>]) =
+                mexidas.get(chave).map_or((&[], &[]), |(c, i)| (c.as_slice(), i.as_slice()));
+            let (cols_ref, idx_ref): (&[String], &[Vec<String>]) =
+                mexidas.get(ref_chave).map_or((&[], &[]), |(c, i)| (c.as_slice(), i.as_slice()));
             let fk_cols: Vec<String> = fk_antiga.colunas.iter().map(|c| chave_nome(c)).collect();
             let fk_refs: Vec<String> = fk_antiga.colunas_ref.iter().map(|c| chave_nome(c)).collect();
             let sustenta = |indices: &[Vec<String>], cols: &[String]| {
@@ -580,14 +647,14 @@ fn recriar_chaves(origem: &Banco, destino: &Banco, mudancas: &mut HashMap<String
             };
             let precisa = fk_cols.iter().any(|c| cols_local.contains(c))
                 || fk_refs.iter().any(|c| cols_ref.contains(c))
-                || sustenta(&idx_local, &fk_cols)
-                || (mudancas.contains_key(&ref_chave) && sustenta(&idx_ref, &fk_refs));
+                || sustenta(idx_local, &fk_cols)
+                || (mudancas.contains_key(ref_chave) && sustenta(idx_ref, &fk_refs));
             if precisa {
                 pendentes.push((
-                    chave.clone(),
+                    d.nome.clone(),
                     Delta::Alterado {
                         antes: fk_antiga.clone(),
-                        depois: fk_nova.clone(),
+                        depois: (*fk_nova).clone(),
                         mudancas: vec![Atributo {
                             nome: "recriada",
                             antes: String::new(),
@@ -604,6 +671,60 @@ fn recriar_chaves(origem: &Banco, destino: &Banco, mudancas: &mut HashMap<String
             m.chaves.push(fk);
         }
     }
+}
+
+/// Chave dos atributos de uma coluna que `mudanca_coluna` compara (o nome não entra).
+fn assinatura_coluna(c: &Coluna) -> String {
+    let collation = c.collation.as_deref().map(|s| format!("s:{}", chave_charset(s))).unwrap_or_default();
+    format!(
+        "{}\x1f{}\x1f{}\x1f{}\x1f{}\x1f{}\x1f{}",
+        chave_tipo(&c.tipo),
+        c.nulo,
+        chave_padrao(c.padrao.as_ref()),
+        chave_extra(&c.extra),
+        c.comentario,
+        collation,
+        chave_gerada(c.gerada.as_ref()),
+    )
+}
+
+/// Chave dos atributos de uma tabela que `mudanca_tabela(...).vazia()` compara, sem o nome e sem
+/// índices (o filtro de índices ignorados usa a união dos dois lados e é conferido no par).
+fn assinatura_tabela(t: &Tabela) -> String {
+    let mut s = String::new();
+    s.push_str(&t.engine.to_ascii_lowercase());
+    s.push('\x1e');
+    s.push_str(&chave_charset(&t.charset));
+    s.push('\x1e');
+    s.push_str(&chave_charset(&t.collation));
+    s.push('\x1e');
+    s.push_str(&t.comentario);
+    s.push('\x1f');
+    for c in &t.colunas {
+        s.push_str(&chave_nome(&c.nome));
+        s.push('=');
+        s.push_str(&assinatura_coluna(&coluna_com_collation(c, t)));
+        s.push('\x1e');
+    }
+    s.push('\x1f');
+    let mut chaves: Vec<String> = t
+        .chaves_estrangeiras
+        .iter()
+        .map(|f| {
+            format!(
+                "{}\x1d{}\x1d{}\x1d{}\x1d{}\x1d{}",
+                chave_nome(&f.nome),
+                colunas_da_chave(&f.colunas),
+                f.tabela_ref,
+                colunas_da_chave(&f.colunas_ref),
+                chave_acao(&f.on_delete),
+                chave_acao(&f.on_update),
+            )
+        })
+        .collect();
+    chaves.sort();
+    s.push_str(&chaves.join("\x1e"));
+    s
 }
 
 /// Avisos de possível renomeação: um item removido e outro criado, iguais salvo o nome. O diff
@@ -626,11 +747,15 @@ fn avisos(dif: &Diferencas) -> Vec<String> {
             _ => None,
         })
         .collect();
+    let mut criadas_por_assinatura: HashMap<String, Vec<&Tabela>> = HashMap::with_capacity(criadas.len());
+    for c in &criadas {
+        criadas_por_assinatura.entry(assinatura_tabela(c)).or_default().push(*c);
+    }
     for r in &removidas {
-        for c in &criadas {
-            let mut renomeada = (*r).clone();
-            renomeada.nome = c.nome.clone();
-            if mudanca_tabela(&renomeada, c).vazia() {
+        let Some(candidatas) = criadas_por_assinatura.get(&assinatura_tabela(r)) else { continue };
+        for c in candidatas {
+            // `mudanca_tabela` não usa o nome da tabela: comparar sem clonar a removida.
+            if mudanca_tabela(r, c).vazia() {
                 out.push(format!(
                     "a tabela `{}` pode ser a tabela `{}` renomeada: o diff a trata como remover + criar",
                     r.nome, c.nome
@@ -648,14 +773,18 @@ fn avisos(dif: &Diferencas) -> Vec<String> {
                 _ => None,
             })
             .collect();
+        let mut removidas_por_assinatura: HashMap<String, Vec<&Coluna>> = HashMap::with_capacity(removidas.len());
+        for r in &removidas {
+            removidas_por_assinatura.entry(assinatura_coluna(r)).or_default().push(*r);
+        }
         for c in mudancas.colunas.iter().filter_map(|c| match c {
             Delta::Criado(item) => Some(item),
             _ => None,
         }) {
-            for r in &removidas {
-                let mut renomeada = (*r).clone();
-                renomeada.nome = c.nome.clone();
-                if mudanca_coluna(&renomeada, c).is_none() {
+            let Some(candidatas) = removidas_por_assinatura.get(&assinatura_coluna(c)) else { continue };
+            for r in candidatas {
+                // `mudanca_coluna` não usa o nome da coluna: comparar sem clonar a removida.
+                if mudanca_coluna(r, c).is_none() {
                     out.push(format!(
                         "na tabela `{}`, a coluna `{}` pode ser a coluna `{}` renomeada: o diff a trata como remover + criar",
                         depois.nome, r.nome, c.nome
@@ -1139,6 +1268,43 @@ mod tests {
         let d = diff(&origem, &destino);
         assert_eq!(d.avisos.len(), 1);
         assert!(matches!(&d.tabelas[1], Delta::Removido { destrutivo: true, .. }));
+    }
+
+    #[test]
+    fn avisa_renomeacao_mesmo_com_apresentacao_diferente_e_indice_ignorado() {
+        let mut origem = tabela("nova", vec![coluna("id", "int"), coluna("valor", "varchar(10)")]);
+        origem.engine = "innodb".into();
+        origem.charset = "utf8".into();
+        origem.collation = "utf8_general_ci".into();
+        origem.indices = vec![indice("ix_invisivel", false, &["valor"])];
+        origem.indices_nao_comparados = vec!["IX_INVISIVEL".into()];
+        let mut destino = tabela("velha", vec![coluna("id", "int(11)"), coluna("valor", "varchar(10)")]);
+        destino.engine = "InnoDB".into();
+        destino.charset = "utf8mb3".into();
+        destino.collation = "utf8mb3_general_ci".into();
+        destino.indices = vec![indice("ix_invisivel", true, &["valor"])];
+        let d = diff(&banco(vec![origem]), &banco(vec![destino]));
+        assert!(
+            d.avisos.iter().any(|a| a.contains("`velha`") && a.contains("`nova`") && a.contains("renomeada")),
+            "{:?}",
+            d.avisos
+        );
+
+        let origem = banco(vec![tabela("t", vec![coluna("id", "int"), coluna("valor_novo", "int")])]);
+        let destino = banco(vec![tabela("t", vec![coluna("id", "int"), coluna("valor_antigo", "int(11)")])]);
+        let d = diff(&origem, &destino);
+        assert_eq!(d.avisos.len(), 1, "{:?}", d.avisos);
+        assert!(d.avisos[0].contains("`valor_antigo`") && d.avisos[0].contains("`valor_novo`"), "{:?}", d.avisos);
+    }
+
+    #[test]
+    fn colunas_movidas_empata_pelo_menor_indice_como_antes() {
+        let cols = |nomes: &[&str]| -> Vec<Coluna> { nomes.iter().map(|n| coluna(n, "int")).collect() };
+        let movidas = colunas_movidas(&cols(&["a", "b", "c"]), &cols(&["b", "a", "c"]));
+        assert_eq!(movidas.into_iter().collect::<Vec<_>>(), vec!["b"]);
+        let movidas = colunas_movidas(&cols(&["a", "b", "c", "d"]), &cols(&["d", "c", "b", "a"]));
+        assert_eq!(movidas.len(), 3);
+        assert!(!movidas.contains("d"));
     }
 
     #[test]

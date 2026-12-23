@@ -1,8 +1,11 @@
 //! Uma aba: editor SQL, a sessão própria da aba e o resultado.
 mod ai;
+mod assist;
 mod chart;
+mod compare;
 mod confirm;
 mod edit;
+mod file;
 mod grid_controls;
 mod index;
 mod inspector;
@@ -59,7 +62,9 @@ actions!(
         SaveEdits,
         CopyCell,
         DeleteRow,
-        FindInGrid
+        FindInGrid,
+        AskAi,
+        FecharPedido
     ]
 );
 
@@ -77,6 +82,8 @@ pub enum TabEvent {
     Finished { sql: String, outcome: mygui_core::history::Outcome },
     /// "Abrir em nova aba" no plano: a aba nova leva o SQL e, com `report`, já mostra o plano.
     OpenPlan { sql: String, report: Option<std::sync::Arc<mygui_db::PlanReport>> },
+    /// "Comparar resultado com outra aba…": a janela junta as outras abas com resultado em grade.
+    Compare,
 }
 
 /// Onde a grade estava ao seguir uma FK: a primeira linha à vista e a célula ativa, como linhas da
@@ -121,6 +128,10 @@ fn key_bindings() -> Vec<KeyBinding> {
         KeyBinding::new(secondary!("shift-f"), FormatSql, Some("Input")),
         KeyBinding::new(secondary!("/"), ToggleComment, Some("Input && mode == editor")),
         KeyBinding::new(secondary!("shift-enter"), RunScript, Some("Input")),
+        // Ctrl+I só no editor: no campo de pedido ele não reabriria o campo
+        KeyBinding::new(secondary!("i"), AskAi, Some("Input && mode == editor")),
+        // Esc no campo de pedido fecha o campo, antes do "Cancelar execução" da aba (ver `assist_bar`)
+        KeyBinding::new("escape", FecharPedido, Some("AssistPedido > Input")),
         KeyBinding::new("f5", RunStatement, Some("Tab")),
         KeyBinding::new(secondary!("shift-enter"), RunScript, Some("Tab")),
         KeyBinding::new(secondary!("shift-f"), FormatSql, Some("Tab")),
@@ -211,12 +222,23 @@ pub struct Tab {
     _subs: Vec<Subscription>,
     /// "✨ Corrigir com IA": a resposta do assistente ao erro em `output` (#40).
     ai: Option<ai::AiFix>,
+    /// Gerar SQL, Explicar e Documentar com IA (#40): o pedido em curso, e o campo de pedido.
+    assist: Option<assist::Assist>,
+    assist_input: Option<assist::AssistInput>,
     /// Assinaturas da grade e do filtro do resultado atual: trocadas a cada consulta.
     _grid_subs: Vec<Subscription>,
     /// Estado de filtros/ordenação preservado durante reexecução da grade no servidor (#33).
     pending_grid_state: Option<grid_controls::PendingGridState>,
     grid_rerun: bool,
     _width_save_task: Task<()>,
+    /// A comparação de resultados aberta a partir desta aba (#37), enquanto estiver na tela.
+    compare: Option<gpui_kit::WeakEntity<crate::result_diff_view::ResultDiffView>>,
+    /// Um salvar terminou com a comparação aberta: a releitura da grade espera a comparação fechar.
+    releitura_pendente: bool,
+    /// Arquivo da pasta de consultas em que a aba está ligada (#34), se houver.
+    pub(crate) arquivo: Option<file::Ligacao>,
+    /// O editor tem alterações que o arquivo ainda não tem.
+    pub(crate) modificado_arquivo: bool,
 }
 
 impl Tab {
@@ -298,10 +320,16 @@ impl Tab {
             script: None,
             _subs: subs,
             ai: None,
+            assist: None,
+            assist_input: None,
             _grid_subs: Vec::new(),
             pending_grid_state: None,
             grid_rerun: false,
             _width_save_task: Task::ready(()),
+            compare: None,
+            releitura_pendente: false,
+            arquivo: None,
+            modificado_arquivo: false,
         };
         tab.apply_folds(cx);
         tab
@@ -341,8 +369,11 @@ impl Tab {
     }
 
     /// Como a v1: o SQL com os espaços colapsados, até 28 caracteres; vazio vira "consulta".
+    /// Toda troca do texto passa aqui (digitação, `set_sql`, histórico, FK): recalcula o título e
+    /// se a aba ligada tem alterações não salvas.
     fn update_title(&mut self, cx: &mut Context<Self>) {
-        let title = title_of(&self.editor.read(cx).value());
+        self.atualizar_modificado(cx);
+        let title = self.titulo_da_aba(cx);
         if title != self.title {
             self.title = title;
             cx.notify();
@@ -428,7 +459,8 @@ impl Tab {
     }
 
     pub fn run(&mut self, explain: bool, window: &mut Window, cx: &mut Context<Self>) {
-        if self.is_running() {
+        // com a comparação na tela, o editor escondido não executa (Executar, F5, paleta, atalhos)
+        if self.is_running() || self.comparing() {
             return;
         }
         // Seleção com várias instruções (ou com `DELIMITER`, que o servidor não entende): é script.
@@ -454,7 +486,7 @@ impl Tab {
     /// Executa `sql` na sessão da aba. Com parâmetros, o formulário pede os valores antes. Com
     /// alterações pendentes na grade, pergunta antes.
     pub fn execute(&mut self, sql: String, explain: bool, window: &mut Window, cx: &mut Context<Self>) {
-        if self.is_running() {
+        if self.is_running() || self.comparing() {
             return;
         }
         let then: Then = Rc::new(move |t, prepared, window, cx| t.execute_prepared(prepared, explain, window, cx));
@@ -467,7 +499,7 @@ impl Tab {
     /// `execute` com o SQL já substituído (ou sem parâmetros). As proteções veem o SQL que vai ao
     /// servidor; o formulário não se abre de novo.
     fn execute_prepared(&mut self, prepared: Prepared, explain: bool, window: &mut Window, cx: &mut Context<Self>) {
-        if self.is_running() {
+        if self.is_running() || self.comparing() {
             return;
         }
         let sql = prepared.sql.clone();
@@ -517,7 +549,13 @@ impl Tab {
     }
 
     /// Repete a última execução com o SQL que já foi ao servidor: sem abrir o formulário de novo.
+    /// Com a comparação na tela, a repetição fica pendente e roda quando ela fecha (ver `compare.rs`):
+    /// a grade não muda enquanto a pessoa compara, e a releitura não se perde.
     pub(super) fn execute_again(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.comparing() {
+            self.releitura_pendente = true;
+            return;
+        }
         let prepared = Prepared { sql: self.last_raw.clone(), source: self.last_source.clone() };
         self.execute_prepared(prepared, false, window, cx);
     }
@@ -525,7 +563,7 @@ impl Tab {
     /// Manda o SQL ao servidor: tudo já foi perguntado (alterações pendentes, comando perigoso).
     fn start(&mut self, prepared: Prepared, explain: bool, window: &mut Window, cx: &mut Context<Self>) {
         let sql = prepared.sql.clone();
-        if self.is_running() || !self.sync_runner(cx) || (!explain && self.refuse_write(&sql, cx)) {
+        if self.is_running() || self.comparing() || !self.sync_runner(cx) || (!explain && self.refuse_write(&sql, cx)) {
             return;
         }
         if !explain
@@ -556,6 +594,8 @@ impl Tab {
     /// O que toda execução faz antes de mandar ao servidor: guarda o SQL (para a barra do
     /// resultado, o "Gravar" e as FKs) e confere se a sessão ainda é da conexão atual.
     fn begin_execution(&mut self, prepared: &Prepared, cx: &mut Context<Self>) {
+        // uma execução nova substitui a releitura que ficou esperando a comparação
+        self.releitura_pendente = false;
         self.remember_chart();
         self.show_query_map = false;
         if !self.grid_rerun {
@@ -581,6 +621,7 @@ impl Tab {
     /// rodando e troca o runner; soltar o antigo fecha o socket. A próxima consulta reabre.
     pub fn drop_session(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.cancel_ai(cx);
+        self.fechar_assist(cx);
         self.stop_grid_paging(cx);
         if self.is_running() {
             self.cancel(window, cx);
@@ -862,6 +903,7 @@ impl Tab {
             col_filter_op: mygui_core::column_filter::FilterOp::Eq,
             col_filter_val,
             col_filter_end,
+            quando: crate::window::history::now_ms(),
         }));
         cx.notify();
         table
@@ -996,6 +1038,7 @@ impl Render for Tab {
             .on_action(cx.listener(|this, _: &GoBack, window, cx| this.go_back(window, cx)))
             .on_action(cx.listener(|this, _: &AddRow, window, cx| this.add_row(window, cx)))
             .on_action(cx.listener(|this, _: &SaveEdits, window, cx| this.save_edits(window, cx)))
+            .on_action(cx.listener(|this, _: &AskAi, window, cx| this.open_gerar(window, cx)))
             // Ctrl+C e Delete só são da grade quando ela tem o foco; no editor valem as teclas dele
             .on_action(cx.listener(|this, _: &CopyCell, window, cx| {
                 if this.grid_focused(window, cx) {
@@ -1047,6 +1090,7 @@ impl Render for Tab {
             .flex_col()
             .children(protection)
             .children(self.transfer_status(&p, cx))
+            .children(self.barra_do_arquivo(&p, cx))
             .child(
                 div().flex_1().min_h_0().child(
                     v_resizable("tab-split")
@@ -1055,6 +1099,8 @@ impl Render for Tab {
                             resizable_panel().size(px(150.)).size_range(px(56.)..px(4000.)).child(
                                 completion_keys(div(), &self.editor)
                                     .size_full()
+                                    .flex()
+                                    .flex_col()
                                     .bg(p.bg)
                                     .border_2()
                                     .border_color(ring)
@@ -1062,40 +1108,55 @@ impl Render for Tab {
                                     .text_size(px(13.))
                                     .line_height(px(19.5))
                                     .relative()
-                                    .child(Editor::new(&self.editor).h(relative(1.)).bordered(false))
-                                    .children(self.syntax_error.clone().map(|e| {
+                                    // a barra do pedido (Ctrl+I) tem a própria linha; o editor fica com o resto
+                                    .children(self.assist_bar(&p, cx))
+                                    .child(
                                         div()
-                                            .absolute()
-                                            .bottom_0()
-                                            .left_0()
-                                            .right_0()
-                                            .px(px(10.))
-                                            .py(px(3.))
-                                            .bg(p.bg2)
-                                            .border_t_1()
-                                            .border_color(p.err)
-                                            .text_color(p.err)
-                                            .text_size(px(12.5))
-                                            .font_family(Palette::ui(cx))
-                                            .child(format!("⚠ {e}"))
-                                    })),
+                                            .relative()
+                                            .flex_1()
+                                            .min_h_0()
+                                            .w_full()
+                                            .child(Editor::new(&self.editor).h(relative(1.)).bordered(false))
+                                            .children(self.syntax_error.clone().map(|e| {
+                                                div()
+                                                    .absolute()
+                                                    .bottom_0()
+                                                    .left_0()
+                                                    .right_0()
+                                                    .px(px(10.))
+                                                    .py(px(3.))
+                                                    .bg(p.bg2)
+                                                    .border_t_1()
+                                                    .border_color(p.err)
+                                                    .text_color(p.err)
+                                                    .text_size(px(12.5))
+                                                    .font_family(Palette::ui(cx))
+                                                    .child(format!("⚠ {e}"))
+                                            })),
+                                    ),
                             ),
                         )
                         .child(
                             resizable_panel().child(
-                                div().size_full().flex().flex_col().child(map_controls).child(
-                                    div().flex_1().min_h_0().child(match result_tabs {
-                                        None => div().size_full().bg(p.bg).text_color(p.fg).child(body),
-                                        Some(bar) => div()
-                                            .size_full()
-                                            .flex()
-                                            .flex_col()
-                                            .bg(p.bg)
-                                            .text_color(p.fg)
-                                            .child(bar)
-                                            .child(div().flex_1().min_h_0().child(body)),
-                                    }),
-                                ),
+                                div()
+                                    .size_full()
+                                    .flex()
+                                    .flex_col()
+                                    .child(map_controls)
+                                    .children(self.assist_panel(&p, cx))
+                                    .child(
+                                        div().flex_1().min_h_0().child(match result_tabs {
+                                            None => div().size_full().bg(p.bg).text_color(p.fg).child(body),
+                                            Some(bar) => div()
+                                                .size_full()
+                                                .flex()
+                                                .flex_col()
+                                                .bg(p.bg)
+                                                .text_color(p.fg)
+                                                .child(bar)
+                                                .child(div().flex_1().min_h_0().child(body)),
+                                        }),
+                                    ),
                             ),
                         ),
                 ),
@@ -1599,6 +1660,25 @@ mod tests {
         assert!(matched.iter().any(|b| b.action().partial_eq(&ToggleComment)));
         let input = [KeyContext::parse("Input").expect("contexto de input simples")];
         assert!(keymap.bindings_for_input(&stroke, &input).0.is_empty());
+    }
+
+    #[test]
+    fn ctrl_i_gera_sql_so_no_editor_e_esc_fecha_o_campo_de_pedido() {
+        let keymap = Keymap::new(key_bindings());
+        let stroke = [Keystroke::parse("ctrl-i").expect("ctrl-i válido")];
+        let editor = [KeyContext::parse("Input mode=editor").expect("contexto do editor")];
+        let (matched, _) = keymap.bindings_for_input(&stroke, &editor);
+        assert!(matched.iter().any(|b| b.action().partial_eq(&AskAi)));
+        // no campo de pedido, Ctrl+I não reabre o campo
+        let input = [KeyContext::parse("Input").expect("contexto de input simples")];
+        assert!(keymap.bindings_for_input(&stroke, &input).0.is_empty());
+
+        // Esc com o foco no campo de pedido (contexto AssistPedido acima do Input) fecha o campo
+        let esc = [Keystroke::parse("escape").expect("escape válido")];
+        let campo =
+            [KeyContext::parse("AssistPedido").expect("contexto"), KeyContext::parse("Input").expect("contexto")];
+        let (matched, _) = keymap.bindings_for_input(&esc, &campo);
+        assert!(matched.iter().any(|b| b.action().partial_eq(&FecharPedido)));
     }
 
     #[test]

@@ -11,6 +11,8 @@ use harness_off::{measure, script};
 
 use std::cell::Cell;
 use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::time::Instant;
 
 use gpui_kit::component::TitleBar;
@@ -107,7 +109,9 @@ fn usage_error(message: impl std::fmt::Display) -> ! {
     std::process::exit(cli::EXIT_USAGE);
 }
 
-/// `--mcp`: atende o cliente MCP pela entrada/saída padrão até ela fechar, sem abrir janela (#41).
+/// `--mcp`: atende o cliente MCP pela entrada/saída padrão até ela fechar, sem abrir janela (#41). O
+/// servidor roda numa thread própria e é ela que sai do processo. A thread principal só espera o primeiro
+/// pedido de senha do cofre e, então, roda o GPUI sem janela para ler (`mcp_cofre`).
 fn run_mcp() {
     // o servidor relê o ~/.myclirc e o state.json a cada chamada (#41): aqui só os caminhos
     let myclirc = saved::myclirc_path();
@@ -119,15 +123,35 @@ fn run_mcp() {
     let socket = mygui::instance::default_socket_path();
     #[cfg(not(unix))]
     let socket = None;
-    let mut server = mygui::mcp::Server::new(myclirc, mygui_db::state_file::path(), logfile::info).with_socket(socket);
-    let result = mygui::mcp::serve(&mut server, std::io::stdin().lock(), std::io::stdout().lock());
-    match result {
-        Ok(()) => logfile::info("modo MCP: entrada fechada, encerrando"),
-        Err(e) => {
-            logfile::warn(&format!("modo MCP encerrado por erro de E/S: {e}"));
-            std::process::exit(cli::EXIT_FAILURE);
-        }
-    }
+    let state = mygui_db::state_file::path();
+    // a entrada é lida numa thread própria: quando ela acaba, a espera pelo cofre também acaba (#41)
+    let fechada = Arc::new(AtomicBool::new(false));
+    let linhas = mygui::mcp::ler_entrada_em_thread(fechada.clone());
+    let (pedidos, recebidos) = async_channel::unbounded();
+    let servidor = std::thread::spawn(move || {
+        // o canal de pedidos fica aberto até o processo sair: se esta thread cair, a principal vê o fim
+        let _aberto = pedidos.clone();
+        let cofre = mygui::mcp_cofre::Canal::new(pedidos, fechada);
+        let mut server =
+            mygui::mcp::Server::new(myclirc, state, logfile::info).with_socket(socket).with_vault(Box::new(cofre));
+        let code = match mygui::mcp::serve(&mut server, linhas.into_iter(), std::io::stdout().lock()) {
+            Ok(()) => {
+                logfile::info("modo MCP: entrada fechada, encerrando");
+                0
+            }
+            Err(e) => {
+                logfile::warn(&format!("modo MCP encerrado por erro de E/S: {e}"));
+                cli::EXIT_FAILURE
+            }
+        };
+        // as sessões saem antes do processo; `exit` não roda os destrutores do resto
+        drop(server);
+        std::process::exit(code);
+    });
+    mygui::mcp_cofre::atender_no_gpui(recebidos);
+    // o GPUI só volta se o servidor já caiu: a thread tem de ter terminado com pânico
+    let code = if servidor.join().is_ok() { 0 } else { cli::EXIT_FAILURE };
+    std::process::exit(code);
 }
 
 fn main() {

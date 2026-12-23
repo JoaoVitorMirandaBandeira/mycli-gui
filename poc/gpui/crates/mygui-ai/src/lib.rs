@@ -27,7 +27,7 @@ pub use config::{
 pub use context::{MAX_SCHEMA_BYTES, TableSchema, cited_tables, schema_text, selected_context};
 pub use plan::{MAX_PLAN_SQL_BYTES, PlanAdvice, analyze_plan, plan_advice, plan_tables};
 pub use prompt::{
-    DocumentationError, Prompt, document_table, explain_query, extract_sql, fix_error, server_error_code,
-    table_comments, text_to_sql,
+    DocumentationError, Prompt, context_preview, document_table, explain_query, extract_sql, fix_error,
+    server_error_code, table_comments, text_to_sql,
 };
 pub use sse::{Event, parse_data};
