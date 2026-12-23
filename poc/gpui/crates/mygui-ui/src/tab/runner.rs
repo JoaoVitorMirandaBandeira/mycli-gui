@@ -1,11 +1,27 @@
 //! A sessão de uma aba e a execução em segundo plano (a interface nunca espera o banco).
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
 
 use mygui_core::sql::production::{ManualSql, manual_sql};
-use mygui_core::sql::{ColumnOrigin, allowed_on_read_only, select_source, select_target_parts, statements};
+use mygui_core::sql::{
+    ColumnOrigin, allowed_on_read_only, muda_estado, select_source, select_target_parts, statements,
+};
+use mygui_core::target::use_database;
 use mygui_db::{
     ConnInfo, DbError, DbResult, ForeignKey, Measure, PlanReport, ResultSet, Session, TableEdit, kill_query,
 };
+
+/// Sessão parada por mais que isto é checada com ping antes de ser reutilizada (a VPN pode ter caído
+/// sem o socket saber). Um ping por consulta seria caro; a v1 usa 120 s, aqui são 10 s.
+const VERIFICAR_APOS: Duration = Duration::from_secs(10);
+
+/// Quanto o ping de verificação espera. Sem resposta nesse tempo, a sessão é descartada e a
+/// consulta reconecta (ou, numa transação, avisa), em vez de esperar o `read_timeout` de 15 min.
+const TEMPO_VERIFICACAO: Duration = Duration::from_secs(5);
+
+/// Aviso quando uma sessão com estado se perde. A conexão nova não refaz o que o `USE` e os `SET`
+/// fizeram, e rodar a instrução sem isso pode gravar no banco errado.
+const ESTADO_PERDIDO: &str = "A sessão tinha estado (USE, variáveis, tabelas temporárias, travas ou transação) que a conexão nova não refaz. Confira o que ficou gravado e refaça o USE e os SET (e o BEGIN, se havia transação) antes de executar de novo.";
 
 /// O que dá para fazer pela grade com o resultado (como o `edit`, `insert_target` e
 /// `edit_reason` da v1).
@@ -82,6 +98,10 @@ struct ActiveState {
     /// Próximo identificador de execução.
     next_run: u64,
     transaction: Option<usize>,
+    /// A sessão atual executou instrução que muda o estado (USE, SET, tabela temporária…). Zera quando
+    /// uma conexão nova é aberta, ou quando o aviso de perda chega a quem pediu a execução. Só vale
+    /// com sessão aberta: sem ela, quem pede consulta o aviso antes de conectar de novo.
+    com_estado: bool,
     closed: bool,
 }
 
@@ -102,6 +122,23 @@ impl Drop for RunGuard<'_> {
     }
 }
 
+/// Resultado de uma tentativa de [`Runner::execute_once`].
+struct Tentativa {
+    resultado: DbResult<Answer>,
+    /// O transporte caiu no meio da instrução (a sessão já foi descartada).
+    perdida: bool,
+    /// A sessão tinha transação aberta antes de a instrução ser enviada.
+    em_transacao: bool,
+    /// A sessão tinha estado (USE, variáveis…) antes de a instrução ser enviada.
+    com_estado: bool,
+}
+
+impl Tentativa {
+    fn sem_perda(resultado: DbResult<Answer>, em_transacao: bool, com_estado: bool) -> Self {
+        Self { resultado, perdida: false, em_transacao, com_estado }
+    }
+}
+
 /// Aberta na primeira execução; uma por aba, para uma aba não esperar a outra.
 #[derive(Clone)]
 pub struct Runner {
@@ -110,6 +147,10 @@ pub struct Runner {
     manual: bool,
     session: Arc<Mutex<Option<Session>>>,
     state: Arc<Mutex<ActiveState>>,
+    /// Sessão parada por mais que isto é checada antes de ser reutilizada.
+    verificar_apos: Duration,
+    /// Limite do ping de verificação; sem resposta, a sessão é descartada.
+    tempo_verificacao: Duration,
 }
 
 impl Runner {
@@ -119,7 +160,23 @@ impl Runner {
     }
 
     pub fn protected(info: Arc<ConnInfo>, read_only: bool, manual: bool) -> Self {
-        Runner { info, read_only, manual: manual && !read_only, session: Arc::default(), state: Arc::default() }
+        Runner {
+            info,
+            read_only,
+            manual: manual && !read_only,
+            session: Arc::default(),
+            state: Arc::default(),
+            verificar_apos: VERIFICAR_APOS,
+            tempo_verificacao: TEMPO_VERIFICACAO,
+        }
+    }
+
+    /// Limites curtos para os testes da verificação de sessão parada.
+    #[cfg(test)]
+    fn com_limites(mut self, verificar_apos: Duration, tempo_verificacao: Duration) -> Self {
+        self.verificar_apos = verificar_apos;
+        self.tempo_verificacao = tempo_verificacao;
+        self
     }
 
     pub fn policy(&self) -> (bool, bool) {
@@ -190,6 +247,33 @@ impl Runner {
         self.state.lock().unwrap_or_else(PoisonError::into_inner).connection_id = id;
     }
 
+    fn com_estado(&self) -> bool {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner).com_estado
+    }
+
+    /// O pedido pode mudar o estado da sessão (ver `mygui_core::sql::muda_estado`). Um `USE` do próprio
+    /// banco da aba não muda nada: a conexão nova já abre nele.
+    fn pedido_muda_estado(&self, request: &Request) -> bool {
+        match request {
+            Request::Query { sql, .. } | Request::Measure { sql } => {
+                muda_estado(sql) && !use_database(sql).is_some_and(|db| self.info.db.as_deref() == Some(db.as_str()))
+            }
+            Request::Explain { .. } | Request::ForeignKeys { .. } | Request::FinishTransaction { .. } => false,
+        }
+    }
+
+    fn marca_estado(&self) {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner).com_estado = true;
+    }
+
+    /// O aviso de perda chegou a quem pediu a execução: a próxima conecta. Execução de fundo (sem
+    /// `run_id`) não consome o aviso, para o pedido do usuário ainda receber a recusa.
+    fn consome_perda(&self, run_id: Option<u64>) {
+        if run_id.is_some() {
+            self.state.lock().unwrap_or_else(PoisonError::into_inner).com_estado = false;
+        }
+    }
+
     fn ensure_connected<'a>(&self, guard: &'a mut Option<Session>, run_id: Option<u64>) -> DbResult<&'a mut Session> {
         if self.is_cancelled(run_id) {
             return Err(DbError::Cancelled);
@@ -217,47 +301,127 @@ impl Runner {
                     return Err(DbError::Cancelled);
                 }
                 st.connection_id = s.connection_id();
+                // conexão nova: o estado da anterior não vale mais
+                st.com_estado = false;
             }
             *guard = Some(s);
         }
         Ok(guard.as_mut().expect("sessão conectada"))
     }
 
-    /// Bloqueia: chamar fora da thread da interface. Se a conexão cair no meio de uma leitura, a
-    /// sessão é refeita e a leitura repetida uma vez; uma escrita nunca é repetida (o servidor
-    /// pode ter aplicado antes de a conexão cair) e o erro avisa isso.
+    /// Bloqueia: chamar fora da thread da interface. Se a conexão cair no meio de uma leitura fora de
+    /// transação, a sessão é refeita e a leitura repetida uma vez; uma escrita nunca é repetida (o
+    /// servidor pode ter aplicado antes de a conexão cair) e o erro avisa isso. Numa transação a queda
+    /// não é repetida: a transação não existe mais no servidor. Com estado (USE, variáveis, tabelas
+    /// temporárias) a conexão nova não serve: nada é reconectado em silêncio, e a perda é avisada.
     pub fn execute(&self, run_id: Option<u64>, request: Request) -> DbResult<Answer> {
         let _run_guard = RunGuard { state: &self.state, run_id };
-        let was_transaction = self.transaction().is_some();
-        let read_only = request.is_read_only() && !was_transaction;
-        let (first, lost) = self.execute_once(run_id, request.clone());
-        if !lost {
-            return first;
+        let primeira = self.execute_once(run_id, request.clone());
+        if !primeira.perdida {
+            return primeira.resultado;
         }
-        if read_only && !self.is_cancelled(run_id) {
-            return self.execute_once(run_id, request).0;
+        // a perda vai a quem pediu a execução: a próxima conecta (ou, com estado, é avisada aqui)
+        self.consome_perda(run_id);
+        if primeira.com_estado {
+            // a sessão com estado caiu no meio da instrução: nada é repetido, e a perda é avisada
+            return match primeira.resultado {
+                Err(e) => Err(DbError::ConnectionLost(format!("{e} {ESTADO_PERDIDO}"))),
+                outro => outro,
+            };
         }
-        match first {
-            Err(e) if !read_only => Err(DbError::ConnectionLost(e.to_string())),
-            other => other,
+        let repetivel = request.is_read_only() && !primeira.em_transacao && !self.pedido_muda_estado(&request);
+        if repetivel && !self.is_cancelled(run_id) {
+            return self.execute_once(run_id, request).resultado;
+        }
+        match primeira.resultado {
+            Err(e) if !repetivel => Err(DbError::ConnectionLost(e.to_string())),
+            outro => outro,
         }
     }
 
-    /// Uma tentativa; o `bool` diz que o transporte caiu (a sessão já foi descartada).
-    fn execute_once(&self, run_id: Option<u64>, request: Request) -> (DbResult<Answer>, bool) {
+    /// Uma tentativa. `perdida` diz que o transporte caiu no meio da instrução (a sessão já foi
+    /// descartada); `em_transacao` diz se havia transação aberta antes de enviá-la; `com_estado` diz se
+    /// a sessão tinha estado antes. Sessão com estado ou transação que não está mais de pé não é
+    /// reconectada: a tentativa é recusada antes do envio, com o aviso (nada foi enviado).
+    fn execute_once(&self, run_id: Option<u64>, request: Request) -> Tentativa {
         let mut guard = self.session.lock().unwrap_or_else(PoisonError::into_inner);
         if self.is_cancelled(run_id) {
-            return (Err(DbError::Cancelled), false);
+            return Tentativa::sem_perda(Err(DbError::Cancelled), false, false);
         }
+        let em_transacao = self.transaction().is_some() || guard.as_ref().is_some_and(Session::in_transaction);
+        let com_estado = self.com_estado();
+        // Parada há mais que `verificar_apos`, a conexão pode estar morta sem o socket saber: ping curto
+        // antes de reutilizá-la. Se não responde, descarta. Numa transação, avisa: não há como
+        // continuá-la sem reconectar, e reconectar em silêncio fingiria que ela existe.
+        let morta = guard
+            .as_mut()
+            .is_some_and(|s| s.parada_ha_mais_de(self.verificar_apos) && !s.ping_within(self.tempo_verificacao));
+        if morta {
+            *guard = None;
+            self.set_transaction(None);
+            self.set_connection_id(0);
+        }
+        // Sem sessão (morta agora, ou já descartada, p.ex. por truncamento), numa transação ou com estado,
+        // não se reconecta: a transação e o `USE`/`SET` não existem na conexão nova. Nada é enviado.
+        let sem_sessao = guard.as_ref().is_none_or(|s| !s.is_connected());
+        if sem_sessao && em_transacao {
+            *guard = None;
+            self.set_transaction(None);
+            self.set_connection_id(0);
+            let mut aviso = "A conexão da transação parou de responder e foi descartada. A transação foi perdida e nada \
+                 foi enviado: o servidor desfaz o que não foi confirmado com COMMIT. Confira o que ficou gravado antes de refazer."
+                .to_string();
+            if com_estado {
+                aviso = format!("{aviso} {ESTADO_PERDIDO}");
+            }
+            // execução de fundo não recebe a recusa do usuário: a marca fica para a próxima execução dele
+            if run_id.is_none() {
+                self.marca_estado();
+            } else {
+                self.consome_perda(run_id);
+            }
+            return Tentativa::sem_perda(Err(DbError::Edit(aviso)), true, com_estado);
+        }
+        if sem_sessao && com_estado {
+            *guard = None;
+            self.set_connection_id(0);
+            self.consome_perda(run_id);
+            return Tentativa::sem_perda(
+                Err(DbError::Edit(format!("A conexão da aba foi descartada e nada foi enviado. {ESTADO_PERDIDO}"))),
+                false,
+                true,
+            );
+        }
+        // Sem sessão e sem estado, conecta antes de enviar: uma falha aqui não foi perda no meio da
+        // instrução, então não é repetida nem vira `ConnectionLost`. `FinishTransaction` não conecta.
+        if guard.is_none()
+            && !matches!(request, Request::FinishTransaction { .. })
+            && let Err(e) = self.ensure_connected(&mut guard, run_id)
+        {
+            return Tentativa::sem_perda(Err(e), false, false);
+        }
+        let muda = self.pedido_muda_estado(&request);
         let mut transport_err = false;
         let r = self.run_request(&mut guard, run_id, request, &mut transport_err);
+        // a instrução foi enviada e a sessão continua de pé: o estado pode ter mudado, mesmo se deu erro
+        if muda && !transport_err && guard.as_ref().is_some_and(Session::is_connected) {
+            self.marca_estado();
+        }
         let closed = self.state.lock().unwrap_or_else(PoisonError::into_inner).closed;
         let drop_session = closed
             || match guard.as_mut() {
                 None => true,
-                Some(session) => !session.is_connected() || transport_err || (r.is_err() && !session.ping()),
+                Some(session) => {
+                    !session.is_connected()
+                        || transport_err
+                        || (r.is_err() && !session.ping_within(self.tempo_verificacao))
+                }
             };
         if drop_session {
+            // descartar com transação aberta deixa aviso: a próxima execução não pode autocommit em outra conexão
+            if guard.as_ref().is_some_and(Session::in_transaction) {
+                self.marca_estado();
+            }
             *guard = None; // a conexão caiu ou foi descartada no truncamento: a próxima execução reconecta
             self.set_transaction(None);
             self.set_connection_id(0);
@@ -268,7 +432,7 @@ impl Runner {
         if self.state.lock().unwrap_or_else(PoisonError::into_inner).closed {
             self.close();
         }
-        (r, transport_err)
+        Tentativa { resultado: r, perdida: transport_err, em_transacao, com_estado }
     }
 
     fn run_request(
@@ -380,7 +544,11 @@ impl Runner {
             return Err(DbError::Edit("A conexão está em somente leitura.".into()));
         }
         if !self.manual {
-            return self.ensure_connected(guard, run_id)?.query(sql, limit);
+            // com estado ou transação aberta, o resultado truncado é drenado: descartar a conexão apagaria o
+            // USE/SET (ou a transação) sem aviso, e a instrução seguinte iria a outra conexão
+            let drenar = self.com_estado() || muda_estado(sql) || guard.as_ref().is_some_and(Session::in_transaction);
+            let session = self.ensure_connected(guard, run_id)?;
+            return if drenar { session.query_in_transaction(sql, limit) } else { session.query(sql, limit) };
         }
         let kind = manual_sql(sql).ok_or_else(|| DbError::Edit(
             "O modo manual aceita consultas de leitura e DML de uma tabela. Use Commit/Rollback para encerrar a transação; para outros comandos, desligue o modo manual.".into()
@@ -673,7 +841,8 @@ mod tests {
         vec![0xfe, 0x00, 0x00, 0x02, 0x00]
     }
 
-    fn server_handshake(stream: &mut TcpStream, conn_id: u32) -> std::io::Result<()> {
+    /// Handshake do servidor falso; devolve o `db_name` que o cliente enviou (se houver).
+    fn server_handshake(stream: &mut TcpStream, conn_id: u32) -> std::io::Result<Option<String>> {
         let mut hs = Vec::new();
         hs.push(10);
         hs.extend_from_slice(b"8.0.36-mock\0");
@@ -689,7 +858,23 @@ mod tests {
         hs.extend_from_slice(b"123456789012\0");
         hs.extend_from_slice(b"mysql_native_password\0");
         write_packet(stream, 0, &hs)?;
-        let _ = read_packet(stream)?;
+        // resposta do cliente: flags(4), max_packet(4), charset(1), reservado(23), usuário, autenticação, banco
+        let (_, resp) = read_packet(stream)?;
+        let flags = u32::from_le_bytes([resp[0], resp[1], resp[2], resp[3]]);
+        let mut i = 32;
+        while i < resp.len() && resp[i] != 0 {
+            i += 1;
+        }
+        i += 1;
+        if i < resp.len() {
+            i += 1 + resp[i] as usize;
+        }
+        let db = if flags & 0x0008 != 0 && i < resp.len() {
+            let fim = resp[i..].iter().position(|&b| b == 0).map_or(resp.len(), |p| i + p);
+            Some(String::from_utf8_lossy(&resp[i..fim]).into_owned())
+        } else {
+            None
+        };
         write_packet(stream, 2, &ok_packet())?;
 
         // `SELECT @@max_allowed_packet` e `SELECT @@socket` (em loopback)
@@ -711,7 +896,7 @@ mod tests {
                 write_packet(stream, 5, &eof_packet())?;
             }
         }
-        Ok(())
+        Ok(db)
     }
 
     fn mock_info(port: u16) -> Arc<ConnInfo> {
@@ -812,6 +997,819 @@ mod tests {
             .expect("a escrita deveria falhar");
         assert!(matches!(err, DbError::ConnectionLost(_)), "{err:?}");
         assert!(err.to_string().contains("pode ter sido aplicada"), "{err}");
+        server.join().unwrap();
+    }
+
+    /// `OK` com `SERVER_STATUS_IN_TRANS` (0x0001) e autocommit (0x0002): o que o servidor manda no `BEGIN`.
+    fn ok_em_transacao() -> Vec<u8> {
+        vec![0x00, 0x00, 0x00, 0x03, 0x00, 0x00, 0x00]
+    }
+
+    /// Lê o `COM_PING` da verificação de sessão parada (0x0e).
+    fn le_ping(s: &mut TcpStream) {
+        let (_, cmd) = read_packet(s).unwrap();
+        assert_eq!(cmd[0], 0x0e, "a verificação deveria ser um COM_PING");
+    }
+
+    #[test]
+    fn sessao_parada_e_muda_detecta_no_limite_e_repete_a_leitura() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = thread::spawn(move || {
+            // 1ª conexão: responde a primeira consulta e depois não responde ao ping (VPN caiu)
+            let (mut s, _) = listener.accept().unwrap();
+            server_handshake(&mut s, 31).unwrap();
+            let (_, cmd) = read_packet(&mut s).unwrap();
+            assert_eq!(String::from_utf8_lossy(&cmd[1..]), "SELECT 1");
+            answer_select_one(&mut s);
+            le_ping(&mut s);
+            // 2ª conexão: a leitura é repetida aqui, uma vez
+            let (mut s2, _) = listener.accept().unwrap();
+            server_handshake(&mut s2, 32).unwrap();
+            let (_, cmd) = read_packet(&mut s2).unwrap();
+            assert_eq!(String::from_utf8_lossy(&cmd[1..]), "SELECT 1");
+            answer_select_one(&mut s2);
+            let _ = read_packet(&mut s2);
+            drop(s);
+        });
+        let runner = Runner::new(mock_info(port)).com_limites(Duration::from_millis(100), Duration::from_millis(300));
+        let run = runner.begin_run();
+        runner.execute(Some(run), Request::Query { sql: "SELECT 1".into(), limit: 10 }).unwrap();
+        assert_eq!(runner.connection_id(), 31);
+
+        thread::sleep(Duration::from_millis(150));
+        let run = runner.begin_run();
+        let inicio = std::time::Instant::now();
+        let answer = runner.execute(Some(run), Request::Query { sql: "SELECT 1".into(), limit: 10 });
+        let decorrido = inicio.elapsed();
+        assert!(matches!(answer, Ok(Answer::Sets(..))), "{:?}", answer.as_ref().err());
+        assert_eq!(runner.connection_id(), 32);
+        // a verificação esperou o limite curto (300 ms), não o read_timeout de 15 min
+        assert!(decorrido >= Duration::from_millis(300), "{decorrido:?}");
+        assert!(decorrido < Duration::from_secs(3), "{decorrido:?}");
+        drop(runner);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn escrita_em_sessao_parada_roda_uma_vez_e_nunca_repete() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            server_handshake(&mut s, 41).unwrap();
+            let (_, cmd) = read_packet(&mut s).unwrap();
+            assert_eq!(String::from_utf8_lossy(&cmd[1..]), "SELECT 1");
+            answer_select_one(&mut s);
+            // a escrita nunca vai para esta conexão: a verificação não recebe resposta
+            le_ping(&mut s);
+            // 2ª conexão: a escrita roda aqui uma única vez
+            let (mut s2, _) = listener.accept().unwrap();
+            server_handshake(&mut s2, 42).unwrap();
+            let (_, cmd) = read_packet(&mut s2).unwrap();
+            assert_eq!(String::from_utf8_lossy(&cmd[1..]), "UPDATE t SET a = 1");
+            write_packet(&mut s2, 1, &ok_packet()).unwrap();
+            // nenhuma 3ª conexão e nenhuma repetição da escrita
+            listener.set_nonblocking(true).unwrap();
+            thread::sleep(Duration::from_millis(400));
+            assert!(listener.accept().is_err(), "a escrita foi repetida");
+            drop(s);
+        });
+        let runner = Runner::new(mock_info(port)).com_limites(Duration::from_millis(100), Duration::from_millis(300));
+        let run = runner.begin_run();
+        runner.execute(Some(run), Request::Query { sql: "SELECT 1".into(), limit: 10 }).unwrap();
+        thread::sleep(Duration::from_millis(150));
+        let run = runner.begin_run();
+        let answer = runner.execute(Some(run), Request::Query { sql: "UPDATE t SET a = 1".into(), limit: 10 });
+        assert!(answer.is_ok(), "{:?}", answer.as_ref().err());
+        assert_eq!(runner.connection_id(), 42);
+        drop(runner);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn consulta_longa_depois_da_verificacao_nao_e_derrubada() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            server_handshake(&mut s, 51).unwrap();
+            let (_, cmd) = read_packet(&mut s).unwrap();
+            assert_eq!(String::from_utf8_lossy(&cmd[1..]), "SELECT 1");
+            answer_select_one(&mut s);
+            // a verificação responde: a conexão está viva
+            le_ping(&mut s);
+            write_packet(&mut s, 1, &ok_packet()).unwrap();
+            // a consulta longa demora mais que o limite do ping: tem de chegar mesmo assim
+            let (_, cmd) = read_packet(&mut s).unwrap();
+            assert_eq!(String::from_utf8_lossy(&cmd[1..]), "SELECT SLEEP(0.5)");
+            thread::sleep(Duration::from_millis(500));
+            answer_select_one(&mut s);
+            let _ = read_packet(&mut s);
+        });
+        let runner = Runner::new(mock_info(port)).com_limites(Duration::from_millis(100), Duration::from_millis(300));
+        let run = runner.begin_run();
+        runner.execute(Some(run), Request::Query { sql: "SELECT 1".into(), limit: 10 }).unwrap();
+        thread::sleep(Duration::from_millis(150));
+        let run = runner.begin_run();
+        let answer = runner.execute(Some(run), Request::Query { sql: "SELECT SLEEP(0.5)".into(), limit: 10 });
+        assert!(matches!(answer, Ok(Answer::Sets(..))), "{:?}", answer.as_ref().err());
+        // a verificação não derrubou a conexão: nenhuma reconexão
+        assert_eq!(runner.connection_id(), 51);
+        drop(runner);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn transacao_aberta_com_sessao_parada_avisa_e_nao_reconecta() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            server_handshake(&mut s, 61).unwrap();
+            let (_, cmd) = read_packet(&mut s).unwrap();
+            assert_eq!(String::from_utf8_lossy(&cmd[1..]), "BEGIN");
+            write_packet(&mut s, 1, &ok_em_transacao()).unwrap();
+            // a verificação não recebe resposta; nenhuma nova conexão pode aparecer
+            le_ping(&mut s);
+            listener.set_nonblocking(true).unwrap();
+            thread::sleep(Duration::from_millis(400));
+            assert!(listener.accept().is_err(), "a transação foi recriada em outra conexão");
+            drop(s);
+        });
+        let runner = Runner::new(mock_info(port)).com_limites(Duration::from_millis(100), Duration::from_millis(300));
+        let run = runner.begin_run();
+        runner.execute(Some(run), Request::Query { sql: "BEGIN".into(), limit: 10 }).unwrap();
+        thread::sleep(Duration::from_millis(150));
+        let run = runner.begin_run();
+        let err = runner
+            .execute(Some(run), Request::Query { sql: "SELECT 1".into(), limit: 10 })
+            .err()
+            .expect("a transação perdida deveria ser avisada");
+        assert!(matches!(err, DbError::Edit(_)), "{err:?}");
+        assert!(err.to_string().contains("transação"), "{err}");
+        assert_eq!(runner.connection_id(), 0);
+        drop(runner);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn erro_sql_na_transacao_nao_apaga_o_aviso_de_transacao() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            server_handshake(&mut s, 81).unwrap();
+            let (_, cmd) = read_packet(&mut s).unwrap();
+            assert_eq!(String::from_utf8_lossy(&cmd[1..]), "BEGIN");
+            write_packet(&mut s, 1, &ok_em_transacao()).unwrap();
+            // erro de digitação dentro da transação: o servidor mantém a transação aberta
+            let (_, cmd) = read_packet(&mut s).unwrap();
+            assert_eq!(String::from_utf8_lossy(&cmd[1..]), "UPDATE a SET x = 1");
+            write_packet(&mut s, 1, &err_packet(1064, "42000", "You have an error in your SQL syntax")).unwrap();
+            // a verificação pós-erro responde com OK de transação aberta: o status volta a valer
+            le_ping(&mut s);
+            write_packet(&mut s, 1, &ok_em_transacao()).unwrap();
+            // depois, a sessão fica parada e muda: a verificação antes do UPDATE não recebe resposta
+            le_ping(&mut s);
+            listener.set_nonblocking(true).unwrap();
+            thread::sleep(Duration::from_millis(400));
+            assert!(listener.accept().is_err(), "a transação foi recriada em outra conexão");
+            drop(s);
+        });
+        let runner = Runner::new(mock_info(port)).com_limites(Duration::from_millis(100), Duration::from_millis(300));
+        let run = runner.begin_run();
+        runner.execute(Some(run), Request::Query { sql: "BEGIN".into(), limit: 10 }).unwrap();
+        let run = runner.begin_run();
+        let erro = runner.execute(Some(run), Request::Query { sql: "UPDATE a SET x = 1".into(), limit: 10 });
+        assert!(erro.as_ref().is_err_and(|e| !e.is_connectivity_error()), "{:?}", erro.as_ref().err());
+        thread::sleep(Duration::from_millis(150));
+        let run = runner.begin_run();
+        let err = runner
+            .execute(Some(run), Request::Query { sql: "UPDATE b SET x = 1".into(), limit: 10 })
+            .err()
+            .expect("a transação perdida deveria ser avisada");
+        assert!(matches!(err, DbError::Edit(_)), "{err:?}");
+        drop(runner);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn queda_no_meio_da_leitura_numa_transacao_nao_repete() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            server_handshake(&mut s, 91).unwrap();
+            let (_, cmd) = read_packet(&mut s).unwrap();
+            assert_eq!(String::from_utf8_lossy(&cmd[1..]), "BEGIN");
+            write_packet(&mut s, 1, &ok_em_transacao()).unwrap();
+            // a leitura chega e a conexão cai no meio dela
+            let (_, cmd) = read_packet(&mut s).unwrap();
+            assert_eq!(String::from_utf8_lossy(&cmd[1..]), "SELECT 1");
+            drop(s);
+            // nenhuma 2ª conexão: a transação não pode ser refeita em silêncio
+            listener.set_nonblocking(true).unwrap();
+            thread::sleep(Duration::from_millis(400));
+            assert!(listener.accept().is_err(), "a leitura foi repetida dentro da transação");
+        });
+        let runner = Runner::new(mock_info(port));
+        let run = runner.begin_run();
+        runner.execute(Some(run), Request::Query { sql: "BEGIN".into(), limit: 10 }).unwrap();
+        let run = runner.begin_run();
+        let err = runner
+            .execute(Some(run), Request::Query { sql: "SELECT 1".into(), limit: 10 })
+            .err()
+            .expect("a queda no meio da transação deveria ser avisada");
+        assert!(matches!(err, DbError::ConnectionLost(_)), "{err:?}");
+        drop(runner);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn falha_ao_reconectar_nao_vira_perda_nem_repete_a_escrita() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            server_handshake(&mut s, 71).unwrap();
+            let (_, cmd) = read_packet(&mut s).unwrap();
+            assert_eq!(String::from_utf8_lossy(&cmd[1..]), "SELECT 1");
+            answer_select_one(&mut s);
+            le_ping(&mut s);
+            // o servidor some de vez: a porta fecha e a reconexão é recusada
+            drop(listener);
+            thread::sleep(Duration::from_millis(400));
+            drop(s);
+        });
+        let runner = Runner::new(mock_info(port)).com_limites(Duration::from_millis(100), Duration::from_millis(300));
+        let run = runner.begin_run();
+        runner.execute(Some(run), Request::Query { sql: "SELECT 1".into(), limit: 10 }).unwrap();
+        thread::sleep(Duration::from_millis(150));
+        let run = runner.begin_run();
+        let err = runner
+            .execute(Some(run), Request::Query { sql: "UPDATE t SET a = 1".into(), limit: 10 })
+            .err()
+            .expect("sem servidor, a escrita deveria falhar");
+        // a escrita nunca chegou ao servidor: o erro não pode dizer que ela pode ter sido aplicada
+        assert!(!matches!(err, DbError::ConnectionLost(_)), "{err:?}");
+        assert!(!err.to_string().contains("pode ter sido aplicada"), "{err}");
+        drop(runner);
+        server.join().unwrap();
+    }
+
+    /// Depois de um ping sem resposta, a conexão antiga só pode receber a saída (`COM_QUIT`) ou ver o
+    /// fechamento: nenhuma consulta. Quem chama fecha `s` depois.
+    fn so_saida_ou_fechamento(s: &mut TcpStream) {
+        if let Ok((_, cmd)) = read_packet(s) {
+            assert_eq!(cmd[0], 0x01, "a conexão antiga recebeu uma consulta depois da recusa");
+        }
+    }
+
+    /// Sessão com estado: `primeiro` roda e a conexão para de responder ao ping (como a VPN caindo).
+    /// `depois` é recusada sem envio e sem reconectar nessa execução; a seguinte conecta no banco padrão.
+    fn recusa_sessao_com_estado(primeiro: &'static str, depois: &'static str) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (tx, rx) = mpsc::channel();
+        let server = thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            server_handshake(&mut s, 101).unwrap();
+            let (_, cmd) = read_packet(&mut s).unwrap();
+            assert_eq!(String::from_utf8_lossy(&cmd[1..]), primeiro);
+            write_packet(&mut s, 1, &ok_packet()).unwrap();
+            le_ping(&mut s);
+            so_saida_ou_fechamento(&mut s);
+            drop(s);
+            // a execução recusada não abre conexão nova
+            listener.set_nonblocking(true).unwrap();
+            thread::sleep(Duration::from_millis(200));
+            assert!(listener.accept().is_err(), "a execução recusada reconectou");
+            listener.set_nonblocking(false).unwrap();
+            tx.send(()).unwrap();
+            // a execução seguinte conecta no banco da conexão (`demo`), sem o estado perdido
+            let (mut s2, _) = listener.accept().unwrap();
+            assert_eq!(server_handshake(&mut s2, 102).unwrap().as_deref(), Some("demo"));
+            let (_, cmd) = read_packet(&mut s2).unwrap();
+            assert_eq!(String::from_utf8_lossy(&cmd[1..]), depois);
+            write_packet(&mut s2, 1, &ok_packet()).unwrap();
+            let _ = read_packet(&mut s2);
+        });
+        let runner = Runner::new(mock_info(port)).com_limites(Duration::from_millis(100), Duration::from_millis(300));
+        let run = runner.begin_run();
+        runner.execute(Some(run), Request::Query { sql: primeiro.into(), limit: 10 }).unwrap();
+        thread::sleep(Duration::from_millis(150));
+        let run = runner.begin_run();
+        let err = runner
+            .execute(Some(run), Request::Query { sql: depois.into(), limit: 10 })
+            .err()
+            .expect("a sessão com estado deveria ser recusada");
+        assert!(matches!(err, DbError::Edit(_)), "{err:?}");
+        assert!(err.to_string().contains("nada foi enviado"), "{err}");
+        assert_eq!(runner.connection_id(), 0);
+        rx.recv().unwrap();
+        let run = runner.begin_run();
+        let answer = runner.execute(Some(run), Request::Query { sql: depois.into(), limit: 10 });
+        assert!(answer.is_ok(), "{:?}", answer.as_ref().err());
+        assert_eq!(runner.connection_id(), 102);
+        drop(runner);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn use_em_script_e_escrita_com_sessao_morta_nao_envia() {
+        recusa_sessao_com_estado("USE outro", "DELETE FROM t WHERE id = 1");
+    }
+
+    #[test]
+    fn set_de_variavel_e_leitura_com_sessao_morta_nao_envia() {
+        recusa_sessao_com_estado("SET @x = 1", "SELECT @x");
+    }
+
+    #[test]
+    fn use_com_comentario_na_frente_e_escrita_com_sessao_morta_nao_envia() {
+        recusa_sessao_com_estado("/* c */ USE outro", "UPDATE t SET a = 1");
+    }
+
+    #[test]
+    fn commit_depois_de_begin_com_sessao_morta_reconecta() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            server_handshake(&mut s, 151).unwrap();
+            let (_, cmd) = read_packet(&mut s).unwrap();
+            assert_eq!(String::from_utf8_lossy(&cmd[1..]), "BEGIN");
+            write_packet(&mut s, 1, &ok_em_transacao()).unwrap();
+            let (_, cmd) = read_packet(&mut s).unwrap();
+            assert_eq!(String::from_utf8_lossy(&cmd[1..]), "COMMIT");
+            write_packet(&mut s, 1, &ok_packet()).unwrap();
+            le_ping(&mut s);
+            drop(s);
+            // BEGIN e COMMIT não são estado da sessão: a conexão nova atende a leitura, sem recusa
+            let (mut s2, _) = listener.accept().unwrap();
+            server_handshake(&mut s2, 152).unwrap();
+            let (_, cmd) = read_packet(&mut s2).unwrap();
+            assert_eq!(String::from_utf8_lossy(&cmd[1..]), "SELECT 1");
+            answer_select_one(&mut s2);
+            let _ = read_packet(&mut s2);
+        });
+        let runner = Runner::new(mock_info(port)).com_limites(Duration::from_millis(100), Duration::from_millis(300));
+        let run = runner.begin_run();
+        runner.execute(Some(run), Request::Query { sql: "BEGIN".into(), limit: 10 }).unwrap();
+        let run = runner.begin_run();
+        runner.execute(Some(run), Request::Query { sql: "COMMIT".into(), limit: 10 }).unwrap();
+        thread::sleep(Duration::from_millis(150));
+        let run = runner.begin_run();
+        let answer = runner.execute(Some(run), Request::Query { sql: "SELECT 1".into(), limit: 10 });
+        assert!(matches!(answer, Ok(Answer::Sets(..))), "{:?}", answer.as_ref().err());
+        assert_eq!(runner.connection_id(), 152);
+        drop(runner);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn execucao_de_fundo_nao_consome_o_aviso() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (tx, rx) = mpsc::channel();
+        let (tx2, rx2) = mpsc::channel();
+        let server = thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            server_handshake(&mut s, 111).unwrap();
+            let _ = read_packet(&mut s).unwrap();
+            write_packet(&mut s, 1, &ok_packet()).unwrap();
+            le_ping(&mut s);
+            drop(s);
+            // a execução de fundo é recusada sem reconectar
+            listener.set_nonblocking(true).unwrap();
+            thread::sleep(Duration::from_millis(200));
+            assert!(listener.accept().is_err(), "a execução de fundo reconectou");
+            listener.set_nonblocking(false).unwrap();
+            tx.send(()).unwrap();
+            // a recusa do usuário também não reconecta: só a execução seguinte conecta
+            rx2.recv().unwrap();
+            let (mut s2, _) = listener.accept().unwrap();
+            server_handshake(&mut s2, 112).unwrap();
+            let (_, cmd) = read_packet(&mut s2).unwrap();
+            assert_eq!(String::from_utf8_lossy(&cmd[1..]), "SELECT 1");
+            answer_select_one(&mut s2);
+            let _ = read_packet(&mut s2);
+        });
+        let runner = Runner::new(mock_info(port)).com_limites(Duration::from_millis(100), Duration::from_millis(300));
+        let run = runner.begin_run();
+        runner.execute(Some(run), Request::Query { sql: "SET @x = 1".into(), limit: 10 }).unwrap();
+        thread::sleep(Duration::from_millis(150));
+        let fundo = runner.execute(None, Request::Query { sql: "SELECT 1".into(), limit: 10 });
+        assert!(matches!(fundo, Err(DbError::Edit(_))), "{:?}", fundo.as_ref().err());
+        rx.recv().unwrap();
+        let run = runner.begin_run();
+        let usuario = runner.execute(Some(run), Request::Query { sql: "SELECT 1".into(), limit: 10 });
+        assert!(matches!(usuario, Err(DbError::Edit(_))), "{:?}", usuario.as_ref().err());
+        tx2.send(()).unwrap();
+        let run = runner.begin_run();
+        let answer = runner.execute(Some(run), Request::Query { sql: "SELECT 1".into(), limit: 10 });
+        assert!(matches!(answer, Ok(Answer::Sets(..))), "{:?}", answer.as_ref().err());
+        assert_eq!(runner.connection_id(), 112);
+        drop(runner);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn queda_no_meio_da_leitura_com_estado_avisa_sem_repetir() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (tx, rx) = mpsc::channel();
+        let server = thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            server_handshake(&mut s, 121).unwrap();
+            let (_, cmd) = read_packet(&mut s).unwrap();
+            assert_eq!(String::from_utf8_lossy(&cmd[1..]), "SET @x = 1");
+            write_packet(&mut s, 1, &ok_packet()).unwrap();
+            // a leitura chega e a conexão cai no meio dela
+            let (_, cmd) = read_packet(&mut s).unwrap();
+            assert_eq!(String::from_utf8_lossy(&cmd[1..]), "SELECT @x");
+            drop(s);
+            // nenhuma repetição nesta execução; a seguinte conecta
+            listener.set_nonblocking(true).unwrap();
+            thread::sleep(Duration::from_millis(200));
+            assert!(listener.accept().is_err(), "a leitura foi repetida sem o estado");
+            listener.set_nonblocking(false).unwrap();
+            tx.send(()).unwrap();
+            let (mut s2, _) = listener.accept().unwrap();
+            server_handshake(&mut s2, 122).unwrap();
+            let (_, cmd) = read_packet(&mut s2).unwrap();
+            assert_eq!(String::from_utf8_lossy(&cmd[1..]), "SELECT 1");
+            answer_select_one(&mut s2);
+            let _ = read_packet(&mut s2);
+        });
+        let runner = Runner::new(mock_info(port));
+        let run = runner.begin_run();
+        runner.execute(Some(run), Request::Query { sql: "SET @x = 1".into(), limit: 10 }).unwrap();
+        let run = runner.begin_run();
+        let err = runner
+            .execute(Some(run), Request::Query { sql: "SELECT @x".into(), limit: 10 })
+            .err()
+            .expect("a queda no meio da leitura com estado deveria ser avisada");
+        assert!(matches!(err, DbError::ConnectionLost(_)), "{err:?}");
+        assert!(err.to_string().contains("refaça o USE e os SET"), "{err}");
+        rx.recv().unwrap();
+        let run = runner.begin_run();
+        let answer = runner.execute(Some(run), Request::Query { sql: "SELECT 1".into(), limit: 10 });
+        assert!(matches!(answer, Ok(Answer::Sets(..))), "{:?}", answer.as_ref().err());
+        assert_eq!(runner.connection_id(), 122);
+        drop(runner);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn leitura_truncada_com_estado_nao_derruba_a_sessao() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            server_handshake(&mut s, 131).unwrap();
+            let (_, cmd) = read_packet(&mut s).unwrap();
+            assert_eq!(String::from_utf8_lossy(&cmd[1..]), "USE outro");
+            write_packet(&mut s, 1, &ok_packet()).unwrap();
+            // três linhas com limite 1: a leitura tem de ser drenada, e a conexão continua a mesma
+            let (_, cmd) = read_packet(&mut s).unwrap();
+            assert_eq!(String::from_utf8_lossy(&cmd[1..]), "SELECT id FROM t");
+            write_packet(&mut s, 1, &[1]).unwrap();
+            write_packet(&mut s, 2, &col_def_packet("id")).unwrap();
+            write_packet(&mut s, 3, &eof_packet()).unwrap();
+            for (seq, valor) in [(4u8, "1"), (5, "2"), (6, "3")] {
+                let mut row = Vec::new();
+                lenenc_str(&mut row, valor.as_bytes());
+                write_packet(&mut s, seq, &row).unwrap();
+            }
+            write_packet(&mut s, 7, &eof_packet()).unwrap();
+            let (_, cmd) = read_packet(&mut s).unwrap();
+            assert_eq!(String::from_utf8_lossy(&cmd[1..]), "SELECT 1");
+            answer_select_one(&mut s);
+            let _ = read_packet(&mut s);
+        });
+        let runner = Runner::new(mock_info(port));
+        let run = runner.begin_run();
+        runner.execute(Some(run), Request::Query { sql: "USE outro".into(), limit: 10 }).unwrap();
+        let run = runner.begin_run();
+        let Ok(Answer::Sets(sets, _)) =
+            runner.execute(Some(run), Request::Query { sql: "SELECT id FROM t".into(), limit: 1 })
+        else {
+            panic!("a leitura truncada deveria voltar com resultado");
+        };
+        assert!(sets[0].truncated);
+        assert_eq!(sets[0].rows.len(), 1);
+        assert_eq!(runner.connection_id(), 131);
+        let run = runner.begin_run();
+        runner.execute(Some(run), Request::Query { sql: "SELECT 1".into(), limit: 10 }).unwrap();
+        assert_eq!(runner.connection_id(), 131);
+        drop(runner);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn conexao_nova_abre_no_banco_da_aba() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            assert_eq!(server_handshake(&mut s, 141).unwrap().as_deref(), Some("outro"));
+            let (_, cmd) = read_packet(&mut s).unwrap();
+            assert_eq!(String::from_utf8_lossy(&cmd[1..]), "SELECT 1");
+            answer_select_one(&mut s);
+            let _ = read_packet(&mut s);
+        });
+        // o destino do `USE outro` sai de `com_banco`, como em `target()`, e a conexão nova abre nele
+        let base = ConnInfo::from_url(&format!("mysql://root@127.0.0.1:{port}/demo")).unwrap();
+        let info = Arc::new(crate::window::com_banco(base, use_database("USE outro")));
+        let runner = Runner::new(info);
+        let run = runner.begin_run();
+        runner.execute(Some(run), Request::Query { sql: "SELECT 1".into(), limit: 10 }).unwrap();
+        assert_eq!(runner.connection_id(), 141);
+        drop(runner);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn set_seguido_de_begin_com_sessao_morta_avisa_as_duas_perdas() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (tx, rx) = mpsc::channel();
+        let server = thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            server_handshake(&mut s, 171).unwrap();
+            let (_, cmd) = read_packet(&mut s).unwrap();
+            assert_eq!(String::from_utf8_lossy(&cmd[1..]), "SET @x = 1");
+            write_packet(&mut s, 1, &ok_packet()).unwrap();
+            let (_, cmd) = read_packet(&mut s).unwrap();
+            assert_eq!(String::from_utf8_lossy(&cmd[1..]), "BEGIN");
+            write_packet(&mut s, 1, &ok_em_transacao()).unwrap();
+            le_ping(&mut s);
+            so_saida_ou_fechamento(&mut s);
+            drop(s);
+            listener.set_nonblocking(true).unwrap();
+            thread::sleep(Duration::from_millis(200));
+            assert!(listener.accept().is_err(), "a execução recusada reconectou");
+            listener.set_nonblocking(false).unwrap();
+            tx.send(()).unwrap();
+            let (mut s2, _) = listener.accept().unwrap();
+            server_handshake(&mut s2, 172).unwrap();
+            let (_, cmd) = read_packet(&mut s2).unwrap();
+            assert_eq!(String::from_utf8_lossy(&cmd[1..]), "SELECT 1");
+            answer_select_one(&mut s2);
+            let _ = read_packet(&mut s2);
+        });
+        let runner = Runner::new(mock_info(port)).com_limites(Duration::from_millis(100), Duration::from_millis(300));
+        let run = runner.begin_run();
+        runner.execute(Some(run), Request::Query { sql: "SET @x = 1".into(), limit: 10 }).unwrap();
+        let run = runner.begin_run();
+        runner.execute(Some(run), Request::Query { sql: "BEGIN".into(), limit: 10 }).unwrap();
+        thread::sleep(Duration::from_millis(150));
+        let run = runner.begin_run();
+        let err = runner
+            .execute(Some(run), Request::Query { sql: "SELECT 1".into(), limit: 10 })
+            .err()
+            .expect("a transação e o SET perdidos deveriam ser avisados");
+        assert!(matches!(err, DbError::Edit(_)), "{err:?}");
+        // a mensagem cita as duas perdas: a transação e o estado (o SET)
+        assert!(err.to_string().contains("transação foi perdida"), "{err}");
+        assert!(err.to_string().contains("refaça o USE e os SET"), "{err}");
+        assert_eq!(runner.connection_id(), 0);
+        rx.recv().unwrap();
+        // o aviso foi entregue: a execução seguinte conecta normalmente
+        let run = runner.begin_run();
+        let answer = runner.execute(Some(run), Request::Query { sql: "SELECT 1".into(), limit: 10 });
+        assert!(matches!(answer, Ok(Answer::Sets(..))), "{:?}", answer.as_ref().err());
+        assert_eq!(runner.connection_id(), 172);
+        drop(runner);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn erro_sql_em_transacao_com_ping_morto_deixa_aviso() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (tx, rx) = mpsc::channel();
+        let server = thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            server_handshake(&mut s, 181).unwrap();
+            let (_, cmd) = read_packet(&mut s).unwrap();
+            assert_eq!(String::from_utf8_lossy(&cmd[1..]), "BEGIN");
+            write_packet(&mut s, 1, &ok_em_transacao()).unwrap();
+            let (_, cmd) = read_packet(&mut s).unwrap();
+            assert_eq!(String::from_utf8_lossy(&cmd[1..]), "UPDATE a SET x = 1");
+            write_packet(&mut s, 1, &err_packet(1064, "42000", "You have an error in your SQL syntax")).unwrap();
+            // a verificação depois do erro não recebe resposta: a sessão é descartada, com a transação aberta
+            le_ping(&mut s);
+            so_saida_ou_fechamento(&mut s);
+            drop(s);
+            listener.set_nonblocking(true).unwrap();
+            thread::sleep(Duration::from_millis(200));
+            assert!(listener.accept().is_err(), "a execução recusada reconectou");
+            listener.set_nonblocking(false).unwrap();
+            tx.send(()).unwrap();
+            let (mut s2, _) = listener.accept().unwrap();
+            server_handshake(&mut s2, 182).unwrap();
+            let (_, cmd) = read_packet(&mut s2).unwrap();
+            assert_eq!(String::from_utf8_lossy(&cmd[1..]), "SELECT 1");
+            answer_select_one(&mut s2);
+            let _ = read_packet(&mut s2);
+        });
+        let runner = Runner::new(mock_info(port)).com_limites(Duration::from_millis(100), Duration::from_millis(300));
+        let run = runner.begin_run();
+        runner.execute(Some(run), Request::Query { sql: "BEGIN".into(), limit: 10 }).unwrap();
+        let run = runner.begin_run();
+        let erro = runner.execute(Some(run), Request::Query { sql: "UPDATE a SET x = 1".into(), limit: 10 });
+        assert!(erro.as_ref().is_err_and(|e| !e.is_connectivity_error()), "{:?}", erro.as_ref().err());
+        // a sessão caiu com a transação aberta: a próxima execução avisa, em vez de autocommit em outra conexão
+        let run = runner.begin_run();
+        let recusa = runner
+            .execute(Some(run), Request::Query { sql: "SELECT 1".into(), limit: 10 })
+            .err()
+            .expect("a sessão descartada com transação aberta deveria avisar");
+        assert!(matches!(recusa, DbError::Edit(_)), "{recusa:?}");
+        assert!(recusa.to_string().contains("nada foi enviado"), "{recusa}");
+        rx.recv().unwrap();
+        let run = runner.begin_run();
+        let answer = runner.execute(Some(run), Request::Query { sql: "SELECT 1".into(), limit: 10 });
+        assert!(matches!(answer, Ok(Answer::Sets(..))), "{:?}", answer.as_ref().err());
+        assert_eq!(runner.connection_id(), 182);
+        drop(runner);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn leitura_truncada_em_transacao_nao_perde_a_transacao() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            server_handshake(&mut s, 161).unwrap();
+            let (_, cmd) = read_packet(&mut s).unwrap();
+            assert_eq!(String::from_utf8_lossy(&cmd[1..]), "BEGIN");
+            write_packet(&mut s, 1, &ok_em_transacao()).unwrap();
+            // três linhas com limite 1: a leitura é drenada e o último EOF diz que a transação continua
+            let (_, cmd) = read_packet(&mut s).unwrap();
+            assert_eq!(String::from_utf8_lossy(&cmd[1..]), "SELECT id FROM t");
+            write_packet(&mut s, 1, &[1]).unwrap();
+            write_packet(&mut s, 2, &col_def_packet("id")).unwrap();
+            write_packet(&mut s, 3, &eof_packet()).unwrap();
+            for (seq, valor) in [(4u8, "1"), (5, "2"), (6, "3")] {
+                let mut row = Vec::new();
+                lenenc_str(&mut row, valor.as_bytes());
+                write_packet(&mut s, seq, &row).unwrap();
+            }
+            write_packet(&mut s, 7, &[0xfe, 0x00, 0x00, 0x03, 0x00]).unwrap();
+            // a instrução seguinte cai na mesma conexão, dentro da transação
+            let (_, cmd) = read_packet(&mut s).unwrap();
+            assert_eq!(String::from_utf8_lossy(&cmd[1..]), "SELECT 1");
+            answer_select_one(&mut s);
+            let _ = read_packet(&mut s);
+        });
+        let runner = Runner::new(mock_info(port));
+        let run = runner.begin_run();
+        runner.execute(Some(run), Request::Query { sql: "BEGIN".into(), limit: 10 }).unwrap();
+        let run = runner.begin_run();
+        let Ok(Answer::Sets(sets, _)) =
+            runner.execute(Some(run), Request::Query { sql: "SELECT id FROM t".into(), limit: 1 })
+        else {
+            panic!("a leitura truncada deveria voltar com resultado");
+        };
+        assert!(sets[0].truncated);
+        assert_eq!(runner.connection_id(), 161, "a leitura truncada derrubou a transação");
+        let run = runner.begin_run();
+        runner.execute(Some(run), Request::Query { sql: "SELECT 1".into(), limit: 10 }).unwrap();
+        assert_eq!(runner.connection_id(), 161);
+        drop(runner);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn queda_no_meio_da_leitura_em_transacao_avisa_uma_vez() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (tx, rx) = mpsc::channel();
+        let server = thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            server_handshake(&mut s, 211).unwrap();
+            let (_, cmd) = read_packet(&mut s).unwrap();
+            assert_eq!(String::from_utf8_lossy(&cmd[1..]), "BEGIN");
+            write_packet(&mut s, 1, &ok_em_transacao()).unwrap();
+            // a leitura chega e a conexão cai no meio dela
+            let (_, cmd) = read_packet(&mut s).unwrap();
+            assert_eq!(String::from_utf8_lossy(&cmd[1..]), "SELECT 1");
+            drop(s);
+            listener.set_nonblocking(true).unwrap();
+            thread::sleep(Duration::from_millis(200));
+            assert!(listener.accept().is_err(), "a leitura foi repetida dentro da transação");
+            listener.set_nonblocking(false).unwrap();
+            tx.send(()).unwrap();
+            // a perda já foi avisada: a execução seguinte conecta e roda
+            let (mut s2, _) = listener.accept().unwrap();
+            server_handshake(&mut s2, 212).unwrap();
+            let (_, cmd) = read_packet(&mut s2).unwrap();
+            assert_eq!(String::from_utf8_lossy(&cmd[1..]), "SELECT 2");
+            answer_select_one(&mut s2);
+            let _ = read_packet(&mut s2);
+        });
+        let runner = Runner::new(mock_info(port));
+        let run = runner.begin_run();
+        runner.execute(Some(run), Request::Query { sql: "BEGIN".into(), limit: 10 }).unwrap();
+        let run = runner.begin_run();
+        let err = runner
+            .execute(Some(run), Request::Query { sql: "SELECT 1".into(), limit: 10 })
+            .err()
+            .expect("a queda no meio da transação deveria ser avisada");
+        assert!(matches!(err, DbError::ConnectionLost(_)), "{err:?}");
+        rx.recv().unwrap();
+        let run = runner.begin_run();
+        let answer = runner.execute(Some(run), Request::Query { sql: "SELECT 2".into(), limit: 10 });
+        assert!(matches!(answer, Ok(Answer::Sets(..))), "{:?}", answer.as_ref().err());
+        assert_eq!(runner.connection_id(), 212);
+        drop(runner);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn transacao_perdida_em_execucao_de_fundo_avisa_o_usuario() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (tx, rx) = mpsc::channel();
+        let server = thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            server_handshake(&mut s, 201).unwrap();
+            let (_, cmd) = read_packet(&mut s).unwrap();
+            assert_eq!(String::from_utf8_lossy(&cmd[1..]), "BEGIN");
+            write_packet(&mut s, 1, &ok_em_transacao()).unwrap();
+            le_ping(&mut s);
+            so_saida_ou_fechamento(&mut s);
+            drop(s);
+            listener.set_nonblocking(true).unwrap();
+            thread::sleep(Duration::from_millis(200));
+            assert!(listener.accept().is_err(), "a execução recusada reconectou");
+            listener.set_nonblocking(false).unwrap();
+            tx.send(()).unwrap();
+            let (mut s2, _) = listener.accept().unwrap();
+            server_handshake(&mut s2, 202).unwrap();
+            let (_, cmd) = read_packet(&mut s2).unwrap();
+            assert_eq!(String::from_utf8_lossy(&cmd[1..]), "SELECT 1");
+            answer_select_one(&mut s2);
+            let _ = read_packet(&mut s2);
+        });
+        let runner = Runner::new(mock_info(port)).com_limites(Duration::from_millis(100), Duration::from_millis(300));
+        let run = runner.begin_run();
+        runner.execute(Some(run), Request::Query { sql: "BEGIN".into(), limit: 10 }).unwrap();
+        thread::sleep(Duration::from_millis(150));
+        // a execução de fundo (sem `run_id`) recebe o aviso, mas não o consome
+        let fundo = runner.execute(None, Request::Query { sql: "SELECT 1".into(), limit: 10 });
+        assert!(matches!(fundo, Err(DbError::Edit(_))), "{:?}", fundo.as_ref().err());
+        // o pedido do usuário ainda é recusado, sem enviar nada
+        let run = runner.begin_run();
+        let usuario = runner
+            .execute(Some(run), Request::Query { sql: "UPDATE t SET a = 1".into(), limit: 10 })
+            .err()
+            .expect("a transação perdida deveria ser recusada também para o usuário");
+        assert!(usuario.to_string().contains("nada foi enviado"), "{usuario}");
+        rx.recv().unwrap();
+        let run = runner.begin_run();
+        let answer = runner.execute(Some(run), Request::Query { sql: "SELECT 1".into(), limit: 10 });
+        assert!(matches!(answer, Ok(Answer::Sets(..))), "{:?}", answer.as_ref().err());
+        assert_eq!(runner.connection_id(), 202);
+        drop(runner);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn use_do_proprio_banco_da_aba_nao_marca_estado() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            server_handshake(&mut s, 191).unwrap();
+            let (_, cmd) = read_packet(&mut s).unwrap();
+            assert_eq!(String::from_utf8_lossy(&cmd[1..]), "USE demo");
+            write_packet(&mut s, 1, &ok_packet()).unwrap();
+            le_ping(&mut s);
+            so_saida_ou_fechamento(&mut s);
+            drop(s);
+            // sem estado, a sessão morta reconecta: a conexão nova já abre em `demo`
+            let (mut s2, _) = listener.accept().unwrap();
+            assert_eq!(server_handshake(&mut s2, 192).unwrap().as_deref(), Some("demo"));
+            let (_, cmd) = read_packet(&mut s2).unwrap();
+            assert_eq!(String::from_utf8_lossy(&cmd[1..]), "SELECT 1");
+            answer_select_one(&mut s2);
+            let _ = read_packet(&mut s2);
+        });
+        let runner = Runner::new(mock_info(port)).com_limites(Duration::from_millis(100), Duration::from_millis(300));
+        let run = runner.begin_run();
+        runner.execute(Some(run), Request::Query { sql: "USE demo".into(), limit: 10 }).unwrap();
+        thread::sleep(Duration::from_millis(150));
+        let run = runner.begin_run();
+        let answer = runner.execute(Some(run), Request::Query { sql: "SELECT 1".into(), limit: 10 });
+        assert!(matches!(answer, Ok(Answer::Sets(..))), "{:?}", answer.as_ref().err());
+        assert_eq!(runner.connection_id(), 192);
+        drop(runner);
         server.join().unwrap();
     }
 

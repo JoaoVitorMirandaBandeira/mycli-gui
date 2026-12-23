@@ -504,10 +504,7 @@ impl MainWindow {
             Some(s) => s.info.clone(),
             None => self.home.info.clone(),
         };
-        let info = match db.filter(|d| !d.is_empty()) {
-            Some(d) => ConnInfo { db: Some(d), ..base },
-            None => base,
-        };
+        let info = com_banco(base, db);
         let info = self.with_session_password(alias.as_deref(), info);
         let read_only = alias.as_ref().is_some_and(|a| self.read_only.contains(a));
         let environment = alias.as_deref().map(|a| self.environment(a)).unwrap_or_default();
@@ -1608,6 +1605,14 @@ impl MainWindow {
     }
 }
 
+/// A conexão de uma aba com o banco escolhido (`USE`, ou o destino da aba). Vazio mantém o da base.
+pub(crate) fn com_banco(base: ConnInfo, db: Option<String>) -> ConnInfo {
+    match db.filter(|d| !d.is_empty()) {
+        Some(d) => ConnInfo { db: Some(d), ..base },
+        None => base,
+    }
+}
+
 /// Por que uma aba com SQL não abre numa conexão: não salva, ou de Produção (#41). `None` = pode abrir.
 fn sql_tab_refusal(saved: bool, production: bool) -> Option<&'static str> {
     if !saved {
@@ -1739,6 +1744,28 @@ mod tests {
         let (handle, _view) = janela_de_estado(cx);
         cx.run_until_parked();
         assert!(!alerta_aberto(cx, handle), "a janela de teste não traz diálogo");
+    }
+
+    /// `USE outro` que deu certo na aba (`TabEvent::UseDb`): a aba passa a apontar para a conexão com `outro`, e a
+    /// aba fica sozinha nisso. A metade do runner (a próxima execução usa esse banco) está em `tab::assist`.
+    #[gpui_kit::test]
+    fn use_da_aba_troca_o_banco_do_destino_so_nela(cx: &mut TestAppContext) {
+        let (handle, view) = janela_de_estado(cx);
+        cx.update_window(handle, |_, _, cx| {
+            view.update(cx, |win, cx| {
+                let aba = win.active_tab().clone();
+                aba.update(cx, |_, cx| cx.emit(TabEvent::UseDb { db: "outro".into() }));
+            })
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(handle, |_, _, cx| {
+            view.update(cx, |win, cx| {
+                let aba = win.active_tab().read(cx);
+                assert_eq!(aba.connection().read(cx).info.db.as_deref(), Some("outro"));
+            })
+        })
+        .unwrap();
     }
 
     /// Abre de verdade (`MainWindow::new`) a janela com a conexão `local`, como o app abre. O `HOME` é o que o teste
