@@ -241,8 +241,9 @@ fn main() {
         env_dsn.map(|dsn| ("MYGUI_DSN", dsn))
     };
 
-    // Atualizar a v2 reabre o app com os mesmos argumentos e, se a conexão veio de MYGUI_DSN ou da
-    // entrada padrão, com a mesma URL (entregue pela entrada padrão do processo novo).
+    // Atualizar a v2 reabre o app com os mesmos argumentos (sem o alias pedido, quando a sessão o substitui: a
+    // janela tira esse alias, #293) e, se a conexão veio de MYGUI_DSN ou da entrada padrão, com a mesma URL
+    // (entregue pela entrada padrão do processo novo).
     let relaunch = mygui_update::Relaunch {
         // quem reabre depois de atualizar assume o lugar de instância principal em vez de
         // entregar o pedido à janela antiga (que ainda está de pé durante a checagem)
@@ -255,9 +256,11 @@ fn main() {
     // DSN explícita (--dsn-stdin / MYGUI_DSN) manda; sem ela, a primeira conexão salva do ~/.myclirc;
     // sem nenhuma, o MySQL local.
     let saved = saved::myclirc_path().map(|p| saved::load(&p)).unwrap_or_default();
-    let (info, alias) = match explicit_dsn {
+    // `alias_pedido`: o alias veio da linha de comando (`my-gui <conexão>`). A primeira conexão salva,
+    // usada sem argumento, não conta: só o pedido muda a aba em que a janela abre (#293).
+    let (info, alias, alias_pedido) = match explicit_dsn {
         Some((source, dsn)) => match ConnInfo::from_url(&dsn) {
-            Ok(info) => (info, None),
+            Ok(info) => (info, None, false),
             Err(e) => {
                 eprintln!("{source}: {e}");
                 std::process::exit(cli::EXIT_USAGE);
@@ -265,7 +268,7 @@ fn main() {
         },
         None => match &args.alias {
             Some(name) => match saved.iter().find(|s| &s.alias == name) {
-                Some(s) => (s.info.clone(), Some(s.alias.clone())),
+                Some(s) => (s.info.clone(), Some(s.alias.clone()), true),
                 None => {
                     let names: Vec<&str> = saved.iter().map(|s| s.alias.as_str()).collect();
                     let known = if names.is_empty() { "nenhuma".to_string() } else { names.join(", ") };
@@ -274,8 +277,8 @@ fn main() {
                 }
             },
             None => match saved.first() {
-                Some(s) => (s.info.clone(), Some(s.alias.clone())),
-                None => (ConnInfo::from_url("mysql://root:@127.0.0.1:3306/").expect("URL fixa"), None),
+                Some(s) => (s.info.clone(), Some(s.alias.clone()), false),
+                None => (ConnInfo::from_url("mysql://root:@127.0.0.1:3306/").expect("URL fixa"), None, false),
             },
         },
     };
@@ -344,7 +347,8 @@ fn main() {
                 ..options
             };
             let opened = gpui_kit::open_window(options, cx, move |window, cx| {
-                let main = cx.new(|cx| MainWindow::new(Home { alias, info }, saved, relaunch, window, cx));
+                let main =
+                    cx.new(|cx| MainWindow::new(Home { alias, info }, saved, relaunch, alias_pedido, window, cx));
                 probe.attach(&main, window, cx);
                 if let Some(steps) = script {
                     script::run(steps, main.clone(), window, cx);
