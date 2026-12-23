@@ -161,7 +161,7 @@ pub struct Codigo {
 }
 
 #[cfg(test)]
-pub(super) mod testes {
+pub(crate) mod testes {
     //! Construtores de fixtures sintéticas para os testes do módulo.
     use super::*;
 
