@@ -26,6 +26,7 @@ impl Destino for Servidor {
             aplicadas: p.aplicadas,
             cancelada: matches!(p.erro, DbError::Cancelled),
             mensagem: p.erro.to_string(),
+            incerta: p.incerta,
         })
     }
 }
@@ -38,12 +39,14 @@ pub trait Destino {
     fn executar(&mut self, instrucoes: &[String]) -> Result<usize, Falha>;
 }
 
-/// Parada no meio: `aplicadas` instruções passaram antes do erro.
+/// Parada no meio: `aplicadas` instruções passaram antes do erro. `incerta` quando a conexão caiu
+/// durante uma instrução: ela pode ou não ter sido aplicada.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Falha {
     pub aplicadas: usize,
     pub mensagem: String,
     pub cancelada: bool,
+    pub incerta: bool,
 }
 
 /// O que aconteceu com a aplicação. Em todos os casos com conexão, a tabela é relida.
@@ -53,8 +56,15 @@ pub enum Desfecho {
     Aplicada { tabela: Result<Option<LeituraTabela>, String> },
     /// A tabela mudou desde a leitura (ou sumiu): nada foi executado. `atual` é a tabela agora.
     MudouPorFora { atual: Option<LeituraTabela> },
-    /// Parou no meio, ou logo no começo (`aplicadas` zero). `tabela` é o que sobrou.
-    Parou { aplicadas: usize, mensagem: String, cancelada: bool, tabela: Result<Option<LeituraTabela>, String> },
+    /// Parou no meio, ou logo no começo (`aplicadas` zero). `tabela` é o que sobrou. `incerta`:
+    /// a conexão caiu numa instrução, e não se sabe se ela foi aplicada.
+    Parou {
+        aplicadas: usize,
+        mensagem: String,
+        cancelada: bool,
+        incerta: bool,
+        tabela: Result<Option<LeituraTabela>, String>,
+    },
     /// Não deu nem para conferir a tabela: nada foi executado.
     NaoConferiu(String),
 }
@@ -77,10 +87,16 @@ pub fn aplicar(
     }
     match destino.executar(instrucoes) {
         Ok(_) => Desfecho::Aplicada { tabela: destino.ler(nome_novo) },
-        Err(falha) if base.is_none() && falha.aplicadas == 0 => {
+        Err(falha) if base.is_none() && falha.aplicadas == 0 && !falha.incerta => {
             // criar que falha logo de início não criou nada. Não relê: o nome pode ser de outra
             // tabela que já existia, e ela não é desta edição.
-            Desfecho::Parou { aplicadas: 0, mensagem: falha.mensagem, cancelada: falha.cancelada, tabela: Ok(None) }
+            Desfecho::Parou {
+                aplicadas: 0,
+                mensagem: falha.mensagem,
+                cancelada: falha.cancelada,
+                incerta: false,
+                tabela: Ok(None),
+            }
         }
         Err(falha) => {
             // a primeira instrução é a que renomeia a tabela: depois dela, o nome já é o novo
@@ -89,11 +105,21 @@ pub fn aplicar(
                 Some(b) if !(renomeia && falha.aplicadas >= 1) => b.tabela.nome.as_str(),
                 _ => nome_novo,
             };
+            let tabela = match base {
+                // a instrução do rename pode ter caído sem resposta: o nome antigo, se existir, diz
+                // que não foi; senão, o novo
+                Some(b) if falha.incerta && renomeia && falha.aplicadas == 0 => match destino.ler(&b.tabela.nome) {
+                    Ok(None) => destino.ler(nome_novo),
+                    outro => outro,
+                },
+                _ => destino.ler(nome_depois),
+            };
             Desfecho::Parou {
                 aplicadas: falha.aplicadas,
                 mensagem: falha.mensagem,
                 cancelada: falha.cancelada,
-                tabela: destino.ler(nome_depois),
+                incerta: falha.incerta,
+                tabela,
             }
         }
     }
@@ -106,7 +132,7 @@ mod tests {
 
     fn lida(nome: &str, colunas: &[&str]) -> LeituraTabela {
         let cols = colunas.iter().map(|c| coluna(c, "int")).collect();
-        LeituraTabela { tabela: tabela(nome, cols), avisos: vec![], gatilhos: vec![] }
+        LeituraTabela { tabela: tabela(nome, cols), avisos: vec![], gatilhos: vec![], sobras: Some(vec![]) }
     }
 
     fn sqls(n: usize) -> Vec<String> {
@@ -114,13 +140,15 @@ mod tests {
     }
 
     /// Banco falso: o estado da tabela muda a cada instrução que passa (`passos[i]` é o estado
-    /// depois da instrução `i`), e uma instrução pode falhar ou ser cancelada.
+    /// depois da instrução `i`), e uma instrução pode falhar, ser cancelada ou cair a conexão.
     #[derive(Default)]
     struct Falso {
         estado: Option<LeituraTabela>,
         passos: Vec<LeituraTabela>,
         falha_em: Option<usize>,
         cancela_em: Option<usize>,
+        /// Conexão cai na instrução `i`: a instrução pode ou não ter sido aplicada (`passos`).
+        cai_em: Option<usize>,
         ler_falha: bool,
         executadas: Vec<String>,
     }
@@ -136,10 +164,27 @@ mod tests {
         fn executar(&mut self, instrucoes: &[String]) -> Result<usize, Falha> {
             for (i, sql) in instrucoes.iter().enumerate() {
                 if self.falha_em == Some(i) {
-                    return Err(Falha { aplicadas: i, mensagem: "erro do servidor".into(), cancelada: false });
+                    return Err(Falha {
+                        aplicadas: i,
+                        mensagem: "erro do servidor".into(),
+                        cancelada: false,
+                        incerta: false,
+                    });
                 }
                 if self.cancela_em == Some(i) {
-                    return Err(Falha { aplicadas: i, mensagem: "cancelado".into(), cancelada: true });
+                    return Err(Falha { aplicadas: i, mensagem: "cancelado".into(), cancelada: true, incerta: false });
+                }
+                if self.cai_em == Some(i) {
+                    // a conexão caiu: se a instrução chegou a rodar, o estado já mudou
+                    if let Some(passo) = self.passos.get(i) {
+                        self.estado = Some(passo.clone());
+                    }
+                    return Err(Falha {
+                        aplicadas: i,
+                        mensagem: "conexão perdida".into(),
+                        cancelada: false,
+                        incerta: true,
+                    });
                 }
                 self.executadas.push(sql.clone());
                 if let Some(passo) = self.passos.get(i) {
@@ -203,6 +248,7 @@ mod tests {
                 aplicadas: 1,
                 mensagem: "erro do servidor".into(),
                 cancelada: false,
+                incerta: false,
                 tabela: Ok(Some(meio)),
             }
         );
@@ -247,13 +293,56 @@ mod tests {
     }
 
     #[test]
+    fn conexao_caida_na_renomeacao_relê_o_nome_antigo_e_depois_o_novo() {
+        let base = lida("pedidos", &["a"]);
+        // o rename não chegou ao servidor: o nome antigo continua existindo
+        let mut f = Falso { estado: Some(base.clone()), cai_em: Some(0), ..Falso::default() };
+        let d = aplicar(&mut f, Some(&base), "vendas", &sqls(2));
+        assert!(
+            matches!(d, Desfecho::Parou { aplicadas: 0, incerta: true, ref tabela, .. } if *tabela == Ok(Some(base.clone())))
+        );
+        // o rename chegou e a conexão caiu depois: só o nome novo existe
+        let vendas = lida("vendas", &["a"]);
+        let mut f =
+            Falso { estado: Some(base.clone()), passos: vec![vendas.clone()], cai_em: Some(0), ..Falso::default() };
+        let d = aplicar(&mut f, Some(&base), "vendas", &sqls(2));
+        assert!(
+            matches!(d, Desfecho::Parou { aplicadas: 0, incerta: true, ref tabela, .. } if *tabela == Ok(Some(vendas.clone())))
+        );
+    }
+
+    #[test]
     fn criar_que_falha_na_primeira_nao_relê_outra_tabela_de_mesmo_nome() {
         let outra = lida("clientes", &["x"]);
         let mut f = Falso { estado: Some(outra), falha_em: Some(0), ..Falso::default() };
         let d = aplicar(&mut f, None, "clientes", &sqls(1));
         assert_eq!(
             d,
-            Desfecho::Parou { aplicadas: 0, mensagem: "erro do servidor".into(), cancelada: false, tabela: Ok(None) }
+            Desfecho::Parou {
+                aplicadas: 0,
+                mensagem: "erro do servidor".into(),
+                cancelada: false,
+                incerta: false,
+                tabela: Ok(None),
+            }
+        );
+    }
+
+    #[test]
+    fn criar_com_conexao_caida_relê_o_nome_e_não_o_declara_nao_criado() {
+        // a conexão caiu no CREATE: a tabela pode ter sido criada, então o nome é relido
+        let criada = lida("clientes", &["id"]);
+        let mut f = Falso { estado: Some(criada.clone()), cai_em: Some(0), ..Falso::default() };
+        let d = aplicar(&mut f, None, "clientes", &sqls(1));
+        assert_eq!(
+            d,
+            Desfecho::Parou {
+                aplicadas: 0,
+                mensagem: "conexão perdida".into(),
+                cancelada: false,
+                incerta: true,
+                tabela: Ok(Some(criada)),
+            }
         );
     }
 

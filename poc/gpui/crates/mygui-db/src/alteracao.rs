@@ -38,10 +38,14 @@ impl Cancelamento {
 }
 
 /// Até onde a execução chegou quando parou com erro: `aplicadas` instruções rodaram sem erro.
+/// `incerta` quando a conexão caiu durante uma instrução: ela pode ou não ter sido aplicada (o
+/// servidor pode ter executado e não ter respondido). Falha antes da instrução (conectar, a
+/// `SET SESSION`) é certeza de que nada rodou, então `incerta` é `false`.
 #[derive(Debug)]
 pub struct Parada {
     pub aplicadas: usize,
     pub erro: DbError,
+    pub incerta: bool,
 }
 
 /// Roda `instrucoes` em ordem, no banco `db`. `Ok` com a quantidade rodada, ou `Parada` com o erro
@@ -49,26 +53,20 @@ pub struct Parada {
 pub fn executar(info: &ConnInfo, db: &str, instrucoes: &[String], cancel: &Cancelamento) -> Result<usize, Parada> {
     let mut info = info.clone();
     info.db = Some(db.to_string());
-    let mut conn = info.connect().map_err(|erro| Parada { aplicadas: 0, erro })?;
+    let mut conn = info.connect().map_err(|erro| Parada { aplicadas: 0, erro, incerta: false })?;
     cancel.conexao.store(conn.connection_id(), Ordering::SeqCst);
     if let Err(e) = conn.query_drop(format!("SET SESSION lock_wait_timeout = {LOCK_WAIT_SECS}")) {
-        return Err(Parada { aplicadas: 0, erro: DbError::from(e) });
+        return Err(Parada { aplicadas: 0, erro: DbError::from(e), incerta: false });
     }
     for (i, sql) in instrucoes.iter().enumerate() {
         if cancel.foi_cancelado() {
-            return Err(Parada { aplicadas: i, erro: DbError::Cancelled });
+            return Err(Parada { aplicadas: i, erro: DbError::Cancelled, incerta: false });
         }
         if let Err(e) = conn.query_drop(sql) {
-            let erro = match DbError::from(e) {
-                // Conexão perdida no meio: a instrução pode ou não ter sido aplicada.
-                e if e.is_connectivity_error() => DbError::Edit(format!(
-                    "Conexão perdida na instrução {} de {}. Ela pode ter sido aplicada: releia a tabela antes de tentar de novo.",
-                    i + 1,
-                    instrucoes.len()
-                )),
-                e => e,
-            };
-            return Err(Parada { aplicadas: i, erro });
+            let erro = DbError::from(e);
+            // conexão caída no meio da instrução: ela pode ter sido aplicada
+            let incerta = erro.is_connectivity_error();
+            return Err(Parada { aplicadas: i, erro, incerta });
         }
     }
     Ok(instrucoes.len())

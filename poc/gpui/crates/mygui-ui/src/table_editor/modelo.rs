@@ -3,8 +3,8 @@
 //! são de `mygui_core::table_edit`; aqui só guarda-se o estado e pergunta-se a elas.
 use mygui_core::table_edit::{
     Algoritmo, Alteracao, Alvo, ChaveRascunho, ColunaIndiceRascunho, EdicaoError, Escolha, EscolhaError,
-    IndiceRascunho, Mudanca, Operacao, Problema, Rascunho, Versao, algoritmo, alterar, com_auto_increment, criar,
-    validar,
+    IndiceRascunho, Item, Mudanca, Nivel, Operacao, Problema, Rascunho, Versao, algoritmo, alterar, com_auto_increment,
+    criar, perdas, validar,
 };
 use mygui_db::LeituraTabela;
 
@@ -45,9 +45,15 @@ impl Resumo {
         self.mudancas.iter().any(|m| m.perde_dados)
     }
 
-    /// `ALTER` copia a tabela (o servidor reconstrói todos os dados).
+    /// `ALTER` copia a tabela inteira (o servidor reconstrói todos os dados).
     pub fn copia_tabela(&self) -> bool {
-        self.algoritmo.as_ref().is_some_and(|a| a.nivel == mygui_core::table_edit::Nivel::CopiaTabela)
+        self.algoritmo.as_ref().is_some_and(|a| a.nivel == Nivel::CopiaTabela)
+    }
+
+    /// `ALTER` pode copiar a tabela inteira: depende de um dado que o editor não tem (o conjunto de
+    /// caracteres de um VARCHAR), então não se afirma que copia.
+    pub fn pode_copiar_tabela(&self) -> bool {
+        self.algoritmo.as_ref().is_some_and(|a| a.nivel == Nivel::PodeCopiar)
     }
 }
 
@@ -62,8 +68,6 @@ pub struct Edicao {
     pub rascunho: Rascunho,
     pub versao: Versao,
     desfazer: Vec<Rascunho>,
-    /// Algum campo foi editado desde a última leitura (inclusive texto que ainda não é SQL válido).
-    campos_mudaram: bool,
 }
 
 impl Edicao {
@@ -76,22 +80,13 @@ impl Edicao {
             rascunho: Rascunho::nova(""),
             versao,
             desfazer: Vec::new(),
-            campos_mudaram: false,
         }
     }
 
     /// Edição de uma tabela lida: o rascunho começa igual à tabela.
     pub fn de(db: &str, lida: LeituraTabela, versao: Versao) -> Edicao {
         let rascunho = Rascunho::de(&lida.tabela);
-        Edicao {
-            db: db.into(),
-            modo: Modo::Alterar,
-            lida: Some(lida),
-            rascunho,
-            versao,
-            desfazer: Vec::new(),
-            campos_mudaram: false,
-        }
+        Edicao { db: db.into(), modo: Modo::Alterar, lida: Some(lida), rascunho, versao, desfazer: Vec::new() }
     }
 
     /// Nome da tabela como está no servidor, ou o nome digitado ao criar.
@@ -108,14 +103,12 @@ impl Edicao {
         f(&mut self.rascunho);
         if self.rascunho != antes {
             self.desfazer.push(antes);
-            self.campos_mudaram = true;
         }
     }
 
     /// Edição de campo (nome, tipo, texto): vale direto, sem desfazer próprio.
     pub fn editar_campo(&mut self, f: impl FnOnce(&mut Rascunho)) {
         f(&mut self.rascunho);
-        self.campos_mudaram = true;
     }
 
     /// Desfaz a última mudança estrutural. `false` quando não há o que desfazer.
@@ -133,19 +126,57 @@ impl Edicao {
         !self.desfazer.is_empty()
     }
 
-    /// Há edição não aplicada: fechar a tela pergunta antes.
+    /// Há edição não aplicada: o rascunho é diferente do que a tabela tem (ou, ao criar, do vazio).
+    /// Comparado pelo conteúdo, não pelo que foi digitado: desfazer até a tabela volta a não estar
+    /// sujo, e uma falha ou cancelamento deixa o rascunho sujo, porque ele continua diferente.
     pub fn sujo(&self) -> bool {
-        self.campos_mudaram || !self.desfazer.is_empty()
+        !self.rascunho.equivale(&self.base())
+    }
+
+    /// O que a tabela tem agora, como rascunho: o ponto de comparação de `sujo`.
+    fn base(&self) -> Rascunho {
+        match &self.lida {
+            Some(l) => Rascunho::de(&l.tabela),
+            None => Rascunho::nova(""),
+        }
     }
 
     /// Depois de aplicar (total ou em parte), a tabela lida passa a ser a que o servidor tem agora.
-    /// Os itens do rascunho apontam para ela e o desfazer some.
-    pub fn depois_de_aplicar(&mut self, nova: LeituraTabela) {
-        self.rascunho.rebasear(&nova.tabela);
+    /// `aplicado` é o rascunho como estava ao confirmar. Devolve o mapa `id` antigo → `id` novo das
+    /// colunas, para a tela manter a seleção.
+    ///
+    /// Se o servidor não mudou nada (a tabela relida é igual à lida), não se mexe em nada. Se o
+    /// rascunho ainda é o confirmado, ele passa a ser a tabela relida (o servidor escreve `int` onde
+    /// a pessoa pode ter digitado `int(11)`, e isso não é edição). Se a pessoa mudou algo durante a
+    /// execução, o rascunho só é rebaseado, e o desfazer some: as pilhas guardam origens antigas.
+    pub fn depois_de_aplicar(&mut self, nova: LeituraTabela, aplicado: &Rascunho) -> Vec<(usize, usize)> {
+        self.reler(nova, aplicado, true)
+    }
+
+    /// Depois de parar no meio (uma instrução passou, outra falhou): o que faltou continua no
+    /// rascunho, rebaseado na tabela relida. Nunca troca o rascunho inteiro, senão o que faltou
+    /// sumiria. Por isso o mapa de ids é a identidade.
+    pub fn depois_de_parar(&mut self, nova: LeituraTabela, aplicado: &Rascunho) -> Vec<(usize, usize)> {
+        self.reler(nova, aplicado, false)
+    }
+
+    /// `completo`: a aplicação terminou toda; só então o rascunho confirmado vira a tabela relida.
+    fn reler(&mut self, nova: LeituraTabela, aplicado: &Rascunho, completo: bool) -> Vec<(usize, usize)> {
+        let antes: Vec<usize> = self.rascunho.colunas.iter().map(|c| c.id).collect();
+        if self.lida.as_ref() == Some(&nova) {
+            return antes.iter().map(|&id| (id, id)).collect();
+        }
+        let mapa = if completo && self.rascunho.equivale(aplicado) {
+            self.rascunho = Rascunho::de(&nova.tabela);
+            antes.into_iter().zip(self.rascunho.colunas.iter().map(|c| c.id)).collect()
+        } else {
+            self.rascunho.rebasear(&nova.tabela, aplicado);
+            antes.iter().map(|&id| (id, id)).collect()
+        };
         self.lida = Some(nova);
         self.modo = Modo::Alterar;
         self.desfazer.clear();
-        self.campos_mudaram = false;
+        mapa
     }
 
     /// Escolhe o padrão da coluna `id`. NULL numa coluna NOT NULL é recusado e nada muda.
@@ -422,14 +453,16 @@ impl Edicao {
             }
             Modo::Alterar => {
                 if let Some(lida) = &self.lida {
+                    let mut recriados: Vec<Item> = Vec::new();
                     if problemas.is_empty() {
                         match alterar(&lida.tabela, &self.rascunho, self.versao) {
-                            Ok(Alteracao { instrucoes: i, mudancas: m, .. }) => {
+                            Ok(Alteracao { instrucoes: i, mudancas: m, recriados: r, .. }) => {
                                 if !i.is_empty() {
                                     algo = Some(algoritmo(&m, self.versao));
                                 }
                                 instrucoes = i;
                                 mudancas = m;
+                                recriados = r;
                             }
                             Err(EdicaoError::Invalido(p)) => {
                                 bloqueios.push(format!("{} problema(s) de validação", p.len()))
@@ -439,9 +472,12 @@ impl Edicao {
                             }
                         }
                     }
+                    // o que a recriação de um item apagaria, pelo que o modelo não lê: só bloqueia
+                    // a mudança que recria esse item
+                    bloqueios.extend(perdas(&recriados, lida.sobras.as_deref()));
                     if !lida.avisos.is_empty() {
                         bloqueios.push(format!(
-                            "a tabela tem recursos que o editor não representa, e o ALTER os apagaria ou alteraria: {}",
+                            "a tabela tem recursos que o editor não representa e não garante preservá-los: {}",
                             lida.avisos.join(" ")
                         ));
                     }
@@ -459,8 +495,6 @@ impl Edicao {
         }
         if !problemas.is_empty() {
             bloqueios.insert(0, "corrija os campos destacados".into());
-        } else if instrucoes.is_empty() && self.modo == Modo::Alterar {
-            bloqueios.push("nada a aplicar: a tabela já está assim".into());
         }
         Resumo { instrucoes, problemas, mudancas, algoritmo: algo, bloqueios, avisos }
     }
@@ -471,7 +505,8 @@ pub fn rotulo_algoritmo(a: &Algoritmo) -> &'static str {
     use mygui_core::table_edit::Nivel;
     match a.nivel {
         Nivel::Instantaneo => "instantâneo",
-        Nivel::NoLugar => "não é instantâneo: não copia a tabela, mas reconstrói",
+        Nivel::NoLugar => "não é instantâneo: não copia a tabela",
+        Nivel::PodeCopiar => "pode copiar a tabela",
         Nivel::CopiaTabela => "vai copiar a tabela",
     }
 }
@@ -489,6 +524,7 @@ mod tests {
             tabela: t,
             avisos: avisos.into_iter().map(String::from).collect(),
             gatilhos: gatilhos.into_iter().map(String::from).collect(),
+            sobras: Some(vec![]),
         }
     }
 
@@ -588,7 +624,115 @@ mod tests {
         assert!(!e.sujo());
         let r = e.resumo();
         assert!(r.instrucoes.is_empty());
-        assert!(r.bloqueios.iter().any(|b| b.contains("nada a aplicar")));
+        // sem mudança não é bloqueio: o motivo de não aplicar fica no rodapé, uma vez só
+        assert!(r.bloqueios.is_empty(), "{:?}", r.bloqueios);
+    }
+
+    #[test]
+    fn desfazer_ate_a_tabela_volta_a_nao_estar_sujo() {
+        let mut e = Edicao::de("loja", lida(vec![], vec![]), v());
+        e.adicionar_coluna();
+        assert!(e.sujo());
+        assert!(e.desfazer());
+        assert!(!e.sujo(), "o rascunho voltou a ser a tabela");
+    }
+
+    #[test]
+    fn criar_sujo_so_com_algo_digitado() {
+        let mut e = Edicao::nova("loja", v());
+        assert!(!e.sujo());
+        e.editar_campo(|r| r.nome = "clientes".into());
+        assert!(e.sujo());
+    }
+
+    #[test]
+    fn falha_ou_cancelamento_deixa_o_rascunho_sujo() {
+        let mut e = Edicao::de("loja", lida(vec![], vec![]), v());
+        let id = e.rascunho.colunas[1].id;
+        e.renomear_coluna(id, "valor");
+        let aplicado = e.rascunho.clone();
+        // a tabela relida é a mesma: nada foi aplicado
+        e.depois_de_parar(lida(vec![], vec![]), &aplicado);
+        assert!(e.sujo(), "o rascunho continua diferente da tabela");
+        assert!(e.resumo().instrucoes.iter().any(|i| i.contains("RENAME COLUMN")), "{:?}", e.resumo().instrucoes);
+    }
+
+    #[test]
+    fn parada_no_meio_mantem_o_que_faltou() {
+        let mut e = Edicao::de("loja", lida(vec![], vec![]), v());
+        let id = e.rascunho.colunas[1].id;
+        e.renomear_coluna(id, "valor");
+        e.editar_campo(|r| r.comentario = "novo".into());
+        let aplicado = e.rascunho.clone();
+        // o RENAME passou; o COMMENT falhou. A tabela relida já tem o nome novo, sem o comentário.
+        let mut nova = lida(vec![], vec![]);
+        nova.tabela.colunas[1].nome = "valor".into();
+        e.depois_de_parar(nova, &aplicado);
+        assert!(e.sujo(), "o comentário ainda não foi aplicado");
+        let r = e.resumo();
+        assert!(r.instrucoes.iter().any(|i| i.contains("COMMENT")), "{:?}", r.instrucoes);
+        assert!(!r.instrucoes.iter().any(|i| i.contains("RENAME COLUMN")), "o rename já passou: {:?}", r.instrucoes);
+    }
+
+    #[test]
+    fn editar_durante_a_execucao_deixa_o_rascunho_sujo() {
+        let mut e = Edicao::de("loja", lida(vec![], vec![]), v());
+        let id = e.rascunho.colunas[1].id;
+        e.renomear_coluna(id, "valor");
+        let aplicado = e.rascunho.clone();
+        // a pessoa digitou outro nome enquanto a execução rodava
+        e.renomear_coluna(id, "valor2");
+        let mut nova = lida(vec![], vec![]);
+        nova.tabela.colunas[1].nome = "valor".into();
+        e.depois_de_aplicar(nova, &aplicado);
+        assert!(e.sujo(), "o que foi digitado depois não foi aplicado");
+        let r = e.resumo();
+        assert!(r.instrucoes.iter().any(|i| i.contains("RENAME COLUMN `valor` TO `valor2`")), "{:?}", r.instrucoes);
+    }
+
+    #[test]
+    fn sucesso_sem_edicao_nao_fica_sujo_mesmo_com_texto_que_o_servidor_escreve_diferente() {
+        let mut e = Edicao::de("loja", lida(vec![], vec![]), v());
+        let id = e.rascunho.colunas[1].id;
+        // `int(11)` digitado; o servidor relê como `int`
+        e.editar_campo(|r| r.colunas.iter_mut().find(|c| c.id == id).unwrap().coluna.tipo = "int(11)".into());
+        e.renomear_coluna(id, "valor");
+        let aplicado = e.rascunho.clone();
+        let mut nova = lida(vec![], vec![]);
+        nova.tabela.colunas[1].nome = "valor".into();
+        let mapa = e.depois_de_aplicar(nova, &aplicado);
+        assert!(!e.sujo(), "a tabela relida é o rascunho");
+        assert_eq!(mapa.len(), 2);
+        assert!(e.resumo().instrucoes.is_empty());
+    }
+
+    #[test]
+    fn perda_por_sobra_bloqueia_so_a_recriacao_do_item() {
+        use mygui_core::table_edit::{Item, Sobra};
+        let mut l = lida(vec![], vec![]);
+        l.tabela.indices.push(indice("ix_total", false, &["total"]));
+        l.sobras = Some(vec![Sobra { item: Item::Indice("ix_total".into()), texto: "COMMENT 'x'".into() }]);
+        let mut e = Edicao::de("loja", l.clone(), v());
+        // só o índice com comentário muda: bloqueia
+        let pos = e.rascunho.indices.iter().position(|ix| ix.nome == "ix_total").unwrap();
+        e.definir_unico(pos, true);
+        let r = e.resumo();
+        assert!(r.bloqueios.iter().any(|b| b.contains("COMMENT 'x'")), "{:?}", r.bloqueios);
+        // adicionar outra coluna continua permitido
+        let mut e = Edicao::de("loja", l, v());
+        e.adicionar_coluna();
+        assert!(e.resumo().bloqueios.is_empty(), "{:?}", e.resumo().bloqueios);
+    }
+
+    #[test]
+    fn sem_show_create_toda_recriacao_e_nao_garantida() {
+        let mut l = lida(vec![], vec![]);
+        l.sobras = None;
+        let mut e = Edicao::de("loja", l, v());
+        let id = e.rascunho.colunas[1].id;
+        e.renomear_coluna(id, "valor");
+        e.editar(|r| r.colunas[1].coluna.tipo = "bigint".into());
+        assert!(e.resumo().bloqueios.iter().any(|b| b.contains("não garante")), "{:?}", e.resumo().bloqueios);
     }
 
     #[test]
@@ -607,9 +751,10 @@ mod tests {
         let mut e = Edicao::de("loja", lida(vec![], vec![]), v());
         let id = e.rascunho.colunas[1].id;
         e.renomear_coluna(id, "valor");
+        let aplicado = e.rascunho.clone();
         let mut nova = lida(vec![], vec![]);
         nova.tabela.colunas[1].nome = "valor".into();
-        e.depois_de_aplicar(nova);
+        e.depois_de_aplicar(nova, &aplicado);
         assert!(!e.sujo());
         assert!(e.resumo().instrucoes.is_empty(), "{:?}", e.resumo().instrucoes);
     }

@@ -149,21 +149,72 @@ impl Rascunho {
         self.coluna(id).map_or_else(String::new, |c| c.coluna.nome.clone())
     }
 
-    /// Depois de aplicar parte do `ALTER`, o original é a tabela lida de novo: cada coluna, índice
-    /// e FK do rascunho passa a apontar para o item de mesmo nome nela. O que não existe mais vira
-    /// item novo, para o próximo `ALTER` criá-lo. Os `id`s e as edições ficam como estão.
-    pub fn rebasear(&mut self, nova: &Tabela) {
+    /// Mesmo conteúdo que `outro`, sem contar os `id`s (que crescem a cada coluna nova): colunas,
+    /// índices e FKs são comparados pelos nomes que têm agora.
+    pub fn equivale(&self, outro: &Rascunho) -> bool {
+        self.forma() == outro.forma()
+    }
+
+    fn forma(&self) -> Forma {
+        Forma {
+            cabeca: [&self.nome, &self.engine, &self.charset, &self.collation, &self.comentario].map(String::clone),
+            colunas: self.colunas.iter().map(|c| (c.origem.clone(), c.coluna.clone())).collect(),
+            indices: self
+                .indices
+                .iter()
+                .map(|ix| IndiceForma {
+                    origem: ix.origem.clone(),
+                    nome: ix.nome.clone(),
+                    unico: ix.unico,
+                    tipo: ix.tipo.clone(),
+                    colunas: ix.colunas.iter().map(|c| (self.nome_coluna(c.coluna), c.prefixo, c.desc)).collect(),
+                })
+                .collect(),
+            chaves: self
+                .chaves
+                .iter()
+                .map(|f| ChaveForma {
+                    origem: f.origem.clone(),
+                    nome: f.nome.clone(),
+                    colunas: f.colunas.iter().map(|&id| self.nome_coluna(id)).collect(),
+                    tabela_ref: f.tabela_ref.clone(),
+                    colunas_ref: f
+                        .colunas_ref
+                        .iter()
+                        .map(|a| match a {
+                            Alvo::Propria(id) => (true, self.nome_coluna(*id)),
+                            Alvo::Externa(n) => (false, n.clone()),
+                        })
+                        .collect(),
+                    on_delete: f.on_delete.clone(),
+                    on_update: f.on_update.clone(),
+                })
+                .collect(),
+        }
+    }
+
+    /// Depois de aplicar parte ou o todo do `ALTER`, o original é a tabela lida de novo. Cada item do
+    /// rascunho acha a sua origem na tabela nova: primeiro pelo nome que o `ALTER` lhe deu (o do rascunho
+    /// `aplicado`, como era ao confirmar, achado pelo `id`), depois pela origem que já tinha, depois pelo
+    /// nome atual. Índice e FK não têm `id`: são pela posição, só quando a lista não mudou desde a
+    /// confirmação. O que não acha vira item novo, para o próximo `ALTER` criá-lo. Os `id`s ficam.
+    pub fn rebasear(&mut self, nova: &Tabela, aplicado: &Rascunho) {
         let colunas: Vec<String> = nova.colunas.iter().map(|c| c.nome.clone()).collect();
         for c in &mut self.colunas {
-            c.origem = origem_em(&colunas, c.origem.as_deref(), &c.coluna.nome);
+            let feito = aplicado.coluna(c.id).map(|x| x.coluna.nome.clone());
+            c.origem = origem_em(&colunas, [feito, c.origem.clone()], &c.coluna.nome);
         }
+        let mesma_lista = aplicado.indices.len() == self.indices.len();
         let indices: Vec<String> = nova.indices.iter().map(|i| i.nome.clone()).collect();
-        for ix in &mut self.indices {
-            ix.origem = origem_em(&indices, ix.origem.as_deref(), &ix.nome);
+        for (i, ix) in self.indices.iter_mut().enumerate() {
+            let feito = mesma_lista.then(|| aplicado.indices[i].nome.clone());
+            ix.origem = origem_em(&indices, [feito, ix.origem.clone()], &ix.nome);
         }
+        let mesma_lista = aplicado.chaves.len() == self.chaves.len();
         let chaves: Vec<String> = nova.chaves_estrangeiras.iter().map(|f| f.nome.clone()).collect();
-        for f in &mut self.chaves {
-            f.origem = origem_em(&chaves, f.origem.as_deref(), &f.nome);
+        for (i, f) in self.chaves.iter_mut().enumerate() {
+            let feito = mesma_lista.then(|| aplicado.chaves[i].nome.clone());
+            f.origem = origem_em(&chaves, [feito, f.origem.clone()], &f.nome);
         }
     }
 
@@ -230,15 +281,41 @@ pub fn com_auto_increment(extra: &str, ligado: bool) -> String {
     partes.join(" ")
 }
 
-/// Origem que um item do rascunho tem na tabela `nova`: o próprio nome original se ainda existe
-/// nela, senão o nome atual se a tabela já o tem (a mudança foi aplicada), senão nada (item novo).
-fn origem_em(nova: &[String], origem: Option<&str>, nome_atual: &str) -> Option<String> {
-    let existe = |n: &str| nova.iter().any(|x| chave_nome(x) == chave_nome(n));
-    match origem {
-        Some(o) if existe(o) => Some(o.to_string()),
-        _ if existe(nome_atual) => nova.iter().find(|x| chave_nome(x) == chave_nome(nome_atual)).cloned(),
-        _ => None,
-    }
+/// Origem que um item tem na tabela `nova`: o primeiro dos `candidatos` (nomes, na ordem de
+/// preferência) que ela tem, senão o nome atual se ela já o tem, senão nada (item novo).
+fn origem_em(nova: &[String], candidatos: [Option<String>; 2], nome_atual: &str) -> Option<String> {
+    let existe = |n: &str| nova.iter().find(|x| chave_nome(x) == chave_nome(n)).cloned();
+    candidatos.iter().flatten().find_map(|n| existe(n)).or_else(|| existe(nome_atual))
+}
+
+/// Rascunho sem os `id`s, para `equivale`: a origem de cada item e o que ele é agora.
+#[derive(Debug, PartialEq, Eq)]
+struct Forma {
+    cabeca: [String; 5],
+    colunas: Vec<(Option<String>, Coluna)>,
+    indices: Vec<IndiceForma>,
+    chaves: Vec<ChaveForma>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct IndiceForma {
+    origem: Option<String>,
+    nome: String,
+    unico: bool,
+    tipo: String,
+    colunas: Vec<(String, Option<u32>, bool)>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct ChaveForma {
+    origem: Option<String>,
+    nome: String,
+    colunas: Vec<String>,
+    tabela_ref: String,
+    /// `true` quando a referência é a própria tabela (pelo nome da coluna); `false` quando é outra.
+    colunas_ref: Vec<(bool, String)>,
+    on_delete: String,
+    on_update: String,
 }
 
 #[cfg(test)]
@@ -306,11 +383,12 @@ mod tests {
             on_update: String::new(),
         });
         r.colunas[0].coluna.nome = "x".into();
+        let aplicado = r.clone();
         // 1ª instrução aplicou: `a` virou `x`, `ix_a` e `fk_b` existem agora.
         let mut nova = tabela("t", vec![coluna("x", "int"), coluna("b", "int")]);
         nova.indices = vec![indice("ix_a", false, &[])];
         nova.chaves_estrangeiras = vec![chave("fk_b", &["b"], "o", &["id"])];
-        r.rebasear(&nova);
+        r.rebasear(&nova, &aplicado);
         assert_eq!(r.colunas[0].origem.as_deref(), Some("x"));
         assert_eq!(r.colunas[1].origem.as_deref(), Some("b"));
         assert_eq!(r.indices[0].origem.as_deref(), Some("ix_a"));
@@ -318,8 +396,49 @@ mod tests {
         // Nada na tabela nova com esse nome: continua item novo.
         let mut vazia = tabela("t", vec![coluna("b", "int")]);
         vazia.indices.clear();
-        r.rebasear(&vazia);
+        r.rebasear(&vazia, &aplicado);
         assert_eq!(r.colunas[0].origem, None);
         assert_eq!(r.indices[0].origem, None);
+    }
+
+    #[test]
+    fn equivale_ignora_os_ids_de_coluna_que_entrou_e_saiu() {
+        let t = tabela("t", vec![coluna("a", "int"), coluna("b", "int")]);
+        let original = Rascunho::de(&t);
+        let mut r = Rascunho::de(&t);
+        let novo = r.adicionar_coluna(coluna("c", "int"));
+        r.colunas.retain(|c| c.id != novo);
+        assert_ne!(r, original, "os ids cresceram: == diria diferença");
+        assert!(r.equivale(&original));
+        r.colunas[0].coluna.tipo = "bigint".into();
+        assert!(!r.equivale(&original));
+    }
+
+    #[test]
+    fn rebasear_acha_a_origem_pelo_nome_aplicado_mesmo_com_edicao_durante_a_execucao() {
+        let mut r = Rascunho::de(&tabela("t", vec![coluna("a", "int")]));
+        r.colunas[0].coluna.nome = "x".into();
+        let aplicado = r.clone();
+        // a pessoa digitou durante a execução: o nome atual já não é o aplicado
+        r.colunas[0].coluna.nome = "xy".into();
+        r.rebasear(&tabela("t", vec![coluna("x", "int")]), &aplicado);
+        assert_eq!(r.colunas[0].origem.as_deref(), Some("x"));
+        // a execução parou antes de renomear: a origem antiga continua valendo
+        let mut r2 = Rascunho::de(&tabela("t", vec![coluna("a", "int")]));
+        r2.colunas[0].coluna.nome = "x".into();
+        let aplicado2 = r2.clone();
+        r2.rebasear(&tabela("t", vec![coluna("a", "int")]), &aplicado2);
+        assert_eq!(r2.colunas[0].origem.as_deref(), Some("a"));
+    }
+
+    #[test]
+    fn rebasear_troca_de_nomes_nao_funde_origens() {
+        let mut r = Rascunho::de(&tabela("t", vec![coluna("a", "int"), coluna("b", "int")]));
+        r.colunas[0].coluna.nome = "b".into();
+        r.colunas[1].coluna.nome = "a".into();
+        let aplicado = r.clone();
+        r.rebasear(&tabela("t", vec![coluna("b", "int"), coluna("a", "int")]), &aplicado);
+        assert_eq!(r.colunas[0].origem.as_deref(), Some("b"));
+        assert_eq!(r.colunas[1].origem.as_deref(), Some("a"));
     }
 }

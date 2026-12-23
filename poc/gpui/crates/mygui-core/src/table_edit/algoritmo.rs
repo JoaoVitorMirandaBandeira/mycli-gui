@@ -7,13 +7,15 @@
 //! "Online DDL" do MariaDB, ainda sem conferência contra esses servidores: onde o nível difere do
 //! MySQL 8.4 verificado, a resposta conservadora é `CopiaTabela`. Versões anteriores ao MySQL 5.7
 //! e ao MariaDB 10.3 também são `CopiaTabela`: não há regra conhecida para elas.
-use super::alterar::{Mudanca, Nulidade, Operacao, Tipo};
+use super::alterar::{Mudanca, Nulidade, Operacao, Prefixo, Tipo};
 
-/// Do mais barato para o mais caro: a ordem derivada é a ordem de comparação.
+/// Do mais barato para o mais caro: a ordem derivada é a ordem de comparação. `PodeCopiar` é a
+/// resposta quando depende de um dado que o editor não tem (o conjunto de caracteres de um VARCHAR).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Nivel {
     Instantaneo,
     NoLugar,
+    PodeCopiar,
     CopiaTabela,
 }
 
@@ -117,6 +119,10 @@ fn copia(versao: Versao, motivo: &str) -> Algoritmo {
     resposta(Nivel::CopiaTabela, versao, motivo)
 }
 
+fn pode_copiar(versao: Versao, motivo: &str) -> Algoritmo {
+    resposta(Nivel::PodeCopiar, versao, motivo)
+}
+
 fn avalia(m: &Mudanca, v: Versao) -> Algoritmo {
     if !m.motor_innodb {
         return copia(v, "o motor não é InnoDB: nenhuma regra de INSTANT ou INPLACE é garantida");
@@ -194,10 +200,6 @@ fn avalia(m: &Mudanca, v: Versao) -> Algoritmo {
             if let Tipo::Trocado = tipo {
                 return copia(v, "\"Changing the column data type\": troca de tipo reescreve a tabela");
             }
-            // Ampliar VARCHAR muda o tamanho do prefixo de comprimento, salvo nos casos cobertos.
-            if let Tipo::VarcharAmpliado { in_place: false } = tipo {
-                return copia(v, "\"Changing the column data type\": ampliar VARCHAR muda o prefixo de tamanho");
-            }
             // Coluna gerada: a expressão ou o armazenamento mudam o valor de cada linha.
             if *gerada {
                 return copia(v, "coluna gerada com expressão ou armazenamento trocados: tratado como cópia");
@@ -209,6 +211,22 @@ fn avalia(m: &Mudanca, v: Versao) -> Algoritmo {
             // AUTO_INCREMENT ligado ou desligado: tratado como cópia por cautela.
             if *auto_incremento {
                 return copia(v, "AUTO_INCREMENT ligado ou desligado: tratado como cópia por cautela");
+            }
+            // Ampliar VARCHAR: copia quando o prefixo de comprimento muda; sem o conjunto, não se sabe.
+            match tipo {
+                Tipo::VarcharAmpliado { prefixo: Prefixo::Muda } => {
+                    return copia(
+                        v,
+                        "\"Changing the column data type\": ampliar VARCHAR passa de 255 bytes e muda o prefixo de tamanho",
+                    );
+                }
+                Tipo::VarcharAmpliado { prefixo: Prefixo::Desconhecido } => {
+                    return pode_copiar(
+                        v,
+                        "\"Changing the column data type\": ampliar VARCHAR num conjunto de caracteres que o editor não conhece: pode passar de 255 bytes",
+                    );
+                }
+                _ => {}
             }
             match nulidade {
                 Nulidade::Igual => {}
@@ -239,6 +257,15 @@ fn avalia(m: &Mudanca, v: Versao) -> Algoritmo {
                 }
                 // "Reordering columns": reconstrói a tabela, sem cópia completa.
                 return no_lugar(v, "\"Reordering columns\": a mudança de posição reconstrói a tabela");
+            }
+            if let Tipo::VarcharAmpliado { prefixo: Prefixo::Igual } = tipo
+                && !*padrao
+                && !*outro
+            {
+                return no_lugar(
+                    v,
+                    "\"Changing the column data type\": ampliar VARCHAR sem mudar o prefixo de tamanho: feito sem copiar a tabela, mas não é instantâneo",
+                );
             }
             if *padrao || *outro || matches!(tipo, Tipo::VarcharAmpliado { .. }) {
                 return no_lugar(v, "alteração de padrão, comentário ou VARCHAR coberto: reconstrói sem copiar");
@@ -427,8 +454,9 @@ mod tests {
     fn troca_de_tipo_collation_auto_increment_e_varchar_grande_copiam() {
         let v = Versao::mysql(8, 4, 0);
         assert_eq!(nivel(muda(altera(Tipo::Trocado)), v), Nivel::CopiaTabela);
-        assert_eq!(nivel(muda(altera(Tipo::VarcharAmpliado { in_place: false })), v), Nivel::CopiaTabela);
-        assert_eq!(nivel(muda(altera(Tipo::VarcharAmpliado { in_place: true })), v), Nivel::NoLugar);
+        assert_eq!(nivel(muda(altera(Tipo::VarcharAmpliado { prefixo: Prefixo::Muda })), v), Nivel::CopiaTabela);
+        assert_eq!(nivel(muda(altera(Tipo::VarcharAmpliado { prefixo: Prefixo::Igual })), v), Nivel::NoLugar);
+        assert_eq!(nivel(muda(altera(Tipo::VarcharAmpliado { prefixo: Prefixo::Desconhecido })), v), Nivel::PodeCopiar);
         let collation = Op::AlterarColuna {
             tipo: Tipo::Igual,
             nulidade: Nulidade::Igual,

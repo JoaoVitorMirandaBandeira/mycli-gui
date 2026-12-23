@@ -5,14 +5,16 @@ mod algoritmo;
 mod alterar;
 mod padrao;
 mod rascunho;
+mod sobras;
 mod validar;
 
 pub use algoritmo::{Algoritmo, Nivel, Servidor, Versao, algoritmo};
-pub use alterar::{Alteracao, Mudanca, Nulidade, Operacao, Tipo, alterar, criar};
+pub use alterar::{Alteracao, Mudanca, Nulidade, Operacao, Prefixo, Tipo, alterar, criar};
 pub use padrao::{Escolha, EscolhaError};
 pub use rascunho::{
     Alvo, ChaveRascunho, ColunaIndiceRascunho, ColunaRascunho, IndiceRascunho, Rascunho, com_auto_increment,
 };
+pub use sobras::{Item, Sobra, perdas, sobras as sobras_do_show_create};
 pub use validar::{Onde, Problema, validar};
 
 /// Motivo de recusa do rascunho ao gerar SQL.

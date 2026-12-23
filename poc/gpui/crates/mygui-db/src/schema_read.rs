@@ -9,6 +9,7 @@ use mygui_core::schema_diff::{
     Banco, ChaveEstrangeira, Codigo, Coluna, ColunaGerada, ColunaIndice, Indice, Padrao, Tabela, TipoCodigo,
 };
 use mygui_core::sql::{Token, TokenKind, lex};
+use mygui_core::table_edit::{Sobra, sobras_do_show_create};
 use mysql::Conn;
 use mysql::prelude::Queryable;
 
@@ -239,18 +240,22 @@ type TriplaRow = (Option<String>, Option<String>, Option<String>);
 type ParRow = (Option<String>, Option<String>);
 
 /// Uma tabela lida para o editor de tabela (#35): o modelo dela, o que ficou de fora (bloqueia
-/// alterar) e os nomes dos triggers (só avisam, o `ALTER` não os apaga).
+/// alterar), os nomes dos triggers (só avisam, o `ALTER` não os apaga) e os atributos que o modelo
+/// não lê (`sobras`, `None` quando o `SHOW CREATE` não se lê: então nada se garante).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LeituraTabela {
     pub tabela: Tabela,
     pub avisos: Vec<String>,
     pub gatilhos: Vec<String>,
+    pub sobras: Option<Vec<Sobra>>,
 }
 
 /// Modelo lido com o filtro (`somente`) aplicado, e os nomes dos triggers das tabelas lidas.
 struct Modelo {
     leitura: Leitura,
     gatilhos: Vec<String>,
+    /// Por tabela lida com filtro: o que o `SHOW CREATE` tem e o modelo não lê (`None` se ilegível).
+    sobras: HashMap<String, Option<Vec<Sobra>>>,
 }
 
 /// Parâmetros das consultas: o banco duas vezes (o `=` e o `BINARY`), e a tabela se houver filtro.
@@ -272,9 +277,13 @@ impl Session {
     /// Lê uma tabela base de `db` pelas mesmas consultas de `ler_banco`, filtradas pela tabela (sem
     /// views, rotinas nem events). `None` quando a tabela não existe. Sem permissão no banco é erro.
     pub fn ler_tabela(&mut self, db: &str, tabela: &str) -> DbResult<Option<LeituraTabela>> {
-        let modelo = self.ler_modelo(db, Some(tabela))?;
-        let achada = modelo.leitura.banco.tabelas.into_iter().find(|t| t.nome == tabela);
-        Ok(achada.map(|tabela| LeituraTabela { tabela, avisos: modelo.leitura.avisos, gatilhos: modelo.gatilhos }))
+        let Modelo { leitura: Leitura { banco, avisos }, gatilhos, mut sobras } = self.ler_modelo(db, Some(tabela))?;
+        let achada = banco.tabelas.into_iter().find(|t| t.nome == tabela);
+        Ok(achada.map(|tabela| {
+            // sem entrada, a tabela não teve `SHOW CREATE` lido: não garantido
+            let sobras = sobras.remove(&tabela.nome).flatten();
+            LeituraTabela { tabela, avisos, gatilhos, sobras }
+        }))
     }
 
     fn ler_modelo(&mut self, db: &str, somente: Option<&str>) -> DbResult<Modelo> {
@@ -382,12 +391,24 @@ impl Session {
             nomes.dedup();
             nomes
         };
+        // Com filtro (editor de tabela), o `SHOW CREATE` da tabela é sempre lido: dele saem os
+        // atributos que o modelo não lê (`sobras`). Sem ele, o que sobra não se garante.
+        let mut sobras = HashMap::new();
+        let mut creates = tabelas_com_expressao;
+        if let Some(tabela) = somente
+            && !creates.iter().any(|t| t == tabela)
+        {
+            creates.push(tabela.to_string());
+        }
         let mut expressoes = HashMap::new();
-        for tabela in tabelas_com_expressao {
+        for tabela in creates {
             let texto = match show_create_table_sql(Some(db), &tabela) {
                 Some(sql) => ler_show_create_tabela(conn, &sql)?,
                 None => None,
             };
+            if somente.is_some() {
+                sobras.insert(tabela.clone(), texto.as_deref().and_then(sobras_do_show_create));
+            }
             expressoes.insert(tabela, texto.as_deref().and_then(extrair_expressoes_show_create));
         }
 
@@ -589,7 +610,7 @@ impl Session {
             definicoes,
             expressoes,
         };
-        Ok(Modelo { leitura: montar_banco(db, mariadb, dados), gatilhos })
+        Ok(Modelo { leitura: montar_banco(db, mariadb, dados), gatilhos, sobras })
     }
 }
 

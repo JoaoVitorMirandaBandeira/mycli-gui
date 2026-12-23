@@ -31,6 +31,12 @@ pub type Bloqueio = Rc<dyn Fn(&App) -> Option<&'static str>>;
 /// Colunas de um índice como `(id, nome)`, escolhidas ou disponíveis.
 type ListaColunas = Vec<(usize, String)>;
 
+// Maior número de linhas que a lista de colunas desenhou num quadro (só nos testes).
+#[cfg(test)]
+thread_local! {
+    static LINHAS_DESENHADAS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Para a lateral e a janela: o que a tela pede ao dono.
 #[derive(Debug, Clone)]
 pub enum EditorEvent {
@@ -57,6 +63,8 @@ struct Plano {
     base: Option<LeituraTabela>,
     /// Nome da tabela no servidor hoje (é o que a pessoa digita em Produção).
     atual: String,
+    /// O rascunho que gerou as instruções: depois de aplicar, é com ele que se vê o que ficou.
+    aplicado: Rascunho,
 }
 
 /// Campos de texto da tela. Cada um é observado: o que a pessoa digita vai para o rascunho.
@@ -93,12 +101,18 @@ pub struct TabelaEditor {
     indice: Option<usize>,
     chave: Option<usize>,
     campos: Campos,
+    /// Foco ainda por dar: a tela o pega no primeiro desenho (o campo raiz só existe depois dele).
+    focar_ao_abrir: bool,
     /// Erro do campo que a pessoa está editando (padrão recusado, chave inválida).
     erro_campo: Option<String>,
     mensagem: Option<(bool, SharedString)>,
     aplicando: Option<Arc<Cancelamento>>,
     /// A tabela mudou por fora: o botão Recarregar aparece.
     recarregar_oferecido: bool,
+    /// A conexão caiu numa instrução e a tabela não pôde ser relida: nova aplicação espera Recarregar.
+    bloqueio_incerto: Option<String>,
+    /// Erro da confirmação de Produção (nome digitado errado), mostrado dentro do diálogo.
+    confirmacao_erro: Option<Entity<Option<SharedString>>>,
     foco: FocusHandle,
     _tarefa: Task<()>,
     _subs: Vec<Subscription>,
@@ -130,6 +144,17 @@ fn valores_chave(r: &Rascunho, i: usize) -> Option<(String, String, String, Stri
 /// Mesmo servidor, banco e usuário (a senha não entra: digitá-la não muda o destino).
 fn mesmo_destino(a: &ConnInfo, b: &ConnInfo) -> bool {
     a.host == b.host && a.port == b.port && a.user == b.user && a.db == b.db && a.ssh_host == b.ssh_host
+}
+
+/// Motivo do rodapé quando não há nada a aplicar (cor neutra: não é erro).
+const SEM_MUDANCAS: &str = "Nada para aplicar: não há mudanças.";
+
+/// Em Produção, o nome digitado na confirmação tem de ser o da tabela. `None` = pode executar.
+fn conferir_nome(digitado: Option<&str>, atual: &str) -> Option<String> {
+    match digitado {
+        Some(d) if d != atual => Some(format!("Digite exatamente `{atual}` para confirmar.")),
+        _ => None,
+    }
 }
 
 impl TabelaEditor {
@@ -192,10 +217,13 @@ impl TabelaEditor {
             indice: None,
             chave: None,
             campos,
+            focar_ao_abrir: true,
             erro_campo: None,
             mensagem: None,
             aplicando: None,
             recarregar_oferecido: false,
+            bloqueio_incerto: None,
+            confirmacao_erro: None,
             foco: cx.focus_handle(),
             _tarefa: Task::ready(()),
             _subs: subs,
@@ -449,6 +477,9 @@ impl TabelaEditor {
         if let Some(m) = (self.bloqueio_externo)(cx) {
             return Some(m.into());
         }
+        if let Some(m) = &self.bloqueio_incerto {
+            return Some(m.clone());
+        }
         if let Some(e) = &self.erro_campo {
             return Some(format!("Corrija o campo destacado: {e}"));
         }
@@ -459,7 +490,7 @@ impl TabelaEditor {
             return Some(b.clone());
         }
         if r.instrucoes.is_empty() {
-            return Some("Nada para aplicar: não há mudanças.".into());
+            return Some(SEM_MUDANCAS.into());
         }
         None
     }
@@ -474,6 +505,18 @@ impl TabelaEditor {
         (!r.instrucoes.is_empty()).then(|| r.instrucoes.join("\n\n"))
     }
 
+    /// O plano do que está na tela agora (o que a confirmação mostra e a execução roda).
+    fn plano_atual(&self) -> Option<Plano> {
+        let r = self.resumo()?;
+        let e = self.edicao.as_ref()?;
+        Some(Plano {
+            instrucoes: r.instrucoes.clone(),
+            base: e.lida.clone(),
+            atual: e.nome_atual().to_string(),
+            aplicado: e.rascunho.clone(),
+        })
+    }
+
     /// Abre a confirmação. Mudança que perde dados pede uma confirmação própria antes.
     fn pedir_aplicacao(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(motivo) = self.motivo_de_nao_aplicar(cx) {
@@ -481,8 +524,7 @@ impl TabelaEditor {
             return;
         }
         let Some(r) = self.resumo() else { return };
-        let Some(e) = &self.edicao else { return };
-        let plano = Plano { instrucoes: r.instrucoes.clone(), base: e.lida.clone(), atual: e.nome_atual().to_string() };
+        let Some(plano) = self.plano_atual() else { return };
         if r.perde_dados() {
             let perdas: Vec<String> =
                 r.mudancas.iter().filter(|m| m.perde_dados).map(|m| m.descricao.clone()).collect();
@@ -527,13 +569,16 @@ impl TabelaEditor {
     fn confirmar_sql(&mut self, plano: Plano, window: &mut Window, cx: &mut Context<Self>) {
         let producao = self.e_producao(cx);
         let typed = producao.then(|| cx.new(|cx| InputState::new(window, cx).placeholder("Nome da tabela")));
+        let erro: Entity<Option<SharedString>> = cx.new(|_| None);
+        self.confirmacao_erro = Some(erro.clone());
         let weak = cx.entity().downgrade();
         let sql = plano.instrucoes.join("\n\n");
         let atual = plano.atual.clone();
         window.open_dialog(cx, move |dialog, _, cx| {
             let p = Palette::of(cx);
-            let (weak, sql, atual, typed, plano) =
-                (weak.clone(), sql.clone(), atual.clone(), typed.clone(), plano.clone());
+            let (weak, sql, atual, typed, plano, erro) =
+                (weak.clone(), sql.clone(), atual.clone(), typed.clone(), plano.clone(), erro.clone());
+            let motivo = erro.read(cx).clone();
             let mut corpo = div().flex().flex_col().gap_2().child(
                 div()
                     .id("sql-confirmacao")
@@ -551,7 +596,11 @@ impl TabelaEditor {
             if let Some(input) = &typed {
                 corpo = corpo
                     .child(div().child(format!("Produção: digite exatamente `{atual}` para confirmar.")))
-                    .child(Input::new(input));
+                    .child(div().debug_selector(|| "sql-nome".into()).child(Input::new(input)));
+            }
+            // o erro fica dentro do diálogo: é ali que a pessoa está olhando
+            if let Some(m) = motivo {
+                corpo = corpo.child(div().debug_selector(|| "sql-erro".into()).text_color(p.err).child(m));
             }
             dialog
                 .title(format!("Aplicar alteração em {atual}?"))
@@ -568,21 +617,48 @@ impl TabelaEditor {
                                 .child("Cancelar")
                                 .on_click(|_, window, cx| window.close_dialog(cx)),
                         )
-                        .child(primary("sql-run", &p).child("Executar").on_click(move |_, window, cx| {
-                            let digitado = typed.as_ref().map(|i| i.read(cx).value().to_string());
-                            if digitado.is_some_and(|d| d != atual) {
-                                let atual = atual.clone();
-                                _ = weak.update(cx, |t, cx| {
-                                    t.dizer(true, format!("Digite exatamente `{atual}` para confirmar."), cx)
-                                });
-                                return;
-                            }
-                            window.close_dialog(cx);
-                            let plano = plano.clone();
-                            _ = weak.update(cx, |t, cx| t.executar_confirmado(plano, window, cx));
-                        })),
+                        .child(
+                            primary("sql-run", &p).debug_selector(|| "sql-executar".into()).child("Executar").on_click(
+                                move |_, window, cx| {
+                                    let digitado = typed.as_ref().map(|i| i.read(cx).value().to_string());
+                                    let fechar = weak
+                                        .update(cx, |t, cx| {
+                                            t.executar_se_confere(plano.clone(), digitado.as_deref(), window, cx)
+                                        })
+                                        .unwrap_or(false);
+                                    if fechar {
+                                        window.close_dialog(cx);
+                                    }
+                                },
+                            ),
+                        ),
                 )
         });
+    }
+
+    /// Clique em "Executar" da confirmação. Em Produção, o nome digitado tem de ser o da tabela: se
+    /// não for, o motivo vai para dentro do diálogo (que continua aberto) e nada roda. Devolve se o
+    /// diálogo deve fechar.
+    fn executar_se_confere(
+        &mut self,
+        plano: Plano,
+        digitado: Option<&str>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let motivo = conferir_nome(digitado, &plano.atual);
+        if let Some(erro) = &self.confirmacao_erro {
+            erro.update(cx, |e, cx| {
+                *e = motivo.clone().map(Into::into);
+                cx.notify();
+            });
+        }
+        if motivo.is_some() {
+            window.refresh();
+            return false;
+        }
+        self.executar_confirmado(plano, window, cx);
+        true
     }
 
     /// Roda o plano confirmado. Confere de novo o destino e se o SQL ainda é o confirmado.
@@ -606,11 +682,11 @@ impl TabelaEditor {
             let mut destino = destino;
             let inicio = Instant::now();
             let d = aplicar(&mut destino, plano.base.as_ref(), &nome_novo, &plano.instrucoes);
-            (d, inicio.elapsed().as_millis() as u64, plano.instrucoes)
+            (d, inicio.elapsed().as_millis() as u64, plano.instrucoes, plano.aplicado)
         });
         self._tarefa = cx.spawn_in(window, async move |this, cx| {
-            let (d, ms, instrucoes) = work.await;
-            _ = this.update_in(cx, |this, window, cx| this.concluir(d, ms, &instrucoes, window, cx));
+            let (d, ms, instrucoes, aplicado) = work.await;
+            _ = this.update_in(cx, |this, window, cx| this.concluir(d, ms, &instrucoes, &aplicado, window, cx));
         });
         cx.notify();
     }
@@ -622,7 +698,27 @@ impl TabelaEditor {
         cx.background_spawn(async move { cancel.cancelar(&info) }).detach();
     }
 
-    fn concluir(&mut self, d: Desfecho, ms: u64, instrucoes: &[String], window: &mut Window, cx: &mut Context<Self>) {
+    /// Põe a tabela relida como base do rascunho e segue a coluna selecionada para o id novo.
+    /// `completo`: a aplicação terminou toda (senão o rascunho só é rebaseado, sem trocar).
+    fn adotar(&mut self, t: &LeituraTabela, aplicado: &Rascunho, completo: bool) {
+        let Some(e) = &mut self.edicao else { return };
+        let mapa =
+            if completo { e.depois_de_aplicar(t.clone(), aplicado) } else { e.depois_de_parar(t.clone(), aplicado) };
+        if let Some(id) = self.coluna {
+            self.coluna = mapa.iter().find(|(antes, _)| *antes == id).map(|(_, depois)| *depois);
+        }
+    }
+
+    /// Conclui a aplicação. `aplicado` é o rascunho que gerou `instrucoes`.
+    fn concluir(
+        &mut self,
+        d: Desfecho,
+        ms: u64,
+        instrucoes: &[String],
+        aplicado: &Rascunho,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.aplicando = None;
         let alias = self.connection.read(cx).alias.clone().unwrap_or_default();
         let db = self.db.clone();
@@ -634,9 +730,8 @@ impl TabelaEditor {
                 executadas = instrucoes.len();
                 match tabela {
                     Ok(Some(t)) => {
-                        if let Some(e) = &mut self.edicao {
-                            e.depois_de_aplicar(t.clone());
-                        }
+                        self.bloqueio_incerto = None;
+                        self.adotar(t, aplicado, true);
                         self.dizer(false, "Alteração aplicada. A tabela foi relida.", cx);
                     }
                     Ok(None) => self.dizer(true, "Aplicada, mas a tabela não foi encontrada ao relê-la.", cx),
@@ -652,35 +747,81 @@ impl TabelaEditor {
                 };
                 self.dizer(true, texto, cx);
             }
-            Desfecho::Parou { aplicadas, mensagem, cancelada, tabela } => {
+            Desfecho::Parou { aplicadas, mensagem, cancelada, incerta, tabela } => {
                 executadas = *aplicadas + usize::from(!cancelada);
                 let total = instrucoes.len();
                 let quem = if *cancelada { "Cancelado" } else { "Parou com erro" };
-                if criando && *aplicadas == 0 {
-                    self.dizer(true, format!("{quem} na primeira instrução: a tabela não foi criada. {mensagem}"), cx);
+                let instrucao = aplicadas + 1;
+                let texto = if *incerta {
+                    format!(
+                        "A conexão caiu na instrução {instrucao} de {total}: não se sabe se ela foi aplicada. {mensagem}"
+                    )
+                } else if *aplicadas == 0 {
+                    let estado = if criando { "a tabela não foi criada." } else { "nada foi aplicado." };
+                    format!("{quem} na primeira instrução: {estado} {mensagem}")
                 } else {
-                    let texto = if *aplicadas == 0 {
-                        format!("{quem} na primeira instrução: nada foi aplicado. {mensagem}")
-                    } else {
-                        format!(
-                            "{quem} na instrução {} de {total}: as {aplicadas} anteriores já estão aplicadas. {mensagem}",
-                            aplicadas + 1
-                        )
-                    };
+                    format!(
+                        "{quem} na instrução {instrucao} de {total}: as {aplicadas} anteriores já estão aplicadas. {mensagem}"
+                    )
+                };
+                // criar que falhou logo, sem conexão caída: não relê, o nome pode ser de outra tabela
+                let sem_reler = criando && !incerta && *aplicadas == 0;
+                // criar com conexão caída: a tabela com o nome pode ser a que a aplicação criou ou
+                // de outra pessoa, e o rascunho não a descreve. Não se adota.
+                let criacao_incerta = criando && *incerta && *aplicadas == 0;
+                let mut bloquear = false;
+                if sem_reler {
+                    self.dizer(true, texto, cx);
+                } else {
                     match tabela {
-                        Ok(Some(t)) => {
-                            if let Some(e) = &mut self.edicao {
-                                e.depois_de_aplicar(t.clone());
-                            }
-                            self.dizer(true, format!("{texto} A tabela foi relida; o rascunho continua aberto."), cx);
+                        Ok(Some(t)) if !criacao_incerta => {
+                            let parada_no_lugar =
+                                *incerta && self.edicao.as_ref().and_then(|e| e.lida.as_ref()) == Some(t);
+                            self.bloqueio_incerto = None;
+                            self.adotar(t, aplicado, false);
+                            let nota = if parada_no_lugar {
+                                " A tabela ainda está como antes: o servidor pode estar executando a instrução."
+                            } else {
+                                ""
+                            };
+                            self.dizer(
+                                true,
+                                format!("{texto} A tabela foi relida; o rascunho continua aberto.{nota}"),
+                                cx,
+                            );
                         }
-                        Ok(None) => self.dizer(true, format!("{texto} A tabela não foi encontrada ao relê-la."), cx),
-                        Err(e) => self.dizer(
-                            true,
-                            format!("{texto} Não consegui reler a tabela ({e}): releia antes de continuar."),
-                            cx,
-                        ),
+                        Ok(Some(t)) => {
+                            bloquear = true;
+                            self.dizer(
+                                true,
+                                format!(
+                                    "{texto} Existe uma tabela `{}` no banco, mas não se sabe se foi esta aplicação que a criou: não a adotei.",
+                                    t.tabela.nome
+                                ),
+                                cx,
+                            );
+                        }
+                        Ok(None) if criacao_incerta => self.dizer(true, "A tabela não existe agora.", cx),
+                        Ok(None) => {
+                            bloquear = *incerta;
+                            self.dizer(true, format!("{texto} A tabela não foi encontrada ao relê-la."), cx);
+                        }
+                        Err(e) => {
+                            bloquear = *incerta;
+                            self.dizer(
+                                true,
+                                format!("{texto} Não consegui reler a tabela ({e}): releia antes de continuar."),
+                                cx,
+                            );
+                        }
                     }
+                }
+                if bloquear {
+                    self.bloqueio_incerto = Some(
+                        "A conexão caiu numa instrução e a tabela não pôde ser conferida: Recarregar antes de aplicar de novo."
+                            .into(),
+                    );
+                    self.recarregar_oferecido = true;
                 }
             }
             Desfecho::NaoConferiu(e) => {
@@ -699,7 +840,10 @@ impl TabelaEditor {
             self.connection.update(cx, |c, cx| c.reload(cx));
         }
         self.carregar_campos_tabela(window, cx);
-        self.carregar_campos_item(window, cx);
+        // com um campo inválido na tela, o texto que a pessoa digitou fica como está
+        if self.erro_campo.is_none() {
+            self.carregar_campos_item(window, cx);
+        }
     }
 
     /// Recarregar. Com rascunho, pede confirmação: a tabela mudou por fora, e aplicar o rascunho
@@ -707,6 +851,11 @@ impl TabelaEditor {
     fn recarregar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.aplicando.is_some() {
             self.dizer(true, "Espere a aplicação terminar.", cx);
+            return;
+        }
+        // criar: só confere se o nome ficou livre; nunca descarta o rascunho
+        if self.edicao.as_ref().is_some_and(|e| e.lida.is_none()) {
+            self.conferir_nome_criado(window, cx);
             return;
         }
         if !self.sujo() {
@@ -721,17 +870,21 @@ impl TabelaEditor {
                 .title("Descartar o rascunho e recarregar a tabela?")
                 .w(px(480.))
                 .on_ok(|_, _, _| false)
-                .child(div().child(
-                    "A tabela mudou por fora. Recarregar descarta as mudanças do rascunho, para não aplicar por cima do que mudou.",
-                ))
+                .child(
+                    div().child(
+                        "Recarregar descarta as mudanças do rascunho e traz o estado atual da tabela no servidor.",
+                    ),
+                )
                 .footer(
                     div()
                         .flex()
                         .justify_end()
                         .gap_2()
-                        .child(button("reload-manter", &p).child("Manter o rascunho").on_click(|_, window, cx| {
-                            window.close_dialog(cx)
-                        }))
+                        .child(
+                            button("reload-manter", &p)
+                                .child("Manter o rascunho")
+                                .on_click(|_, window, cx| window.close_dialog(cx)),
+                        )
                         .child(button("reload-descartar", &p).child("Descartar e recarregar").on_click(
                             move |_, window, cx| {
                                 window.close_dialog(cx);
@@ -742,20 +895,56 @@ impl TabelaEditor {
         });
     }
 
-    /// Relê a tabela e começa um rascunho novo a partir dela.
-    fn recarregar_sem_rascunho(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some((db, nome, versao)) = self
-            .edicao
-            .as_ref()
-            .filter(|e| e.lida.is_some())
-            .map(|e| (e.db.clone(), e.nome_atual().to_string(), e.versao))
-        else {
+    /// Criar, depois de uma conexão caída: vê se o nome está livre. Não adota tabela nenhuma (ela
+    /// pode não ser desta edição); só libera a aplicação quando o nome não existe.
+    fn conferir_nome_criado(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((db, nome)) = self.edicao.as_ref().map(|e| (e.db.clone(), e.nome_atual().to_string())) else {
             return;
         };
         let info = self.info.clone();
         let work = cx.background_spawn(async move {
             let mut s = Session::connect(&info).map_err(|e| e.to_string())?;
-            s.ler_tabela(&db, &nome).map_err(|e| e.to_string())
+            s.ler_tabela(&db, &nome).map(|t| t.is_some()).map_err(|e| e.to_string())
+        });
+        self._tarefa = cx.spawn_in(window, async move |this, cx| {
+            let r = work.await;
+            _ = this.update_in(cx, |this, _, cx| match r {
+                Ok(false) => {
+                    this.bloqueio_incerto = None;
+                    this.recarregar_oferecido = false;
+                    this.dizer(false, "Nenhuma tabela com esse nome: a aplicação pode ser feita de novo.", cx);
+                }
+                Ok(true) => this.dizer(
+                    true,
+                    "Existe uma tabela com esse nome, mas não se sabe se foi esta aplicação que a criou: não a adotei. Troque o nome ou confira no servidor.",
+                    cx,
+                ),
+                Err(e) => this.dizer(true, format!("Não consegui conferir o nome: {e}"), cx),
+            });
+        });
+    }
+
+    /// Relê a tabela e começa um rascunho novo a partir dela.
+    fn recarregar_sem_rascunho(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((db, nome, novo, versao)) = self
+            .edicao
+            .as_ref()
+            .filter(|e| e.lida.is_some())
+            .map(|e| (e.db.clone(), e.nome_atual().to_string(), e.rascunho.nome.clone(), e.versao))
+        else {
+            return;
+        };
+        // com a conexão caída numa instrução, o RENAME pode ter passado: o nome antigo sumiu e a
+        // tabela está com o nome do rascunho (o mesmo critério de `aplicar`)
+        let tentar_novo = self.bloqueio_incerto.is_some();
+        let info = self.info.clone();
+        let work = cx.background_spawn(async move {
+            let mut s = Session::connect(&info).map_err(|e| e.to_string())?;
+            let lida = s.ler_tabela(&db, &nome).map_err(|e| e.to_string())?;
+            match lida {
+                None if tentar_novo && novo != nome => s.ler_tabela(&db, &novo).map_err(|e| e.to_string()),
+                outro => Ok(outro),
+            }
         });
         self._tarefa = cx.spawn_in(window, async move |this, cx| {
             let r = work.await;
@@ -764,6 +953,7 @@ impl TabelaEditor {
                     let db = this.db.clone();
                     this.edicao = Some(Edicao::de(&db, lida, versao));
                     this.recarregar_oferecido = false;
+                    this.bloqueio_incerto = None;
                     this.coluna = None;
                     this.indice = None;
                     this.chave = None;
@@ -778,7 +968,8 @@ impl TabelaEditor {
         });
     }
 
-    /// Foco da tela: quem abre a tela o usa para mandar o teclado para ela.
+    /// Foco da tela (o teste confere que ele está com a tela logo ao abrir).
+    #[cfg(test)]
     pub fn foco(&self) -> FocusHandle {
         self.foco.clone()
     }
@@ -828,8 +1019,9 @@ impl TabelaEditor {
         }
     }
 
+    /// Há rascunho a guardar: mudança na tabela ou texto inválido ainda digitado num campo.
     pub fn sujo(&self) -> bool {
-        self.edicao.as_ref().is_some_and(|e| e.sujo())
+        self.erro_campo.is_some() || self.edicao.as_ref().is_some_and(|e| e.sujo())
     }
 
     /// Há uma aplicação rodando (a janela não deve fechar nem a tela sair).
@@ -839,7 +1031,11 @@ impl TabelaEditor {
 }
 
 impl Render for TabelaEditor {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // ao abrir, o teclado vai para a tela já desenhada (Tab e digitação sem clicar antes)
+        if std::mem::take(&mut self.focar_ao_abrir) {
+            window.focus(&self.foco, cx);
+        }
         let p = Palette::of(cx);
         let db = self.edicao.as_ref().map_or(self.db.as_str(), |e| e.db.as_str());
         let titulo = match &self.tabela {
@@ -966,6 +1162,7 @@ impl TabelaEditor {
                     .gap_3()
                     .px_3()
                     .child(div().flex_1().min_w_0().min_h_0().flex().flex_col().child(conteudo))
+                    .debug_selector(|| "editor-corpo".into())
                     .child(painel),
             )
             .child(rodape)
@@ -996,6 +1193,8 @@ impl TabelaEditor {
             total,
             cx.processor(move |_, range: std::ops::Range<usize>, _, cx| {
                 let p = Palette::of(cx);
+                #[cfg(test)]
+                LINHAS_DESENHADAS.with(|c| c.set(c.get().max(range.len())));
                 range
                     .map(|i| {
                         let (id, nome, tipo, nulo, ai, gerada) = linhas[i].clone();
@@ -1011,9 +1210,14 @@ impl TabelaEditor {
                             .cursor_pointer()
                             .when(sel, |d| d.bg(p.bg3))
                             .on_click(cx.listener(move |this, _, window, cx| this.selecionar_coluna(id, window, cx)))
-                            .child(div().flex_1().truncate().child(nome))
-                            .child(div().w(px(160.)).truncate().text_color(p.mut_).child(tipo))
-                            .child(div().w(px(56.)).text_color(p.mut_).child(if nulo { "NULL" } else { "NOT NULL" }))
+                            .child(div().flex_1().min_w_0().truncate().child(nome))
+                            .child(div().w(px(160.)).flex_none().truncate().text_color(p.mut_).child(tipo))
+                            // "NOT NULL" é a palavra mais larga: largura fixa e sem quebra de linha
+                            .child(div().w(px(80.)).flex_none().whitespace_nowrap().text_color(p.mut_).child(if nulo {
+                                "NULL"
+                            } else {
+                                "NOT NULL"
+                            }))
                             .children(ai.then(|| div().text_color(p.ok).child("AI")))
                             .children(gerada.then(|| div().text_color(p.warn).child("gerada")))
                             .into_any_element()
@@ -1021,7 +1225,8 @@ impl TabelaEditor {
                     .collect::<Vec<_>>()
             }),
         )
-        .h(px(220.))
+        .flex_1()
+        .min_h(px(120.))
         .border_1()
         .border_color(p.line)
         .rounded(px(6.));
@@ -1066,8 +1271,27 @@ impl TabelaEditor {
                 },
             )));
 
+        // lista e formulário dividem a altura que sobra; o formulário rola sozinho, e o rodapé
+        // (fora desta área) nunca é coberto
         let formulario = self.formulario_coluna(p, campos, cx);
-        div().flex().flex_col().gap_2().child(acoes).child(lista).child(formulario).into_any_element()
+        div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .gap_2()
+            .child(acoes)
+            .child(lista)
+            .child(
+                div()
+                    .id("coluna-formulario")
+                    .debug_selector(|| "coluna-formulario".into())
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .child(formulario),
+            )
+            .into_any_element()
     }
 
     fn formulario_coluna(&mut self, p: &Palette, campos: &Campos, cx: &mut Context<Self>) -> AnyElement {
@@ -1119,8 +1343,12 @@ impl TabelaEditor {
             .border_1()
             .border_color(p.line)
             .rounded(px(6.))
-            .child(campo_texto("Nome da coluna", &campos.col_nome, p))
-            .child(campo_texto("Tipo", &campos.col_tipo, p))
+            .child(div().debug_selector(|| "campo-col-nome".into()).child(campo_texto(
+                "Nome da coluna",
+                &campos.col_nome,
+                p,
+            )))
+            .child(div().debug_selector(|| "campo-col-tipo".into()).child(campo_texto("Tipo", &campos.col_tipo, p)))
             .child(
                 div()
                     .flex()
@@ -1310,7 +1538,17 @@ impl TabelaEditor {
                     .into_any_element()
             }
         };
-        div().flex().flex_col().gap_2().child(acoes).child(lista).child(detalhe).into_any_element()
+        // a lista tem altura limitada; o detalhe rola dentro da altura que sobra (o rodapé não é coberto)
+        div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .gap_2()
+            .child(acoes)
+            .child(div().id("lista-itens").max_h(px(160.)).overflow_y_scroll().child(lista))
+            .child(div().id("detalhe-item").flex_1().min_h_0().overflow_y_scroll().child(detalhe))
+            .into_any_element()
     }
 
     fn aba_chaves(&mut self, p: &Palette, campos: &Campos, cx: &mut Context<Self>) -> AnyElement {
@@ -1390,7 +1628,17 @@ impl TabelaEditor {
             }
             _ => div().text_color(p.mut_).child("Selecione uma chave estrangeira.").into_any_element(),
         };
-        div().flex().flex_col().gap_2().child(acoes).child(lista).child(detalhe).into_any_element()
+        // a lista tem altura limitada; o detalhe rola dentro da altura que sobra (o rodapé não é coberto)
+        div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .gap_2()
+            .child(acoes)
+            .child(div().id("lista-itens").max_h(px(160.)).overflow_y_scroll().child(lista))
+            .child(div().id("detalhe-item").flex_1().min_h_0().overflow_y_scroll().child(detalhe))
+            .into_any_element()
     }
 
     /// Painel da direita: bloqueios, problemas, avisos, mudanças, algoritmo e o SQL.
@@ -1405,14 +1653,21 @@ impl TabelaEditor {
                 m.descricao
             ))
         });
+        let motivo = r.algoritmo.as_ref().map(|a| a.motivo.clone()).unwrap_or_default();
         let copia = r.copia_tabela().then(|| {
-            let motivo = r.algoritmo.as_ref().map(|a| a.motivo.clone()).unwrap_or_default();
             div()
                 .text_color(p.warn)
                 .font_weight(FontWeight::SEMIBOLD)
                 .child(format!("Esta alteração vai copiar a tabela inteira (ALGORITHM=COPY): {motivo}"))
         });
-        let algoritmo = r.algoritmo.as_ref().map(|a| {
+        let pode_copiar = r.pode_copiar_tabela().then(|| {
+            div().text_color(p.warn).font_weight(FontWeight::SEMIBOLD).child(format!(
+                "Esta alteração pode copiar a tabela inteira, e não se sabe se o servidor evita a cópia: {motivo}"
+            ))
+        });
+        // o banner acima já diz do algoritmo: a linha de baixo não repete
+        let destaque = copia.is_some() || pode_copiar.is_some();
+        let algoritmo = r.algoritmo.as_ref().filter(|_| !destaque).map(|a| {
             if a.nivel == Nivel::Instantaneo {
                 div().text_color(p.ok).child(format!("{}: {}", rotulo_algoritmo(a), a.motivo))
             } else {
@@ -1435,6 +1690,7 @@ impl TabelaEditor {
             .children(bloqueios)
             .children(problemas)
             .children(copia)
+            .children(pode_copiar)
             .children(avisos)
             .children(mudancas)
             .children(algoritmo)
@@ -1472,8 +1728,13 @@ impl TabelaEditor {
             .py_2()
             .border_t_1()
             .border_color(p.line)
+            .debug_selector(|| "editor-rodape".into())
             .children(mensagem.map(|(erro, t)| div().text_color(if erro { p.err } else { p.mut_ }).child(t)))
-            .children(motivo.filter(|_| !aplicando).map(|m| div().text_color(p.warn).child(m)))
+            // "sem mudanças" não é erro: cor neutra, e aparece uma vez só (o painel não repete)
+            .children(motivo.filter(|_| !aplicando).map(|m| {
+                let neutro = m == SEM_MUDANCAS;
+                div().text_color(if neutro { p.mut_ } else { p.warn }).child(m)
+            }))
             .child(
                 div()
                     .flex()
@@ -1597,10 +1858,37 @@ impl TabelaEditor {
 
     /// Clica em "Executar" no SQL já mostrado, sem passar pelo diálogo de perda.
     pub(crate) fn teste_confirmar_sql(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(r) = self.resumo() else { return };
-        let Some(e) = &self.edicao else { return };
-        let plano = Plano { instrucoes: r.instrucoes.clone(), base: e.lida.clone(), atual: e.nome_atual().to_string() };
+        let Some(plano) = self.plano_atual() else { return };
         self.confirmar_sql(plano, window, cx);
+    }
+
+    /// Foco dos campos da tabela (Nome, Motor, Conjunto, Collation, Comentário), na ordem da tela.
+    pub(crate) fn teste_foco_campos_tabela(&self, cx: &App) -> Vec<FocusHandle> {
+        use gpui_kit::Focusable as _;
+        [&self.campos.nome, &self.campos.motor, &self.campos.conjunto, &self.campos.collation, &self.campos.comentario]
+            .into_iter()
+            .map(|i| i.read(cx).focus_handle(cx))
+            .collect()
+    }
+
+    /// Mensagem da barra de baixo (o que a última ação disse).
+    pub(crate) fn teste_mensagem(&self) -> Option<String> {
+        self.mensagem.as_ref().map(|(_, t)| t.to_string())
+    }
+
+    /// Erro mostrado dentro da confirmação de Produção, se houver.
+    pub(crate) fn teste_erro_confirmacao(&self, cx: &App) -> Option<String> {
+        self.confirmacao_erro.as_ref().and_then(|e| e.read(cx).as_ref().map(|s| s.to_string()))
+    }
+
+    /// Liga o ambiente de Produção na conexão da tela.
+    pub(crate) fn teste_producao(&self, cx: &mut App) {
+        self.connection.update(cx, |c, _| c.environment = mygui_db::state_file::Environment::Production);
+    }
+
+    /// O rascunho atual, como o que gerou o SQL da tela (os testes de conclusão não aplicam de verdade).
+    pub(crate) fn teste_aplicado(&self) -> Rascunho {
+        self.edicao.as_ref().map(|e| e.rascunho.clone()).unwrap_or_else(|| Rascunho::nova(""))
     }
 
     /// Clica em "Recarregar".
@@ -1616,7 +1904,40 @@ impl TabelaEditor {
         cx: &mut Context<Self>,
     ) {
         let instrucoes = vec![self.teste_sql()];
-        self.concluir(Desfecho::MudouPorFora { atual }, 0, &instrucoes, window, cx);
+        let aplicado = self.teste_aplicado();
+        self.concluir(Desfecho::MudouPorFora { atual }, 0, &instrucoes, &aplicado, window, cx);
+    }
+
+    /// Chega à conclusão com a conexão caída na primeira instrução, e a releitura `relida`.
+    pub(crate) fn teste_concluir_conexao_caida(
+        &mut self,
+        relida: Result<Option<LeituraTabela>, String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let instrucoes = vec![self.teste_sql()];
+        let aplicado = self.teste_aplicado();
+        let d = Desfecho::Parou {
+            aplicadas: 0,
+            mensagem: "conexão perdida".into(),
+            cancelada: false,
+            incerta: true,
+            tabela: relida,
+        };
+        self.concluir(d, 0, &instrucoes, &aplicado, window, cx);
+    }
+
+    pub(crate) fn teste_bloqueio_incerto(&self) -> bool {
+        self.bloqueio_incerto.is_some()
+    }
+
+    pub(crate) fn teste_zerar_linhas_desenhadas() {
+        LINHAS_DESENHADAS.with(|c| c.set(0));
+    }
+
+    /// Maior número de linhas da lista de colunas desenhado desde o último zerar.
+    pub(crate) fn teste_linhas_desenhadas() -> usize {
+        LINHAS_DESENHADAS.with(|c| c.get())
     }
 
     pub(crate) fn teste_recarregar_oferecido(&self) -> bool {

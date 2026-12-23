@@ -783,6 +783,55 @@ fn creates_and_drops_an_index_on_a_separate_connection() {
     s.query("DROP TABLE IF EXISTS _mygui_ix_t", 10).unwrap();
 }
 
+/// Índice com comentário: o modelo não lê o comentário, então ele tem de aparecer como sobra na
+/// leitura do editor; e a edição que recria o índice (DROP + ADD) tem de ser bloqueada pelo que
+/// se perderia. O mesmo SQL vale no MySQL 5.7, 8.0, 8.4 e no MariaDB.
+#[test]
+fn indice_com_comentario_aparece_como_sobra_e_bloqueia_a_recriacao() {
+    let Some(mut s) = session() else { return };
+    let Some(db_name) = s.current_db().unwrap() else { return };
+    s.query("DROP TABLE IF EXISTS _mygui_sobra_t", 10).unwrap();
+    s.query("CREATE TABLE _mygui_sobra_t (id INT PRIMARY KEY, nome VARCHAR(40), KEY ix_nome (nome) COMMENT 'x')", 10)
+        .unwrap();
+    let lida = s.ler_tabela(&db_name, "_mygui_sobra_t").unwrap().expect("tabela lida");
+    let sobras = lida.sobras.clone().expect("SHOW CREATE lido");
+    let item = mygui_core::table_edit::Item::Indice("ix_nome".into());
+    assert!(sobras.iter().any(|x| x.item == item && x.texto.contains("COMMENT 'x'")), "{sobras:?}");
+    // a edição que só marca o índice como único o recria
+    let mut r = Rascunho::de(&lida.tabela);
+    r.indices.iter_mut().find(|ix| ix.nome == "ix_nome").expect("índice").unico = true;
+    let versao = db::alteracao::versao_do_servidor(&s.server_info().expect("servidor"));
+    let alt = alterar(&lida.tabela, &r, versao).expect("ALTER");
+    assert_eq!(alt.recriados, vec![item]);
+    let bloqueios = mygui_core::table_edit::perdas(&alt.recriados, lida.sobras.as_deref());
+    assert!(bloqueios.iter().any(|b| b.contains("COMMENT 'x'")), "{bloqueios:?}");
+    s.query("DROP TABLE IF EXISTS _mygui_sobra_t", 10).unwrap();
+}
+
+/// `alteracao::executar` para na segunda de duas instruções: a primeira fica aplicada, a segunda
+/// falha, e a parada diz quantas passaram e que a conexão não caiu (`incerta` falso). O mesmo vale
+/// no MySQL 5.7, 8.0, 8.4 e no MariaDB.
+#[test]
+fn executar_para_na_segunda_instrucao_e_diz_quantas_passaram() {
+    let Some(mut s) = session() else { return };
+    let Some(db_name) = s.current_db().unwrap() else { return };
+    s.query("DROP TABLE IF EXISTS _mygui_para_t", 10).unwrap();
+    s.query("CREATE TABLE _mygui_para_t (id INT PRIMARY KEY, a INT)", 10).unwrap();
+    let info = s.info().clone();
+    let cancel = db::alteracao::Cancelamento::default();
+    let instrucoes = vec![
+        "ALTER TABLE `_mygui_para_t` ADD COLUMN b INT".to_string(),
+        // a coluna `a` já existe: o servidor recusa esta
+        "ALTER TABLE `_mygui_para_t` ADD COLUMN a INT".to_string(),
+    ];
+    let parada = db::alteracao::executar(&info, &db_name, &instrucoes, &cancel).expect_err("a segunda falha");
+    assert_eq!(parada.aplicadas, 1);
+    assert!(!parada.incerta, "erro do servidor não é conexão caída: {:?}", parada.erro);
+    let lida = s.ler_tabela(&db_name, "_mygui_para_t").unwrap().expect("tabela");
+    assert!(lida.tabela.colunas.iter().any(|c| c.nome == "b"), "a primeira instrução ficou aplicada");
+    s.query("DROP TABLE IF EXISTS _mygui_para_t", 10).unwrap();
+}
+
 #[test]
 fn schema_without_database_is_empty_not_an_error() {
     let Ok(url) = std::env::var("MYGUI_TEST_DSN") else { return };
@@ -1548,17 +1597,23 @@ fn executar_caso_algoritmo(
     let a = alterar(&original, &r, versao).unwrap_or_else(|e| panic!("{caso}: alterar falhou: {e}"));
     assert_eq!(a.sql.matches("ALTER TABLE").count(), 1, "{caso}: {}\n{}", a.mudancas.len(), a.sql);
     let decisao = algoritmo(&a.mudancas, versao);
+    // `PodeCopiar` depende de um dado que o editor não tem: roda sem ALGORITHM, e só se confere que o
+    // SQL é aceito e que os dados ficam
     let algoritmo_sql = match decisao.nivel {
-        Nivel::Instantaneo => "INSTANT",
-        Nivel::NoLugar => "INPLACE",
+        Nivel::Instantaneo => Some("INSTANT"),
+        Nivel::NoLugar => Some("INPLACE"),
+        Nivel::PodeCopiar => None,
         Nivel::CopiaTabela => {
             assert!(!eh_84, "{caso}: no MySQL 8.4 a regra não deveria ser cópia: {}", decisao.motivo);
             return;
         }
     };
     let base = a.sql.trim_end().strip_suffix(';').unwrap_or_else(|| panic!("{caso}: SQL sem `;`: {}", a.sql));
-    let stmt = format!("{base},\n  ALGORITHM={algoritmo_sql};");
-    alvo.query(&stmt, 0).unwrap_or_else(|e| panic!("{caso}: servidor recusou ALGORITHM={algoritmo_sql}:\n{stmt}\n{e}"));
+    let stmt = match algoritmo_sql {
+        Some(alg) => format!("{base},\n  ALGORITHM={alg};"),
+        None => format!("{base};"),
+    };
+    alvo.query(&stmt, 0).unwrap_or_else(|e| panic!("{caso}: servidor recusou o ALTER:\n{stmt}\n{e}"));
     let total = linhas(&mut alvo, &format!("SELECT COUNT(*) FROM `{}`", r.nome));
     assert_eq!(total, vec![vec![dado("2")]], "{caso}: linhas sumiram depois de:\n{stmt}");
 }
