@@ -764,14 +764,18 @@ impl MainWindow {
         cx.notify();
     }
 
-    /// Falha ao mexer no `~/.myclirc` fora do formulário (apagar): o recado aparece num alerta.
+    /// Falha de conexões (`~/.myclirc`, cofre do sistema, troca de conexão): o recado aparece num alerta na própria
+    /// janela, com ou sem foco, sem trazê-la para a frente. Abre depois do ciclo atual, porque quem chama pode estar
+    /// com a janela emprestada (um formulário, um botão): o `update` nela falharia e o aviso sumiria.
     pub(crate) fn show_connection_error(&mut self, message: &str, cx: &mut Context<Self>) {
         let message = message.to_string();
-        if let Some(window) = cx.active_window() {
-            _ = window.update(cx, |_, window, cx| {
+        let handle = self.handle;
+        cx.defer(move |cx| {
+            // o único erro possível é a janela ter fechado: sem janela, não há onde mostrar o aviso
+            _ = handle.update(cx, move |_, window, cx| {
                 window.open_alert_dialog(cx, move |alert, _, _| alert.title("Conexões").description(message.clone()));
             });
-        }
+        });
     }
 
     /// Seletor de conexão: usa o último banco e respeita a preferência de abrir em nova aba.
@@ -2392,6 +2396,44 @@ mod tests {
         cx.update(|cx| view.update(cx, |w, cx| w.mostra_aviso_pendente_na_janela(cx)));
         cx.run_until_parked();
         assert!(alerta_aberto(cx, handle), "dispensado sem OK, o aviso volta");
+    }
+
+    /// Sem foco (o cofre pode ter tirado o foco do app), o aviso de conexão, disparado depois de uma tarefa assíncrona,
+    /// abre na janela e não a traz para a frente.
+    #[gpui_kit::test]
+    fn aviso_de_conexao_abre_com_a_janela_inativa(cx: &mut TestAppContext) {
+        let (handle, view) = janela_de_estado(cx);
+        assert!(cx.update(|cx| cx.active_window().is_none()), "a janela de teste nasce sem foco");
+        cx.update(|cx| {
+            view.update(cx, |_, cx| {
+                cx.spawn(async move |this, cx| {
+                    cx.background_executor().timer(Duration::from_secs(1)).await;
+                    _ = this.update(cx, |w, cx| w.show_connection_error("Não deu para gravar a senha.", cx));
+                })
+                .detach();
+            })
+        });
+        cx.executor().advance_clock(Duration::from_secs(2));
+        cx.run_until_parked();
+        assert!(alerta_aberto(cx, handle), "o aviso abre mesmo sem foco");
+        assert!(cx.update(|cx| cx.active_window().is_none()), "o aviso não traz a janela para a frente");
+    }
+
+    /// O aviso disparado com a janela já emprestada (dentro do próprio `update` dela, como um botão ou um formulário
+    /// faz) abre depois do ciclo, e sobrevive ao fechamento do diálogo que o chamou.
+    #[gpui_kit::test]
+    fn aviso_de_conexao_dentro_da_janela_emprestada_sobrevive_ao_fechar_o_formulario(cx: &mut TestAppContext) {
+        let (handle, view) = janela_de_estado(cx);
+        cx.update_window(handle, |_, window, cx| {
+            window.activate_window();
+            window.open_alert_dialog(cx, |alert, _, _| alert.title("Formulário de teste"));
+            view.update(cx, |w, cx| w.show_connection_error("Encerre as transações antes de desconectar.", cx));
+            window.close_dialog(cx);
+        })
+        .unwrap();
+        cx.executor().advance_clock(Duration::from_secs(1));
+        cx.run_until_parked();
+        assert!(alerta_aberto(cx, handle), "o aviso abre depois de o formulário fechar");
     }
 
     /// O caminho real da gravação agendada: com o principal corrompido, o `schedule_save` depois do `SAVE_DELAY` abre
