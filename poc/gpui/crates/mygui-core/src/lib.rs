@@ -5,6 +5,7 @@
 pub mod cell;
 pub mod column_filter;
 pub mod consultas;
+pub mod deadlock;
 pub mod er;
 pub mod export;
 pub mod fuzzy;
@@ -20,6 +21,7 @@ pub mod schema_diff;
 pub mod session;
 pub mod sort;
 pub mod sql;
+pub mod table_edit;
 pub mod tabs;
 pub mod target;
 pub mod value_filter;

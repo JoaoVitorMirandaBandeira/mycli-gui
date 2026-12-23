@@ -3,6 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt::Display;
 
+use mygui_core::deadlock::Trava;
 use mygui_db::server_panel::{Bloqueio, Processo};
 
 /// Processo que passa disso (em segundos) aparece destacado.
@@ -229,6 +230,30 @@ pub fn texto_ciclo(ciclo: &[u64]) -> String {
     partes.join(" → ")
 }
 
+/// Uma trava como o cartão do deadlock a escreve: `tabela.índice (modo)`. O que o texto não trouxe vira `—`.
+pub fn texto_trava(trava: &Trava) -> String {
+    let alvo = match (&trava.tabela, &trava.indice) {
+        (Some(tabela), Some(indice)) => format!("{tabela}.{indice}"),
+        (Some(tabela), None) => tabela.clone(),
+        (None, Some(indice)) => indice.clone(),
+        (None, None) => "—".to_string(),
+    };
+    match &trava.modo {
+        Some(modo) => format!("{alvo} ({modo})"),
+        None => alvo,
+    }
+}
+
+/// A ligação entre duas transações: a espera de uma está com a outra.
+pub fn texto_ligacao(espera: &Trava, dono: u32) -> String {
+    format!("espera {}, que está com a transação {dono}", texto_trava(espera))
+}
+
+/// O SQL de uma transação numa linha só (as quebras viram espaço), cortado em `max` caracteres.
+pub fn sql_numa_linha(sql: &str, max: usize) -> String {
+    corta_sql(&sql.split_whitespace().collect::<Vec<_>>().join(" "), max)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -435,5 +460,29 @@ mod tests {
     fn texto_do_ciclo_fecha_no_primeiro_id() {
         assert_eq!(texto_ciclo(&[2, 5, 3]), "2 → 5 → 3 → 2");
         assert_eq!(texto_ciclo(&[]), "");
+    }
+
+    #[test]
+    fn trava_do_deadlock_como_texto() {
+        let registro = Trava {
+            tabela: Some("demo.conta".into()),
+            indice: Some("PRIMARY".into()),
+            modo: Some("X".into()),
+            pagina: None,
+            heaps: vec![],
+        };
+        assert_eq!(texto_trava(&registro), "demo.conta.PRIMARY (X)");
+        // trava de tabela não tem índice; o que faltou no texto aparece como traço, sem chute
+        let tabela = Trava { indice: None, modo: Some("IX".into()), ..registro.clone() };
+        assert_eq!(texto_trava(&tabela), "demo.conta (IX)");
+        assert_eq!(texto_trava(&Trava::default()), "—");
+        assert_eq!(texto_ligacao(&registro, 2), "espera demo.conta.PRIMARY (X), que está com a transação 2");
+    }
+
+    #[test]
+    fn sql_do_cartao_numa_linha_cortado_com_reticencias() {
+        assert_eq!(sql_numa_linha("SELECT *\n\n  FROM  clientes", 300), "SELECT * FROM clientes");
+        assert_eq!(sql_numa_linha("UPDATE t SET a = 1 WHERE id = 1", 12), "UPDATE t SET…");
+        assert_eq!(sql_numa_linha("", 10), "");
     }
 }
