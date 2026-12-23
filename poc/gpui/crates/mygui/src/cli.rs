@@ -40,6 +40,8 @@ pub struct Args {
     pub new_instance: bool,
     /// Servidor MCP pela entrada/saída padrão, sem janela (#41).
     pub mcp: bool,
+    /// Uso interno do servidor MCP (#41): processo filho que lê uma senha do cofre. Não aparece na ajuda.
+    pub cofre_filho: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -57,6 +59,8 @@ pub enum Error {
     DsnAndAlias,
     /// `--mcp` com ALIAS ou `--dsn-stdin`: o servidor MCP usa as conexões salvas (menos as de Produção).
     McpWithConnection,
+    /// `--cofre-filho` (uso interno) junto com qualquer outra opção ou argumento.
+    CofreFilhoSozinho,
 }
 
 impl std::fmt::Display for Error {
@@ -66,6 +70,7 @@ impl std::fmt::Display for Error {
             Error::ExtraArgument(a) => write!(f, "argumento a mais: {} (só um alias é aceito)", shown(a)),
             Error::DsnAndAlias => write!(f, "--dsn-stdin e ALIAS não podem ser usados juntos"),
             Error::McpWithConnection => write!(f, "--mcp usa as conexões salvas: não aceita ALIAS nem --dsn-stdin"),
+            Error::CofreFilhoSozinho => write!(f, "--cofre-filho é uso interno e roda sozinho"),
         }
     }
 }
@@ -104,11 +109,15 @@ where
             "--dsn-stdin" => out.dsn_stdin = true,
             "--new-instance" => out.new_instance = true,
             "--mcp" => out.mcp = true,
+            crate::mcp_cofre::FLAG => out.cofre_filho = true,
             other => _ = error.get_or_insert_with(|| Error::UnknownOption(other.to_string())),
         }
     }
     if let Some(e) = error {
         return Err(e);
+    }
+    if out.cofre_filho && (out.mcp || out.dsn_stdin || out.new_instance || out.alias.is_some()) {
+        return Err(Error::CofreFilhoSozinho);
     }
     if out.mcp && (out.dsn_stdin || out.alias.is_some()) {
         return Err(Error::McpWithConnection);
@@ -183,6 +192,17 @@ mod tests {
         assert!(a.mcp && a.alias.is_none());
         assert_eq!(run(&["--mcp", "prod"]), Err(Error::McpWithConnection));
         assert_eq!(run(&["--dsn-stdin", "--mcp"]), Err(Error::McpWithConnection));
+    }
+
+    #[test]
+    fn cofre_filho_e_uso_interno_e_roda_sozinho() {
+        let Ok(Parsed::Run(a)) = run(&["--cofre-filho"]) else { panic!("esperava Run") };
+        assert!(a.cofre_filho && a.alias.is_none() && !a.mcp);
+        assert_eq!(run(&["--cofre-filho", "prod"]), Err(Error::CofreFilhoSozinho));
+        assert_eq!(run(&["--mcp", "--cofre-filho"]), Err(Error::CofreFilhoSozinho));
+        assert_eq!(run(&["--cofre-filho", "--new-instance"]), Err(Error::CofreFilhoSozinho));
+        // fora da ajuda
+        assert!(!HELP.contains("cofre-filho"));
     }
 
     #[test]

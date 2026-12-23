@@ -1,5 +1,7 @@
 //! `my-gui --mcp`: servidor MCP (Model Context Protocol) pela entrada e saída padrão (#41). Leva
 //! as conexões salvas no `~/.myclirc` para o Claude Code/Desktop sem copiar senha para outro lugar.
+//! Sem senha no `~/.myclirc`, a senha vem do cofre do sistema, lida só quando uma ferramenta vai
+//! conectar (`mcp_cofre`, por um processo filho): nunca na inicialização nem em `list_connections`.
 //!
 //! JSON-RPC 2.0, uma mensagem por linha. Sem janela nem GPUI: o processo vive enquanto o cliente
 //! mantém a entrada aberta e sai quando ela fecha (nada fica órfão).
@@ -20,8 +22,10 @@ use std::path::{Path, PathBuf};
 
 use mygui_core::plan::{self, Aliases, Insight, Kind, Note, Plan, Severity, fmt_n, real_name};
 use mygui_db::state_file::{self, Environment};
-use mygui_db::{ConnInfo, DbError, ResultSet, SavedConnection, Session, saved};
+use mygui_db::{ConnInfo, DbError, ResultSet, SavedConnection, Session, saved, vault};
 use serde_json::{Value, json};
+
+use crate::mcp_cofre::Cofre;
 
 /// Versões do protocolo que este servidor fala; a primeira é a preferida.
 const PROTOCOL_VERSIONS: [&str; 3] = ["2025-06-18", "2025-03-26", "2024-11-05"];
@@ -65,6 +69,9 @@ pub struct Server {
     /// Socket da instância única, por onde `open_in_my` entrega o pedido à janela (#41). Sem ele, a
     /// ferramenta recusa. Só é usado para entregar: o servidor nunca cria, apaga nem assume o socket.
     socket: Option<PathBuf>,
+    /// O cofre do sistema, de onde sai a senha de uma conexão sem senha no `~/.myclirc` (#41). Sem
+    /// ele, essas conexões são tratadas como sem senha. Só é consultado ao conectar.
+    cofre: Option<Box<dyn Cofre>>,
     log: fn(&str),
 }
 
@@ -77,6 +84,7 @@ impl Server {
             hidden: HashSet::new(),
             sessions: HashMap::new(),
             socket: None,
+            cofre: None,
             log,
         }
     }
@@ -84,6 +92,12 @@ impl Server {
     /// O socket da instância única por onde `open_in_my` entrega seus pedidos.
     pub fn with_socket(mut self, socket: Option<PathBuf>) -> Self {
         self.socket = socket;
+        self
+    }
+
+    /// O cofre do sistema de onde as senhas das conexões sem senha no arquivo são lidas (#41).
+    pub fn with_vault(mut self, cofre: Box<dyn Cofre>) -> Self {
+        self.cofre = Some(cofre);
         self
     }
 
@@ -144,16 +158,11 @@ impl Server {
         let Some(state) = &self.state else {
             return Err(self.unreadable("não há HOME, então não sei onde fica o state.json"));
         };
-        let doc = match state_file::load_checked(state) {
-            Ok(doc) => doc,
-            Err(e) => return Err(self.unreadable(&e.to_string())),
+        let hidden = match conexoes_de_producao(state) {
+            Ok(hidden) => hidden,
+            Err(e) => return Err(self.unreadable(&e)),
         };
         let fresh = self.myclirc.as_deref().map(saved::load).unwrap_or_default();
-        let hidden: HashSet<String> = state_file::environments(&doc)
-            .into_iter()
-            .filter(|(_, env)| *env == Environment::Production)
-            .map(|(alias, _)| alias)
-            .collect();
         keep_sessions(&mut self.sessions, &reusable(&self.saved, &fresh, &hidden));
         self.saved = fresh;
         self.hidden = hidden;
@@ -383,15 +392,14 @@ impl Server {
         db: Option<&str>,
         f: impl FnOnce(&mut Session) -> Result<T, DbError>,
     ) -> Result<T, String> {
-        // antes do cache: uma conexão de Produção (ou que sumiu) não usa sessão que ainda esteja aberta
+        // antes do cache e antes do cofre: uma conexão de Produção (ou que sumiu) não usa sessão que
+        // ainda esteja aberta e não tem a senha lida
         self.connection(alias)?;
         let key = (alias.to_string(), db.map(str::to_string));
         if !self.sessions.contains_key(&key) {
             let mut info: ConnInfo = self.connection(alias)?.info.clone();
             if info.password.is_none() {
-                return Err(format!(
-                    "a conexão '{alias}' não tem senha salva no ~/.myclirc; salve a senha no my-gui para usá-la pelo MCP"
-                ));
+                info.password = Some(self.senha_guardada(alias, &info)?);
             }
             if let Some(db) = db {
                 info.db = Some(db.to_string());
@@ -403,12 +411,48 @@ impl Server {
         // a cada chamada: `query` truncada descarta o socket e a reconexão perde a trava
         let result = session.set_read_only().and_then(|()| f(session));
         result.map_err(|e| {
-            if e.is_connectivity_error() {
+            // conexão caída, ou senha recusada (1045): sai do cache, e a próxima chamada lê o cofre de novo
+            if e.is_connectivity_error() || e.is_access_denied() {
                 self.sessions.remove(&key);
             }
             e.to_string()
         })
     }
+
+    /// A senha de `alias` no cofre do sistema, para conectar quando o `~/.myclirc` não tem (#41). Vale
+    /// só se o dono guardado é esta conexão (`vault::accept`): outra conta ou outro servidor não recebe
+    /// a senha. Só lê; "não há senha" e "o cofre não respondeu" têm mensagens diferentes.
+    fn senha_guardada(&mut self, alias: &str, info: &ConnInfo) -> Result<String, String> {
+        let sem_senha = || {
+            format!(
+                "a conexão '{alias}' não tem senha salva (nem no ~/.myclirc nem no cofre do sistema); salve a senha no my-gui para usá-la pelo MCP"
+            )
+        };
+        let Some(cofre) = self.cofre.as_mut() else {
+            return Err(sem_senha());
+        };
+        match cofre.ler(alias) {
+            Ok(Some(guardada)) => vault::accept(info, &guardada.dono, guardada.senha).ok_or_else(sem_senha),
+            Ok(None) => Err(sem_senha()),
+            Err(falha) => {
+                (self.log)(&format!("mcp: cofre do sistema não respondeu para '{alias}': {falha}"));
+                Err(format!(
+                    "não consegui ler a senha de '{alias}' no cofre do sistema ({falha}). Abra o my-gui, desbloqueie o cofre do sistema e peça de novo."
+                ))
+            }
+        }
+    }
+}
+
+/// As conexões marcadas como Produção no `state.json` (#41). Sem o arquivo legível, nada se sabe
+/// sobre elas: o erro vai para quem chama, que recusa tudo.
+pub fn conexoes_de_producao(state: &Path) -> Result<HashSet<String>, String> {
+    let doc = state_file::load_checked(state).map_err(|e| e.to_string())?;
+    Ok(state_file::environments(&doc)
+        .into_iter()
+        .filter(|(_, env)| *env == Environment::Production)
+        .map(|(alias, _)| alias)
+        .collect())
 }
 
 /// Atende até a entrada fechar. Erro só de E/S (a saída fechou, por exemplo).
@@ -697,7 +741,7 @@ fn tools() -> Value {
     json!([
         {
             "name": "list_connections",
-            "description": "Conexões MySQL/MariaDB salvas no my-gui (~/.myclirc), sem senha. As de Produção ficam de fora: a lista não é completa.",
+            "description": "Conexões MySQL/MariaDB salvas no my-gui (~/.myclirc), sem senha. As de Produção ficam de fora: a lista não é completa. password_saved diz só se a senha está no ~/.myclirc: com false, a senha pode estar no cofre do sistema, que as ferramentas consultam ao conectar.",
             "inputSchema": { "type": "object", "properties": {} },
             "annotations": { "readOnlyHint": true },
         },
@@ -784,8 +828,11 @@ fn tools() -> Value {
 #[cfg(test)]
 mod tests {
     use std::fs;
-    use std::sync::Mutex;
+    use std::net::TcpListener;
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    use crate::mcp_cofre::falso::{Falso, Resposta};
 
     use super::*;
 
@@ -1393,6 +1440,132 @@ mod tests {
         assert!(!seen.iter().any(|m| m.contains("segredo")), "{seen:?}");
         assert!(!seen.iter().any(|m| m.contains(&"x".repeat(MAX_LOGGED_SQL + 1))), "{seen:?}");
         assert!(seen.iter().any(|m| m.contains('…')), "{seen:?}");
+    }
+
+    /// Um servidor com `rc` e um cofre falso que responde `resposta`. Devolve o servidor, o contador de
+    /// leituras do cofre e os caminhos do `~/.myclirc` e do `state.json`.
+    fn servidor_com_cofre(rc: &str, resposta: Resposta, log: fn(&str)) -> (Server, Arc<AtomicUsize>, PathBuf, PathBuf) {
+        let (myclirc, state) = files(rc);
+        let leituras = Arc::new(AtomicUsize::new(0));
+        let cofre = Falso { leituras: leituras.clone(), resposta };
+        let s = Server::new(Some(myclirc.clone()), Some(state.clone()), log).with_vault(Box::new(cofre));
+        (s, leituras, myclirc, state)
+    }
+
+    fn resposta_texto(r: &Value) -> String {
+        r["result"]["content"][0]["text"].as_str().unwrap().to_string()
+    }
+
+    fn lidas(leituras: &AtomicUsize) -> usize {
+        leituras.load(Ordering::SeqCst)
+    }
+
+    #[test]
+    fn senha_do_cofre_so_vale_para_o_mesmo_dono_e_nao_vaza() {
+        static SEEN: Mutex<Vec<String>> = Mutex::new(Vec::new());
+        let log = |m: &str| SEEN.lock().unwrap().push(m.to_string());
+        let (mut s, leituras, _, _) =
+            servidor_com_cofre(RC, Resposta::Senha("root@127.0.0.1:1", "segredo-sintetico"), log);
+        let r = tool(&mut s, "list_databases", json!({ "connection": "sem_senha" }));
+        // o dono é esta conexão: a senha entrou e a tentativa de conectar (porta 1) é que falhou
+        assert!(resposta_texto(&r).starts_with("não conectou em 'sem_senha'"), "{r}");
+        assert_eq!(lidas(&leituras), 1);
+        // a falha de conexão não fica em cache: a chamada seguinte lê o cofre de novo
+        tool(&mut s, "list_databases", json!({ "connection": "sem_senha" }));
+        assert_eq!(lidas(&leituras), 2);
+        let tudo = format!("{r}\n{}", SEEN.lock().unwrap().join("\n"));
+        assert!(!tudo.contains("segredo-sintetico"), "{tudo}");
+    }
+
+    #[test]
+    fn senha_de_outro_dono_nao_e_usada() {
+        let (mut s, leituras, _, _) =
+            servidor_com_cofre(RC, Resposta::Senha("app@127.0.0.1:1", "segredo-sintetico"), |_| {});
+        let r = tool(&mut s, "list_databases", json!({ "connection": "sem_senha" }));
+        assert_eq!(r["result"]["isError"], true);
+        assert!(resposta_texto(&r).contains("não tem senha salva"), "{r}");
+        assert_eq!(lidas(&leituras), 1);
+        assert!(s.sessions.is_empty());
+    }
+
+    #[test]
+    fn sem_senha_no_cofre_e_falha_do_cofre_tem_mensagens_diferentes() {
+        static SEEN: Mutex<Vec<String>> = Mutex::new(Vec::new());
+        let log = |m: &str| SEEN.lock().unwrap().push(m.to_string());
+        let (mut s, _, _, _) = servidor_com_cofre(RC, Resposta::Nada, log);
+        let t = resposta_texto(&tool(&mut s, "list_databases", json!({ "connection": "sem_senha" })));
+        assert!(t.contains("não tem senha salva") && !t.contains("não consegui ler"), "{t}");
+
+        let (mut s, _, _, _) = servidor_com_cofre(RC, Resposta::Falha, log);
+        let r = tool(&mut s, "list_databases", json!({ "connection": "sem_senha" }));
+        let t = resposta_texto(&r);
+        assert_eq!(r["result"]["isError"], true);
+        assert!(t.contains("não consegui ler a senha de 'sem_senha' no cofre do sistema"), "{t}");
+        assert!(t.contains("desbloqueie o cofre do sistema") && !t.contains("não tem senha salva"), "{t}");
+        // a linha de log da falha não vira atividade da tela (não é "aceita" nem "recusada")
+        let seen = SEEN.lock().unwrap();
+        let linhas: Vec<&String> = seen.iter().filter(|m| m.contains("cofre do sistema")).collect();
+        assert_eq!(linhas.len(), 1, "{seen:?}");
+        let como_log = format!("2026-12-22T10:00:00Z WARN {}", linhas[0]);
+        assert!(mygui_core::mcp_log::parse_line(&como_log).is_none(), "{como_log}");
+    }
+
+    #[test]
+    fn cofre_que_demora_responde_sem_travar() {
+        let (mut s, _, _, _) = servidor_com_cofre(RC, Resposta::Demorou, |_| {});
+        let r = tool(&mut s, "list_databases", json!({ "connection": "sem_senha" }));
+        let t = resposta_texto(&r);
+        assert_eq!(r["result"]["isError"], true);
+        assert!(t.contains("não respondeu a tempo") && t.contains("desbloqueie o cofre do sistema"), "{t}");
+    }
+
+    #[test]
+    fn producao_recusa_antes_de_ler_o_cofre() {
+        let (mut s, leituras, _, state) =
+            servidor_com_cofre(RC, Resposta::Senha("root@127.0.0.1:1", "segredo-sintetico"), |_| {});
+        state_file::set_protection(&state, None, "sem_senha", false, Environment::Production).unwrap();
+        let chamadas = [
+            ("list_databases", json!({ "connection": "sem_senha" })),
+            ("list_tables", json!({ "connection": "sem_senha", "database": "demo" })),
+            ("describe_table", json!({ "connection": "sem_senha", "database": "demo", "table": "t" })),
+            ("query", json!({ "connection": "sem_senha", "sql": "SELECT 1" })),
+            ("explain", json!({ "connection": "sem_senha", "sql": "SELECT 1" })),
+        ];
+        for (name, args) in chamadas {
+            let r = tool(&mut s, name, args);
+            assert!(resposta_texto(&r).contains("é de Produção"), "{name}: {r}");
+        }
+        assert_eq!(lidas(&leituras), 0, "leu o cofre de uma conexão de Produção");
+    }
+
+    #[test]
+    fn so_a_ferramenta_que_conecta_le_o_cofre() {
+        let (mut s, leituras, _, _) =
+            servidor_com_cofre(RC, Resposta::Senha("root@127.0.0.1:1", "segredo-sintetico"), |_| {});
+        call(&mut s, json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {} }));
+        call(&mut s, json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list" }));
+        call(&mut s, json!({ "jsonrpc": "2.0", "id": 3, "method": "ping" }));
+        let r = tool(&mut s, "list_connections", json!({}));
+        assert_eq!(lidas(&leituras), 0, "initialize, tools/list, ping ou list_connections leram o cofre");
+        let lista: Value = serde_json::from_str(&resposta_texto(&r)).unwrap();
+        // `password_saved` fala só do ~/.myclirc: a conexão sem senha no arquivo aparece como false
+        assert_eq!(lista[1]["name"], "sem_senha");
+        assert_eq!(lista[1]["password_saved"], false);
+    }
+
+    #[test]
+    fn host_trocado_nao_recebe_a_senha_do_cofre() {
+        let (mut s, leituras, myclirc, _) =
+            servidor_com_cofre(RC, Resposta::Senha("root@127.0.0.1:1", "segredo-sintetico"), |_| {});
+        // o servidor novo escuta sem responder: se a senha fosse para ele, haveria uma conexão aceita
+        let novo = TcpListener::bind("127.0.0.1:0").unwrap();
+        novo.set_nonblocking(true).unwrap();
+        let porta = novo.local_addr().unwrap().port();
+        fs::write(&myclirc, format!("[alias_dsn]\nsem_senha = mysql://root@127.0.0.1:{porta}/\n")).unwrap();
+        let r = tool(&mut s, "list_databases", json!({ "connection": "sem_senha" }));
+        assert!(resposta_texto(&r).contains("não tem senha salva"), "{r}");
+        assert_eq!(lidas(&leituras), 1);
+        assert_eq!(novo.accept().unwrap_err().kind(), io::ErrorKind::WouldBlock, "a conexão foi ao servidor novo");
     }
 
     /// Os testes que falam com o socket da instância única (só Unix).

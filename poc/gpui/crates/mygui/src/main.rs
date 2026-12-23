@@ -119,7 +119,12 @@ fn run_mcp() {
     let socket = mygui::instance::default_socket_path();
     #[cfg(not(unix))]
     let socket = None;
-    let mut server = mygui::mcp::Server::new(myclirc, mygui_db::state_file::path(), logfile::info).with_socket(socket);
+    // a senha de uma conexão sem senha no ~/.myclirc vem do cofre, por um processo filho deste programa
+    // (#41), lido só quando uma ferramenta conecta
+    let cofre = mygui::mcp_cofre::Filho::new(std::env::current_exe().ok());
+    let mut server = mygui::mcp::Server::new(myclirc, mygui_db::state_file::path(), logfile::info)
+        .with_socket(socket)
+        .with_vault(Box::new(cofre));
     let result = mygui::mcp::serve(&mut server, std::io::stdin().lock(), std::io::stdout().lock());
     match result {
         Ok(()) => logfile::info("modo MCP: entrada fechada, encerrando"),
@@ -141,6 +146,8 @@ fn main() {
         }
     }
     let args = match cli::parse(&raw) {
+        // processo filho do `--mcp` que lê uma senha do cofre (#41): antes de qualquer outra coisa
+        Ok(Parsed::Run(args)) if args.cofre_filho => std::process::exit(mygui::mcp_cofre::run_filho()),
         Ok(Parsed::Run(args)) => args,
         Ok(Parsed::Help) => {
             print!("{}", cli::HELP);
