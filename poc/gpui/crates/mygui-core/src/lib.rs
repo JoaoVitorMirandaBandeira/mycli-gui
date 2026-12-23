@@ -12,12 +12,12 @@ pub mod grid_summary;
 pub mod history;
 pub mod num;
 pub mod plan;
-pub mod schema_diff;
-||||||| 693e261
 pub mod result_diff;
+pub mod schema_diff;
 pub mod session;
 pub mod sort;
 pub mod sql;
+pub mod table_edit;
 pub mod tabs;
 pub mod target;
 pub mod value_filter;
