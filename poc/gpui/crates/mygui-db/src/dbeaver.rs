@@ -160,18 +160,15 @@ pub struct Merged {
     pub kept: Vec<String>,
 }
 
-/// Grava no `~/.myclirc` só os aliases que ainda não existem: o que o usuário já tem salvo não é
-/// sobrescrito. Uma única escrita atômica para todas.
+/// Grava no `~/.myclirc` só os aliases que ainda não existem, legíveis ou não: o que o usuário já
+/// tem salvo não é sobrescrito. Uma única escrita atômica para todas; se o arquivo não pode ser
+/// lido, nada é gravado.
 pub fn import_into(path: &Path, found: &[SavedConnection]) -> std::io::Result<Merged> {
-    let existing: HashSet<String> = saved::load(path).into_iter().map(|s| s.alias).collect();
-    let (new, kept): (Vec<&SavedConnection>, Vec<&SavedConnection>) =
-        found.iter().partition(|s| !existing.contains(&s.alias));
-    let merged = Merged {
-        added: new.iter().map(|s| s.alias.clone()).collect(),
-        kept: kept.iter().map(|s| s.alias.clone()).collect(),
-    };
-    saved::save_many(path, &new.into_iter().map(|s| (s.alias.as_str(), &s.info)).collect::<Vec<_>>())?;
-    Ok(merged)
+    let entries: Vec<(&str, &ConnInfo)> = found.iter().map(|s| (s.alias.as_str(), &s.info)).collect();
+    let kept = saved::save_many(path, &entries)?;
+    let (kept, added): (Vec<String>, Vec<String>) =
+        found.iter().map(|s| s.alias.clone()).partition(|alias| kept.contains(alias));
+    Ok(Merged { added, kept })
 }
 
 #[cfg(test)]
@@ -237,6 +234,41 @@ mod tests {
         // repetir não muda nada
         assert!(import_into(&path, &found).unwrap().added.is_empty());
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn importar_preserva_linha_ilegivel_e_nao_toma_o_nome() {
+        let dir = std::env::temp_dir().join(format!("mygui-dbeaver-ilegivel-{}", std::process::id()));
+        _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(".myclirc");
+        let original = "# meu\n[alias_dsn]\nruim = http://x  # nota\nlocal = mysql://eu:segredo@localhost:3306/\n";
+        std::fs::write(&path, original).unwrap();
+        let mut found = parse(SOURCES, Some(CREDS)).unwrap();
+        // `ruim` é um nome que o app não lê: não pode ser gravado por cima
+        found.push(SavedConnection { alias: "ruim".into(), info: found[0].info.clone() });
+        let merged = import_into(&path, &found).unwrap();
+        assert_eq!(merged.kept, ["local", "ruim"]);
+        assert_eq!(merged.added.len(), 2);
+        // as linhas que já estavam ficam byte a byte; as novas vêm no fim da seção
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.starts_with(original), "{text}");
+        assert_eq!(saved::load(&path).len(), 3);
+        _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn importar_com_arquivo_ilegivel_para_sem_gravar() {
+        let dir = std::env::temp_dir().join(format!("mygui-dbeaver-leitura-{}", std::process::id()));
+        _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(".myclirc");
+        let bruto = [b'[', 0xff, b'\n'];
+        std::fs::write(&path, bruto).unwrap();
+        let found = parse(SOURCES, None).unwrap();
+        assert!(import_into(&path, &found).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), bruto);
+        _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

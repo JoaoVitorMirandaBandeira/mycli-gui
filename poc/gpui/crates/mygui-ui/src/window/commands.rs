@@ -53,6 +53,7 @@ pub(super) const COMMANDS: &[(&str, &str, CommandFn)] = &[
     ("Desconectar", "", MainWindow::disconnect),
     ("Importar conexões do DBeaver", "", |w, _, cx| w.import_dbeaver(cx)),
     ("Importar conexões do Beekeeper Studio", "", |w, _, cx| w.import_beekeeper(cx)),
+    ("Importar conexões do DataGrip", "", |w, win, cx| w.import_datagrip(win, cx)),
     ("Mover senhas para o cofre", "", |w, _, cx| w.move_passwords_to_vault(cx)),
     ("Atualizar catálogo de tabelas", "", |w, _, cx| w.reload_schema(cx)),
     ("Mostrar ou ocultar barra lateral", "", |w, _, cx| w.toggle_sidebar(cx)),

@@ -32,21 +32,44 @@ fn harness_active() -> bool {
 }
 
 /// Pedido de uma segunda execução, aplicado na janela que já está aberta: traz a janela para a
-/// frente e, com alias, abre uma aba nessa conexão.
+/// frente e, com alias, abre uma aba nessa conexão. O `open-sql` abre uma aba com o SQL no editor,
+/// sem executá-lo, responde ao socket só depois (ok ou o motivo da recusa) e só traz a janela para
+/// a frente se ela abrir (#41).
 #[cfg(unix)]
 fn apply_request(
-    request: mygui::instance::Request,
+    delivery: mygui::instance::Delivery,
     main: &gpui_kit::Entity<MainWindow>,
     window: &mut gpui_kit::Window,
     cx: &mut gpui_kit::App,
 ) {
     use mygui::instance::Request;
-    window.activate_window();
-    let Request::Open(alias) = request else { return };
-    if main.read(cx).saved().iter().any(|s| s.alias == alias) {
-        main.update(cx, |main, cx| main.open_alias_tab(&alias, window, cx));
-    } else {
-        logfile::warn(&format!("pedido para abrir a conexão '{alias}', que não está salva"));
+    match delivery.request().clone() {
+        Request::Focus => window.activate_window(),
+        Request::Open(alias) => {
+            window.activate_window();
+            if main.read(cx).saved().iter().any(|s| s.alias == alias) {
+                main.update(cx, |main, cx| main.open_alias_tab(&alias, window, cx));
+            } else {
+                logfile::warn(&format!("pedido para abrir a conexão '{alias}', que não está salva"));
+            }
+        }
+        Request::OpenSql { alias, database, sql } => {
+            // o teto pode ter estourado enquanto o pedido esperava: aí não abre a aba depois
+            if !delivery.begin() {
+                return;
+            }
+            let opened = main.update(cx, |main, cx| main.open_sql_tab(&alias, database.as_deref(), &sql, window, cx));
+            match opened {
+                Ok(()) => {
+                    delivery.accept();
+                    window.activate_window();
+                }
+                Err(e) => {
+                    logfile::warn(&format!("pedido para abrir SQL em '{alias}' recusado: {e}"));
+                    delivery.reject(e);
+                }
+            }
+        }
     }
 }
 
@@ -56,7 +79,7 @@ enum Single {
     /// Outra janela já estava aberta e recebeu o pedido: esta execução pode sair.
     Forwarded,
     /// Esta é a janela principal; os pedidos das próximas execuções chegam pelo canal.
-    Primary(async_channel::Receiver<mygui::instance::Request>, mygui::instance::Guard),
+    Primary(async_channel::Receiver<mygui::instance::Delivery>, mygui::instance::Guard),
     /// Sem instância única (erro no socket): abre a janela normalmente.
     Off,
 }
@@ -70,7 +93,7 @@ fn single_instance(args: &cli::Args) -> Single {
         Ok(Claim::Forwarded) => Single::Forwarded,
         Ok(Claim::Primary(primary)) => {
             let (tx, rx) = async_channel::unbounded();
-            Single::Primary(rx, primary.serve(tx))
+            Single::Primary(rx, primary.serve_deliveries(tx))
         }
         Err(e) => {
             logfile::warn(&format!("instância única desligada: {e}"));
@@ -86,9 +109,17 @@ fn usage_error(message: impl std::fmt::Display) -> ! {
 
 /// `--mcp`: atende o cliente MCP pela entrada/saída padrão até ela fechar, sem abrir janela (#41).
 fn run_mcp() {
-    let saved = saved::myclirc_path().map(|p| saved::load(&p)).unwrap_or_default();
-    logfile::info(&format!("my-gui {} em modo MCP ({} conexão(ões) salvas)", env!("CARGO_PKG_VERSION"), saved.len()));
-    let mut server = mygui::mcp::Server::new(saved, logfile::info);
+    // o servidor relê o ~/.myclirc e o state.json a cada chamada (#41): aqui só os caminhos
+    let myclirc = saved::myclirc_path();
+    let count = myclirc.as_deref().map_or(0, |p| saved::load(p).len());
+    logfile::info(&format!("my-gui {} em modo MCP ({count} conexão(ões) salvas)", env!("CARGO_PKG_VERSION")));
+    // `open_in_my` entrega o pedido à janela pelo socket da instância única; o servidor só o usa para
+    // entregar, nunca o cria nem assume (#41)
+    #[cfg(unix)]
+    let socket = mygui::instance::default_socket_path();
+    #[cfg(not(unix))]
+    let socket = None;
+    let mut server = mygui::mcp::Server::new(myclirc, mygui_db::state_file::path(), logfile::info).with_socket(socket);
     let result = mygui::mcp::serve(&mut server, std::io::stdin().lock(), std::io::stdout().lock());
     match result {
         Ok(()) => logfile::info("modo MCP: entrada fechada, encerrando"),
@@ -263,9 +294,9 @@ fn main() {
                     #[cfg(unix)]
                     if let Some(requests) = requests {
                         cx.spawn(async move |cx| {
-                            while let Ok(request) = requests.recv().await {
+                            while let Ok(delivery) = requests.recv().await {
                                 cx.update(|cx| {
-                                    _ = handle.update(cx, |_, window, cx| apply_request(request, &main, window, cx));
+                                    _ = handle.update(cx, |_, window, cx| apply_request(delivery, &main, window, cx));
                                 });
                             }
                         })
