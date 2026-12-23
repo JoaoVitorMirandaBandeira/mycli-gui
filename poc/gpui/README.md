@@ -21,8 +21,10 @@ conta quantos existem na coluna de destino: "97% dos 1000 valores conferidos exi
 valores para conferir". A consulta é um `SELECT` só, de leitura, numa sessão própria, com limite
 de 5 s no servidor (`max_execution_time` no MySQL, `max_statement_time` no MariaDB). Não roda
 quando o destino não tem índice que começa pela coluna (a conferência leria a tabela inteira),
-quando uma ponta é view, ou quando os tipos das colunas são diferentes (o servidor não usaria o
-índice). Em Produção, pede confirmação antes. O resultado fica só enquanto o mapa estiver aberto
+quando uma ponta é view, ou quando o `EXPLAIN` do próprio `SELECT` mostra que o servidor não
+usaria o índice do destino e leria mais de 1000 linhas dele a cada valor (pode acontecer com tipos
+diferentes). Se a estimativa for de até 1000 linhas, roda mesmo sem o índice. Em Produção, pede
+confirmação antes. O resultado fica só enquanto o mapa estiver aberto
 e não muda a confiança da ligação; fechar o mapa, trocar de conexão ou de banco, ou conferir
 outra ligação interrompe a consulta no servidor. "Ver SQL" mostra o SQL usado, dentro do mapa.
 

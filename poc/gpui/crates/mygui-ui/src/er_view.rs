@@ -576,11 +576,14 @@ impl ErView {
                                 }
                             }
                         }
+                        // a linha flex deixa o botão do tamanho do texto; a coluna o esticaria
                         result = result.child(
-                            button("er-check-sql", p)
-                                .child("Ver SQL")
-                                .on_click(cx.listener(|v, _, _, cx| v.toggle_sql(cx)))
-                                .test_support(),
+                            div().flex().child(
+                                button("er-check-sql", p)
+                                    .child("Ver SQL")
+                                    .on_click(cx.listener(|v, _, _, cx| v.toggle_sql(cx)))
+                                    .test_support(),
+                            ),
                         );
                         if check.show_sql {
                             result = result.child(

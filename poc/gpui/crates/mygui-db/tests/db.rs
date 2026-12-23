@@ -447,8 +447,9 @@ fn conferencia_conta_a_amostra_e_recusa_o_que_pesaria() {
     let Conferencia::Recusada(motivo) = rodar(&visao) else { panic!("view na origem devia recusar") };
     assert_eq!(motivo, "`_mygui_conf_visao` é uma view: a conferência só roda em tabelas");
 
-    // outra sessão trava a leitura de `pedido`: a conferência fica presa no servidor e, ao ser
-    // solta, o servidor interrompe a consulta (o catálogo, que não usa a tabela, já passou)
+    // outra sessão trava a leitura de `pedido`: a conferência fica presa no servidor (no EXPLAIN ou
+    // no SELECT, o que pedir a tabela primeiro) e, ao ser solta, o servidor interrompe a consulta
+    // (o catálogo, que lê só o information_schema, já passou)
     let mut trava = db::Session::connect(&info).unwrap();
     trava.query("LOCK TABLES _mygui_conf_pedido WRITE", 0).unwrap();
     let (consulta, resposta) = db::ConferenciaQuery::start(
@@ -518,6 +519,127 @@ fn conferencia_conta_a_amostra_e_recusa_o_que_pesaria() {
         0,
     )
     .unwrap();
+}
+
+#[test]
+fn conferencia_recusa_destino_que_o_servidor_varre_e_conta_o_resto() {
+    use mygui_core::er::{Conferencia, Confidence, Origin, Relation, conferencia_sql};
+    let Some(mut s) = session() else { return };
+    let Some(banco) = s.current_db().unwrap() else { return };
+    let url = std::env::var("MYGUI_TEST_DSN").unwrap();
+    let info = std::sync::Arc::new(db::ConnInfo::from_url(&url).unwrap());
+    s.query("DROP TABLE IF EXISTS _mygui_conf_origem, _mygui_conf_grande_txt, _mygui_conf_grande_int", 0).unwrap();
+    s.query("CREATE TABLE _mygui_conf_origem (id INT PRIMARY KEY, valor INT NULL)", 0).unwrap();
+    // 1 e 2 existem no destino de 5000 linhas; 5001 não; o nulo a amostra não lê
+    s.query("INSERT INTO _mygui_conf_origem VALUES (1, 1), (2, 2), (3, 5001), (4, NULL)", 0).unwrap();
+    // PK VARCHAR contra valor INT: o servidor não usa o índice e varre as 5000 linhas
+    s.query("CREATE TABLE _mygui_conf_grande_txt (codigo VARCHAR(20) PRIMARY KEY)", 0).unwrap();
+    let codigos = (1..=5000).map(|i| format!("('c{i}')")).collect::<Vec<_>>().join(",");
+    s.query(&format!("INSERT INTO _mygui_conf_grande_txt VALUES {codigos}"), 0).unwrap();
+    // PK INT contra valor INT: usa o índice, então a conferência roda mesmo com 5000 linhas
+    s.query("CREATE TABLE _mygui_conf_grande_int (id INT PRIMARY KEY)", 0).unwrap();
+    let ids = (1..=5000).map(|i| format!("({i})")).collect::<Vec<_>>().join(",");
+    s.query(&format!("INSERT INTO _mygui_conf_grande_int VALUES {ids}"), 0).unwrap();
+    // a estimativa `rows` do EXPLAIN vem das estatísticas: sem ANALYZE ela pode estar defasada
+    s.query("ANALYZE TABLE _mygui_conf_grande_txt, _mygui_conf_grande_int", 10).unwrap();
+    let (tables, _) = s.er_map(&banco).unwrap();
+    let ligacao = |para: &str, coluna: &str| Relation {
+        from: "_mygui_conf_origem".into(),
+        from_columns: vec!["valor".into()],
+        to: para.into(),
+        to_columns: vec![coluna.into()],
+        origin: Origin::Inferred(Confidence::High),
+    };
+    let rodar = |r: &Relation| {
+        let sql = conferencia_sql(&tables, r).unwrap();
+        let (_consulta, resposta) = db::ConferenciaQuery::start(info.clone(), banco.clone(), r.clone(), sql).unwrap();
+        resposta.recv_blocking().unwrap().unwrap()
+    };
+
+    let Conferencia::Recusada(motivo) = rodar(&ligacao("_mygui_conf_grande_txt", "codigo")) else {
+        panic!("varredura de destino grande devia recusar")
+    };
+    assert_eq!(
+        motivo,
+        "o servidor não usaria o índice de `_mygui_conf_grande_txt.codigo` e leria a tabela inteira a cada valor"
+    );
+    assert_eq!(rodar(&ligacao("_mygui_conf_grande_int", "id")), Conferencia::Contada { total: 3, existem: 2 });
+
+    s.query("DROP TABLE IF EXISTS _mygui_conf_origem, _mygui_conf_grande_txt, _mygui_conf_grande_int", 0).unwrap();
+}
+
+#[test]
+fn conferencia_conta_destino_pequeno_mesmo_com_tipos_diferentes() {
+    use mygui_core::er::{Conferencia, Confidence, Origin, Relation, conferencia_sql};
+    let Some(mut s) = session() else { return };
+    let Some(banco) = s.current_db().unwrap() else { return };
+    let url = std::env::var("MYGUI_TEST_DSN").unwrap();
+    let info = std::sync::Arc::new(db::ConnInfo::from_url(&url).unwrap());
+    s.query("DROP TABLE IF EXISTS _mygui_conf_pequena_txt, _mygui_conf_pequeno_int", 0).unwrap();
+    s.query("CREATE TABLE _mygui_conf_pequeno_int (id INT PRIMARY KEY)", 0).unwrap();
+    s.query("INSERT INTO _mygui_conf_pequeno_int VALUES (1), (2), (3), (4), (5), (6), (7), (8)", 0).unwrap();
+    s.query("CREATE TABLE _mygui_conf_pequena_txt (id INT PRIMARY KEY, codigo VARCHAR(10) NULL)", 0).unwrap();
+    // '9' não existe no destino; o nulo fica de fora da amostra
+    s.query("INSERT INTO _mygui_conf_pequena_txt VALUES (1, '1'), (2, '2'), (3, '9'), (4, NULL)", 0).unwrap();
+    let (tables, _) = s.er_map(&banco).unwrap();
+    // VARCHAR contra INT: confiança baixa, e o destino é pequeno, então o servidor pode varrê-lo
+    let r = Relation {
+        from: "_mygui_conf_pequena_txt".into(),
+        from_columns: vec!["codigo".into()],
+        to: "_mygui_conf_pequeno_int".into(),
+        to_columns: vec!["id".into()],
+        origin: Origin::Inferred(Confidence::Low),
+    };
+    let sql = conferencia_sql(&tables, &r).unwrap();
+    let (_consulta, resposta) = db::ConferenciaQuery::start(info, banco.clone(), r, sql).unwrap();
+    assert_eq!(resposta.recv_blocking().unwrap().unwrap(), Conferencia::Contada { total: 3, existem: 2 });
+
+    s.query("DROP TABLE IF EXISTS _mygui_conf_pequena_txt, _mygui_conf_pequeno_int", 0).unwrap();
+}
+
+#[test]
+fn conferencia_le_o_banco_pedido_e_nao_o_da_url() {
+    use mygui_core::er::{Conferencia, Confidence, Origin, Relation, conferencia_sql};
+    let Some(mut s) = session() else { return };
+    let Some(banco) = s.current_db().unwrap() else { return };
+    let url = std::env::var("MYGUI_TEST_DSN").unwrap();
+    let info = db::ConnInfo::from_url(&url).unwrap();
+    // um segundo banco com as mesmas tabelas, com outros dados: se a conferência lesse ele, a
+    // contagem sairia errada sem erro (o destino de lá está vazio)
+    s.query("DROP DATABASE IF EXISTS _mygui_conf_outro", 0).unwrap();
+    s.query("DROP TABLE IF EXISTS _mygui_conf_ob_pedido, _mygui_conf_ob_cliente", 0).unwrap();
+    s.query("CREATE DATABASE _mygui_conf_outro", 0).unwrap();
+    s.query("CREATE TABLE _mygui_conf_outro._mygui_conf_ob_cliente (id INT PRIMARY KEY)", 0).unwrap();
+    s.query("CREATE TABLE _mygui_conf_outro._mygui_conf_ob_pedido (id INT PRIMARY KEY, cliente_id INT NULL)", 0)
+        .unwrap();
+    s.query("INSERT INTO _mygui_conf_outro._mygui_conf_ob_pedido VALUES (1, 1), (2, 2)", 0).unwrap();
+    s.query("CREATE TABLE _mygui_conf_ob_cliente (id INT PRIMARY KEY)", 0).unwrap();
+    s.query("INSERT INTO _mygui_conf_ob_cliente VALUES (1), (2), (3)", 0).unwrap();
+    s.query("CREATE TABLE _mygui_conf_ob_pedido (id INT PRIMARY KEY, cliente_id INT NULL)", 0).unwrap();
+    // 1, 2 e 3 existem no destino do banco pedido; 4 não
+    s.query("INSERT INTO _mygui_conf_ob_pedido VALUES (1, 1), (2, 2), (3, 3), (4, 4)", 0).unwrap();
+    let (tables, _) = s.er_map(&banco).unwrap();
+    let r = Relation {
+        from: "_mygui_conf_ob_pedido".into(),
+        from_columns: vec!["cliente_id".into()],
+        to: "_mygui_conf_ob_cliente".into(),
+        to_columns: vec!["id".into()],
+        origin: Origin::Inferred(Confidence::High),
+    };
+    let sql = conferencia_sql(&tables, &r).unwrap();
+    // a URL aponta para outro banco, ou para nenhum: a conferência lê o `banco` pedido nos dois casos
+    let urls = [
+        db::ConnInfo { db: Some("_mygui_conf_outro".into()), ..info.clone() },
+        db::ConnInfo { db: None, ..info.clone() },
+    ];
+    for da_url in urls {
+        let (_consulta, resposta) =
+            db::ConferenciaQuery::start(std::sync::Arc::new(da_url), banco.clone(), r.clone(), sql.clone()).unwrap();
+        assert_eq!(resposta.recv_blocking().unwrap().unwrap(), Conferencia::Contada { total: 4, existem: 3 });
+    }
+
+    s.query("DROP TABLE IF EXISTS _mygui_conf_ob_pedido, _mygui_conf_ob_cliente", 0).unwrap();
+    s.query("DROP DATABASE IF EXISTS _mygui_conf_outro", 0).unwrap();
 }
 
 #[test]

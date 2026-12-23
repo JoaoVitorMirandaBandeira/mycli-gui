@@ -1,8 +1,9 @@
 //! Conferência de uma ligação deduzida nos dados (#38): um `SELECT` só, de leitura, que lê até
 //! [`AMOSTRA`] valores não nulos da coluna de origem e conta quantos existem na coluna de destino.
-//! Aqui ficam o SQL, a decisão de rodar ([`recusa`]) e o texto do resultado ([`resumo`]). Nada
+//! Aqui ficam o SQL, a decisão de rodar ([`recusa`] pelo catálogo e [`recusa_plano`] pelo
+//! `EXPLAIN`) e o texto do resultado ([`resumo`]). Nada
 //! aqui executa SQL: quem roda é a camada de banco, e só quando a pessoa clica.
-use super::{ErError, ErTable, Origin, Relation, compatible, index, link_ends, link_label};
+use super::{ErError, ErTable, Origin, Relation, index, link_ends, link_label};
 use crate::column_filter::ident;
 
 /// Valores não nulos lidos da origem para conferir a ligação. Sem `ORDER BY`: é a amostra das
@@ -12,10 +13,13 @@ pub const AMOSTRA: usize = 1000;
 /// Tempo máximo de cada conferência no servidor, em segundos.
 pub const TEMPO_SEGUNDOS: u64 = 5;
 
+/// Estimativa de linhas do destino acima da qual uma varredura dele é recusada.
+pub const LINHAS_VARREDURA: u64 = 1000;
+
 /// `SELECT` que conta a amostra e quantos de seus valores existem no destino. A subconsulta
 /// `EXISTS` usa o índice do destino e não duplica linhas quando ele não é único. Erra se a
-/// ligação é declarada, tem mais de uma coluna, não bate com o mapa, ou se os tipos das colunas
-/// são incompatíveis (o servidor não usaria o índice do destino e leria a tabela inteira).
+/// ligação é declarada, tem mais de uma coluna ou não bate com o mapa. Os tipos não decidem
+/// nada aqui: quem diz se o servidor usa o índice é o `EXPLAIN` ([`recusa_plano`]).
 pub fn conferencia_sql(tables: &[ErTable], r: &Relation) -> Result<String, ErError> {
     if r.origin == Origin::Declared {
         return Err(ErError::Declared(link_label(r)));
@@ -25,14 +29,7 @@ pub fn conferencia_sql(tables: &[ErTable], r: &Relation) -> Result<String, ErErr
         _ => return Err(ErError::Composta(link_label(r))),
     };
     let names = index(tables);
-    let (from, to) = link_ends(tables, &names, r)?;
-    let tipo = |idx: usize, col: &str| tables[idx].columns.iter().find(|c| c.name == col).map_or("", |c| c.ty.as_str());
-    if !compatible(tipo(from, coluna), tipo(to, alvo)) {
-        return Err(ErError::TiposDiferentes {
-            origem: format!("{}.{coluna}", r.from),
-            destino: format!("{}.{alvo}", r.to),
-        });
-    }
+    link_ends(tables, &names, r)?;
     let (origem, destino) = (ident(&r.from), ident(&r.to));
     let (col_origem, col_destino) = (ident(coluna), ident(alvo));
     Ok(format!(
@@ -47,7 +44,7 @@ pub enum Tipo {
     Tabela,
     /// `table_type` `VIEW`: não tem índice próprio e pode ser cara demais para ler.
     View,
-    /// Não existe mais no banco.
+    /// Não aparece no catálogo: não existe mais no banco ou o usuário não tem acesso a ela.
     Ausente,
 }
 
@@ -60,17 +57,45 @@ pub struct Catalogo {
     pub destino_indexado: bool,
 }
 
-/// Motivo para não rodar a conferência, com o nome do que falta; `None` = pode rodar.
+/// Motivo para não rodar a conferência, com o nome do que falta; `None` = pode rodar. Antes do
+/// `EXPLAIN`, só o que o catálogo já mostra: tabela sumida, view, ou destino sem índice nenhum.
 pub fn recusa(r: &Relation, catalogo: &Catalogo) -> Option<String> {
     for (nome, tipo) in [(&r.from, catalogo.origem), (&r.to, catalogo.destino)] {
         match tipo {
-            Tipo::Ausente => return Some(format!("a tabela `{nome}` não existe mais no banco")),
+            Tipo::Ausente => {
+                return Some(format!("a tabela `{nome}` não existe mais no banco ou seu usuário não tem acesso a ela"));
+            }
             Tipo::View => return Some(format!("`{nome}` é uma view: a conferência só roda em tabelas")),
             Tipo::Tabela => {}
         }
     }
     (!catalogo.destino_indexado)
         .then(|| format!("`{}.{}` não tem índice: a conferência leria a tabela inteira", r.to, r.to_columns.join(", ")))
+}
+
+/// Acesso do servidor à tabela de destino (alias `d`) no `EXPLAIN` do `SELECT` da conferência:
+/// a coluna `type` e a estimativa `rows`. `None` = NULL no `EXPLAIN` (ou a linha não apareceu).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Acesso {
+    pub tipo: Option<String>,
+    pub linhas: Option<u64>,
+}
+
+/// Motivo para não rodar a conferência porque o servidor leria o destino inteiro a cada valor:
+/// varredura (`ALL` ou `index`) com mais de [`LINHAS_VARREDURA`] linhas estimadas. Varredura de
+/// tabela pequena roda (o otimizador escolhe isso), e NULL ou linha ausente também: sem dado
+/// do servidor, não há motivo para recusar.
+pub fn recusa_plano(r: &Relation, destino: Option<&Acesso>) -> Option<String> {
+    let acesso = destino?;
+    let varre = acesso.tipo.as_deref().is_some_and(|t| t == "ALL" || t == "index");
+    let grande = acesso.linhas.is_some_and(|n| n > LINHAS_VARREDURA);
+    (varre && grande).then(|| {
+        format!(
+            "o servidor não usaria o índice de `{}.{}` e leria a tabela inteira a cada valor",
+            r.to,
+            r.to_columns.join(", ")
+        )
+    })
 }
 
 /// O que o servidor devolveu para uma conferência: o motivo de não ter rodado, ou a contagem.
@@ -191,16 +216,16 @@ mod tests {
     }
 
     #[test]
-    fn sql_recusa_tipos_incompativeis_antes_do_servidor() {
+    fn sql_roda_ligacao_de_confianca_baixa_com_tipos_diferentes() {
+        // os tipos não são mais um veto: o EXPLAIN do servidor decide se o índice serve
         let tables = vec![
             table("clientes", vec![pk("id", "int")]),
             table("pedidos", vec![pk("id", "int"), col("cliente_id", "varchar(10)")]),
         ];
         let r = link("pedidos", &["cliente_id"], "clientes", &["id"], Origin::Inferred(Confidence::Low));
-        assert_eq!(
-            conferencia_sql(&tables, &r),
-            Err(ErError::TiposDiferentes { origem: "pedidos.cliente_id".into(), destino: "clientes.id".into() })
-        );
+        let sql = conferencia_sql(&tables, &r).unwrap();
+        assert!(sql.contains("FROM `clientes` AS `d` WHERE `d`.`id` = `a`.`valor`"), "{sql}");
+        assert_eq!(statements(&sql).map(|v| v.len()), Ok(1));
     }
 
     fn catalogo(origem: Tipo, destino: Tipo, indexado: bool) -> Catalogo {
@@ -222,13 +247,53 @@ mod tests {
         let destino = recusa(&r, &catalogo(Tipo::Tabela, Tipo::View, true)).unwrap();
         assert_eq!(destino, "`clientes` é uma view: a conferência só roda em tabelas");
         let sumida = recusa(&r, &catalogo(Tipo::Ausente, Tipo::Tabela, true)).unwrap();
-        assert_eq!(sumida, "a tabela `pedidos` não existe mais no banco");
+        assert_eq!(sumida, "a tabela `pedidos` não existe mais no banco ou seu usuário não tem acesso a ela");
+    }
+
+    #[test]
+    fn tabela_ausente_nao_vira_falta_de_indice() {
+        // o destino some (ou fica sem permissão): não há índice a dizer que falta, só a ausência
+        let (_, r) = mapa();
+        let destino = recusa(&r, &catalogo(Tipo::Tabela, Tipo::Ausente, false)).unwrap();
+        assert_eq!(destino, "a tabela `clientes` não existe mais no banco ou seu usuário não tem acesso a ela");
+        let origem = recusa(&r, &catalogo(Tipo::Ausente, Tipo::Tabela, false)).unwrap();
+        assert!(!origem.contains("índice"), "{origem}");
     }
 
     #[test]
     fn roda_quando_as_duas_pontas_sao_tabelas_com_indice() {
         let (_, r) = mapa();
         assert_eq!(recusa(&r, &catalogo(Tipo::Tabela, Tipo::Tabela, true)), None);
+    }
+
+    fn acesso(tipo: Option<&str>, linhas: Option<u64>) -> Acesso {
+        Acesso { tipo: tipo.map(String::from), linhas }
+    }
+
+    #[test]
+    fn plano_recusa_varredura_com_mais_linhas_que_o_limite() {
+        let (_, r) = mapa();
+        let motivo = recusa_plano(&r, Some(&acesso(Some("ALL"), Some(LINHAS_VARREDURA + 1)))).unwrap();
+        assert_eq!(motivo, "o servidor não usaria o índice de `clientes.id` e leria a tabela inteira a cada valor");
+        assert!(recusa_plano(&r, Some(&acesso(Some("index"), Some(50_000)))).is_some());
+    }
+
+    #[test]
+    fn plano_segue_no_limite_e_em_busca_por_indice() {
+        let (_, r) = mapa();
+        assert_eq!(recusa_plano(&r, Some(&acesso(Some("ALL"), Some(LINHAS_VARREDURA)))), None);
+        assert_eq!(recusa_plano(&r, Some(&acesso(Some("ref"), Some(50_000)))), None);
+        assert_eq!(recusa_plano(&r, Some(&acesso(Some("index_subquery"), Some(50_000)))), None);
+        assert_eq!(recusa_plano(&r, Some(&acesso(Some("eq_ref"), Some(50_000)))), None);
+    }
+
+    #[test]
+    fn plano_segue_com_varredura_pequena_ou_dado_nulo_ou_ausente() {
+        let (_, r) = mapa();
+        assert_eq!(recusa_plano(&r, Some(&acesso(Some("ALL"), Some(10)))), None, "tabela pequena roda");
+        assert_eq!(recusa_plano(&r, Some(&acesso(None, Some(50_000)))), None, "tipo NULL");
+        assert_eq!(recusa_plano(&r, Some(&acesso(Some("ALL"), None))), None, "linhas NULL");
+        assert_eq!(recusa_plano(&r, None), None, "linha do destino ausente");
     }
 
     #[test]

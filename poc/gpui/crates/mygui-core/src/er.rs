@@ -20,7 +20,10 @@ mod join;
 mod layout;
 mod svg;
 
-pub use conferir::{AMOSTRA, Catalogo, Conferencia, TEMPO_SEGUNDOS, Tipo, conferencia_sql, limite_sql, recusa, resumo};
+pub use conferir::{
+    AMOSTRA, Acesso, Catalogo, Conferencia, LINHAS_VARREDURA, TEMPO_SEGUNDOS, Tipo, conferencia_sql, limite_sql,
+    recusa, recusa_plano, resumo,
+};
 pub use ddl::add_foreign_key_sql;
 pub use focus::{Focus, focus};
 pub use join::{join_sql, path_sql};
@@ -243,10 +246,6 @@ pub enum ErError {
     Hops(u8),
     #[error("a conferência só lê ligação de uma coluna: {0}")]
     Composta(String),
-    #[error(
-        "`{origem}` e `{destino}` têm tipos diferentes: o servidor não usaria o índice do destino e leria a tabela inteira"
-    )]
-    TiposDiferentes { origem: String, destino: String },
 }
 
 /// Posição de cada tabela pelo nome exato (`Users` e `users` são tabelas diferentes). Com nome

@@ -226,6 +226,44 @@ fn conferir_mostra_resultado_so_na_ligacao_e_alterna_o_sql(cx: &mut TestAppConte
 }
 
 #[gpui_kit::test]
+fn ligacao_de_confianca_baixa_inicia_a_conferencia(cx: &mut TestAppContext) {
+    // varchar contra int dá só confiança baixa: o botão aparece e a conferência começa, e quem
+    // recusa, se for o caso, é o servidor (aqui a porta 1 recusa a conexão)
+    let info = ConnInfo::from_url("mysql://test@127.0.0.1:1/sintetico").unwrap();
+    let tables = vec![
+        ErTable { name: "clientes".into(), columns: vec![coluna("id", "int", true)] },
+        ErTable {
+            name: "pedidos".into(),
+            columns: vec![coluna("id", "int", true), coluna("cliente_id", "varchar(10)", false)],
+        },
+    ];
+    let baixa = Relation {
+        from: "pedidos".into(),
+        from_columns: vec!["cliente_id".into()],
+        to: "clientes".into(),
+        to_columns: vec!["id".into()],
+        origin: Origin::Inferred(Confidence::Low),
+    };
+    let (handle, view) = abrir(cx, info, "sintetico", Environment::Unspecified, tables, vec![baixa]);
+    cx.update_window(handle, |_, window, cx| {
+        window.activate_window();
+        view.update(cx, |v, _| v.relation = Some(0));
+        window.render_frame(cx);
+        assert!(window.try_find("er-check").is_some(), "a confiança baixa tem o botão");
+        window.click("er-check", cx);
+    })
+    .unwrap();
+    cx.read(|cx| {
+        assert!(view.read(cx).check.is_some(), "a conferência começou");
+        assert!(view.read(cx).message.is_empty(), "{}", view.read(cx).message);
+    });
+    esperar_conferencia(cx, &view);
+    let linhas = cx.read(|cx| view.read(cx).check.as_ref().unwrap().lines.clone().unwrap());
+    assert!(linhas[0].starts_with("Não conferiu"), "{linhas:?}");
+    assert!(!linhas[0].contains("tipos"), "{linhas:?}");
+}
+
+#[gpui_kit::test]
 fn producao_confirma_antes_de_conferir(cx: &mut TestAppContext) {
     let (handle, view) = com_ligacoes(cx, Environment::Production);
     cx.update_window(handle, |_, window, cx| {

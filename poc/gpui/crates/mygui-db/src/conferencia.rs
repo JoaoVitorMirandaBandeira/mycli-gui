@@ -1,10 +1,11 @@
 //! Conferência de uma ligação deduzida nos dados (#38). Roda só quando a pessoa clica: numa sessão
 //! própria, só de leitura, com limite de tempo, e cancelada por `KILL QUERY` ao ser solta (como a
-//! contagem da grade). Antes do `SELECT`, lê o catálogo e recusa o que pioraria o servidor.
+//! contagem da grade). Antes do `SELECT`, lê o catálogo e o `EXPLAIN` do próprio `SELECT`, e recusa
+//! o que pioraria o servidor (varredura grande do destino, view, tabela sem índice).
 use std::sync::Arc;
 
 use async_channel::Receiver;
-use mygui_core::er::{Catalogo, Conferencia, Relation, TEMPO_SEGUNDOS, Tipo, limite_sql, recusa};
+use mygui_core::er::{Acesso, Catalogo, Conferencia, Relation, TEMPO_SEGUNDOS, Tipo, limite_sql, recusa, recusa_plano};
 use mysql::prelude::Queryable as _;
 
 use crate::error::{
@@ -18,13 +19,15 @@ pub struct ConferenciaQuery(Cancel);
 
 impl ConferenciaQuery {
     /// Começa a conferência de `relation` no banco `db`, com o `sql` de `conferencia_sql`. O
-    /// resultado chega uma vez, pelo canal devolvido.
+    /// resultado chega uma vez, pelo canal devolvido. A sessão abre em `db`, e não no banco da URL:
+    /// o catálogo e o `SELECT` (que usa nomes sem banco) têm de ler o mesmo banco.
     pub fn start(
         info: Arc<ConnInfo>,
         db: String,
         relation: Relation,
         sql: String,
     ) -> DbResult<(Self, Receiver<DbResult<Conferencia>>)> {
+        let info = Arc::new(ConnInfo { db: Some(db.clone()), ..(*info).clone() });
         let cancel = Cancel::new(info.clone());
         let worker = cancel.clone();
         let (reply, result) = async_channel::bounded(1);
@@ -59,11 +62,38 @@ fn conferir(control: &Cancel, info: &ConnInfo, db: &str, relation: &Relation, sq
     if let Some(motivo) = recusa(relation, &catalogo) {
         return Ok(Conferencia::Recusada(motivo));
     }
-    // de novo, para que um cancelamento dado entre o catálogo e o SELECT também valha
+    // de novo, para que um cancelamento dado entre o catálogo e o EXPLAIN também valha
+    control.begin(session.connection_id())?;
+    let destino = acesso_destino(&mut session, sql, mariadb)?;
+    if let Some(motivo) = recusa_plano(relation, destino.as_ref()) {
+        return Ok(Conferencia::Recusada(motivo));
+    }
+    // de novo, para que um cancelamento dado entre o EXPLAIN e o SELECT também valha
     control.begin(session.connection_id())?;
     let row: Option<(u64, u64)> = session.conn()?.query_first(sql)?;
     let (total, existem) = row.ok_or(DbError::EmptyPlan)?;
     Ok(Conferencia::Contada { total, existem })
+}
+
+/// O acesso do servidor à tabela de destino (alias `d`) no `EXPLAIN` do `SELECT` da conferência. O
+/// `EXPLAIN` não executa o `SELECT`. As colunas são lidas pelo nome (`table`, `type`, `rows`), e
+/// `None` quando a linha do destino não aparece (origem vazia, otimização constante) ou o
+/// `EXPLAIN` não tem essas colunas. O prefixo repete `ServerInfo::explain_traditional` (plan.rs),
+/// que é privado: no MySQL o formato é fixado, porque `explain_format` (8.0.32+) pode mudar o padrão.
+fn acesso_destino(session: &mut Session, sql: &str, mariadb: bool) -> DbResult<Option<Acesso>> {
+    let explain = if mariadb { "EXPLAIN" } else { "EXPLAIN FORMAT=TRADITIONAL" };
+    let sets = session.query(&format!("{explain} {sql}"), usize::MAX)?;
+    let Some(set) = sets.first() else { return Ok(None) };
+    let coluna = |nome: &str| set.columns.iter().position(|c| c == nome);
+    let (Some(tabela), Some(tipo), Some(linhas)) = (coluna("table"), coluna("type"), coluna("rows")) else {
+        return Ok(None);
+    };
+    let Some(linha) = set.rows.iter().find(|l| l[tabela].as_deref() == Some("d")) else { return Ok(None) };
+    Ok(Some(Acesso {
+        tipo: linha[tipo].as_deref().map(str::to_string),
+        // NULL ou um número que não se lê como inteiro não é motivo para recusar
+        linhas: linha[linhas].as_deref().and_then(|n| n.parse().ok()),
+    }))
 }
 
 /// Tipo de cada ponta (pelo nome exato) e se o destino tem índice que começa pela sua coluna.
