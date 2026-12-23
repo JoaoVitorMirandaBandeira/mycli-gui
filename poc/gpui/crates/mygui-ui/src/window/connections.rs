@@ -23,6 +23,8 @@ enum Probe {
     Idle,
     Running,
     Ok(String),
+    /// Aviso neutro (ex.: frase esquecida), sem cor de erro nem de sucesso.
+    Aviso(String),
     Failed(String),
 }
 
@@ -202,6 +204,31 @@ impl ConnectionForm {
         cx.notify();
     }
 
+    /// "Esquecer a frase da chave SSH guardada": tira a frase do destino digitado no túnel, da sessão e
+    /// do cofre do sistema (#29). Não mexe na conexão salva. Mostra o aviso embaixo do botão.
+    fn esquecer_frase_ssh(&mut self, cx: &mut Context<Self>) {
+        let destino = self.ssh_host.read(cx).value().trim().to_string();
+        if destino.is_empty() {
+            return;
+        }
+        mygui_db::tunnel::esquecer_frase(&destino);
+        let apagar = super::vault::forget_passphrase(&destino, cx);
+        // o aviso de "esquecida" só sai quando o cofre confirma: uma falha do cofre não pode parecer apagada
+        self._probe = cx.spawn(async move |this, cx| {
+            let r = apagar.await;
+            _ = this.update(cx, |this, cx| {
+                this.probe = match r {
+                    Ok(()) => Probe::Aviso(format!("Frase de {destino} esquecida: a próxima conexão pede de novo.")),
+                    Err(e) => {
+                        Probe::Failed(format!("a frase saiu desta sessão, mas o cofre do sistema não a apagou ({e})."))
+                    }
+                };
+                cx.notify();
+            });
+        });
+        cx.notify();
+    }
+
     /// "Salvar": valida e ocupa o nome no arquivo antes de guardar a senha no cofre (#22).
     fn save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.saving {
@@ -355,6 +382,7 @@ impl Render for ConnectionForm {
             Probe::Running => Some((p.mut_, "Testando…".to_string())),
             Probe::Ok(text) => Some((p.ok, format!("✓ Conectou: {text}"))),
             Probe::Failed(text) => Some((p.err, format!("✗ {text}"))),
+            Probe::Aviso(text) => Some((p.mut_, text.clone())),
         };
         let (form, current) = (cx.entity(), self.ssl_mode);
         let ssl =
@@ -408,6 +436,8 @@ impl Render for ConnectionForm {
                 this.allow_public_key_retrieval = *checked;
                 cx.notify();
             }));
+        // o "Esquecer" da frase só aparece com um destino de túnel digitado
+        let tem_destino_ssh = !self.ssh_host.read(cx).value().trim().is_empty();
         div()
             .flex()
             .flex_col()
@@ -432,6 +462,13 @@ impl Render for ConnectionForm {
                 )
             })
             .child(row("Túnel SSH (host ou usuário@bastion)", &p, Input::new(&self.ssh_host)))
+            .when(tem_destino_ssh, |d| {
+                d.child(
+                    button("conn-esquecer-frase", &p)
+                        .child("Esquecer a frase da chave SSH guardada")
+                        .on_click(cx.listener(|this, _, _, cx| this.esquecer_frase_ssh(cx))),
+                )
+            })
             .child(row("SSL/TLS (--ssl-mode)", &p, ssl))
             .children(self.ssl_mode.risk().map(|risk| {
                 let color = if self.ssl_mode.verifies_cert() { p.mut_ } else { p.warn };

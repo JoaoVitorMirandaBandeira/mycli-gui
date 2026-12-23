@@ -49,6 +49,17 @@ pub enum DbError {
     /// O túnel SSH não abriu ou caiu (#29), com o que o `ssh` disse.
     #[error("{0}")]
     Tunnel(String),
+    /// O `ssh` não autenticou no destino sem frase e o app não tem a frase nesta sessão (#29): a janela
+    /// pergunta. Campos: destino e o que o `ssh` disse. Quem não tem janela (backup, KILL QUERY sem a
+    /// conexão aberta) recebe esta mensagem como está.
+    #[error(
+        "O ssh não autenticou em {0} ({1}). Se a chave tem frase, abra a conexão numa aba do my-gui e informe-a: ela pode ir para o cofre do sistema."
+    )]
+    TunnelFrasePedida(String, String),
+    /// A frase testada não abriu a chave de `destino` (#29), com o que o `ssh` disse. Até o usuário
+    /// informar outra frase (ou esquecer a guardada), o app não a testa de novo.
+    #[error("A frase não abriu a chave de {0} ({1}). Confira a frase e informe de novo.")]
+    TunnelFraseRecusada(String, String),
     #[error(
         "O usuário usa sha256_password. Ative TLS ou a busca de chave pública, ou peça ao DBA para migrar o usuário para caching_sha2_password."
     )]
@@ -77,7 +88,9 @@ impl DbError {
     /// Erro de transporte/conexão (socket caiu, timeout, TLS ou servidor desconectou).
     pub fn is_connectivity_error(&self) -> bool {
         match self {
-            Self::ConnectionLost(_) | Self::Tunnel(_) => true,
+            Self::ConnectionLost(_) | Self::Tunnel(_) | Self::TunnelFrasePedida(..) | Self::TunnelFraseRecusada(..) => {
+                true
+            }
             Self::Mysql(err) => {
                 err.is_connectivity_error()
                     || matches!(err, mysql::Error::MySqlError(e) if matches!(e.code, 2006 | 2013 | 2055 | 4031))
