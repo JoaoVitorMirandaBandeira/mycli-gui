@@ -267,7 +267,7 @@ impl Diferenca {
     /// Cabeçalho: contagens e avisos vêm antes das listas de colunas, para uma lista longa não
     /// empurrar os avisos para fora do limite.
     fn cabecalho(&self) -> Vec<String> {
-        let nomes: Vec<&str> = self.chave.iter().map(|c| c.nome.as_str()).collect();
+        let nomes: Vec<String> = self.chave.iter().map(|c| escapar(&c.nome)).collect();
         let mut linhas = vec![
             format!("Diferença de resultados · chave: {}", nomes.join(", ")),
             format!("Linhas: antes {} · depois {}", self.linhas_antes, self.linhas_depois),
@@ -282,10 +282,10 @@ impl Diferenca {
         ];
         linhas.extend(self.avisos.iter().map(|aviso| format!("Aviso: {aviso}")));
         if !self.so_antes.is_empty() {
-            linhas.push(format!("Colunas só no antes: {}", self.so_antes.join(", ")));
+            linhas.push(format!("Colunas só no antes: {}", nomes_escapados(&self.so_antes)));
         }
         if !self.so_depois.is_empty() {
-            linhas.push(format!("Colunas só no depois: {}", self.so_depois.join(", ")));
+            linhas.push(format!("Colunas só no depois: {}", nomes_escapados(&self.so_depois)));
         }
         if self.linhas.is_empty() {
             linhas.push("Nenhuma linha diferente.".to_string());
@@ -335,7 +335,7 @@ impl Diferenca {
                     };
                     texto.push_str(&format!(
                         "\n    {}: {} → {}",
-                        coluna.nome,
+                        escapar(&coluna.nome),
                         texto_valor(a, inicio),
                         texto_valor(b, inicio)
                     ));
@@ -351,7 +351,7 @@ impl Diferenca {
             .iter()
             .map(|c| {
                 let pos = if lado == Lado::Antes { c.antes } else { c.depois };
-                format!("{}={}", c.nome, texto_valor(celulas.and_then(|cs| lido(cs, pos)), 0))
+                format!("{}={}", escapar(&c.nome), texto_valor(celulas.and_then(|cs| lido(cs, pos)), 0))
             })
             .collect::<Vec<_>>()
             .join(", ")
@@ -522,7 +522,7 @@ fn indexar<'k, 'a>(
             let texto = chave
                 .iter()
                 .zip(k.iter())
-                .map(|(nome, v)| format!("{nome}={}", texto_valor(Some(*v), 0)))
+                .map(|(nome, v)| format!("{}={}", escapar(nome), texto_valor(Some(*v), 0)))
                 .collect::<Vec<_>>()
                 .join(", ");
             return Err(ErroDiferenca::ChaveDuplicada { lado, linha: i + 1, primeira: primeira + 1, chave: texto });
@@ -580,20 +580,27 @@ fn recorte(texto: &str, inicio: usize, max: usize) -> String {
     saida
 }
 
-/// Escapa `\`, `"`, LF e CR. Assim valores diferentes em bytes saem diferentes no texto (LF e CRLF,
-/// por exemplo) e as aspas não se confundem com o delimitador.
+/// Escapa `\`, `"`, TAB, LF e CR, em valores e em nomes de coluna. Assim valores diferentes em bytes
+/// saem diferentes no texto (LF e CRLF, por exemplo), as aspas não se confundem com o delimitador e
+/// um nome com TAB ou quebra de linha não quebra o formato linha a linha.
 fn escapar(trecho: &str) -> String {
     let mut saida = String::with_capacity(trecho.len());
     for c in trecho.chars() {
         match c {
             '\\' => saida.push_str("\\\\"),
             '"' => saida.push_str("\\\""),
+            '\t' => saida.push_str("\\t"),
             '\n' => saida.push_str("\\n"),
             '\r' => saida.push_str("\\r"),
             outro => saida.push(outro),
         }
     }
     saida
+}
+
+/// Nomes de coluna escapados e separados por vírgula (as listas do cabeçalho).
+fn nomes_escapados(nomes: &[String]) -> String {
+    nomes.iter().map(|n| escapar(n)).collect::<Vec<_>>().join(", ")
 }
 
 /// Quantos caracteres iguais no começo dos dois textos.
@@ -987,5 +994,20 @@ mod tests {
         let texto = texto_vec(&c, &a, &c, &b, &["id"], 30);
         assert!(texto.chars().count() <= 30);
         assert!(texto.starts_with("… resumo cortado"), "{texto}");
+    }
+
+    #[test]
+    fn nome_de_coluna_com_tab_ou_quebra_nao_quebra_o_formato() {
+        let a_c = nomes(&["id\tx", "nome\ny", "so\tantes"]);
+        let b_c = nomes(&["id\tx", "nome\ny", "so\tdepois"]);
+        let a = vec![linha(&[Some("1"), Some("a"), Some("z")]), linha(&[Some("2"), Some("q"), Some("z")])];
+        let b = vec![linha(&[Some("1"), Some("b\tc"), Some("z")])];
+        let texto = texto_vec(&a_c, &a, &b_c, &b, &["id\tx"], LIMITE_TEXTO);
+        assert!(texto.contains("chave: id\\tx\n"), "{texto}");
+        assert!(texto.contains("- alterada: id\\tx=\"1\"\n    nome\\ny: \"a\" → \"b\\tc\"\n"), "{texto}");
+        assert!(texto.contains("- removida: id\\tx=\"2\"\n"), "{texto}");
+        assert!(texto.contains("Colunas só no antes: so\\tantes\n"), "{texto}");
+        assert!(texto.contains("Colunas só no depois: so\\tdepois\n"), "{texto}");
+        assert!(texto.lines().all(|l| !l.contains('\t') && !l.contains('\r')), "{texto}");
     }
 }
