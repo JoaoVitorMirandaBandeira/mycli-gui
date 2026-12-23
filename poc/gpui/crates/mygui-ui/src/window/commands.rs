@@ -58,6 +58,7 @@ pub(super) const COMMANDS: &[(&str, &str, CommandFn)] = &[
     ("Atualizar catálogo de tabelas", "", |w, _, cx| w.reload_schema(cx)),
     ("Mostrar ou ocultar barra lateral", "", |w, _, cx| w.toggle_sidebar(cx)),
     ("Mapa do banco", "", MainWindow::open_er_map),
+    ("Comparar schemas…", "", MainWindow::open_compare),
     ("Copiar mapa ER do banco", "", MainWindow::copy_er_map),
     ("Importar CSV para tabela", "", |w, win, cx| tab(w, win, cx, Tab::import_csv)),
     ("Gerar backup SQL do banco", "", |w, win, cx| tab(w, win, cx, Tab::dump_database)),

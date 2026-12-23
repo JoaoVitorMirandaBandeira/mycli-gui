@@ -79,6 +79,15 @@ pub fn close_all() {
     tunnels().take();
 }
 
+/// Encerra o túnel desse trio, se houver um aberto. Quem ainda usa o trio abre outro na próxima
+/// conexão: só chame quando nenhum destino aberto depende dele.
+pub fn fechar(dest: &str, host: &str, port: u16) {
+    let key = Key { dest: dest.into(), host: host.into(), port };
+    if let Some(map) = tunnels().as_mut() {
+        map.remove(&key);
+    }
+}
+
 /// Os argumentos do `ssh`: só encaminhamento (`-N`), sem perguntar nada no terminal
 /// (`BatchMode`: chave sem frase ou no agente), falha se a porta não abrir e cai junto com a rede.
 fn args(key: &Key, local_port: u16) -> Vec<String> {
@@ -153,6 +162,17 @@ fn spawn(mut cmd: Command, key: &Key, local_port: u16, timeout: Duration) -> DbR
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fechar_tunel_que_nao_existe_nao_faz_nada() {
+        // sem túnel aberto para o trio, fechar é no-op (e não abre nenhum processo)
+        fechar("ssh-sintetico", "db-sintetico.invalido", 3306);
+        assert!(tunnels().as_ref().is_none_or(|m| !m.contains_key(&Key {
+            dest: "ssh-sintetico".into(),
+            host: "db-sintetico.invalido".into(),
+            port: 3306,
+        })));
+    }
 
     #[test]
     fn destino_valido() {

@@ -14,6 +14,7 @@ mod help;
 mod history;
 mod objects;
 mod password;
+mod schemas;
 mod settings;
 pub(crate) use settings::AiRuntime;
 mod shutdown;
@@ -89,6 +90,7 @@ pub(crate) fn sidebar_extent(cx: &App) -> f32 {
 }
 
 pub(crate) fn bind_keys(cx: &mut App) {
+    schemas::bind_keys(cx);
     // execução (F5, Ctrl+Enter, Ctrl+E, Ctrl+Shift+Enter) não fica na janela: valeria para o filtro
     // da lateral. Quem executa é a aba (`tab::key_bindings`); o mapa só revela o editor.
     cx.bind_keys([
@@ -202,6 +204,8 @@ pub struct MainWindow {
     /// Leitura do mapa do banco (◫ na lateral); um novo clique substitui o anterior.
     _er_map: Task<()>,
     map: Option<er_map::OpenMap>,
+    /// Tela "Comparar schemas" (#37): no lugar do editor enquanto estiver aberta.
+    schemas: Option<schemas::Comparar>,
     /// Leituras de definição de objetos em andamento (#35), uma por pedido; cada uma sai ao
     /// terminar, e fechar a janela cancela todas.
     definitions: HashMap<objects::DefinitionKey, Task<()>>,
@@ -279,6 +283,7 @@ impl MainWindow {
             _save: Task::ready(()),
             _er_map: Task::ready(()),
             map: None,
+            schemas: None,
             definitions: HashMap::new(),
             collapsed_groups: HashSet::new(),
             _subs: subs,
@@ -343,13 +348,17 @@ impl MainWindow {
 
     /// `KILL QUERY` de toda aba que está executando, esperando no máximo `KILL_DEADLINE`.
     fn kill_running_queries(&self, cx: &App) {
-        let jobs: Vec<Box<dyn FnOnce() + Send>> = self
+        let mut jobs: Vec<Box<dyn FnOnce() + Send>> = self
             .tabs
             .itens()
             .iter()
             .filter_map(|t| t.read(cx).kill_on_close())
             .map(|(runner, id)| Box::new(move || runner.kill(id)) as Box<dyn FnOnce() + Send>)
             .collect();
+        // a leitura de "Comparar schemas" tem `KILL QUERY` próprio, no mesmo prazo
+        if let Some(cmp) = &self.schemas {
+            jobs.extend(cmp.jobs_de_cancelamento());
+        }
         for tab in self.tabs.itens() {
             tab.read(cx).close_runner();
         }
@@ -1059,6 +1068,7 @@ impl MainWindow {
 impl Render for MainWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.check_map(cx);
+        self.check_comparacao(cx);
         let p = Palette::of(cx);
         let width = f32::from(window.viewport_size().width);
         let header = header::render(self, &p, width, window.is_fullscreen(), cx);
@@ -1129,9 +1139,13 @@ impl Render for MainWindow {
             .child(header)
             .child(div().flex().flex_1().min_h_0().children(sidebar).child(
                 div().flex().flex_col().flex_1().min_w_0().child(tab_bar).child(div().flex_1().min_h_0().child(
-                    match &self.map {
-                        Some(map) => map.view.clone().into_any_element(),
-                        None => self.active_tab().clone().into_any_element(),
+                    if self.comparacao_aberta() {
+                        self.render_comparacao(&p, cx)
+                    } else {
+                        match &self.map {
+                            Some(map) => map.view.clone().into_any_element(),
+                            None => self.active_tab().clone().into_any_element(),
+                        }
                     },
                 )),
             ))
@@ -1185,6 +1199,7 @@ impl MainWindow {
             _save: Task::ready(()),
             _er_map: Task::ready(()),
             map: None,
+            schemas: None,
             definitions: HashMap::new(),
             collapsed_groups: HashSet::new(),
             _subs: Vec::new(),

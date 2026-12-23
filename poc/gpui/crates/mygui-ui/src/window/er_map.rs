@@ -34,7 +34,9 @@ pub(super) struct OpenMap {
 impl MainWindow {
     /// Revela o editor e informa se este acionamento apenas fechou o mapa.
     pub(super) fn revelar_aba(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        if self.map.take().is_none() {
+        // a tela "Comparar schemas" cobre o editor como o mapa: sai junto, sem executar nada
+        let comparacao = self.fechar_comparacao(cx);
+        if self.map.take().is_none() && !comparacao {
             return false;
         }
         window.focus(&self.active_tab().read(cx).editor.focus_handle(cx), cx);
@@ -68,6 +70,8 @@ impl MainWindow {
     }
 
     pub fn open_er_map(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // a comparação cobre o editor como o mapa: não ficam as duas telas juntas
+        self.fechar_comparacao(cx);
         let connection = self.active_connection(cx);
         let info = connection.read(cx).info.clone();
         let Some(db) = info.db.clone().filter(|db| !db.is_empty()) else {

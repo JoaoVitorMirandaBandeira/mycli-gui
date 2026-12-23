@@ -13,6 +13,7 @@ pub mod history;
 pub mod num;
 pub mod plan;
 pub mod result_diff;
+pub mod schema_compare;
 pub mod schema_diff;
 pub mod session;
 pub mod sort;

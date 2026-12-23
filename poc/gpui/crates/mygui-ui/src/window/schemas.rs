@@ -1,0 +1,1720 @@
+//! Comparar schemas (#37): escolhe origem e destino, lê os dois bancos em segundo plano e mostra
+//! as diferenças e o script. O script altera só o DESTINO, para ficar igual à ORIGEM. Esta tela só
+//! LÊ: "Abrir em nova aba" abre a aba no destino sem executar nada.
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
+use std::time::Duration;
+
+use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::{
+    AnyElement, App, AppContext as _, ClipboardItem, Context, Entity, EntityId, FocusHandle, Focusable as _,
+    InteractiveElement as _, IntoElement, KeyBinding, ParentElement, StatefulInteractiveElement as _, Styled as _,
+    Subscription, Task, Window, actions, div, px, uniform_list,
+};
+use mygui_core::schema_compare::{
+    Classe, Comparacao, Detalhe, Filtro, Linha, Mudanca, arvore, classificar_script, comparar,
+};
+use mygui_db::state_file::Environment;
+use mygui_db::{ConnInfo, DbError, Leitura, Session, kill_query};
+
+use super::MainWindow;
+use crate::connection::Connection;
+use crate::tab::{ExplainStatement, RunScript, RunStatement};
+use crate::theme::Palette;
+use crate::widgets::{MenuTrigger, button, primary, select_box};
+
+actions!(schemas_compare, [FecharComparacao]);
+
+/// Atalhos da tela: F5 e Ctrl+Enter só revelam o editor coberto (ver `revelar_aba`), nunca executam.
+pub(crate) fn bind_keys(cx: &mut App) {
+    cx.bind_keys([
+        KeyBinding::new("f5", RunStatement, Some("SchemaCompare")),
+        KeyBinding::new(secondary!("enter"), RunStatement, Some("SchemaCompare")),
+        KeyBinding::new(secondary!("e"), ExplainStatement, Some("SchemaCompare")),
+        KeyBinding::new(secondary!("shift-enter"), RunScript, Some("SchemaCompare")),
+        // o Input do filtro não tem Ctrl+Enter próprio: sem isto ele viraria `PressEnter`
+        KeyBinding::new(secondary!("enter"), RunStatement, Some("SchemaCompare > Input")),
+        KeyBinding::new("escape", FecharComparacao, Some("SchemaCompare")),
+    ]);
+}
+
+/// Altura de toda linha das listas (a da lateral).
+const ROW_H: f32 = 22.;
+/// Quanto a leitura de um lado pode levar, no total, antes de ser cancelada.
+const LIMITE: Duration = Duration::from_secs(120);
+/// Intervalo entre os `KILL QUERY` repetidos de um cancelamento.
+const INTERVALO_KILL: Duration = Duration::from_millis(250);
+/// Quantos `KILL QUERY` um cancelamento tenta antes de desistir.
+const TENTATIVAS_KILL: u32 = 40;
+/// Quanto o fechamento espera as leituras pararem antes de fechar o túnel delas assim mesmo.
+const ESPERA_TUNEIS: Duration = Duration::from_secs(12);
+/// Passo da espera acima.
+const PASSO_ESPERA: Duration = Duration::from_millis(100);
+/// Fases da leitura de um lado, para mostrar o progresso.
+const CONECTANDO: u8 = 0;
+const LENDO: u8 = 1;
+
+/// Destino aberto por esta tela, por (alias, banco): o mesmo que `MainWindow::targets`.
+type Chave = (String, String);
+
+fn chave(escolha: &Escolha) -> Chave {
+    (escolha.alias.clone().unwrap_or_default(), escolha.db.clone().unwrap_or_default())
+}
+
+/// Controle de uma leitura: o id da conexão de leitura (para o `KILL QUERY`), a fase e os sinais de
+/// cancelamento, de tempo esgotado e de fim. Cada lado tem o seu.
+struct Controle {
+    info: ConnInfo,
+    id: AtomicU32,
+    fase: AtomicU8,
+    cancelado: AtomicBool,
+    expirou: AtomicBool,
+    terminou: AtomicBool,
+    /// Laços de `KILL QUERY` ainda rodando: o túnel só fecha depois deles.
+    kills: AtomicU32,
+}
+
+impl Controle {
+    fn novo(info: ConnInfo) -> Arc<Self> {
+        Arc::new(Self {
+            info,
+            id: AtomicU32::new(0),
+            fase: AtomicU8::new(CONECTANDO),
+            cancelado: AtomicBool::new(false),
+            expirou: AtomicBool::new(false),
+            terminou: AtomicBool::new(false),
+            kills: AtomicU32::new(0),
+        })
+    }
+
+    fn ativa(&self) -> bool {
+        !self.terminou.load(Ordering::SeqCst)
+    }
+
+    /// Leitura parada e sem `KILL QUERY` em curso: nada mais usa o túnel dela.
+    fn encerrada(&self) -> bool {
+        !self.ativa() && self.kills.load(Ordering::SeqCst) == 0
+    }
+
+    /// Marca o cancelamento; `true` se foi esta chamada que marcou.
+    fn marcar(&self) -> bool {
+        !self.cancelado.swap(true, Ordering::SeqCst)
+    }
+
+    /// Cancela a leitura sem esperar: o `KILL QUERY` repetido roda em outra thread.
+    fn cancelar(self: &Arc<Self>) {
+        if self.marcar() {
+            let controle = self.clone();
+            std::thread::spawn(move || controle.laco_de_kill());
+        }
+    }
+
+    /// Cancela e espera os `KILL QUERY` (ou o prazo de tentativas). Usado ao fechar o app, onde o
+    /// tempo é limitado por `run_bounded`.
+    fn cancelar_bloqueante(&self) {
+        self.marcar();
+        self.laco_de_kill();
+    }
+
+    /// Repete o `KILL QUERY` até a leitura terminar. Um kill entre duas consultas do `ler_banco` não
+    /// pega nada, por isso a repetição.
+    fn laco_de_kill(&self) {
+        self.kills.fetch_add(1, Ordering::SeqCst);
+        for _ in 0..TENTATIVAS_KILL {
+            if self.terminou.load(Ordering::SeqCst) {
+                break;
+            }
+            let id = self.id.load(Ordering::SeqCst);
+            if id != 0 {
+                _ = kill_query(&self.info, id);
+            }
+            std::thread::sleep(INTERVALO_KILL);
+        }
+        self.kills.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// Lê o banco numa sessão própria, que fecha ao sair (com a conexão e o túnel dela).
+fn ler(controle: &Controle, db: &str) -> Result<Leitura, DbError> {
+    let resultado = (|| {
+        let mut sessao = Session::connect(&controle.info)?;
+        controle.id.store(sessao.connection_id(), Ordering::SeqCst);
+        if controle.cancelado.load(Ordering::SeqCst) {
+            return Err(DbError::Cancelled);
+        }
+        controle.fase.store(LENDO, Ordering::SeqCst);
+        sessao.ler_banco(db)
+    })();
+    controle.terminou.store(true, Ordering::SeqCst);
+    resultado
+}
+
+/// Conexão e banco escolhidos para um lado. `alias` `None` é a conexão da URL (`MYGUI_DSN`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct Escolha {
+    alias: Option<String>,
+    db: Option<String>,
+}
+
+/// O que a conexão era na hora da leitura: se mudar até "Abrir em nova aba", o script não vale.
+/// A senha fica de fora (ela muda com o pedido e não define o destino).
+#[derive(Clone, PartialEq, Eq)]
+struct Instantanea {
+    info: ConnInfo,
+    read_only: bool,
+    ambiente: Environment,
+}
+
+fn instantanea(conn: &Connection) -> Instantanea {
+    Instantanea {
+        info: ConnInfo { password: None, ..(*conn.info).clone() },
+        read_only: conn.read_only,
+        ambiente: conn.environment,
+    }
+}
+
+/// Situação de um lado da comparação.
+#[derive(Clone)]
+enum Situacao {
+    Parada,
+    AguardandoSenha,
+    Lendo(Arc<Controle>),
+    Lida(Arc<Leitura>),
+    Falhou(String),
+    Cancelada,
+    Expirou,
+}
+
+/// Um lado: a escolha, o destino aberto (`Connection`, que dá a senha e a lista de bancos), o que
+/// ele era na leitura e a situação. Soltar o lado cancela a leitura dele.
+pub(super) struct Lado {
+    escolha: Escolha,
+    conn: Entity<Connection>,
+    /// O destino foi aberto por esta tela (ainda não existia em `targets`): a comparação o guarda
+    /// em `criados` e o solta ao fechar, se nenhuma aba o usar.
+    criado: bool,
+    snapshot: Option<Instantanea>,
+    situacao: Situacao,
+    _observa: Subscription,
+    _tarefas: Vec<Task<()>>,
+}
+
+impl Drop for Lado {
+    fn drop(&mut self) {
+        if let Situacao::Lendo(controle) = &self.situacao {
+            controle.cancelar();
+        }
+    }
+}
+
+/// Árvore e script já prontos para desenhar: refeitos quando a comparação chega, o filtro muda ou um
+/// chip é clicado, e não a cada repintura.
+struct Vista {
+    linhas: Arc<Vec<Linha>>,
+    script: Arc<Vec<(Classe, String)>>,
+}
+
+/// Estado da tela "Comparar schemas". `geracao` muda a cada troca, nova leitura e cancelamento:
+/// resultado de outra geração é descartado.
+pub(super) struct Comparar {
+    origem: Lado,
+    destino: Lado,
+    /// Destinos que a tela abriu (ver `Lado::criado`).
+    criados: Vec<Chave>,
+    /// Leituras iniciadas nesta comparação, inclusive as já paradas: uma leitura cancelada pode ainda
+    /// estar com o `KILL QUERY` rodando, e o túnel só fecha depois dele.
+    leituras: Vec<Arc<Controle>>,
+    /// Aba em que a tela abriu: se a ativa mudar, a tela sai.
+    aba: EntityId,
+    geracao: u64,
+    comparando: bool,
+    comparacao: Option<Arc<Comparacao>>,
+    vista: Option<Vista>,
+    /// Linha da árvore cujo antes e depois aparecem inteiros no painel.
+    selecionada: Option<usize>,
+    aviso: Option<String>,
+    mudanca: Option<Mudanca>,
+    filtro: Entity<InputState>,
+    _filtro: Subscription,
+    _compara: Task<()>,
+    foco: FocusHandle,
+}
+
+impl Comparar {
+    /// Leituras que ainda não terminaram (lidas ou paradas) ou cujo `KILL QUERY` ainda roda.
+    fn controles(&self) -> Vec<Arc<Controle>> {
+        self.leituras.iter().filter(|c| !c.encerrada()).cloned().collect()
+    }
+
+    /// Cancelamentos das leituras em curso, para o encerramento do app (com prazo, em `run_bounded`).
+    pub(super) fn jobs_de_cancelamento(&self) -> Vec<Box<dyn FnOnce() + Send>> {
+        self.controles()
+            .into_iter()
+            .map(|controle| Box::new(move || controle.cancelar_bloqueante()) as Box<dyn FnOnce() + Send>)
+            .collect()
+    }
+
+    fn lado(&self, i: usize) -> &Lado {
+        if i == 0 { &self.origem } else { &self.destino }
+    }
+
+    fn lado_mut(&mut self, i: usize) -> &mut Lado {
+        if i == 0 { &mut self.origem } else { &mut self.destino }
+    }
+
+    /// Para as leituras e descarta o resultado: outra escolha ou outra comparação.
+    fn parar(&mut self) {
+        self.geracao += 1;
+        self.comparando = false;
+        self.comparacao = None;
+        self.vista = None;
+        self.selecionada = None;
+        self.aviso = None;
+        for i in 0..2 {
+            let lado = self.lado_mut(i);
+            if let Situacao::Lendo(controle) = &lado.situacao {
+                controle.cancelar();
+            }
+            lado.situacao = Situacao::Parada;
+        }
+    }
+}
+
+/// Cores da tela, copiadas para as listas (que pedem dados próprios).
+#[derive(Clone, Copy)]
+struct Cores {
+    fg: gpui_kit::Hsla,
+    mut_: gpui_kit::Hsla,
+    ok: gpui_kit::Hsla,
+    err: gpui_kit::Hsla,
+    warn: gpui_kit::Hsla,
+    selecao: gpui_kit::Hsla,
+}
+
+impl Cores {
+    fn de(p: &Palette) -> Self {
+        Self { fg: p.fg, mut_: p.mut_, ok: p.ok, err: p.err, warn: p.warn, selecao: p.bg3 }
+    }
+
+    fn mudanca(&self, m: Mudanca) -> gpui_kit::Hsla {
+        match m {
+            Mudanca::Criado => self.ok,
+            Mudanca::Removido => self.err,
+            Mudanca::Alterado => self.warn,
+        }
+    }
+}
+
+/// Texto de um rótulo de conexão ou banco.
+fn rotulo_escolha(e: &Escolha) -> String {
+    match (&e.alias, &e.db) {
+        (Some(a), Some(d)) => format!("{a} / {d}"),
+        (Some(a), None) => format!("{a} / (sem banco)"),
+        (None, Some(d)) => format!("URL / {d}"),
+        (None, None) => "URL / (sem banco)".into(),
+    }
+}
+
+/// Frase do resumo: o que mudou, e para qual lado o script vai.
+fn resumo(comparacao: &Comparacao, destino: &str) -> String {
+    if comparacao.iguais() {
+        return if comparacao.incompleta() {
+            "Nenhuma diferença no que foi lido. Parte dos objetos ficou de fora (veja os avisos).".into()
+        } else {
+            "Os bancos são iguais: nenhuma diferença nas tabelas, views e rotinas.".into()
+        };
+    }
+    let [criados, removidos, alterados] = comparacao.contagem();
+    format!(
+        "{criados} criado(s), {removidos} removido(s), {alterados} alterado(s). O script altera só o DESTINO ({destino}), para ficar igual à ORIGEM."
+    )
+}
+
+fn texto_situacao(situacao: &Situacao, comparando: bool, lido: bool) -> String {
+    match situacao {
+        Situacao::Parada if lido => "Lido".into(),
+        Situacao::Parada => "Ainda não lido".into(),
+        Situacao::AguardandoSenha => "Aguardando a senha da conexão…".into(),
+        Situacao::Lendo(c) => match c.fase.load(Ordering::SeqCst) {
+            CONECTANDO => "Conectando…".into(),
+            _ => "Lendo o banco…".into(),
+        },
+        Situacao::Lida(_) if comparando => "Lido; comparando…".into(),
+        Situacao::Lida(_) => "Lido".into(),
+        Situacao::Falhou(motivo) => format!("Falhou: {motivo}"),
+        Situacao::Cancelada => "Cancelado".into(),
+        Situacao::Expirou => format!("Tempo esgotado ({} s)", LIMITE.as_secs()),
+    }
+}
+
+impl MainWindow {
+    /// Abre a tela com a conexão e o banco da aba nos dois lados.
+    pub fn open_compare(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.map = None;
+        self.fechar_comparacao(cx);
+        let conn = self.active_connection(cx);
+        let info = conn.read(cx).info.clone();
+        let escolha = Escolha { alias: conn.read(cx).alias.clone(), db: info.db.clone().filter(|d| !d.is_empty()) };
+        let origem = self.lado_em(0, escolha.clone(), cx);
+        let destino = self.lado_em(1, escolha, cx);
+        let criados: Vec<Chave> =
+            [&origem, &destino].into_iter().filter(|l| l.criado).map(|l| chave(&l.escolha)).collect();
+        let filtro = cx.new(|cx| InputState::new(window, cx).placeholder("filtrar objetos…"));
+        let _filtro = cx.subscribe(&filtro, |w: &mut MainWindow, _, e: &InputEvent, cx| {
+            if matches!(e, InputEvent::Change) {
+                w.atualizar_vista(cx);
+            }
+        });
+        let foco = cx.focus_handle();
+        let aba = self.active_tab().entity_id();
+        self.schemas = Some(Comparar {
+            origem,
+            destino,
+            criados,
+            leituras: Vec::new(),
+            aba,
+            geracao: 0,
+            comparando: false,
+            comparacao: None,
+            vista: None,
+            selecionada: None,
+            aviso: None,
+            mudanca: None,
+            filtro,
+            _filtro,
+            _compara: Task::ready(()),
+            foco: foco.clone(),
+        });
+        foco.focus(window, cx);
+        cx.notify();
+    }
+
+    /// A tela está aberta?
+    pub(super) fn comparacao_aberta(&self) -> bool {
+        self.schemas.is_some()
+    }
+
+    /// Fecha a tela: cancela as leituras, solta os destinos que ela abriu e nenhuma aba usa, e fecha
+    /// os túneis que ficaram sem uso. Devolve se havia tela.
+    pub(super) fn fechar_comparacao(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(cmp) = self.schemas.take() else { return false };
+        let controles = cmp.controles();
+        let Comparar { origem, destino, criados, .. } = cmp;
+        // soltar os lados cancela as leituras deles (ver `Lado::drop`)
+        drop(origem);
+        drop(destino);
+        self.soltar_criados(criados, controles, cx);
+        true
+    }
+
+    /// A tela é da aba em que abriu: se a ativa mudou, ela sai (sem executar nada).
+    pub(super) fn check_comparacao(&mut self, cx: &mut Context<Self>) {
+        let aba = self.active_tab().entity_id();
+        if self.schemas.as_ref().is_some_and(|c| c.aba != aba) {
+            self.fechar_comparacao(cx);
+        }
+    }
+
+    /// Abre (ou reusa) o destino de (alias, banco) e observa a conexão: a senha que chega reinicia a
+    /// leitura do lado que esperava por ela.
+    fn lado_em(&mut self, i: usize, escolha: Escolha, cx: &mut Context<Self>) -> Lado {
+        let criado = !self.targets.contains_key(&chave(&escolha));
+        let conn = self.target(escolha.alias.clone(), escolha.db.clone(), cx);
+        let _observa = cx.observe(&conn, move |w, _, cx| w.lado_mudou(i, cx));
+        Lado { escolha, conn, criado, snapshot: None, situacao: Situacao::Parada, _observa, _tarefas: Vec::new() }
+    }
+
+    /// Solta os destinos que a tela abriu e que nenhuma aba usa, e fecha os túneis deles que ficaram
+    /// sem uso. O túnel só fecha depois que as leituras param (até `ESPERA_TUNEIS`), em segundo plano:
+    /// a tela não espera e um `KILL QUERY` ainda em curso não reabre um túnel já fechado.
+    fn soltar_criados(&mut self, criados: Vec<Chave>, controles: Vec<Arc<Controle>>, cx: &mut Context<Self>) {
+        let mut tuneis = Vec::new();
+        for chave in criados {
+            let Some(target) = self.targets.get(&chave) else { continue };
+            let conn = target.conn.clone();
+            let em_aba = self.tabs.itens().iter().any(|t| t.read(cx).connection().entity_id() == conn.entity_id());
+            if em_aba {
+                continue;
+            }
+            let info = conn.read(cx).info.clone();
+            self.targets.remove(&chave);
+            if info.ssh_host.is_some() {
+                tuneis.push(info);
+            }
+        }
+        if tuneis.is_empty() {
+            return;
+        }
+        cx.spawn(async move |this, cx| {
+            let passos = ESPERA_TUNEIS.as_millis() / PASSO_ESPERA.as_millis();
+            for _ in 0..passos {
+                if controles.iter().all(|c| c.encerrada()) {
+                    break;
+                }
+                cx.background_executor().timer(PASSO_ESPERA).await;
+            }
+            for info in tuneis {
+                let Some(dest) = info.ssh_host.clone() else { continue };
+                // rechecado na hora: uma aba pode ter aberto o mesmo túnel enquanto esperávamos
+                let livre = this.update(cx, |w, cx| !w.tunel_em_uso(&info, cx)).unwrap_or(false);
+                if livre {
+                    let (host, porta) = (info.host.clone(), info.port);
+                    cx.background_executor().spawn(async move { mygui_db::tunnel::fechar(&dest, &host, porta) }).await;
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// O túnel de `info` é usado por algum destino aberto ou por alguma aba?
+    fn tunel_em_uso(&self, info: &ConnInfo, cx: &App) -> bool {
+        let mesmo =
+            |outro: &ConnInfo| outro.ssh_host == info.ssh_host && outro.host == info.host && outro.port == info.port;
+        self.targets.values().any(|t| mesmo(&t.conn.read(cx).info))
+            || self.tabs.itens().iter().any(|t| mesmo(&t.read(cx).connection().read(cx).info))
+    }
+
+    /// Troca a escolha de um lado: a leitura em curso (dos dois lados) é descartada.
+    pub(super) fn escolher_lado(&mut self, i: usize, escolha: Escolha, cx: &mut Context<Self>) {
+        if self.schemas.is_none() {
+            return;
+        }
+        let novo = self.lado_em(i, escolha, cx);
+        let Some(cmp) = self.schemas.as_mut() else { return };
+        if novo.criado {
+            cmp.criados.push(chave(&novo.escolha));
+        }
+        let antigo = std::mem::replace(cmp.lado_mut(i), novo);
+        cmp.parar();
+        drop(antigo);
+        cx.notify();
+    }
+
+    /// Inverte origem e destino (o script passa a alterar o outro banco). Os destinos continuam
+    /// abertos: só o fechamento da tela os solta.
+    pub(super) fn trocar_lados(&mut self, cx: &mut Context<Self>) {
+        let Some(cmp) = self.schemas.as_ref() else { return };
+        let (origem, destino) = (cmp.destino.escolha.clone(), cmp.origem.escolha.clone());
+        let novo_origem = self.lado_em(0, origem, cx);
+        let novo_destino = self.lado_em(1, destino, cx);
+        let Some(cmp) = self.schemas.as_mut() else { return };
+        for lado in [&novo_origem, &novo_destino] {
+            if lado.criado {
+                cmp.criados.push(chave(&lado.escolha));
+            }
+        }
+        let antigo_origem = std::mem::replace(&mut cmp.origem, novo_origem);
+        let antigo_destino = std::mem::replace(&mut cmp.destino, novo_destino);
+        cmp.parar();
+        drop((antigo_origem, antigo_destino));
+        cx.notify();
+    }
+
+    /// Lê os dois lados. `force` refaz o pedido de senha que já foi cancelado ("Tentar de novo").
+    pub(super) fn comparar_schemas(&mut self, force: bool, cx: &mut Context<Self>) {
+        let Some(cmp) = self.schemas.as_mut() else { return };
+        // sem banco escolhido, a leitura pegaria "" e o outro lado pareceria todo removido
+        let sem_banco = [("da origem", &cmp.origem), ("do destino", &cmp.destino)]
+            .into_iter()
+            .find(|(_, lado)| lado.escolha.db.as_deref().is_none_or(str::is_empty))
+            .map(|(quem, _)| quem);
+        if let Some(quem) = sem_banco {
+            cmp.aviso = Some(format!("Escolha o banco {quem}."));
+            cx.notify();
+            return;
+        }
+        if cmp.origem.escolha == cmp.destino.escolha {
+            cmp.aviso = Some("Origem e destino são o mesmo banco: escolha outro lado.".into());
+            cx.notify();
+            return;
+        }
+        cmp.parar();
+        let geracao = cmp.geracao;
+        for i in 0..2 {
+            self.iniciar_lado(i, geracao, force, cx);
+        }
+        cx.notify();
+    }
+
+    fn iniciar_lado(&mut self, i: usize, geracao: u64, force: bool, cx: &mut Context<Self>) {
+        let Some(cmp) = self.schemas.as_mut() else { return };
+        let conn = cmp.lado(i).conn.clone();
+        if conn.read(cx).status.needs_password() {
+            cmp.lado_mut(i).situacao = Situacao::AguardandoSenha;
+            self.ask_password(conn, force, cx);
+            return;
+        }
+        let db = cmp.lado(i).escolha.db.clone().unwrap_or_default();
+        let snapshot = instantanea(conn.read(cx));
+        let controle = Controle::novo((*conn.read(cx).info).clone());
+        let executor = cx.background_executor().clone();
+        let leitura = cx.background_spawn({
+            let controle = controle.clone();
+            async move { ler(&controle, &db) }
+        });
+        let limite = cx.background_spawn({
+            let controle = controle.clone();
+            let executor = executor.clone();
+            async move {
+                executor.timer(LIMITE).await;
+                if controle.ativa() {
+                    controle.expirou.store(true, Ordering::SeqCst);
+                    controle.cancelar();
+                }
+            }
+        });
+        let fim = cx.spawn({
+            let controle = controle.clone();
+            async move |this, cx| {
+                let resultado = leitura.await;
+                _ = this.update(cx, |w, cx| w.receber(i, geracao, controle, resultado, cx));
+            }
+        });
+        // a fase muda sem evento: a tela se repinta enquanto a leitura roda
+        let repinta = cx.spawn({
+            let controle = controle.clone();
+            async move |this, cx| {
+                while controle.ativa() {
+                    cx.background_executor().timer(Duration::from_millis(150)).await;
+                    if this.update(cx, |_, cx| cx.notify()).is_err() {
+                        break;
+                    }
+                }
+            }
+        });
+        if let Some(cmp) = self.schemas.as_mut() {
+            cmp.leituras.retain(|c| !c.encerrada());
+            cmp.leituras.push(controle.clone());
+            let lado = cmp.lado_mut(i);
+            lado.situacao = Situacao::Lendo(controle);
+            lado.snapshot = Some(snapshot);
+            lado._tarefas = vec![limite, fim, repinta];
+        }
+    }
+
+    /// Chegada do resultado de um lado. Descartado se a geração mudou ou se o lado já não lê isto.
+    fn receber(
+        &mut self,
+        i: usize,
+        geracao: u64,
+        controle: Arc<Controle>,
+        resultado: Result<Leitura, DbError>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(cmp) = self.schemas.as_mut() else { return };
+        if cmp.geracao != geracao {
+            return;
+        }
+        let lado = cmp.lado_mut(i);
+        if !matches!(&lado.situacao, Situacao::Lendo(c) if Arc::ptr_eq(c, &controle)) {
+            return;
+        }
+        lado.situacao = if controle.expirou.load(Ordering::SeqCst) {
+            Situacao::Expirou
+        } else if controle.cancelado.load(Ordering::SeqCst) {
+            Situacao::Cancelada
+        } else {
+            match resultado {
+                Ok(leitura) => Situacao::Lida(Arc::new(leitura)),
+                Err(DbError::Cancelled) => Situacao::Cancelada,
+                Err(e) => Situacao::Falhou(e.to_string()),
+            }
+        };
+        self.comparar_se_prontos(cx);
+        cx.notify();
+    }
+
+    /// Com os dois lados lidos, compara em segundo plano (poda, diff e script).
+    fn comparar_se_prontos(&mut self, cx: &mut Context<Self>) {
+        let Some(cmp) = self.schemas.as_mut() else { return };
+        let (Situacao::Lida(origem), Situacao::Lida(destino)) = (&cmp.origem.situacao, &cmp.destino.situacao) else {
+            return;
+        };
+        if cmp.comparando {
+            return;
+        }
+        let (origem, destino) = ((**origem).clone(), (**destino).clone());
+        let geracao = cmp.geracao;
+        cmp.comparando = true;
+        let tarefa =
+            cx.background_spawn(async move { comparar(origem.banco, &origem.avisos, destino.banco, &destino.avisos) });
+        cmp._compara = cx.spawn(async move |this, cx| {
+            let comparacao = tarefa.await;
+            _ = this.update(cx, |w, cx| w.receber_comparacao(geracao, comparacao, cx));
+        });
+    }
+
+    fn receber_comparacao(&mut self, geracao: u64, comparacao: Comparacao, cx: &mut Context<Self>) {
+        let Some(cmp) = self.schemas.as_mut() else { return };
+        if cmp.geracao != geracao {
+            return;
+        }
+        cmp.comparando = false;
+        cmp.comparacao = Some(Arc::new(comparacao));
+        self.atualizar_vista(cx);
+    }
+
+    /// Refaz a árvore e o script classificado a partir da comparação e do filtro atuais. Chamado na
+    /// chegada da comparação, a cada tecla do filtro e a cada chip: a repintura só desenha o que cabe.
+    pub(super) fn atualizar_vista(&mut self, cx: &mut Context<Self>) {
+        let Some(cmp) = self.schemas.as_mut() else { return };
+        let Some(comparacao) = cmp.comparacao.clone() else {
+            cmp.vista = None;
+            return;
+        };
+        let filtro = Filtro { texto: cmp.filtro.read(cx).value().to_string(), mudanca: cmp.mudanca };
+        cmp.vista = Some(Vista {
+            linhas: Arc::new(arvore(&comparacao, &filtro)),
+            script: Arc::new(classificar_script(&comparacao.script)),
+        });
+        cmp.selecionada = None;
+        cx.notify();
+    }
+
+    /// Motivo para não abrir o script: a conexão salva do destino sumiu, ou algum lado mudou desde a
+    /// leitura (o script foi feito para o que estava lido).
+    fn conexao_mudou(&self, cx: &App) -> Option<&'static str> {
+        let cmp = self.schemas.as_ref()?;
+        for lado in [&cmp.origem, &cmp.destino] {
+            if let Some(alias) = &lado.escolha.alias
+                && !self.saved.iter().any(|s| &s.alias == alias)
+            {
+                return Some("Uma conexão salva da comparação não existe mais. Compare de novo.");
+            }
+        }
+        let mudou = |lado: &Lado| lado.snapshot.as_ref() != Some(&instantanea(lado.conn.read(cx)));
+        (mudou(&cmp.origem) || mudou(&cmp.destino))
+            .then_some("A conexão salva de origem ou de destino mudou depois da leitura. Compare de novo.")
+    }
+
+    /// A conexão de um lado mudou: se ele esperava pela senha e ela chegou, lê de novo.
+    fn lado_mudou(&mut self, i: usize, cx: &mut Context<Self>) {
+        let Some(cmp) = self.schemas.as_ref() else { return };
+        let lado = cmp.lado(i);
+        if matches!(lado.situacao, Situacao::AguardandoSenha) && !lado.conn.read(cx).status.needs_password() {
+            self.comparar_schemas(false, cx);
+        }
+    }
+
+    /// "Abrir em nova aba": a aba vai para o destino, com o script no editor e sem executar.
+    pub(super) fn abrir_script(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(cmp) = self.schemas.as_mut() else { return };
+        let Some(comparacao) = cmp.comparacao.clone() else { return };
+        if comparacao.script.is_empty() {
+            cmp.aviso = Some("Não há script: os bancos são iguais no que foi lido.".into());
+            cx.notify();
+            return;
+        }
+        if let Some(motivo) = self.conexao_mudou(cx) {
+            if let Some(cmp) = self.schemas.as_mut() {
+                cmp.aviso = Some(motivo.into());
+            }
+            cx.notify();
+            return;
+        }
+        let Some(cmp) = self.schemas.as_ref() else { return };
+        let conn = cmp.destino.conn.clone();
+        let (producao, somente_leitura) = {
+            let c = conn.read(cx);
+            (matches!(c.environment, Environment::Production), c.read_only)
+        };
+        // a aba abre antes de a tela soltar o destino: assim o destino já é de uma aba e não se fecha
+        let tab = self.open_tab(&comparacao.script, conn, window, cx);
+        self.fechar_comparacao(cx);
+        let aviso = match (producao, somente_leitura) {
+            (true, true) => {
+                Some("Destino é PRODUÇÃO e somente leitura: a aba abriu com o script e nada foi executado.")
+            }
+            (true, false) => Some("Destino é PRODUÇÃO: a aba abriu com o script e nada foi executado."),
+            (false, true) => {
+                Some("Destino somente leitura: a aba abriu com o script e recusa escrita. Nada foi executado.")
+            }
+            (false, false) => None,
+        };
+        if let Some(texto) = aviso {
+            tab.update(cx, |t, cx| t.toast(texto, window, cx));
+        }
+        window.focus(&tab.read(cx).editor.focus_handle(cx), cx);
+        cx.notify();
+    }
+
+    fn script_atual(&self) -> Option<String> {
+        self.schemas.as_ref()?.comparacao.as_ref().map(|c| c.script.clone()).filter(|s| !s.is_empty())
+    }
+
+    fn salvar_script(&mut self, cx: &mut Context<Self>) {
+        let Some(script) = self.script_atual() else { return };
+        let caminho = cx.prompt_for_new_path(&crate::tab::downloads_dir(), Some("sincronizar.sql"));
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(Some(caminho))) = caminho.await else { return };
+            let resultado =
+                cx.background_spawn(async move { std::fs::write(caminho, script).map_err(|e| e.to_string()) }).await;
+            _ = this.update(cx, |w, cx| {
+                if let Some(cmp) = w.schemas.as_mut() {
+                    cmp.aviso = Some(match resultado {
+                        Ok(()) => "Script salvo. Nada foi executado.".into(),
+                        Err(e) => format!("Não salvou o script: {e}"),
+                    });
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn seletor_conexao(&self, i: usize, p: &Palette, cx: &mut Context<Self>) -> impl IntoElement {
+        let win = cx.entity();
+        let label = self.schemas.as_ref().map(|c| rotulo_escolha(&c.lado(i).escolha)).unwrap_or_default();
+        MenuTrigger::new(select_box(("cmp-conn", i), label, p).min_w(px(140.)).max_w(px(260.)).flex_shrink(1.))
+            .dropdown_menu(move |menu, _, cx| {
+                let w = win.read(cx);
+                let atual = w.schemas.as_ref().and_then(|c| c.lado(i).escolha.alias.clone());
+                // banco vazio conta como nenhum: a escolha pede o banco pelo seletor
+                let mut opcoes: Vec<(Option<String>, Option<String>, String)> = w
+                    .saved()
+                    .iter()
+                    .map(|s| {
+                        (
+                            Some(s.alias.clone()),
+                            s.info.db.clone().filter(|d| !d.is_empty()),
+                            format!("{} — {}:{}", s.alias, s.info.host, s.info.port),
+                        )
+                    })
+                    .collect();
+                if w.home.alias.is_none() {
+                    opcoes.push((
+                        None,
+                        w.home.info.db.clone().filter(|d| !d.is_empty()),
+                        "URL atual (MYGUI_DSN)".into(),
+                    ));
+                }
+                let mut menu = menu.max_h(px(420.)).scrollable(true);
+                for (alias, db, texto) in opcoes {
+                    let win = win.clone();
+                    let marcado = atual == alias;
+                    menu = menu.item(PopupMenuItem::new(texto).checked(marcado).on_click(
+                        move |_, _: &mut Window, cx: &mut App| {
+                            win.update(cx, |w, cx| {
+                                w.escolher_lado(i, Escolha { alias: alias.clone(), db: db.clone() }, cx)
+                            })
+                        },
+                    ));
+                }
+                menu
+            })
+    }
+
+    fn seletor_banco(&self, i: usize, p: &Palette, cx: &mut Context<Self>) -> impl IntoElement {
+        let win = cx.entity();
+        let (label, bancos, alias) = match self.schemas.as_ref() {
+            Some(c) => {
+                let lado = c.lado(i);
+                let label = lado.escolha.db.clone().unwrap_or_else(|| "escolha o banco".into());
+                (label, lado.conn.read(cx).databases.clone(), lado.escolha.alias.clone())
+            }
+            None => (String::new(), Default::default(), None),
+        };
+        let atual = self.schemas.as_ref().and_then(|c| c.lado(i).escolha.db.clone());
+        MenuTrigger::new(select_box(("cmp-db", i), label, p).min_w(px(120.)).max_w(px(220.)).flex_shrink(1.))
+            .dropdown_menu(move |menu, _, _| {
+                if bancos.is_empty() {
+                    return menu.item(PopupMenuItem::label("bancos ainda não carregados"));
+                }
+                let mut menu = menu.max_h(px(420.)).scrollable(true);
+                for nome in bancos.iter() {
+                    let db = nome.clone();
+                    let win = win.clone();
+                    let alias = alias.clone();
+                    let marcado = atual.as_deref() == Some(db.as_str());
+                    menu = menu.item(PopupMenuItem::new(db.clone()).checked(marcado).on_click(
+                        move |_, _: &mut Window, cx: &mut App| {
+                            win.update(cx, |w, cx| {
+                                w.escolher_lado(i, Escolha { alias: alias.clone(), db: Some(db.clone()) }, cx)
+                            })
+                        },
+                    ));
+                }
+                menu
+            })
+    }
+
+    /// A tela inteira, no lugar do editor enquanto estiver aberta.
+    pub(super) fn render_comparacao(&self, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
+        let Some(cmp) = self.schemas.as_ref() else { return div().into_any_element() };
+        let cores = Cores::de(p);
+        let destino_nome = rotulo_escolha(&cmp.destino.escolha);
+        let origem_nome = rotulo_escolha(&cmp.origem.escolha);
+        let mesmo = cmp.origem.escolha == cmp.destino.escolha;
+        let ambiente = cmp.destino.conn.read(cx).environment;
+        let somente_leitura = cmp.destino.conn.read(cx).read_only;
+
+        let mut topo = div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .p_3()
+            .bg(p.bg2)
+            .child(div().flex().items_center().gap_2().child(div().flex_1().child("Comparar schemas")).child(
+                button("cmp-close", p).child("Fechar (Esc)").on_click(cx.listener(|w, _, window, cx| {
+                    w.revelar_aba(window, cx);
+                })),
+            ))
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_2()
+                    .child(div().text_color(cores.mut_).child("Origem (o desejado):"))
+                    .child(self.seletor_conexao(0, p, cx))
+                    .child(self.seletor_banco(0, p, cx))
+                    .child(button("cmp-swap", p).child("⇄ Trocar lados").on_click(cx.listener(|w, _, _, cx| {
+                        w.trocar_lados(cx);
+                    })))
+                    .child(div().text_color(cores.mut_).child("Destino (o script altera este):"))
+                    .child(self.seletor_conexao(1, p, cx))
+                    .child(self.seletor_banco(1, p, cx))
+                    .child(primary("cmp-run", p).child("Comparar").on_click(cx.listener(|w, _, _, cx| {
+                        w.comparar_schemas(false, cx);
+                    }))),
+            );
+
+        // Produção e somente leitura podem valer juntas: cada uma tem a sua linha
+        let producao = matches!(ambiente, Environment::Production);
+        let aviso_destino = [
+            (producao, "DESTINO É PRODUÇÃO: nada é executado aqui; a aba só abre.", cores.err),
+            (somente_leitura, "DESTINO SOMENTE LEITURA: a aba recusa escrita.", cores.warn),
+        ]
+        .into_iter()
+        .filter(|(vale, _, _)| *vale)
+        .map(|(_, texto, cor)| (texto, cor))
+        .collect::<Vec<_>>();
+        topo = topo.child(
+            div()
+                .flex()
+                .flex_wrap()
+                .gap_3()
+                .child(
+                    div()
+                        .text_color(cores.fg)
+                        .child(format!("Origem: {origem_nome} · Destino: {destino_nome} (o script altera o destino)")),
+                )
+                .children(aviso_destino.into_iter().map(|(texto, cor)| div().text_color(cor).child(texto))),
+        );
+        if mesmo {
+            topo = topo
+                .child(div().text_color(cores.warn).child("Origem e destino são o mesmo banco: escolha outro lado."));
+        }
+        for i in 0..2 {
+            let lado = cmp.lado(i);
+            let lido = matches!(lado.situacao, Situacao::Lida(_));
+            let texto = texto_situacao(&lado.situacao, cmp.comparando, lido);
+            let nome = if i == 0 { "Origem" } else { "Destino" };
+            let mut linha = div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(div().text_color(cores.mut_).child(format!("{nome}: {texto}")));
+            if matches!(
+                lado.situacao,
+                Situacao::Falhou(_) | Situacao::Cancelada | Situacao::Expirou | Situacao::AguardandoSenha
+            ) {
+                linha = linha.child(
+                    button(("cmp-retry", i), p)
+                        .child("Tentar de novo")
+                        .on_click(cx.listener(|w, _, _, cx| w.comparar_schemas(true, cx))),
+                );
+            }
+            if matches!(lado.situacao, Situacao::Lendo(_)) {
+                linha =
+                    linha.child(button(("cmp-stop", i), p).child("Cancelar").on_click(cx.listener(|w, _, _, cx| {
+                        if let Some(cmp) = w.schemas.as_mut() {
+                            cmp.parar();
+                        }
+                        cx.notify();
+                    })));
+            }
+            topo = topo.child(linha);
+        }
+        if let Some(aviso) = cmp.aviso.clone() {
+            topo = topo.child(div().text_color(cores.warn).child(aviso));
+        }
+
+        let corpo = match (cmp.comparacao.as_deref(), cmp.vista.as_ref()) {
+            (Some(comparacao), Some(vista)) => self.render_resultado(cmp, comparacao, vista, &cores, p, cx),
+            (Some(_), None) => div().into_any_element(),
+            (None, _) => div()
+                .p_3()
+                .text_color(cores.mut_)
+                .child("Escolha origem e destino e clique em Comparar. Nada é gravado: os dois bancos só são lidos.")
+                .into_any_element(),
+        };
+
+        div()
+            .key_context("SchemaCompare")
+            .track_focus(&cmp.foco)
+            .on_action(cx.listener(|w, _: &RunStatement, window, cx| {
+                w.revelar_aba(window, cx);
+            }))
+            .on_action(cx.listener(|w, _: &ExplainStatement, window, cx| {
+                w.revelar_aba(window, cx);
+            }))
+            .on_action(cx.listener(|w, _: &RunScript, window, cx| {
+                w.revelar_aba(window, cx);
+            }))
+            .on_action(cx.listener(|w, _: &FecharComparacao, window, cx| {
+                w.revelar_aba(window, cx);
+            }))
+            .size_full()
+            .flex()
+            .flex_col()
+            .child(topo)
+            .child(corpo)
+            .into_any_element()
+    }
+
+    fn render_resultado(
+        &self,
+        cmp: &Comparar,
+        comparacao: &Comparacao,
+        vista: &Vista,
+        cores: &Cores,
+        p: &Palette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let destino = rotulo_escolha(&cmp.destino.escolha);
+        let frase = resumo(comparacao, &destino);
+        let cores = *cores;
+
+        let mut coluna_avisos = div().flex().flex_col().gap_1().px_3().child(div().text_color(cores.mut_).child(
+            "A leitura usa o information_schema: tabela que o usuário não enxerga não aparece nela. Some do lado \
+                 que não a vê e aparece como removida ou criada na comparação. Confira as permissões antes de aplicar.",
+        ));
+        // os avisos de leitura vêm primeiro: a incompleta muda o que a árvore mostra
+        let mut avisos: Vec<String> = aviso_incompleta(&comparacao.omitidos).into_iter().collect();
+        if comparacao.sem_removidos {
+            avisos.push(
+                "Um aviso da leitura não diz o que ficou de fora: as tabelas, views e rotinas removidas foram \
+                 escondidas. O script ainda pode ter DROP de coluna, índice ou FK: revise antes de usar."
+                    .into(),
+            );
+        }
+        avisos.extend(comparacao.avisos.iter().cloned());
+        avisos.extend(comparacao.dif.avisos.iter().cloned());
+        if !avisos.is_empty() {
+            let total = avisos.len();
+            coluna_avisos =
+                coluna_avisos.child(div().text_color(cores.warn).child(format!("Avisos da leitura ({total})"))).child(
+                    div().h(px(96.)).child(
+                        uniform_list(
+                            "cmp-avisos",
+                            total,
+                            cx.processor(move |_, range: std::ops::Range<usize>, _, _| {
+                                range
+                                    .map(|i| {
+                                        div()
+                                            .h(px(ROW_H))
+                                            .truncate()
+                                            .text_color(cores.warn)
+                                            .child(avisos[i].clone())
+                                            .into_any_element()
+                                    })
+                                    .collect()
+                            }),
+                        )
+                        .size_full(),
+                    ),
+                );
+        }
+
+        let total_linhas = vista.linhas.len();
+        let linhas = vista.linhas.clone();
+        let selecionada = cmp.selecionada;
+        let tree = uniform_list(
+            "cmp-tree",
+            total_linhas,
+            cx.processor(move |_, range: std::ops::Range<usize>, _, cx| {
+                range
+                    .map(|i| {
+                        // a linha inteira escolhe o detalhe; o fundo marca a escolhida
+                        div()
+                            .id(("cmp-row", i))
+                            .h(px(ROW_H))
+                            .w_full()
+                            .when(selecionada == Some(i), |d| d.bg(cores.selecao))
+                            .on_click(cx.listener(move |w, _, _, cx| {
+                                if let Some(cmp) = w.schemas.as_mut() {
+                                    cmp.selecionada = Some(i);
+                                }
+                                cx.notify();
+                            }))
+                            .child(linha_arvore(&linhas[i], i, &cores))
+                            .into_any_element()
+                    })
+                    .collect()
+            }),
+        )
+        .size_full();
+        let painel = painel_selecao(selecionada.and_then(|i| vista.linhas.get(i)), &cores);
+
+        let total_script = vista.script.len();
+        let script_linhas = vista.script.clone();
+        let mono = Palette::mono(cx);
+        let script = uniform_list(
+            "cmp-script",
+            total_script,
+            cx.processor(move |_, range: std::ops::Range<usize>, _, _| {
+                range
+                    .map(|i| {
+                        let (classe, texto) = &script_linhas[i];
+                        let cor = match classe {
+                            Classe::Ativo => cores.fg,
+                            Classe::Comentario => cores.mut_,
+                            Classe::Destrutivo => cores.err,
+                            Classe::Pendente => cores.warn,
+                        };
+                        div()
+                            .id(i)
+                            .h(px(ROW_H))
+                            .truncate()
+                            .text_color(cor)
+                            .font_family(mono.clone())
+                            .child(texto.clone())
+                            .into_any_element()
+                    })
+                    .collect()
+            }),
+        )
+        .size_full();
+
+        let filtros = [
+            ("Todos", None),
+            ("Criados", Some(Mudanca::Criado)),
+            ("Removidos", Some(Mudanca::Removido)),
+            ("Alterados", Some(Mudanca::Alterado)),
+        ];
+        let mut barra = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_2()
+            .px_3()
+            .child(div().id("cmp-filtro").flex_1().min_w(px(160.)).child(Input::new(&cmp.filtro)));
+        for (i, (rotulo, mudanca)) in filtros.into_iter().enumerate() {
+            let ativo = cmp.mudanca == mudanca;
+            let botao = if ativo { primary(("cmp-m", i), p) } else { button(("cmp-m", i), p) };
+            barra = barra.child(botao.child(rotulo).on_click(cx.listener(move |w, _, _, cx| {
+                if let Some(cmp) = w.schemas.as_mut() {
+                    cmp.mudanca = mudanca;
+                }
+                w.atualizar_vista(cx);
+            })));
+        }
+        barra = barra.child(div().text_color(cores.mut_).child(frase));
+
+        let acoes = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_2()
+            .px_3()
+            .child(div().flex_1().text_color(cores.mut_).child(format!(
+                "Script para o DESTINO ({destino}): nada é executado. Blocos DESTRUTIVO e PENDENTE vêm comentados."
+            )))
+            .child(button("cmp-copy", p).child("Copiar").on_click(cx.listener(|w, _, _, cx| {
+                if let Some(script) = w.script_atual() {
+                    cx.write_to_clipboard(ClipboardItem::new_string(script));
+                }
+            })))
+            .child(button("cmp-save", p).child("Salvar .sql…").on_click(cx.listener(|w, _, _, cx| {
+                w.salvar_script(cx);
+            })))
+            .child(primary("cmp-open", p).child("Abrir em nova aba").on_click(cx.listener(|w, _, window, cx| {
+                w.abrir_script(window, cx);
+            })));
+
+        let listas = div()
+            .flex()
+            .flex_1()
+            .min_h_0()
+            .gap_2()
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_w_0()
+                    .child(div().px_3().text_color(cores.mut_).child(format!("Diferenças ({total_linhas} linhas)")))
+                    .child(div().flex_1().min_h_0().child(tree))
+                    .child(painel),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_w_0()
+                    .child(acoes)
+                    .child(div().flex_1().min_h_0().px_3().child(script)),
+            );
+
+        div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .gap_2()
+            .child(coluna_avisos)
+            .child(barra)
+            .child(listas)
+            .into_any_element()
+    }
+}
+
+/// Aviso de leitura incompleta: o que ficou de fora dos dois lados (nenhum CREATE nem DROP para isso).
+fn aviso_incompleta(omitidos: &[String]) -> Option<String> {
+    if omitidos.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "Leitura incompleta: ficou de fora desta comparação, nos dois lados, {}. A leitura não conseguiu o detalhe (sem permissão ou erro), então isso não aparece como criado nem como removido.",
+        omitidos.join(", ")
+    ))
+}
+
+/// Painel com o antes e o depois completos da linha escolhida: a árvore corta textos longos.
+fn painel_selecao(linha: Option<&Linha>, cores: &Cores) -> AnyElement {
+    let caixa = div()
+        .id("cmp-detalhe")
+        .flex()
+        .flex_col()
+        .gap_1()
+        .px_3()
+        .py_1()
+        .max_h(px(140.))
+        .overflow_y_scroll()
+        .text_color(cores.fg);
+    match linha {
+        Some(Linha::Detalhe(Detalhe { item, campo: Some(c), .. })) => caixa
+            .child(format!("{item} · {}", c.nome))
+            .child(format!("Antes: {}", c.antes))
+            .child(format!("Depois: {}", c.depois))
+            .into_any_element(),
+        Some(Linha::Detalhe(d)) => caixa.child(format!("{} {}", d.item, d.mudanca.rotulo())).into_any_element(),
+        Some(Linha::Objeto { nome, mudanca, .. }) => {
+            caixa.child(format!("{nome} — {}", mudanca.rotulo())).into_any_element()
+        }
+        _ => caixa
+            .text_color(cores.mut_)
+            .child("Clique numa linha para ver o antes e o depois completos.")
+            .into_any_element(),
+    }
+}
+
+/// Uma linha da árvore: seção, objeto (com o tipo de mudança) ou detalhe (antes e depois).
+fn linha_arvore(linha: &Linha, i: usize, cores: &Cores) -> AnyElement {
+    match linha {
+        Linha::Secao { secao, total } => div()
+            .id(i)
+            .h(px(ROW_H))
+            .flex()
+            .items_center()
+            .px_2()
+            .text_color(cores.mut_)
+            .child(format!("{} ({total})", secao.rotulo()))
+            .into_any_element(),
+        Linha::Objeto { nome, mudanca, destrutivo, .. } => {
+            let mut linha = div()
+                .id(i)
+                .h(px(ROW_H))
+                .flex()
+                .items_center()
+                .gap_2()
+                .px_2()
+                .child(div().flex_1().truncate().child(nome.clone()))
+                .child(div().text_color(cores.mudanca(*mudanca)).child(mudanca.rotulo()));
+            if *destrutivo {
+                linha = linha.child(div().text_color(cores.err).child("perde dados"));
+            }
+            linha.into_any_element()
+        }
+        Linha::Detalhe(d) => linha_detalhe(d, i, cores),
+    }
+}
+
+fn linha_detalhe(d: &Detalhe, i: usize, cores: &Cores) -> AnyElement {
+    let texto = match &d.campo {
+        Some(c) => format!("{} · {}: {} → {}", d.item, c.nome, c.antes, c.depois),
+        None => format!("{} {}", d.item, d.mudanca.rotulo()),
+    };
+    let mut linha = div()
+        .id(i)
+        .h(px(ROW_H))
+        .flex()
+        .items_center()
+        .gap_2()
+        .pl(px(24.))
+        .pr_2()
+        .child(div().flex_1().truncate().text_color(cores.mudanca(d.mudanca)).child(texto));
+    if d.destrutivo {
+        linha = linha.child(div().text_color(cores.err).child("perde dados"));
+    }
+    linha.into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui_kit::test::TestWindowExt as _;
+    use gpui_kit::{TestAppContext, WindowOptions};
+
+    /// Janela de teste com a conexão `url` (a porta 1 recusa na hora) e uma aba nela.
+    fn janela(cx: &mut TestAppContext, url: &str) -> (gpui_kit::AnyWindowHandle, Entity<MainWindow>) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::init(cx);
+            gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+                let info = ConnInfo::from_url(url).unwrap();
+                cx.new(|cx| {
+                    MainWindow::for_test(
+                        super::super::Home { alias: None, info },
+                        vec![],
+                        false,
+                        "select 1",
+                        window,
+                        cx,
+                    )
+                })
+            })
+            .unwrap()
+        })
+    }
+
+    /// Uma `Leitura` sintética com uma tabela.
+    fn leitura(tabela: &str) -> Leitura {
+        use mygui_core::schema_diff::{Banco, Coluna, Tabela};
+        let coluna = Coluna {
+            nome: "id".into(),
+            tipo: "int".into(),
+            nulo: false,
+            padrao: None,
+            extra: String::new(),
+            comentario: String::new(),
+            collation: None,
+            gerada: None,
+        };
+        let tabela = Tabela {
+            nome: tabela.into(),
+            engine: "InnoDB".into(),
+            charset: "utf8mb4".into(),
+            collation: "utf8mb4_general_ci".into(),
+            comentario: String::new(),
+            colunas: vec![coluna],
+            indices: vec![],
+            chaves_estrangeiras: vec![],
+        };
+        Leitura { banco: Banco { tabelas: vec![tabela], codigo: vec![] }, avisos: vec![] }
+    }
+
+    /// Abre a tela com origem e destino em aliases de teste (sem senha: a leitura falha na hora).
+    fn abrir_com_dois_lados(cx: &mut TestAppContext, handle: gpui_kit::AnyWindowHandle, view: &Entity<MainWindow>) {
+        cx.update_window(handle, |_, window, cx| {
+            window.activate_window();
+            view.update(cx, |w, cx| w.open_compare(window, cx));
+            window.render_frame(cx);
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn resultado_de_geracao_antiga_e_descartado(cx: &mut TestAppContext) {
+        let (handle, view) = janela(cx, "mysql://test@127.0.0.1:1/sintetico");
+        abrir_com_dois_lados(cx, handle, &view);
+        cx.update_window(handle, |_, window, cx| {
+            view.update(cx, |w, cx| {
+                let geracao_antiga = w.schemas.as_ref().unwrap().geracao;
+                let controle = Controle::novo((*w.active_connection(cx).read(cx).info).clone());
+                w.schemas.as_mut().unwrap().origem.situacao = Situacao::Lendo(controle.clone());
+                // a escolha muda: a geração avança e o resultado antigo não entra
+                w.schemas.as_mut().unwrap().parar();
+                w.receber(0, geracao_antiga, controle, Ok(leitura("velha")), cx);
+                assert!(matches!(w.schemas.as_ref().unwrap().origem.situacao, Situacao::Parada));
+            });
+            window.render_frame(cx);
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn resultado_de_lado_que_ja_nao_le_e_descartado(cx: &mut TestAppContext) {
+        let (handle, view) = janela(cx, "mysql://test@127.0.0.1:1/sintetico");
+        abrir_com_dois_lados(cx, handle, &view);
+        cx.update_window(handle, |_, _, cx| {
+            view.update(cx, |w, cx| {
+                let geracao = w.schemas.as_ref().unwrap().geracao;
+                let atual = Controle::novo((*w.active_connection(cx).read(cx).info).clone());
+                w.schemas.as_mut().unwrap().destino.situacao = Situacao::Lendo(atual.clone());
+                let outro = Controle::novo((*w.active_connection(cx).read(cx).info).clone());
+                w.receber(1, geracao, outro, Ok(leitura("x")), cx);
+                assert!(matches!(w.schemas.as_ref().unwrap().destino.situacao, Situacao::Lendo(_)));
+            });
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn comparar_com_o_mesmo_banco_nos_dois_lados_avisa_sem_ler(cx: &mut TestAppContext) {
+        let (handle, view) = janela(cx, "mysql://test@127.0.0.1:1/sintetico");
+        abrir_com_dois_lados(cx, handle, &view);
+        cx.update_window(handle, |_, _, cx| {
+            view.update(cx, |w, cx| w.comparar_schemas(false, cx));
+        })
+        .unwrap();
+        cx.read(|cx| {
+            let w = view.read(cx);
+            let cmp = w.schemas.as_ref().unwrap();
+            assert!(cmp.aviso.as_deref().unwrap().contains("mesmo banco"));
+            assert!(matches!(cmp.origem.situacao, Situacao::Parada));
+        });
+    }
+
+    #[gpui_kit::test]
+    fn trocar_lados_descarta_a_escolha_e_inverte(cx: &mut TestAppContext) {
+        let (handle, view) = janela(cx, "mysql://test@127.0.0.1:1/sintetico");
+        abrir_com_dois_lados(cx, handle, &view);
+        cx.update_window(handle, |_, _, cx| {
+            view.update(cx, |w, cx| {
+                let outro = Escolha { alias: None, db: Some("outro".into()) };
+                w.escolher_lado(1, outro.clone(), cx);
+                w.trocar_lados(cx);
+                let cmp = w.schemas.as_ref().unwrap();
+                assert_eq!(cmp.origem.escolha, outro);
+                assert_eq!(cmp.destino.escolha.db.as_deref(), Some("sintetico"));
+                assert!(cmp.comparacao.is_none());
+            });
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn f5_com_a_tela_aberta_so_revela_o_editor(cx: &mut TestAppContext) {
+        let (handle, view) = janela(cx, "mysql://test:senha-sintetica@127.0.0.1:1/sintetico");
+        abrir_com_dois_lados(cx, handle, &view);
+        cx.update_window(handle, |_, window, cx| {
+            window.press("f5", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.read(|cx| {
+            let w = view.read(cx);
+            assert!(!w.comparacao_aberta());
+            assert_eq!(w.hist.len(), 0);
+        });
+    }
+
+    /// Comparação pronta para "Abrir em nova aba": um CREATE TABLE no script, sem depender de leitura.
+    fn mostrar_resultado(w: &mut MainWindow, cx: &mut Context<MainWindow>) {
+        let vazio = mygui_core::schema_diff::Banco { tabelas: vec![], codigo: vec![] };
+        let comparacao = comparar(leitura("nova").banco, &[], vazio, &[]);
+        w.schemas.as_mut().unwrap().comparacao = Some(Arc::new(comparacao));
+        w.atualizar_vista(cx);
+    }
+
+    /// Marca os dois lados como lidos agora: é o snapshot que "Abrir em nova aba" confere.
+    fn marcar_lidos(w: &mut MainWindow, cx: &App) {
+        let cmp = w.schemas.as_mut().unwrap();
+        let (origem, destino) = (instantanea(cmp.origem.conn.read(cx)), instantanea(cmp.destino.conn.read(cx)));
+        cmp.origem.snapshot = Some(origem);
+        cmp.destino.snapshot = Some(destino);
+    }
+
+    #[gpui_kit::test]
+    fn abrir_em_nova_aba_avisa_se_um_dos_lados_mudou_depois_da_leitura(cx: &mut TestAppContext) {
+        for lado in [0, 1] {
+            let (handle, view) = janela(cx, "mysql://test:senha-sintetica@127.0.0.1:1/sintetico");
+            abrir_com_dois_lados(cx, handle, &view);
+            cx.update_window(handle, |_, window, cx| {
+                view.update(cx, |w, cx| {
+                    mostrar_resultado(w, cx);
+                    marcar_lidos(w, cx);
+                    // a conexão muda depois da leitura: o script não abre
+                    let conn = w.schemas.as_ref().unwrap().lado(lado).conn.clone();
+                    let trocada = ConnInfo { host: "127.0.0.2".into(), ..(*conn.read(cx).info).clone() };
+                    conn.update(cx, |c, cx| c.set_info(trocada, cx));
+                    w.abrir_script(window, cx);
+                    assert!(w.comparacao_aberta(), "lado {lado}");
+                    assert!(w.schemas.as_ref().unwrap().aviso.as_deref().unwrap().contains("mudou"), "lado {lado}");
+                    assert_eq!(w.tabs.itens().len(), 1, "lado {lado}");
+                });
+            })
+            .unwrap();
+        }
+    }
+
+    #[gpui_kit::test]
+    fn abrir_em_nova_aba_vai_para_o_destino_sem_executar(cx: &mut TestAppContext) {
+        let (handle, view) = janela(cx, "mysql://test:senha-sintetica@127.0.0.1:1/sintetico");
+        abrir_com_dois_lados(cx, handle, &view);
+        cx.update_window(handle, |_, window, cx| {
+            view.update(cx, |w, cx| {
+                mostrar_resultado(w, cx);
+                marcar_lidos(w, cx);
+                let script = w.schemas.as_ref().unwrap().comparacao.as_ref().unwrap().script.clone();
+                let antes = w.tabs.itens().len();
+                w.abrir_script(window, cx);
+                assert!(!w.comparacao_aberta());
+                assert_eq!(w.tabs.itens().len(), antes + 1);
+                let nova = w.active_tab().read(cx);
+                assert!(!nova.is_running());
+                assert_eq!(nova.editor.read(cx).value(), script);
+                assert_eq!(w.hist.len(), 0);
+            });
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn abrir_em_nova_aba_no_destino_de_outro_banco_usa_esse_banco(cx: &mut TestAppContext) {
+        let (handle, view) = janela(cx, "mysql://test:senha-sintetica@127.0.0.1:1/sintetico");
+        abrir_com_dois_lados(cx, handle, &view);
+        cx.update_window(handle, |_, window, cx| {
+            view.update(cx, |w, cx| {
+                w.escolher_lado(1, Escolha { alias: None, db: Some("outro".into()) }, cx);
+                mostrar_resultado(w, cx);
+                marcar_lidos(w, cx);
+                let destino = w.schemas.as_ref().unwrap().destino.conn.clone();
+                w.abrir_script(window, cx);
+                assert!(!w.comparacao_aberta());
+                let aba = w.active_tab().read(cx);
+                assert_eq!(aba.connection().entity_id(), destino.entity_id());
+                assert_eq!(aba.connection().read(cx).info.db.as_deref(), Some("outro"));
+                assert!(!aba.is_running());
+                assert_eq!(w.hist.len(), 0);
+            });
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn trocar_lados_mantem_os_dois_destinos_abertos(cx: &mut TestAppContext) {
+        let (handle, view) = janela(cx, "mysql://test:senha-sintetica@127.0.0.1:1/sintetico");
+        abrir_com_dois_lados(cx, handle, &view);
+        cx.update_window(handle, |_, _, cx| {
+            view.update(cx, |w, cx| {
+                w.escolher_lado(1, Escolha { alias: None, db: Some("outro".into()) }, cx);
+                w.trocar_lados(cx);
+                let sintetico = chave(&Escolha { alias: None, db: Some("sintetico".into()) });
+                let outro = chave(&Escolha { alias: None, db: Some("outro".into()) });
+                assert!(w.targets.contains_key(&sintetico));
+                assert!(w.targets.contains_key(&outro));
+            });
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn comparar_sem_banco_escolhido_avisa_e_nao_le(cx: &mut TestAppContext) {
+        let (handle, view) = janela(cx, "mysql://test@127.0.0.1:1/sintetico");
+        abrir_com_dois_lados(cx, handle, &view);
+        cx.update_window(handle, |_, _, cx| {
+            view.update(cx, |w, cx| {
+                w.escolher_lado(1, Escolha { alias: None, db: None }, cx);
+                w.comparar_schemas(false, cx);
+                let cmp = w.schemas.as_ref().unwrap();
+                assert!(cmp.aviso.as_deref().unwrap().contains("do destino"));
+                assert!(matches!(cmp.origem.situacao, Situacao::Parada));
+                assert!(matches!(cmp.destino.situacao, Situacao::Parada));
+            });
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn parar_guarda_a_leitura_que_ainda_pode_estar_com_kill(cx: &mut TestAppContext) {
+        let (handle, view) = janela(cx, "mysql://test@127.0.0.1:1/sintetico");
+        abrir_com_dois_lados(cx, handle, &view);
+        cx.update_window(handle, |_, _, cx| {
+            view.update(cx, |w, cx| {
+                let info = (*w.active_connection(cx).read(cx).info).clone();
+                let controle = Controle::novo(info);
+                let cmp = w.schemas.as_mut().unwrap();
+                cmp.leituras.push(controle.clone());
+                cmp.origem.situacao = Situacao::Lendo(controle);
+                cmp.parar();
+                assert!(matches!(cmp.origem.situacao, Situacao::Parada));
+                // parada, a leitura ainda está no fechamento e no cancelamento do app
+                assert_eq!(cmp.jobs_de_cancelamento().len(), 1);
+            });
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn fechar_solta_o_destino_que_a_tela_abriu_e_nao_o_que_uma_aba_usa(cx: &mut TestAppContext) {
+        let (handle, view) = janela(cx, "mysql://test:senha-sintetica@127.0.0.1:1/sintetico");
+        abrir_com_dois_lados(cx, handle, &view);
+        cx.update_window(handle, |_, window, cx| {
+            view.update(cx, |w, cx| {
+                w.escolher_lado(1, Escolha { alias: None, db: Some("outro".into()) }, cx);
+                let sintetico = chave(&Escolha { alias: None, db: Some("sintetico".into()) });
+                let outro = chave(&Escolha { alias: None, db: Some("outro".into()) });
+                // uma aba passa a usar o destino "sintetico": ele fica, só "outro" sai
+                let conn = w.targets[&sintetico].conn.clone();
+                w.open_tab("select 1", conn, window, cx);
+                w.fechar_comparacao(cx);
+                assert!(!w.targets.contains_key(&outro));
+                assert!(w.targets.contains_key(&sintetico));
+            });
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn trocar_de_aba_fecha_a_comparacao(cx: &mut TestAppContext) {
+        let (handle, view) = janela(cx, "mysql://test:senha-sintetica@127.0.0.1:1/sintetico");
+        abrir_com_dois_lados(cx, handle, &view);
+        cx.update_window(handle, |_, window, cx| {
+            view.update(cx, |w, cx| {
+                let conn = w.active_connection(cx);
+                w.open_tab("select 1", conn, window, cx);
+            });
+            window.render_frame(cx);
+        })
+        .unwrap();
+        cx.read(|cx| assert!(!view.read(cx).comparacao_aberta()));
+    }
+
+    #[gpui_kit::test]
+    fn abrir_o_mapa_fecha_a_comparacao(cx: &mut TestAppContext) {
+        let (handle, view) = janela(cx, "mysql://test:senha-sintetica@127.0.0.1:1/sintetico");
+        abrir_com_dois_lados(cx, handle, &view);
+        cx.update_window(handle, |_, window, cx| {
+            view.update(cx, |w, cx| w.open_er_map(window, cx));
+            window.render_frame(cx);
+        })
+        .unwrap();
+        cx.read(|cx| {
+            let w = view.read(cx);
+            assert!(!w.comparacao_aberta());
+            assert!(w.map.is_some());
+        });
+    }
+
+    #[gpui_kit::test]
+    fn teclas_de_execucao_com_foco_no_filtro_so_revelam(cx: &mut TestAppContext) {
+        // com resultado na tela, o filtro existe; o foco dele é o caso de risco (o Enter vira PressEnter)
+        for tecla in ["f5", secondary!("enter"), secondary!("e"), secondary!("shift-enter")] {
+            let (handle, view) = janela(cx, "mysql://test:senha-sintetica@127.0.0.1:1/sintetico");
+            abrir_com_dois_lados(cx, handle, &view);
+            cx.update_window(handle, |_, window, cx| {
+                window.activate_window();
+                view.update(cx, |w, cx| {
+                    mostrar_resultado(w, cx);
+                    w.schemas.as_ref().unwrap().filtro.focus_handle(cx).focus(window, cx);
+                });
+                window.render_frame(cx);
+                for letra in ["n", "o", "v"] {
+                    window.press(letra, cx);
+                }
+                window.render_frame(cx);
+                // o texto entrou no filtro: o foco estava nele
+                view.update(cx, |w, cx| {
+                    assert_eq!(w.schemas.as_ref().unwrap().filtro.read(cx).value().to_string(), "nov");
+                });
+                window.press(tecla, cx);
+            })
+            .unwrap();
+            cx.run_until_parked();
+            cx.read(|cx| {
+                let w = view.read(cx);
+                assert!(!w.comparacao_aberta(), "{tecla:?}");
+                assert_eq!(w.hist.len(), 0, "{tecla:?}");
+                assert!(!w.active_tab().read(cx).is_running(), "{tecla:?}");
+            });
+        }
+    }
+
+    /// Espera as leituras dos dois lados terminarem (elas rodam em thread real).
+    fn esperar_leituras(cx: &mut TestAppContext, handle: gpui_kit::AnyWindowHandle, view: &Entity<MainWindow>) {
+        for _ in 0..500 {
+            cx.run_until_parked();
+            let lendo = cx
+                .update_window(handle, |_, _, cx| {
+                    view.read(cx).schemas.as_ref().is_some_and(|c| {
+                        matches!(c.origem.situacao, Situacao::Lendo(_))
+                            || matches!(c.destino.situacao, Situacao::Lendo(_))
+                    })
+                })
+                .unwrap();
+            if !lendo {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        panic!("a leitura da comparação não terminou a tempo");
+    }
+
+    #[gpui_kit::test]
+    fn erro_de_um_lado_mantem_a_escolha_e_oferece_tentar_de_novo(cx: &mut TestAppContext) {
+        // a porta 1 recusa na hora: os dois lados falham, e a escolha do destino continua
+        let (handle, view) = janela(cx, "mysql://test:senha-sintetica@127.0.0.1:1/sintetico");
+        abrir_com_dois_lados(cx, handle, &view);
+        cx.update_window(handle, |_, _, cx| {
+            view.update(cx, |w, cx| {
+                w.escolher_lado(1, Escolha { alias: None, db: Some("outro".into()) }, cx);
+                w.comparar_schemas(false, cx);
+            });
+        })
+        .unwrap();
+        esperar_leituras(cx, handle, &view);
+        cx.read(|cx| {
+            let w = view.read(cx);
+            let cmp = w.schemas.as_ref().unwrap();
+            assert!(matches!(cmp.origem.situacao, Situacao::Falhou(_)));
+            assert!(matches!(cmp.destino.situacao, Situacao::Falhou(_)));
+            assert_eq!(cmp.destino.escolha.db.as_deref(), Some("outro"));
+            assert!(cmp.comparacao.is_none());
+        });
+    }
+
+    #[gpui_kit::test]
+    fn atalhos_de_execucao_com_a_tela_aberta_so_revelam(cx: &mut TestAppContext) {
+        // com o foco no raiz da tela (onde a ação sobe); o foco no filtro tem teste próprio
+        for tecla in ["f5", secondary!("enter"), secondary!("e"), secondary!("shift-enter")] {
+            let (handle, view) = janela(cx, "mysql://test:senha-sintetica@127.0.0.1:1/sintetico");
+            abrir_com_dois_lados(cx, handle, &view);
+            cx.update_window(handle, |_, window, cx| {
+                window.activate_window();
+                window.render_frame(cx);
+                window.press(tecla, cx);
+            })
+            .unwrap();
+            cx.run_until_parked();
+            cx.read(|cx| {
+                let w = view.read(cx);
+                assert!(!w.comparacao_aberta(), "{tecla:?}");
+                assert_eq!(w.hist.len(), 0, "{tecla:?}");
+            });
+        }
+    }
+
+    #[test]
+    fn rotulos_e_resumo_de_bancos_iguais_e_incompletos() {
+        let e = Escolha { alias: Some("a".into()), db: Some("b".into()) };
+        assert_eq!(rotulo_escolha(&e), "a / b");
+        let iguais = Comparacao::default();
+        assert!(resumo(&iguais, "d").starts_with("Os bancos são iguais"));
+        let incompleta = Comparacao { sem_removidos: true, ..Default::default() };
+        assert!(resumo(&incompleta, "d").starts_with("Nenhuma diferença no que foi lido"));
+    }
+
+    #[test]
+    fn aviso_de_leitura_incompleta_lista_o_que_ficou_de_fora() {
+        assert_eq!(aviso_incompleta(&[]), None);
+        let aviso = aviso_incompleta(&["view ou rotina `v`".into(), "índice `ix` da tabela `t`".into()]).unwrap();
+        assert!(aviso.starts_with("Leitura incompleta"), "{aviso}");
+        assert!(aviso.contains("view ou rotina `v`, índice `ix` da tabela `t`"), "{aviso}");
+    }
+}
