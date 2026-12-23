@@ -433,6 +433,17 @@ pub fn analyze(text: &str) -> Analysis {
     Analysis { folds, error }
 }
 
+/// `analyze` a cada mudança do texto. Acima de `MAX_AUTO_SQL` (em UTF-16, como o `length` da v1) o
+/// texto nem é lido: a análise roda a cada tecla e, ali, custa caro demais. Sem setas e sem erro
+/// inline; o Executar continua analisando sob demanda (`Document::statement_at`). `len` é o tamanho
+/// do texto e `texto` só é chamado quando vai analisar.
+pub fn analyze_on_change(len: usize, texto: impl FnOnce() -> String) -> Analysis {
+    if len > MAX_AUTO_SQL {
+        return Analysis { folds: vec![], error: None };
+    }
+    analyze(&texto())
+}
+
 /// Setas de recolher pelas regras da v1 (`tests/spec/fold.json`): uma por instrução de várias
 /// linhas. O GPUI recolhe por linha inteira; o CodeMirror da v1, até o `;`.
 pub fn fold_ranges(text: &str) -> Vec<FoldRange> {
@@ -1181,6 +1192,35 @@ mod tests {
         }
     }
 
+    #[gpui_kit::test]
+    fn trocar_a_instrucao_desfaz_de_uma_vez(cx: &mut TestAppContext) {
+        let (window, editor) = open_editor(cx);
+        let original = "select a,b from t;\nselect 1";
+        cx.update_window(window, |_, window, cx| {
+            editor.update(cx, |state, cx| state.set_value(original, window, cx));
+            window.render_frame(cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        // a mesma sequência de `Tab::format_sql` para a instrução sob o cursor
+        cx.update_window(window, |_, window, cx| {
+            editor.update(cx, |state, cx| {
+                state.set_selected_range(0..17, cx);
+                state.replace("SELECT a, b\nFROM t".to_string(), window, cx);
+                state.set_selected_range(0..0, cx);
+            });
+            window.render_frame(cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        let (text, _, _) = text_and_selection(cx, &editor);
+        assert_eq!(text, "SELECT a, b\nFROM t;\nselect 1");
+
+        cx.simulate_keystrokes(window, "ctrl-z");
+        let (text, _, _) = text_and_selection(cx, &editor);
+        assert_eq!(text, original);
+    }
+
     #[test]
     fn aliases_from_sql() {
         let a = table_aliases("SELECT * FROM clientes c JOIN pedidos AS p ON p.cliente_id = c.id WHERE 1");
@@ -1208,5 +1248,40 @@ mod tests {
     fn one_fold_per_multiline_statement() {
         let r = fold_ranges("select 1;\nselect\n  2\nfrom t;\nselect 3;");
         assert_eq!(r.iter().map(|f| (f.start_line, f.end_line)).collect::<Vec<_>>(), vec![(1, 3)]);
+    }
+
+    /// `analyze_on_change` com o texto dado; diz também se o texto foi lido.
+    fn muda(texto: &str) -> (Analysis, bool) {
+        let mut lido = false;
+        let a = analyze_on_change(texto.encode_utf16().count(), || {
+            lido = true;
+            texto.to_string()
+        });
+        (a, lido)
+    }
+
+    #[test]
+    fn acima_do_limite_a_analise_a_cada_tecla_nao_roda() {
+        let rotina = "CREATE PROCEDURE p() BEGIN\n  SELECT 1;\nEND;";
+        let multi = "select\n  2\nfrom t;";
+        // abaixo do limite: analisa, acha o erro e as setas
+        let (a, lido) = muda(rotina);
+        assert!(lido && a.error.is_some());
+        let (a, lido) = muda(multi);
+        assert!(lido && a.error.is_none() && a.folds.len() == 1);
+        // no limite exato ainda analisa
+        let no_limite = format!("{rotina}{}", " ".repeat(MAX_AUTO_SQL - rotina.len()));
+        let (a, lido) = muda(&no_limite);
+        assert!(lido && a.error.is_some());
+        // um caractere acima: o texto nem é lido, e não há erro nem seta
+        let acima = format!("{no_limite} ");
+        let (a, lido) = muda(&acima);
+        assert!(!lido && a.error.is_none() && a.folds.is_empty());
+        let acima = format!("{multi}{}", " ".repeat(MAX_AUTO_SQL));
+        let (a, lido) = muda(&acima);
+        assert!(!lido && a.error.is_none() && a.folds.is_empty());
+        // voltando para abaixo do limite, a análise volta
+        let (a, lido) = muda(rotina);
+        assert!(lido && a.error.is_some());
     }
 }

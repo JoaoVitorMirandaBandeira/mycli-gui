@@ -55,22 +55,9 @@ impl fmt::Debug for Relaunch {
 /// está de pé e quem chamou deve encerrar. Em qualquer falha antes da troca, nada muda; se o
 /// processo novo não se mantiver de pé, a versão anterior volta sozinha (`.bak`).
 pub fn install(pkg: &Package, current_exe: &Path, relaunch: &Relaunch) -> Result<(), Error> {
-    if is_dev_build(current_exe) {
-        return Err(Error::Install(
-            "esta cópia parece um build de desenvolvimento; atualize pelo git, não por aqui".into(),
-        ));
-    }
-    if is_store_package(current_exe) {
-        return Err(Error::Install(
-            "esta cópia veio de uma loja (Snap Store ou Flatpak), que a atualiza sozinha".into(),
-        ));
-    }
-    if is_system_package(current_exe) {
-        return Err(Error::Install(
-            "esta cópia foi instalada por pacote do sistema; atualize com sudo apt upgrade ou instalando o .deb novo"
-                .into(),
-        ));
-    }
+    let appimage = std::env::var_os("APPIMAGE").map(PathBuf::from);
+    let appdir = std::env::var_os("APPDIR").map(PathBuf::from);
+    check_install_target(current_exe, appimage.as_deref(), appdir.as_deref())?;
     let work = WorkDir::new()?;
     let archive = work.path().join(&pkg.archive.name);
     let checksum = net::fetch_text(&pkg.checksum.url, net::MAX_CHECKSUM)?;
@@ -114,6 +101,136 @@ pub fn is_store_package(exe: &Path) -> bool {
     exe.starts_with("/snap/") || exe.starts_with("/app/")
 }
 
+/// Rodando de dentro de um AppImage montado (pasta somente leitura): o executável está dentro
+/// de `$APPDIR` e o arquivo que o usuário baixou é `$APPIMAGE`. Como no `mcp_program`, só vale
+/// quando o executável está dentro de `$APPDIR`, para não pegar variável herdada de outro app.
+/// A atualização é baixar o AppImage novo da release, nunca trocar o arquivo montado.
+pub fn is_appimage(exe: &Path, appimage: Option<&Path>, appdir: Option<&Path>) -> bool {
+    let (Some(_), Some(dir)) = (appimage, appdir) else { return false };
+    // `current_exe` resolve links simbólicos, mas `$APPDIR` pode vir com o caminho do link.
+    exe.starts_with(dir) || std::fs::canonicalize(dir).is_ok_and(|dir| exe.starts_with(dir))
+}
+
+/// Recusa trocar o executável quando ele vem de build de desenvolvimento, loja, AppImage ou
+/// pacote do sistema; nesses casos a atualização é outro caminho (git, loja, release ou apt).
+fn check_install_target(exe: &Path, appimage: Option<&Path>, appdir: Option<&Path>) -> Result<(), Error> {
+    if is_store_package(exe) {
+        return Err(Error::Install(
+            "esta cópia veio de uma loja (Snap Store ou Flatpak), que a atualiza sozinha".into(),
+        ));
+    }
+    if is_appimage(exe, appimage, appdir) {
+        return Err(Error::Install(
+            "esta cópia está rodando como AppImage; baixe o AppImage novo da página da release".into(),
+        ));
+    }
+    if is_dev_build(exe) {
+        return Err(Error::Install(
+            "esta cópia parece um build de desenvolvimento; atualize pelo git, não por aqui".into(),
+        ));
+    }
+    if is_system_package(exe) {
+        return Err(Error::Install(
+            "esta cópia foi instalada por pacote do sistema; atualize com sudo apt upgrade ou instalando o .deb novo"
+                .into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Volta ao executável anterior, o `.bak` guardado pela última troca (`my-gui --rollback`, #46). Não abre
+/// janela nem usa a rede. Devolve a versão que ficou no lugar. Cópias que o atualizador não troca são
+/// recusadas antes de qualquer leitura, com a mesma regra de `check_install_target`.
+pub fn rollback(current_exe: &Path) -> Result<String, Error> {
+    let appimage = std::env::var_os("APPIMAGE").map(PathBuf::from);
+    let appdir = std::env::var_os("APPDIR").map(PathBuf::from);
+    check_rollback_target(current_exe, appimage.as_deref(), appdir.as_deref())?;
+    replace::rollback(current_exe, read_version)
+}
+
+/// Mesma ordem e mesmos critérios de `check_install_target`, com o que fazer em cada caso: o atualizador
+/// não troca essas cópias, então a versão anterior vem pelo mesmo canal que instalou a atual.
+fn check_rollback_target(exe: &Path, appimage: Option<&Path>, appdir: Option<&Path>) -> Result<(), Error> {
+    if is_store_package(exe) {
+        return Err(Error::Install(
+            "esta cópia veio de uma loja (Snap Store ou Flatpak): volte a versão pela loja (no Snap, `snap revert my-gui`)"
+                .into(),
+        ));
+    }
+    if is_appimage(exe, appimage, appdir) {
+        return Err(Error::Install(
+            "esta cópia está rodando como AppImage: para voltar, use o AppImage da versão anterior, da página da release"
+                .into(),
+        ));
+    }
+    if is_dev_build(exe) {
+        return Err(Error::Install(
+            "esta cópia parece um build de desenvolvimento: para voltar, faça checkout da versão anterior no git"
+                .into(),
+        ));
+    }
+    if is_system_package(exe) {
+        return Err(Error::Install(
+            "esta cópia foi instalada por pacote do sistema: instale o .deb da versão anterior (sudo apt install ./my-gui-vX.Y.Z-linux-amd64.deb)"
+                .into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Texto da ajuda da CLI que tem `--version` (#76). As versões de antes (v2.0.0-alpha.19 e anteriores, que já
+/// tinham o atualizador) não conhecem a opção e, sem ela, abrem a janela: por isso só se roda o que tem esta marca.
+const CLI_MARK: &[u8] = "Uso: my-gui [OPÇÕES] [ALIAS]".as_bytes();
+
+/// A versão do executável `bak`, lida com `--version` (que sai antes de abrir janela). Só roda o que tem a
+/// marca da CLI nova; sem `MYGUI_DSN` no ambiente e com prazo.
+fn read_version(bak: &Path) -> Result<String, String> {
+    use std::io::Read as _;
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+
+    const VERSION_WAIT: Duration = Duration::from_secs(5);
+
+    let conteudo = std::fs::read(bak).map_err(|e| format!("não foi possível ler a cópia anterior: {e}"))?;
+    if !conteudo.windows(CLI_MARK.len()).any(|janela| janela == CLI_MARK) {
+        return Err("é de antes da opção --version, e rodá-la poderia abrir a janela".into());
+    }
+    let mut child = Command::new(bak)
+        .arg("--version")
+        .env_remove("MYGUI_DSN")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| format!("não foi possível rodar a cópia anterior: {e}"))?;
+    let deadline = Instant::now() + VERSION_WAIT;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if Instant::now() >= deadline => {
+                _ = child.kill();
+                _ = child.wait();
+                return Err("não respondeu a --version a tempo".into());
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(20)),
+            Err(e) => return Err(format!("não foi possível acompanhar a cópia anterior: {e}")),
+        }
+    };
+    if !status.success() {
+        return Err(format!("saiu com {status} em --version"));
+    }
+    let mut saida = String::new();
+    if let Some(mut out) = child.stdout.take() {
+        out.read_to_string(&mut saida).map_err(|e| e.to_string())?;
+    }
+    saida
+        .trim()
+        .strip_prefix("my-gui ")
+        .filter(|v| !v.is_empty())
+        .map(str::to_string)
+        .ok_or_else(|| "resposta inesperada em --version".to_string())
+}
+
 /// O app de loja que roda dentro de uma sandbox (Snap ou Flatpak), pelo nome que o usuário vê. Nessa
 /// sandbox, o app não alcança o `claude` (que fica fora dela): a conexão com o Claude Code só pode ser copiada.
 pub fn sandboxed_package(exe: &Path) -> Option<&'static str> {
@@ -142,8 +259,8 @@ pub fn mcp_program(exe: &Path, appimage: Option<&Path>, appdir: Option<&Path>) -
     if exe.starts_with("/app/") {
         return vec!["flatpak".into(), "run".into(), FLATPAK_ID.into()];
     }
-    if let (Some(image), Some(dir)) = (appimage, appdir)
-        && exe.starts_with(dir)
+    if let Some(image) = appimage
+        && is_appimage(exe, Some(image), appdir)
     {
         return vec![image.to_string_lossy().into_owned()];
     }
@@ -239,8 +356,8 @@ mod tests {
     use std::path::Path;
 
     use super::{
-        Error, FLATPAK_ID, Package, Relaunch, Version, install, is_apt_managed, is_dev_build, is_store_package,
-        is_system_package, mcp_program, sandboxed_package, testutil::scratch,
+        Error, FLATPAK_ID, Package, Relaunch, Version, check_install_target, install, is_appimage, is_apt_managed,
+        is_dev_build, is_store_package, is_system_package, mcp_program, sandboxed_package, testutil::scratch,
     };
     use crate::release::Asset;
 
@@ -353,6 +470,42 @@ mod tests {
     }
 
     #[test]
+    fn appimage_nao_se_autoatualiza_e_manda_para_a_release() {
+        let image = Path::new("/home/u/Apps/my-gui.AppImage");
+        let dir = Path::new("/tmp/.mount_myguiX");
+        let exe = Path::new("/tmp/.mount_myguiX/usr/bin/my-gui");
+        assert!(is_appimage(exe, Some(image), Some(dir)));
+        assert!(!is_appimage(Path::new("/usr/bin/my-gui"), Some(image), Some(dir)));
+        assert!(!is_appimage(exe, None, Some(dir)));
+        assert!(!is_appimage(exe, Some(image), None));
+
+        let err = check_install_target(exe, Some(image), Some(dir)).unwrap_err();
+        assert!(matches!(err, Error::Install(_)), "esperado Error::Install, veio: {err:?}");
+        assert!(err.to_string().contains("AppImage"), "{err}");
+        assert!(
+            check_install_target(Path::new("/home/u/bin/my-gui"), Some(image), Some(dir)).is_ok(),
+            "fora do APPDIR a variável APPIMAGE herdada não bloqueia a instalação manual"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn appimage_reconhece_appdir_por_link_simbolico() {
+        let base = scratch("appimage-link");
+        let real = std::fs::canonicalize(&base).unwrap().join("mount");
+        let exe = real.join("usr/bin/my-gui");
+        std::fs::create_dir_all(exe.parent().unwrap()).unwrap();
+        std::fs::write(&exe, "").unwrap();
+        let link = base.join("appdir-link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+
+        let image = base.join("my-gui.AppImage");
+        assert!(is_appimage(&exe, Some(&image), Some(&link)));
+        assert!(!is_appimage(Path::new("/usr/bin/my-gui"), Some(&image), Some(&link)));
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    #[test]
     fn appimage_usa_o_arquivo_e_so_dentro_do_appdir() {
         let image = Path::new("/home/u/Apps/my-gui.AppImage");
         let dir = Path::new("/tmp/.mount_myguiX");
@@ -377,5 +530,71 @@ mod tests {
         assert!(!is_apt_managed(Path::new("/home/user/.local/bin/my-gui"), &source));
         assert!(!is_apt_managed(Path::new("/usr/bin/my-gui"), &dir), "uma pasta não é fonte apt");
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn rollback_recusa_as_copias_que_o_atualizador_nao_troca() {
+        let image = Path::new("/home/u/Apps/my-gui.AppImage");
+        let dir = Path::new("/tmp/.mount_myguiX");
+        let casos = [
+            ("/snap/my-gui/12/bin/my-gui", "loja"),
+            ("/app/bin/my-gui", "loja"),
+            ("/tmp/.mount_myguiX/usr/bin/my-gui", "AppImage"),
+            ("/repo/poc/gpui/target/debug/my-gui", "desenvolvimento"),
+            ("/usr/bin/my-gui", "pacote do sistema"),
+        ];
+        for (exe, esperado) in casos {
+            let err = super::check_rollback_target(Path::new(exe), Some(image), Some(dir)).unwrap_err();
+            assert!(matches!(err, Error::Install(_)), "{exe}: {err:?}");
+            assert!(err.to_string().contains(esperado), "{exe}: {err}");
+        }
+        assert!(
+            super::check_rollback_target(Path::new("/home/u/bin/my-gui"), Some(image), Some(dir)).is_ok(),
+            "uma instalação comum pode voltar"
+        );
+    }
+
+    #[test]
+    fn rollback_sem_bak_falha_antes_de_rodar_nada() {
+        let dir = scratch("rollback-lib-sem-bak");
+        let exe = dir.join("my-gui");
+        std::fs::write(&exe, "").unwrap();
+        let err = super::rollback(&exe).unwrap_err();
+        assert!(err.to_string().contains("nada para voltar"), "{err}");
+        assert!(exe.exists());
+    }
+
+    #[test]
+    fn read_version_recusa_o_que_nao_e_o_app() {
+        // sem o executável: erro antes de qualquer troca
+        assert!(super::read_version(Path::new("/nao/existe/my-gui")).is_err());
+        // um programa sem a marca da CLI nova não é rodado (poderia abrir a janela)
+        #[cfg(unix)]
+        {
+            let falso = super::read_version(Path::new("/bin/false")).unwrap_err();
+            assert!(falso.contains("--version"), "{falso}");
+            let echo = super::read_version(Path::new("/bin/echo")).unwrap_err();
+            assert!(echo.contains("--version"), "{echo}");
+        }
+    }
+
+    #[test]
+    fn read_version_so_roda_o_que_tem_a_marca_da_cli_nova() {
+        let dir = scratch("read-version-marca");
+        // a marca está no arquivo, mas sem permissão de execução: o sistema recusa antes de rodar nada
+        let sem_exec = dir.join("my-gui.bak");
+        std::fs::write(&sem_exec, [b"lixo ".as_slice(), super::CLI_MARK, b" lixo".as_slice()].concat()).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&sem_exec, std::fs::Permissions::from_mode(0o644)).unwrap();
+            let err = super::read_version(&sem_exec).unwrap_err();
+            assert!(err.contains("não foi possível rodar"), "{err}");
+        }
+        // sem a marca, nem chega a rodar
+        let sem_marca = dir.join("outro.bak");
+        std::fs::write(&sem_marca, b"sem a ajuda nova").unwrap();
+        let err = super::read_version(&sem_marca).unwrap_err();
+        assert!(err.contains("--version"), "{err}");
     }
 }

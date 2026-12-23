@@ -42,3 +42,19 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
 ```
+
+## Runtime do AppImage (type2-runtime 20251108)
+
+O AppImage da v2 para Linux x86-64 embute o runtime oficial `AppImage/type2-runtime` na tag `20251108`, compilado estaticamente em Alpine Linux 3.21 com musl libc. O runtime e os componentes ligados a ele estão abaixo, conforme a `LICENSE`, o `Makefile` e os scripts de build dessa tag.
+
+| Componente | Licença | Fonte |
+|---|---|---|
+| type2-runtime (`runtime.c` e patches) | MIT | https://github.com/AppImage/type2-runtime/blob/20251108/LICENSE |
+| musl libc (Alpine 3.21) | MIT | https://git.musl-libc.org/cgit/musl/tree/COPYRIGHT |
+| libfuse 3.15.0 (com o patch do type2-runtime em `patches/libfuse/mount.c.diff`) | LGPL-2.1 | https://github.com/libfuse/libfuse/blob/fuse-3.15.0/LICENSE |
+| squashfuse 0.5.2 | BSD-2-Clause | https://github.com/vasi/squashfuse/blob/0.5.2/LICENSE |
+| zstd (Alpine 3.21) | BSD-3-Clause | https://github.com/facebook/zstd/blob/dev/LICENSE |
+| zlib (Alpine 3.21) | zlib | https://zlib.net/zlib_license.html |
+| mimalloc (Alpine 3.21) | MIT | https://github.com/microsoft/mimalloc/blob/v2.1.7/LICENSE |
+
+O `src/runtime/runtime.c` também inclui a implementação de MD5 do WjCryptLib, em domínio público.
