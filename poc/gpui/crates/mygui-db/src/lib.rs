@@ -4,6 +4,7 @@
 pub mod beekeeper;
 mod conn_form;
 mod conn_info;
+pub mod datagrip;
 pub mod dbeaver;
 pub mod edit;
 mod error;
