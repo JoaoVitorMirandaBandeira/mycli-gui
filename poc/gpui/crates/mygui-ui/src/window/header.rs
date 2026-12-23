@@ -327,9 +327,17 @@ fn connection_menu(win: &Entity<MainWindow>, label: String, p: &Palette) -> impl
                 matches!(w.active_connection(cx).read(cx).status, Status::Connected { .. } | Status::Connecting);
             let menu = if connected {
                 let off = win.clone();
-                menu.separator().item(PopupMenuItem::new("⏏ Desconectar").on_click(
-                    move |_, window: &mut Window, cx: &mut App| off.update(cx, |w, cx| w.disconnect(window, cx)),
-                ))
+                let servidor = win.clone();
+                menu.separator()
+                    .item(PopupMenuItem::new("▦ Painel do servidor…").on_click(
+                        move |_, window: &mut Window, cx: &mut App| {
+                            servidor.update(cx, |w, cx| w.open_server_panel(window, cx))
+                        },
+                    ))
+                    .separator()
+                    .item(PopupMenuItem::new("⏏ Desconectar").on_click(move |_, window: &mut Window, cx: &mut App| {
+                        off.update(cx, |w, cx| w.disconnect(window, cx))
+                    }))
             } else {
                 menu
             };

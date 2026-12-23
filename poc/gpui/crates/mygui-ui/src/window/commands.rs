@@ -38,6 +38,7 @@ pub(super) const COMMANDS: &[(&str, &str, CommandFn)] = &[
     ("Ir para objeto", key!("P"), MainWindow::open_goto),
     ("Buscar no histórico", key!("R"), MainWindow::open_fuzzy_history),
     ("Abrir painel de histórico", "Alt+H", MainWindow::open_history),
+    ("Painel do servidor", "", MainWindow::open_server_panel),
     ("Trocar conexão", "", MainWindow::open_connection_palette),
     ("Trocar banco", "", MainWindow::open_database_palette),
     ("Nova conexão", "", |w, win, cx| w.open_connection_form(None, win, cx)),

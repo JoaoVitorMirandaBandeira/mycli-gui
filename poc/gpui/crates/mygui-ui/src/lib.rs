@@ -11,6 +11,7 @@ pub mod connection;
 pub mod editor;
 pub mod grid;
 pub mod plan_view;
+mod server_view;
 pub mod tab;
 pub mod theme;
 pub mod update;
@@ -25,4 +26,5 @@ pub fn init(cx: &mut App) {
     tab::bind_keys(cx);
     plan_view::bind_keys(cx);
     window::bind_keys(cx);
+    server_view::bind_keys(cx);
 }

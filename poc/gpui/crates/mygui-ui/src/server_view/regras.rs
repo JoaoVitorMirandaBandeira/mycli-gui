@@ -1,0 +1,355 @@
+//! Regras do painel do servidor (#36), sem falar com o servidor: ordem e filtro dos processos, o
+//! alvo do `KILL`, o histórico da pulsação, a árvore dos bloqueios e a busca nas variáveis.
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::fmt::Display;
+
+use mygui_db::server_panel::{Bloqueio, Processo};
+
+/// Processo que passa disso (em segundos) aparece destacado.
+pub const LONGO_S: u64 = 10;
+/// Pontos da sparkline da pulsação: um por leitura (2 s), dois minutos.
+pub const PONTOS: usize = 60;
+/// Caracteres do SQL que aparecem na linha da tabela e na confirmação do `KILL`.
+pub const SQL_VISTO: usize = 300;
+/// Linhas da árvore de bloqueios desenhadas no máximo; passando disso, o painel avisa.
+pub const LINHAS_ARVORE: usize = 400;
+
+/// Os processos que casam com o filtro, na ordem da tela: mais tempo primeiro e, em empate, pelo id
+/// (assim as linhas não trocam de lugar a cada leitura).
+pub fn lista_processos<'a>(processos: &'a [Processo], filtro: &str) -> Vec<&'a Processo> {
+    let needle = filtro.trim().to_lowercase();
+    let mut out: Vec<&Processo> = processos.iter().filter(|p| needle.is_empty() || casa(p, &needle)).collect();
+    out.sort_by(|a, b| b.tempo_s.cmp(&a.tempo_s).then(a.id.cmp(&b.id)));
+    out
+}
+
+/// O filtro procura no id, usuário, host, banco, comando, estado e SQL, sem diferença de caixa.
+fn casa(p: &Processo, needle: &str) -> bool {
+    let contem = |s: &str| s.to_lowercase().contains(needle);
+    contem(&p.id.to_string())
+        || contem(&p.usuario)
+        || contem(&p.host)
+        || contem(p.banco.as_deref().unwrap_or(""))
+        || contem(&p.comando)
+        || contem(p.estado.as_deref().unwrap_or(""))
+        || contem(p.sql.as_deref().unwrap_or(""))
+}
+
+/// Passou do limite: o processo aparece destacado.
+pub fn e_longo(tempo_s: u64) -> bool {
+    tempo_s > LONGO_S
+}
+
+/// É o processo da própria conexão do painel? Esse não pode ser encerrado por engano.
+pub fn e_deste_painel(p: &Processo, proprio: Option<u64>) -> bool {
+    proprio == Some(p.id)
+}
+
+/// O processo que a confirmação do `KILL` mostrou. O comando segue o id; usuário e host dizem se o
+/// id ainda é o mesmo processo na hora de executar.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Alvo {
+    pub id: u64,
+    pub usuario: String,
+    pub host: String,
+}
+
+impl Alvo {
+    pub fn de(p: &Processo) -> Self {
+        Alvo { id: p.id, usuario: p.usuario.clone(), host: p.host.clone() }
+    }
+}
+
+/// Confere o alvo com a lista mais nova do servidor. `Err` traz o motivo para o usuário: nesse caso
+/// nada é encerrado.
+pub fn confere_alvo(atual: &[Processo], alvo: &Alvo) -> Result<(), String> {
+    let Some(p) = atual.iter().find(|p| p.id == alvo.id) else {
+        return Err(format!("O processo {} já não existe. Nada foi encerrado.", alvo.id));
+    };
+    if p.usuario != alvo.usuario || p.host != alvo.host {
+        return Err(format!("O id {} agora é de outro usuário ou host. Nada foi encerrado.", alvo.id));
+    }
+    Ok(())
+}
+
+/// O SQL cortado em `max` caracteres, sem espaços nas pontas; o corte ganha reticências.
+pub fn corta_sql(sql: &str, max: usize) -> String {
+    let texto = sql.trim();
+    match texto.char_indices().nth(max) {
+        Some((fim, _)) => format!("{}…", texto[..fim].trim_end()),
+        None => texto.to_string(),
+    }
+}
+
+/// Os últimos `PONTOS` valores de uma taxa. `None` é lacuna (a leitura não tinha taxa), não zero.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Historico {
+    pontos: VecDeque<Option<f64>>,
+}
+
+impl Historico {
+    pub fn empurra(&mut self, valor: Option<f64>) {
+        if self.pontos.len() == PONTOS {
+            self.pontos.pop_front();
+        }
+        self.pontos.push_back(valor);
+    }
+
+    pub fn pontos(&self) -> Vec<Option<f64>> {
+        self.pontos.iter().copied().collect()
+    }
+}
+
+/// Altura de cada ponto, de 0 a 1, relativa ao maior valor. Lacuna continua lacuna; se nenhum valor
+/// passa de zero, todos ficam em zero.
+pub fn alturas(pontos: &[Option<f64>]) -> Vec<Option<f32>> {
+    let maior = pontos.iter().flatten().copied().fold(0.0_f64, f64::max);
+    pontos.iter().map(|p| p.map(|v| if maior > 0.0 { (v / maior) as f32 } else { 0.0 })).collect()
+}
+
+/// Um valor para a tela: `—` quando o servidor não deu (NULL ou sem leitura), nunca zero.
+pub fn valor<T: Display>(v: Option<T>) -> String {
+    v.map_or_else(|| "—".to_string(), |v| v.to_string())
+}
+
+/// As variáveis (ou o status) cujo nome ou valor casa com o filtro, na ordem do nome.
+pub fn filtra_pares<'a>(pares: &'a BTreeMap<String, String>, filtro: &str) -> Vec<(&'a str, &'a str)> {
+    let needle = filtro.trim().to_lowercase();
+    pares
+        .iter()
+        .filter(|(nome, valor)| {
+            needle.is_empty() || nome.to_lowercase().contains(&needle) || valor.to_lowercase().contains(&needle)
+        })
+        .map(|(nome, valor)| (nome.as_str(), valor.as_str()))
+        .collect()
+}
+
+/// Uma linha da árvore de bloqueios, já com os ramos: `texto` é o que a tela mostra.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LinhaArvore {
+    pub texto: String,
+    pub id: u64,
+    pub em_ciclo: bool,
+}
+
+#[derive(Default)]
+struct No {
+    filhos: BTreeMap<u64, No>,
+}
+
+/// A árvore "quem trava quem" a partir das cadeias. Cada processo que bloqueia é um nó e os que ele
+/// trava ficam embaixo, com a tabela do bloqueio ao lado. Processos em ciclo saem marcados.
+pub fn arvore(cadeias: &[Vec<u64>], ciclos: &[Vec<u64>], bloqueios: &[Bloqueio]) -> Vec<LinhaArvore> {
+    let mut raiz = No::default();
+    for cadeia in cadeias {
+        let mut no = &mut raiz;
+        for id in cadeia {
+            no = no.filhos.entry(*id).or_default();
+        }
+    }
+    let tabelas: BTreeMap<(u64, u64), &str> =
+        bloqueios.iter().filter_map(|b| Some(((b.bloqueador, b.bloqueado), b.tabela.as_deref()?))).collect();
+    let em_ciclo: BTreeSet<u64> = ciclos.iter().flatten().copied().collect();
+    let mut out = vec![];
+    desenha(&raiz, None, "", true, &tabelas, &em_ciclo, &mut out);
+    out
+}
+
+/// Desenha um nível da árvore. No nível de cima os nós não têm ramo; nos outros, `└─`/`├─`.
+fn desenha(
+    no: &No,
+    pai: Option<u64>,
+    prefixo: &str,
+    de_cima: bool,
+    tabelas: &BTreeMap<(u64, u64), &str>,
+    em_ciclo: &BTreeSet<u64>,
+    out: &mut Vec<LinhaArvore>,
+) {
+    let total = no.filhos.len();
+    for (i, (id, filho)) in no.filhos.iter().enumerate() {
+        if out.len() >= LINHAS_ARVORE {
+            return;
+        }
+        let ultimo = i + 1 == total;
+        let (ramo, abaixo) = if de_cima {
+            (String::new(), prefixo.to_string())
+        } else {
+            let ramo = if ultimo { "└─ " } else { "├─ " };
+            (ramo.to_string(), format!("{prefixo}{}", if ultimo { "   " } else { "│  " }))
+        };
+        let mut texto = format!("{prefixo}{ramo}{id}");
+        if let Some(tabela) = pai.and_then(|p| tabelas.get(&(p, *id))) {
+            texto.push_str(&format!(" · {tabela}"));
+        }
+        let ciclo = em_ciclo.contains(id);
+        if ciclo {
+            texto.push_str("  (ciclo)");
+        }
+        out.push(LinhaArvore { texto, id: *id, em_ciclo: ciclo });
+        desenha(filho, Some(*id), &abaixo, false, tabelas, em_ciclo, out);
+    }
+}
+
+/// Um ciclo como texto, fechado no primeiro id: `2 → 5 → 3 → 2`.
+pub fn texto_ciclo(ciclo: &[u64]) -> String {
+    let mut partes: Vec<String> = ciclo.iter().map(u64::to_string).collect();
+    if let Some(primeiro) = ciclo.first() {
+        partes.push(primeiro.to_string());
+    }
+    partes.join(" → ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn proc(id: u64, usuario: &str, host: &str, tempo_s: u64, sql: Option<&str>) -> Processo {
+        Processo {
+            id,
+            usuario: usuario.into(),
+            host: host.into(),
+            banco: Some("demo".into()),
+            comando: "Query".into(),
+            tempo_s,
+            estado: None,
+            sql: sql.map(String::from),
+        }
+    }
+
+    fn bl(bloqueado: u64, bloqueador: u64, tabela: Option<&str>) -> Bloqueio {
+        Bloqueio { bloqueado, bloqueador, tabela: tabela.map(String::from), sql: None }
+    }
+
+    #[test]
+    fn processos_mais_longos_primeiro_e_empate_pelo_id() {
+        let lista = [proc(3, "a", "h", 5, None), proc(9, "b", "h", 20, None), proc(4, "c", "h", 5, None)];
+        let ids: Vec<u64> = lista_processos(&lista, "").iter().map(|p| p.id).collect();
+        assert_eq!(ids, [9, 3, 4]);
+    }
+
+    #[test]
+    fn filtro_casa_usuario_sql_e_id_sem_diferenca_de_caixa() {
+        let lista = [
+            proc(1, "Ana", "10.0.0.5", 1, Some("SELECT * FROM pedidos")),
+            proc(2, "bruno", "10.0.0.6", 1, Some("UPDATE contas SET x = 1")),
+        ];
+        assert_eq!(lista_processos(&lista, "ANA")[0].id, 1);
+        assert_eq!(lista_processos(&lista, "pedidos")[0].id, 1);
+        assert_eq!(lista_processos(&lista, "contas")[0].id, 2);
+        assert_eq!(lista_processos(&lista, "2")[0].id, 2);
+        assert!(lista_processos(&lista, "nada-disso").is_empty());
+        assert_eq!(lista_processos(&lista, "  ").len(), 2);
+    }
+
+    #[test]
+    fn destaque_so_acima_do_limite() {
+        assert!(!e_longo(LONGO_S));
+        assert!(e_longo(LONGO_S + 1));
+    }
+
+    #[test]
+    fn processo_deste_painel_e_identificado() {
+        let p = proc(7, "app", "h", 0, None);
+        assert!(e_deste_painel(&p, Some(7)));
+        assert!(!e_deste_painel(&p, Some(8)));
+        assert!(!e_deste_painel(&p, None));
+    }
+
+    #[test]
+    fn alvo_confere_quando_o_processo_segue_igual() {
+        let alvo = Alvo::de(&proc(7, "app", "10.0.0.5", 3, None));
+        let atual = [proc(7, "app", "10.0.0.5", 40, None)];
+        assert_eq!(confere_alvo(&atual, &alvo), Ok(()));
+    }
+
+    #[test]
+    fn alvo_recusa_processo_que_sumiu_ou_trocou_de_dono() {
+        let alvo = Alvo::de(&proc(7, "app", "10.0.0.5", 3, None));
+        let sumiu = confere_alvo(&[proc(8, "app", "10.0.0.5", 1, None)], &alvo).unwrap_err();
+        assert!(sumiu.contains("já não existe"), "{sumiu}");
+        let outro_user = confere_alvo(&[proc(7, "outra", "10.0.0.5", 1, None)], &alvo).unwrap_err();
+        assert!(outro_user.contains("outro usuário ou host"), "{outro_user}");
+        let outro_host = confere_alvo(&[proc(7, "app", "10.0.0.9", 1, None)], &alvo).unwrap_err();
+        assert!(outro_host.contains("Nada foi encerrado"), "{outro_host}");
+    }
+
+    #[test]
+    fn sql_cortado_sem_quebrar_caractere() {
+        assert_eq!(corta_sql("  SELECT 1  ", 300), "SELECT 1");
+        assert_eq!(corta_sql("SELECT 1234", 6), "SELECT…");
+        // caractere de vários bytes no meio do corte não pode partir
+        assert_eq!(corta_sql(&"é".repeat(10), 3), "ééé…");
+    }
+
+    #[test]
+    fn historico_guarda_so_os_ultimos_pontos_e_mantem_lacunas() {
+        let mut h = Historico::default();
+        h.empurra(None);
+        for i in 0..PONTOS {
+            h.empurra(Some(i as f64));
+        }
+        let pontos = h.pontos();
+        assert_eq!(pontos.len(), PONTOS);
+        // a lacuna inicial saiu; o primeiro ponto agora é o valor 0
+        assert_eq!(pontos[0], Some(0.0));
+        assert_eq!(pontos[PONTOS - 1], Some((PONTOS - 1) as f64));
+    }
+
+    #[test]
+    fn alturas_normalizam_pelo_maior_e_respeitam_lacunas() {
+        assert_eq!(alturas(&[Some(2.0), None, Some(4.0)]), [Some(0.5), None, Some(1.0)]);
+        assert_eq!(alturas(&[Some(0.0), None]), [Some(0.0), None]);
+        assert!(alturas(&[]).is_empty());
+    }
+
+    #[test]
+    fn valor_desconhecido_e_traco_e_nunca_zero() {
+        assert_eq!(valor::<u64>(None), "—");
+        assert_eq!(valor(Some(0)), "0");
+    }
+
+    #[test]
+    fn busca_em_variaveis_por_nome_ou_valor() {
+        let pares: BTreeMap<String, String> = [
+            ("innodb_buffer_pool_size".to_string(), "134217728".to_string()),
+            ("version".to_string(), "8.4.0".to_string()),
+        ]
+        .into_iter()
+        .collect();
+        assert_eq!(filtra_pares(&pares, "buffer"), [("innodb_buffer_pool_size", "134217728")]);
+        assert_eq!(filtra_pares(&pares, "8.4"), [("version", "8.4.0")]);
+        assert_eq!(filtra_pares(&pares, "").len(), 2);
+    }
+
+    #[test]
+    fn arvore_mostra_ramos_tabelas_e_raizes() {
+        // 1 trava 2 (na tabela demo.t) e 2 trava 3; 1 também trava 4
+        let cadeias = [vec![1, 2, 3], vec![1, 4]];
+        let bloqueios = [bl(2, 1, Some("demo.t")), bl(3, 2, None), bl(4, 1, None)];
+        let linhas: Vec<String> = arvore(&cadeias, &[], &bloqueios).into_iter().map(|l| l.texto).collect();
+        assert_eq!(linhas, ["1", "├─ 2 · demo.t", "│  └─ 3", "└─ 4"]);
+    }
+
+    #[test]
+    fn arvore_marca_processos_em_ciclo() {
+        // 1 e 2 esperam um pelo outro, e 3 espera pelo 2
+        let cadeias = [vec![1, 2, 3]];
+        let ciclos = [vec![1, 2]];
+        let linhas = arvore(&cadeias, &ciclos, &[]);
+        assert_eq!(linhas[0].texto, "1  (ciclo)");
+        assert!(linhas[0].em_ciclo);
+        assert_eq!(linhas[1].texto, "└─ 2  (ciclo)");
+        assert!(!linhas[2].em_ciclo);
+    }
+
+    #[test]
+    fn arvore_sem_cadeias_e_vazia() {
+        assert!(arvore(&[], &[], &[]).is_empty());
+    }
+
+    #[test]
+    fn texto_do_ciclo_fecha_no_primeiro_id() {
+        assert_eq!(texto_ciclo(&[2, 5, 3]), "2 → 5 → 3 → 2");
+        assert_eq!(texto_ciclo(&[]), "");
+    }
+}

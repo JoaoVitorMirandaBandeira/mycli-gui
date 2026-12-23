@@ -32,6 +32,7 @@ poc/gpui/
     │   ├── editor/       recolhimento pela especificação · autocomplete
     │   ├── grid/         grade virtualizada · edit (edição na grade, linha nova, exclusão)
     │   ├── plan_view/    transform (zoom/arrastar) · scene (arestas, losangos) · node (cartões)
+    │   ├── server_view/  painel do servidor (#36): regras puras (filtro, alvo do KILL, sparkline, árvore) · tela · leitura de 2 s
     │   ├── tab/          estado da aba · runner (sessão própria) · output · edit (ações, salvar, Vertical, CSV) · inspector (painel lateral da célula)
     │   └── window/       janela · header · sidebar · tab_bar · connections (nova/editar/apagar/testar conexão)
     └── mygui/            o binário `my-gui`: main.rs, medições (measure.rs) e roteiro de cenas (script.rs)
@@ -110,6 +111,17 @@ Na paleta de comandos, use **Abrir consulta SQL…** e execute a consulta para r
 - **Exportar → Consulta inteira** executa novamente uma consulta de leitura na conexão de origem e grava o resultado conforme as linhas chegam. O SQL mantém o `LIMIT` explícito, se houver. A barra mostra quantas linhas foram lidas e permite cancelar. O destino é substituído ao concluir com sucesso.
 - Na **Paleta de comandos** (`Ctrl+Shift+P`), **Importar CSV para tabela** abre um arquivo, permite escolher separador, cabeçalho e tabela e mostra até 20 linhas para mapear as colunas. Campos vazios entram como texto vazio e `\N` entra como `NULL`. A importação usa lotes em uma transação. Se houver erros, o app reverte a importação e mostra um relatório com as linhas afetadas.
 - Na mesma paleta, **Gerar backup SQL do banco** e **Restaurar backup SQL no banco** usam `mysqldump` e `mysql` do `PATH`, com `mariadb-dump` e `mariadb` como alternativas. A restauração pede confirmação e o cancelamento interrompe o cliente. Comandos que o servidor já aplicou podem permanecer.
+
+## Painel do servidor (#36)
+
+Abre pela paleta de comandos (“Painel do servidor”) ou pelo menu da conexão (▦). Mostra, para a conexão ativa, as seções **Processos**, **Bloqueios** (quem trava quem, ciclos e o último deadlock), **Pulsação** (consultas e conexões por segundo, threads, acerto do buffer pool, atraso da réplica), **Top consultas** e **Variáveis/Status**.
+
+- Só a seção à vista é lida, a cada 2 s, por uma sessão própria que fica aberta enquanto o painel estiver aberto. Uma leitura por vez: servidor lento não acumula pedidos. Pausar e retomar fica no cabeçalho. Variáveis e status são lidos uma vez, ao entrar na seção, e de novo só com “Reler”.
+- A janela só lê se desenhou desde a leitura anterior, então com a janela oculta nada é consultado. Essa detecção não foi testada em janela oculta de verdade em cada sistema.
+- Fechar o painel, trocar de aba, trocar o destino da aba ativa (outra conexão ou banco), editar a conexão ou desconectar encerra a leitura, a sessão e a consulta do painel em curso (`KILL QUERY` na própria conexão do painel). Fechar o app faz o mesmo. O painel cobre a lateral e a área das abas; só o cabeçalho segue acessível, e nada por baixo recebe clique.
+- **KILL** e **KILL QUERY** sempre pedem confirmação, com o id, o usuário, a conexão, o SQL cortado e o comando exato. Em produção a confirmação avisa em vermelho. Antes de executar, o servidor é consultado de novo: se o id já não existir ou mudou de usuário ou host, nada é encerrado. Em conexão somente leitura, os botões ficam desligados com o motivo. O próprio processo do painel não pode ser encerrado.
+- “Abrir no editor” (Top consultas) cria uma aba nova com o texto normalizado (digest), sem executar.
+- Erro de conexão mostra o motivo e o botão “Tentar de novo”; o painel não repete sozinho.
 
 ## Testar
 

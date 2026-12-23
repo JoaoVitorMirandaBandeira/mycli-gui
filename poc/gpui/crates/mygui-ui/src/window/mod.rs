@@ -39,6 +39,7 @@ use mygui_db::{ConnInfo, SavedConnection, state_file};
 use gpui_kit::component::WindowExt as _;
 
 use crate::connection::{Connection, LIMITS};
+use crate::server_view::ServerView;
 use crate::tab::{Tab, TabEvent};
 use crate::theme::Palette;
 use crate::update::Updater;
@@ -197,6 +198,8 @@ pub struct MainWindow {
     /// Leitura do mapa do banco (◫ na lateral); um novo clique substitui o anterior.
     _er_map: Task<()>,
     _subs: Vec<Subscription>,
+    /// Painel do servidor (#36) sobre a janela, da conexão ativa; `None` quando fechado.
+    pub(crate) server_panel: Option<Entity<ServerView>>,
 }
 
 impl MainWindow {
@@ -268,6 +271,7 @@ impl MainWindow {
             _save: Task::ready(()),
             _er_map: Task::ready(()),
             _subs: subs,
+            server_panel: None,
         };
         // a sessão anterior volta: cada aba com o próprio alias e banco, e a aba ativa
         if session.tabs.is_empty() {
@@ -329,13 +333,15 @@ impl MainWindow {
 
     /// `KILL QUERY` de toda aba que está executando, esperando no máximo `KILL_DEADLINE`.
     fn kill_running_queries(&self, cx: &App) {
-        let jobs: Vec<Box<dyn FnOnce() + Send>> = self
+        let mut jobs: Vec<Box<dyn FnOnce() + Send>> = self
             .tabs
             .itens()
             .iter()
             .filter_map(|t| t.read(cx).kill_on_close())
             .map(|(runner, id)| Box::new(move || runner.kill(id)) as Box<dyn FnOnce() + Send>)
             .collect();
+        // o `KILL QUERY` da consulta do painel do servidor, se ele estiver lendo
+        jobs.extend(self.server_panel_kill_job(cx));
         for tab in self.tabs.itens() {
             tab.read(cx).close_runner();
         }
@@ -623,6 +629,8 @@ impl MainWindow {
     }
 
     pub fn activate(&mut self, i: usize, window: &mut Window, cx: &mut Context<Self>) {
+        // trocar de aba leva o usuário para longe do painel: ele fecha (senão F5 rodaria no editor de baixo)
+        self.close_server_panel(cx);
         self.tabs.ativar(i);
         self.sync_sidebar_target(cx);
         self.prompt_if_needed(cx);
@@ -632,12 +640,16 @@ impl MainWindow {
         cx.notify();
     }
 
-    /// Trocou o destino da aba ativa (outra aba, conexão ou banco): fecha as colunas abertas.
-    fn sync_sidebar_target(&mut self, cx: &App) {
+    /// Trocou o destino da aba ativa (outra aba, conexão ou banco): fecha as colunas abertas e o
+    /// painel do servidor, que é de uma conexão só.
+    fn sync_sidebar_target(&mut self, cx: &mut Context<Self>) {
         let id = self.tabs.get(self.tabs.ativa()).map(|t| t.read(cx).connection().entity_id());
         if id != self.sidebar_target {
             self.sidebar_target = id;
             self.open_tables.clear();
+        }
+        if self.server_panel_conn(cx).is_some_and(|conn| Some(conn) != id) {
+            self.close_server_panel(cx);
         }
     }
 
@@ -743,6 +755,8 @@ impl MainWindow {
         for conn in conns {
             conn.update(cx, |c, cx| c.disconnect(cx));
         }
+        // o painel do servidor lê pela conexão que acabou de cair
+        self.close_server_panel(cx);
         cx.notify();
     }
 
@@ -1043,15 +1057,24 @@ impl Render for MainWindow {
             .text_size(px(14.))
             .child(header)
             .child(
-                div().flex().flex_1().min_h_0().children(sidebar).child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .flex_1()
-                        .min_w_0()
-                        .child(tab_bar)
-                        .child(div().flex_1().min_h_0().child(self.active_tab().clone())),
-                ),
+                // o painel do servidor cobre a lateral e as abas (o overlay é absoluto sobre esta área);
+                // só o cabeçalho segue à vista. Assim nada no fundo recebe clique enquanto ele está aberto.
+                div()
+                    .flex()
+                    .flex_1()
+                    .min_h_0()
+                    .relative()
+                    .children(sidebar)
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .flex_1()
+                            .min_w_0()
+                            .child(tab_bar)
+                            .child(div().flex_1().min_h_0().child(self.active_tab().clone())),
+                    )
+                    .when_some(self.server_panel.clone(), |d, panel| d.child(panel)),
             )
     }
 }
@@ -1103,6 +1126,7 @@ impl MainWindow {
             _save: Task::ready(()),
             _er_map: Task::ready(()),
             _subs: Vec::new(),
+            server_panel: None,
         };
         this.new_tab(initial_sql, window, cx);
         this
@@ -1196,5 +1220,122 @@ mod tests {
             });
         })
         .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn painel_do_servidor_abre_aba_sem_executar_e_fecha(cx: &mut TestAppContext) {
+        let options = WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(Bounds::new(point(px(0.), px(0.)), size(px(900.), px(650.))))),
+            ..Default::default()
+        };
+        let (handle, view) = cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::init(cx);
+            gpui_kit::open_window(options, cx, |window, cx| {
+                let info = ConnInfo::from_url("mysql://test@127.0.0.1:1/db_a").unwrap();
+                let saved = vec![SavedConnection { alias: "a".into(), info: info.clone() }];
+                let home = Home { alias: Some("a".into()), info };
+                cx.new(|cx| MainWindow::for_test(home, saved, true, "SELECT 1", window, cx))
+            })
+            .unwrap()
+        });
+
+        cx.update_window(handle, |_, window, cx| {
+            view.update(cx, |win, cx| {
+                win.open_server_panel(window, cx);
+                assert!(win.server_panel.is_some());
+            });
+        })
+        .unwrap();
+        // "Abrir no editor" vem de um clique dentro do próprio painel, fora da atualização da janela
+        cx.update_window(handle, |_, window, cx| {
+            let painel = view.read(cx).server_panel.clone().expect("painel aberto");
+            painel.update(cx, |p, cx| p.abre_no_editor("SELECT 42", window, cx));
+        })
+        .unwrap();
+        cx.run_until_parked();
+
+        cx.update_window(handle, |_, _, cx| {
+            view.update(cx, |win, cx| {
+                assert!(win.server_panel.is_none(), "o painel fecha ao abrir a aba");
+                assert_eq!(win.tabs.itens().len(), 2);
+                let nova = win.tabs.itens()[1].read(cx);
+                assert_eq!(nova.editor.read(cx).value(), "SELECT 42");
+                // a aba só mostra o texto: nada rodou, então não há resultado
+                assert!(!nova.is_running());
+            });
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn painel_do_servidor_fecha_quando_a_conexao_ativa_muda(cx: &mut TestAppContext) {
+        let options = WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(Bounds::new(point(px(0.), px(0.)), size(px(900.), px(650.))))),
+            ..Default::default()
+        };
+        let (handle, view) = cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::init(cx);
+            gpui_kit::open_window(options, cx, |window, cx| {
+                let info = ConnInfo::from_url("mysql://test@127.0.0.1:1/db_a").unwrap();
+                let saved = vec![SavedConnection { alias: "a".into(), info: info.clone() }];
+                let home = Home { alias: Some("a".into()), info };
+                cx.new(|cx| MainWindow::for_test(home, saved, true, "SELECT 1", window, cx))
+            })
+            .unwrap()
+        });
+
+        cx.update_window(handle, |_, window, cx| {
+            view.update(cx, |win, cx| {
+                win.open_server_panel(window, cx);
+                let conn = win.active_connection(cx);
+                let outra = ConnInfo::from_url("mysql://test@127.0.0.1:1/db_b").unwrap();
+                conn.update(cx, |c, cx| c.set_info(outra, cx));
+            });
+        })
+        .unwrap();
+        cx.run_until_parked();
+
+        cx.update_window(handle, |_, _, cx| {
+            view.update(cx, |win, _| assert!(win.server_panel.is_none(), "trocar o destino fecha o painel"));
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn painel_em_queda_nao_repete_sozinho(cx: &mut TestAppContext) {
+        let options = WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(Bounds::new(point(px(0.), px(0.)), size(px(900.), px(650.))))),
+            ..Default::default()
+        };
+        let (handle, view) = cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::init(cx);
+            gpui_kit::open_window(options, cx, |window, cx| {
+                let info = ConnInfo::from_url("mysql://test@127.0.0.1:1/db_a").unwrap();
+                let saved = vec![SavedConnection { alias: "a".into(), info: info.clone() }];
+                let home = Home { alias: Some("a".into()), info };
+                cx.new(|cx| MainWindow::for_test(home, saved, true, "SELECT 1", window, cx))
+            })
+            .unwrap()
+        });
+
+        cx.update_window(handle, |_, window, cx| {
+            view.update(cx, |win, cx| win.open_server_panel(window, cx));
+        })
+        .unwrap();
+        // a porta 1 recusa a conexão: a primeira leitura cai e o painel para em "Caiu"
+        cx.run_until_parked();
+        let painel =
+            cx.update_window(handle, |_, _, cx| view.read(cx).server_panel.clone()).unwrap().expect("painel aberto");
+        assert!(painel.read_with(cx, |p, _| p.caiu_para_teste()), "a conexão recusada deixa o painel em queda");
+
+        // passam vários intervalos: sem o botão "Tentar de novo", o painel não volta a ler sozinho
+        for _ in 0..3 {
+            cx.executor().advance_clock(Duration::from_secs(2));
+            cx.run_until_parked();
+        }
+        assert!(painel.read_with(cx, |p, _| p.caiu_para_teste()), "a queda continua até o usuário tentar de novo");
     }
 }
