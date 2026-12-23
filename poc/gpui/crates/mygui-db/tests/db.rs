@@ -388,6 +388,139 @@ fn er_map_declared_and_inferred() {
 }
 
 #[test]
+fn conferencia_conta_a_amostra_e_recusa_o_que_pesaria() {
+    use mygui_core::er::{Conferencia, Confidence, Origin, Relation, conferencia_sql, resumo};
+    use std::time::{Duration, Instant};
+    let Some(mut s) = session() else { return };
+    let Some(banco) = s.current_db().unwrap() else { return };
+    let url = std::env::var("MYGUI_TEST_DSN").unwrap();
+    let info = std::sync::Arc::new(db::ConnInfo::from_url(&url).unwrap());
+    s.query("DROP VIEW IF EXISTS _mygui_conf_visao", 0).unwrap();
+    s.query(
+        "DROP TABLE IF EXISTS _mygui_conf_pedido, _mygui_conf_cliente, _mygui_conf_sem_indice, _mygui_conf_vazia",
+        0,
+    )
+    .unwrap();
+    s.query("CREATE TABLE _mygui_conf_cliente (id INT PRIMARY KEY)", 0).unwrap();
+    s.query("INSERT INTO _mygui_conf_cliente VALUES (1), (2), (3), (4), (5), (6), (7), (8)", 0).unwrap();
+    s.query("CREATE TABLE _mygui_conf_pedido (id INT PRIMARY KEY, cliente_id INT NULL)", 0).unwrap();
+    // 8 valores que existem, 2 órfãos e 1 nulo, que a amostra não lê
+    s.query(
+        "INSERT INTO _mygui_conf_pedido VALUES (1,1),(2,2),(3,3),(4,4),(5,5),(6,6),(7,7),(8,8),(9,99),(10,100),(11,NULL)",
+        0,
+    )
+    .unwrap();
+    s.query("CREATE TABLE _mygui_conf_vazia (id INT PRIMARY KEY, cliente_id INT NULL)", 0).unwrap();
+    s.query("INSERT INTO _mygui_conf_vazia VALUES (1, NULL)", 0).unwrap();
+    s.query("CREATE TABLE _mygui_conf_sem_indice (id INT NOT NULL)", 0).unwrap();
+    s.query("CREATE VIEW _mygui_conf_visao AS SELECT id, cliente_id FROM _mygui_conf_pedido", 0).unwrap();
+    let (tables, _) = s.er_map(&banco).unwrap();
+    let ligacao = |de: &str, para: &str| Relation {
+        from: de.into(),
+        from_columns: vec!["cliente_id".into()],
+        to: para.into(),
+        to_columns: vec!["id".into()],
+        origin: Origin::Inferred(Confidence::High),
+    };
+    let rodar = |r: &Relation| {
+        let sql = conferencia_sql(&tables, r).unwrap();
+        let (_consulta, resposta) = db::ConferenciaQuery::start(info.clone(), banco.clone(), r.clone(), sql).unwrap();
+        resposta.recv_blocking().unwrap().unwrap()
+    };
+
+    let cheia = ligacao("_mygui_conf_pedido", "_mygui_conf_cliente");
+    let contada = rodar(&cheia);
+    assert_eq!(contada, Conferencia::Contada { total: 10, existem: 8 });
+    let linhas = resumo(&cheia, &contada);
+    assert_eq!(linhas[0], "80% dos 10 valores conferidos existem em `_mygui_conf_cliente.id`");
+    assert_eq!(linhas[1], "2 não existem");
+
+    let vazia = rodar(&ligacao("_mygui_conf_vazia", "_mygui_conf_cliente"));
+    assert_eq!(vazia, Conferencia::Contada { total: 0, existem: 0 });
+    assert_eq!(resumo(&cheia, &vazia), ["não há valores para conferir"]);
+
+    let sem_indice = ligacao("_mygui_conf_pedido", "_mygui_conf_sem_indice");
+    let Conferencia::Recusada(motivo) = rodar(&sem_indice) else { panic!("destino sem índice devia recusar") };
+    assert_eq!(motivo, "`_mygui_conf_sem_indice.id` não tem índice: a conferência leria a tabela inteira");
+
+    let visao = ligacao("_mygui_conf_visao", "_mygui_conf_cliente");
+    let Conferencia::Recusada(motivo) = rodar(&visao) else { panic!("view na origem devia recusar") };
+    assert_eq!(motivo, "`_mygui_conf_visao` é uma view: a conferência só roda em tabelas");
+
+    // outra sessão trava a leitura de `pedido`: a conferência fica presa no servidor e, ao ser
+    // solta, o servidor interrompe a consulta (o catálogo, que não usa a tabela, já passou)
+    let mut trava = db::Session::connect(&info).unwrap();
+    trava.query("LOCK TABLES _mygui_conf_pedido WRITE", 0).unwrap();
+    let (consulta, resposta) = db::ConferenciaQuery::start(
+        info.clone(),
+        banco.clone(),
+        cheia.clone(),
+        conferencia_sql(&tables, &cheia).unwrap(),
+    )
+    .unwrap();
+    let prazo = Instant::now() + Duration::from_secs(5);
+    loop {
+        let presas = s
+            .query(
+                "SELECT COUNT(*) FROM information_schema.processlist WHERE id <> CONNECTION_ID() \
+                 AND info LIKE '%EXISTS (SELECT 1 FROM%'",
+                1,
+            )
+            .unwrap();
+        if presas[0].rows[0][0].as_deref() == Some("1") {
+            break;
+        }
+        assert!(Instant::now() < prazo, "a conferência não chegou ao servidor");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    drop(consulta);
+    let prazo = Instant::now() + Duration::from_secs(10);
+    let outcome = loop {
+        if let Ok(outcome) = resposta.try_recv() {
+            break outcome;
+        }
+        assert!(Instant::now() < prazo, "o servidor não interrompeu a conferência");
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    assert!(matches!(outcome, Err(db::DbError::Cancelled)), "{outcome:?}");
+
+    // sem soltar a conferência, o limite de tempo do servidor encerra a espera na trava
+    let (_consulta, resposta) = db::ConferenciaQuery::start(
+        info.clone(),
+        banco.clone(),
+        cheia.clone(),
+        conferencia_sql(&tables, &cheia).unwrap(),
+    )
+    .unwrap();
+    let inicio = Instant::now();
+    let outcome = loop {
+        if let Ok(outcome) = resposta.try_recv() {
+            break outcome;
+        }
+        assert!(inicio.elapsed() < Duration::from_secs(30), "o limite de tempo não chegou ao servidor");
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    let decorrido = inicio.elapsed();
+    let mensagem = match outcome {
+        Err(db::DbError::Conferencia(texto)) => texto,
+        outro => panic!("{outro:?}"),
+    };
+    assert_eq!(
+        mensagem,
+        format!("A conferência passou de {} s no servidor e foi interrompida.", mygui_core::er::TEMPO_SEGUNDOS)
+    );
+    assert!(decorrido >= Duration::from_secs(4) && decorrido < Duration::from_secs(15), "{decorrido:?}");
+    trava.query("UNLOCK TABLES", 0).unwrap();
+
+    s.query("DROP VIEW IF EXISTS _mygui_conf_visao", 0).unwrap();
+    s.query(
+        "DROP TABLE IF EXISTS _mygui_conf_pedido, _mygui_conf_cliente, _mygui_conf_sem_indice, _mygui_conf_vazia",
+        0,
+    )
+    .unwrap();
+}
+
+#[test]
 fn links_without_declared_fk() {
     let Some(mut s) = session() else { return };
     let Some(db) = s.current_db().unwrap() else { return };

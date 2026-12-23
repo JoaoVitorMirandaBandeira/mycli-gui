@@ -9,6 +9,7 @@ use crate::{
     theme::Palette,
     widgets::button,
 };
+use gpui_kit::component::WindowExt as _;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::prelude::FluentBuilder as _;
@@ -19,6 +20,7 @@ use gpui_kit::{
     Task, TestSupportExt as _, Window, actions, canvas, div, point, px,
 };
 use mygui_core::er::{self, ErTable, Layout, Origin, Relation};
+use mygui_db::{ConferenciaQuery, state_file::Environment};
 use std::{cell::Cell, collections::BTreeSet, rc::Rc, sync::Arc};
 
 pub(crate) enum ErEvent {
@@ -58,6 +60,19 @@ impl Map {
     }
 }
 
+/// Conferência de uma ligação deduzida nos dados (#38). Soltá-la (ao fechar o mapa, trocar de conexão
+/// ou de banco, ou conferir outra ligação) interrompe a consulta no servidor, pelo `Drop` de
+/// `ConferenciaQuery`.
+struct Check {
+    relation: Relation,
+    sql: String,
+    show_sql: bool,
+    /// As linhas do resultado; `None` enquanto o servidor não responde.
+    lines: Option<Vec<String>>,
+    _query: ConferenciaQuery,
+    _task: Task<()>,
+}
+
 pub(crate) struct ErView {
     db: String,
     /// A conexão viva, não uma cópia: "Tentar de novo" usa os dados atuais (com a senha digitada).
@@ -70,6 +85,7 @@ pub(crate) struct ErView {
     focused: bool,
     selected: BTreeSet<usize>,
     relation: Option<usize>,
+    check: Option<Check>,
     message: String,
     loading: bool,
     transform: Transform,
@@ -120,6 +136,7 @@ impl ErView {
             focused: false,
             selected: BTreeSet::new(),
             relation: None,
+            check: None,
             message: String::new(),
             loading: false,
             transform: Transform { zoom: 1., offset: point(px(0.), px(0.)) },
@@ -283,6 +300,106 @@ impl ErView {
             }
         }
     }
+    /// "Conferir nos dados": só roda no clique. Em Produção, pede confirmação antes (um SELECT não
+    /// passa pelo diálogo de execução, que só trata comandos).
+    fn check_link(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(map) = &self.map else { return };
+        let Some(r) = self.relation.and_then(|i| map.relations.get(i)).cloned() else { return };
+        let sql = match er::conferencia_sql(&map.tables, &r) {
+            Ok(sql) => sql,
+            Err(e) => {
+                // a recusa também solta a conferência anterior, que continuaria no servidor
+                self.check = None;
+                self.message = e.to_string();
+                cx.notify();
+                return;
+            }
+        };
+        if self.connection.read(cx).environment == Environment::Production {
+            let view = cx.entity().downgrade();
+            let aviso = format!(
+                "Esta conexão é de Produção. A conferência só lê até {} valores de `{}.{}` e os confere em `{}.{}`, com limite de {} s no servidor.",
+                er::AMOSTRA,
+                r.from,
+                r.from_columns.join(", "),
+                r.to,
+                r.to_columns.join(", "),
+                er::TEMPO_SEGUNDOS,
+            );
+            window.open_dialog(cx, move |dialog, _, cx| {
+                let p = Palette::of(cx);
+                let (view, r, sql) = (view.clone(), r.clone(), sql.clone());
+                dialog
+                    .title("Conferir nos dados em produção?")
+                    .w(px(520.))
+                    // Enter não confirma: só o clique, como no comando perigoso
+                    .on_ok(|_, _, _| false)
+                    .child(div().text_color(p.warn).child(aviso.clone()))
+                    .footer(
+                        div()
+                            .flex()
+                            .justify_end()
+                            .gap_2()
+                            .child(
+                                button("er-check-cancel", &p)
+                                    .child("Cancelar")
+                                    .on_click(|_, window, cx| window.close_dialog(cx))
+                                    .test_support(),
+                            )
+                            .child(
+                                button("er-check-run", &p)
+                                    .child("Conferir")
+                                    .on_click(move |_, window, cx| {
+                                        window.close_dialog(cx);
+                                        _ = view.update(cx, |v, cx| v.start_check(r.clone(), sql.clone(), cx));
+                                    })
+                                    .test_support(),
+                            ),
+                    )
+            });
+        } else {
+            self.start_check(r, sql, cx);
+        }
+    }
+
+    /// Começa a conferência em segundo plano. Uma conferência nova solta a anterior, que para a
+    /// consulta dela no servidor.
+    fn start_check(&mut self, relation: Relation, sql: String, cx: &mut Context<Self>) {
+        let info = self.connection.read(cx).info.clone();
+        let (query, answer) = match ConferenciaQuery::start(info, self.db.clone(), relation.clone(), sql.clone()) {
+            Ok(started) => started,
+            Err(e) => {
+                self.message = format!("Não conferiu: {e}");
+                cx.notify();
+                return;
+            }
+        };
+        let shown = relation.clone();
+        let task = cx.spawn(async move |this, cx| {
+            let lines = match answer.recv().await {
+                Ok(Ok(result)) => er::resumo(&shown, &result),
+                Ok(Err(e)) => vec![format!("Não conferiu: {e}")],
+                Err(_) => vec!["Não conferiu: a consulta terminou sem resposta.".into()],
+            };
+            _ = this.update(cx, |v, cx| {
+                if let Some(check) = v.check.as_mut() {
+                    check.lines = Some(lines);
+                }
+                cx.notify();
+            });
+        });
+        self.message.clear();
+        self.check = Some(Check { relation, sql, show_sql: false, lines: None, _query: query, _task: task });
+        cx.notify();
+    }
+
+    fn toggle_sql(&mut self, cx: &mut Context<Self>) {
+        if let Some(check) = self.check.as_mut() {
+            check.show_sql = !check.show_sql;
+        }
+        cx.notify();
+    }
+
     fn down(&mut self, e: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         self.focus.focus(window, cx);
         self.drag = Some(e.position);
@@ -436,6 +553,42 @@ impl ErView {
                                 .text_color(p.warn)
                                 .child("O servidor pode recusar a FK: tipos diferentes, MyISAM ou valores órfãos."),
                         );
+                    // a conferência lê dados: só para ligação deduzida (a declarada já é FK no banco)
+                    d = d.child(
+                        button("er-check", p)
+                            .child("Conferir nos dados")
+                            .on_click(cx.listener(|v, _, window, cx| v.check_link(window, cx)))
+                            .test_support(),
+                    );
+                    if let Some(check) = self.check.as_ref().filter(|c| c.relation == *r) {
+                        let mut result = div().id("er-conferencia").w_full().flex().flex_col().gap_1();
+                        match &check.lines {
+                            None => {
+                                result = result.child(format!(
+                                    "Conferindo até {} valores, com limite de {} s no servidor…",
+                                    er::AMOSTRA,
+                                    er::TEMPO_SEGUNDOS
+                                ))
+                            }
+                            Some(lines) => {
+                                for line in lines {
+                                    result = result.child(line.clone());
+                                }
+                            }
+                        }
+                        result = result.child(
+                            button("er-check-sql", p)
+                                .child("Ver SQL")
+                                .on_click(cx.listener(|v, _, _, cx| v.toggle_sql(cx)))
+                                .test_support(),
+                        );
+                        if check.show_sql {
+                            result = result.child(
+                                div().font_family(Palette::mono(cx)).text_size(px(12.)).child(check.sql.clone()),
+                            );
+                        }
+                        d = d.child(result.test_support());
+                    }
                 }
             }
         }

@@ -3,6 +3,7 @@
 //! TLS em Rust puro (rustls), para não depender da versão do OpenSSL de cada sistema.
 pub mod applog;
 pub mod beekeeper;
+mod conferencia;
 mod conn_form;
 mod conn_info;
 pub mod datagrip;
@@ -30,6 +31,7 @@ pub mod tunnel;
 mod value;
 pub mod vault;
 
+pub use conferencia::ConferenciaQuery;
 pub use conn_form::ConnDraft;
 pub use conn_info::{ConnInfo, SslMode, TlsState};
 pub use edit::{Change, ChangeKind, InsertField, TableEdit};

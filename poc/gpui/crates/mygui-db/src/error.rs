@@ -4,6 +4,21 @@ pub const ER_QUERY_INTERRUPTED: u16 = 1317;
 /// Código MySQL/MariaDB para usuário ou senha recusados (`ER_ACCESS_DENIED_ERROR`).
 pub const ER_ACCESS_DENIED: u16 = 1045;
 
+/// Código MySQL para estouro de `max_execution_time` (`ER_QUERY_TIMEOUT`).
+pub const ER_QUERY_TIMEOUT: u16 = 3024;
+
+/// Código MariaDB para estouro de `max_statement_time` (`ER_STATEMENT_TIMEOUT`).
+pub const ER_STATEMENT_TIMEOUT: u16 = 1969;
+
+/// Sem permissão de leitura na tabela (`ER_TABLEACCESS_DENIED_ERROR`).
+pub const ER_TABLEACCESS_DENIED: u16 = 1142;
+
+/// Sem permissão de leitura na coluna (`ER_COLUMNACCESS_DENIED_ERROR`).
+pub const ER_COLUMNACCESS_DENIED: u16 = 1143;
+
+/// Sem permissão de acesso ao banco (`ER_DBACCESS_DENIED_ERROR`).
+pub const ER_DBACCESS_DENIED: u16 = 1044;
+
 /// Erros da camada de banco. A mensagem do servidor chega intacta, como na v1.
 #[derive(Debug, thiserror::Error)]
 pub enum DbError {
@@ -28,6 +43,9 @@ pub enum DbError {
     /// Gravação pela grade recusada, com o motivo para o usuário.
     #[error("{0}")]
     Edit(String),
+    /// Conferência de ligação do mapa (#38) que falhou, com a mensagem curta já pronta.
+    #[error("{0}")]
+    Conferencia(String),
     /// O túnel SSH não abriu ou caiu (#29), com o que o `ssh` disse.
     #[error("{0}")]
     Tunnel(String),

@@ -8,10 +8,23 @@ Esta é a POC da casca nativa do my-gui. Ela traz:
 - diagrama do plano de execução com zoom e arrastar;
 - mapa visual do banco pela paleta **Mapa do banco** ou pelo menu da conexão.
 
-O Mapa lê os metadados somente ao abrir e organiza os cartões em segundo plano. PK e IX
+O Mapa lê os metadados somente ao abrir e organiza os cartões em segundo plano; só lê dados
+quando você pede a conferência de uma ligação deduzida (abaixo). PK e IX
 marcam chaves primárias e colunas indexadas; linhas cheias são FKs declaradas, tracejadas
 são deduções pelo nome. Selecione uma ligação para ver colunas e confiança, gerar JOIN ou
 preparar uma FK (o servidor pode recusá-la por tipos, MyISAM ou valores órfãos).
+
+**Conferir nos dados** aparece só em ligação deduzida e roda só no clique. Lê até 1000 valores
+não nulos da coluna de origem (as primeiras linhas que o servidor devolve, sem `ORDER BY`) e
+conta quantos existem na coluna de destino: "97% dos 1000 valores conferidos existem em
+`clientes.id`" e, abaixo de 100%, "30 não existem". Amostra vazia ou só com nulos diz "não há
+valores para conferir". A consulta é um `SELECT` só, de leitura, numa sessão própria, com limite
+de 5 s no servidor (`max_execution_time` no MySQL, `max_statement_time` no MariaDB). Não roda
+quando o destino não tem índice que começa pela coluna (a conferência leria a tabela inteira),
+quando uma ponta é view, ou quando os tipos das colunas são diferentes (o servidor não usaria o
+índice). Em Produção, pede confirmação antes. O resultado fica só enquanto o mapa estiver aberto
+e não muda a confiança da ligação; fechar o mapa, trocar de conexão ou de banco, ou conferir
+outra ligação interrompe a consulta no servidor. "Ver SQL" mostra o SQL usado, dentro do mapa.
 
 O cartão mostra o tipo base de cada coluna (`enum(...)` aparece como `enum`) e corta com
 reticências o que não cabe. O tipo completo aparece ao passar o mouse sobre a linha; com uma
