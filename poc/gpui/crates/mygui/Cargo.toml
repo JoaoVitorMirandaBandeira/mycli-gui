@@ -28,6 +28,7 @@ mygui-db.workspace = true
 mygui-ui.workspace = true
 mygui-update.workspace = true
 serde_json.workspace = true
+thiserror.workspace = true
 
 [lints.rust]
 # `deny` em vez de `forbid` apenas neste crate para permitir o único `remove_var("MYGUI_DSN")`
